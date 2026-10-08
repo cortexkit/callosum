@@ -2705,6 +2705,128 @@ fn fed_cli_enrollment_replaces_existing_push_seal_key_on_disk() {
 }
 
 #[test]
+fn failed_reenrollment_preserves_active_push_seal_key() {
+    let temp = TempDir::new("failed-reenroll");
+    let key = temp.path.join("device.key");
+    keygen(&key);
+    let active = key.with_extension("push-seal.key");
+    let credential = temp.path.join("credential.json");
+    let challenge = ChallengeBody {
+        challenge_id: "first-challenge".into(),
+        nonce: "22".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::from(1710000000000u64),
+    };
+    let pin = AccountSigningKeyPin {
+        key_id: "acct-key".into(),
+        ed25519_pubkey_hex: "ab".repeat(32),
+    };
+    let enrollment = EnrollmentResponse {
+        device_token: "old-token".into(),
+        token_expires_at_ms: DecimalString::from(1710003600000u64),
+        account_signing_key: pin.clone(),
+        registry_snapshot: SignedEnvelope {
+            key_id: pin.key_id,
+            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1u64),
+                devices: vec![],
+            }),
+            sig_hex: "cd".repeat(64),
+        },
+    };
+    let (url, server) = spawn_enroll_server(challenge, enrollment);
+    run_fake_enroll(&credential, &key, &url);
+    server.join().unwrap();
+    let old_credential = std::fs::read(&credential).unwrap();
+    let old_key = std::fs::read(&active).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        read_http_request(&mut stream);
+        stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let output = run(&[
+        "enroll",
+        credential.to_str().unwrap(),
+        "--key",
+        key.to_str().unwrap(),
+        "--control-url",
+        &url,
+        "--account",
+        "acct-example",
+        "--fake-verifier",
+    ]);
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        std::fs::read(&active).unwrap(),
+        old_key,
+        "failed enrollment must preserve active push sealing key"
+    );
+    assert_eq!(std::fs::read(&credential).unwrap(), old_credential);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_profile_edit_preserves_private_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new("private-profile");
+    let key = temp.path.join("device.key");
+    let (_, _) = keygen(&key);
+    let (peer, _) = keygen(&temp.path.join("peer.key"));
+    let profile = temp.path.join("profile.json");
+    run_ok(&[
+        "add-peer",
+        profile.to_str().unwrap(),
+        "--device-key",
+        key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer,
+    ]);
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+    doc["expose_profiles"] = serde_json::json!({"private": {"expose": []}});
+    std::fs::write(&profile, serde_json::to_vec(&doc).unwrap()).unwrap();
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let store = temp.path.join("store.db");
+    initialize_store(&store);
+    let output = Command::new("/bin/sh")
+        .args(["-c", "umask 022; exec \"$@\"", "sh"])
+        .arg(fed_cli())
+        .args([
+            "expose",
+            "add",
+            profile.to_str().unwrap(),
+            "--profile",
+            "private",
+            "--module",
+            "module",
+            "--tool",
+            "read",
+            "--store",
+            store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "profile edit must preserve private mode"
+    );
+}
+
+#[test]
 fn fed_cli_key_upgrade_preserves_x25519_identity() {
     let temp = TempDir::new("key-upgrade");
     let key = temp.path.join("device.key");
