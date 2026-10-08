@@ -24,6 +24,9 @@ pub const MAX_SAFE_INT: u64 = (1 << 53) - 1;
 /// level, depth ≤ [`MAX_DEPTH`].
 pub fn parse(bytes: &[u8]) -> Result<Value, StrictJsonError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    // The visitor's inclusive container bound must be authoritative: serde's
+    // stock recursion limit rejects otherwise legal depth-128 documents.
+    deserializer.disable_recursion_limit();
     let value = StrictValue { depth: 0 }
         .deserialize(&mut deserializer)
         .map_err(|e| classify(&e))?;
@@ -51,7 +54,7 @@ fn classify(e: &serde_json::Error) -> StrictJsonError {
             .trim()
             .to_string();
         StrictJsonError::DuplicateKey { key }
-    } else if msg.contains(DEPTH_MARKER) || msg.contains("recursion limit exceeded") {
+    } else if msg.contains(DEPTH_MARKER) {
         StrictJsonError::TooDeep
     } else {
         StrictJsonError::Syntax(msg)
@@ -185,6 +188,78 @@ impl Error for StrictJsonError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_json_accepts_128_containers_and_rejects_129() {
+        for (open, close) in [(r#"{"a":"#, "}"), ("[", "]")] {
+            let at_cap = format!("{}null{}", open.repeat(127), close.repeat(127));
+            let over_cap = format!("{}null{}", open.repeat(128), close.repeat(128));
+            assert!(
+                parse(format!(r#"{{"value":{at_cap}}}"#).as_bytes()).is_ok(),
+                "128 containers must be accepted"
+            );
+            assert_eq!(
+                parse(format!(r#"{{"value":{over_cap}}}"#).as_bytes()),
+                Err(StrictJsonError::TooDeep)
+            );
+        }
+    }
+
+    #[test]
+    fn strict_entry_points_refuse_deep_descent_on_small_stack() {
+        if let Ok(entry) = std::env::var("FED_JSON_DEPTH_CHILD") {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    for (open, close) in [("[", "]"), (r#"{"a":"#, "}")] {
+                        let nested =
+                            format!("{}null{}", open.repeat(100_000), close.repeat(100_000));
+                        let bytes = format!(r#"{{"value":{nested}}}"#).into_bytes();
+                        match entry.as_str() {
+                            "call" => assert_eq!(parse(&bytes), Err(StrictJsonError::TooDeep)),
+                            "header" => assert!(matches!(
+                                crate::frame::parse_header(&bytes),
+                                Err(crate::frame::HeaderError::Json(StrictJsonError::TooDeep))
+                            )),
+                            "catalog" => assert!(matches!(
+                                crate::catalog::translate_snapshot(&bytes),
+                                Err(crate::catalog::CatalogError::Json(StrictJsonError::TooDeep))
+                            )),
+                            "profile" => assert!(crate::profile::Profile::parse(
+                                std::str::from_utf8(&bytes).unwrap(),
+                                crate::identity::PublicKey([0; 32])
+                            )
+                            .unwrap_err()
+                            .to_string()
+                            .contains("nesting exceeds depth cap")),
+                            _ => panic!("unknown entry point"),
+                        }
+                    }
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            return;
+        }
+        // A missing guard aborts the small-stack thread's process. Isolate it
+        // so the parent reports a named regression instead of losing the suite.
+        for entry in ["call", "header", "catalog", "profile"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "strict_json::tests::strict_entry_points_refuse_deep_descent_on_small_stack",
+                    "--nocapture",
+                ])
+                .env("FED_JSON_DEPTH_CHILD", entry)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "depth guard failed on 256 KiB stack for {entry}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     fn accepts_well_formed_objects() {

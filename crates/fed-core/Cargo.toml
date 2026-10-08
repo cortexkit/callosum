@@ -8,7 +8,7 @@ description = "InterSUBC federation core: profile/identity, Noise IK session lay
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 snow = { workspace = true }
 sha2 = { workspace = true }
 blake3 = { workspace = true }
