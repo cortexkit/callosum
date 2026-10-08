@@ -58,10 +58,11 @@ fn build_aft_binary() -> PathBuf {
     let root = aft_root();
     let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/aft-e2e-target");
     std::fs::create_dir_all(&target_dir).unwrap();
-    crate::common::ckdev_binary(
-        &crate::common::binary_cache::build_binary(&root, Some(&target_dir), "aft"),
+    crate::common::ckdev_binary(crate::common::binary_cache::build_binary(
+        &root,
+        Some(&target_dir),
         "aft",
-    )
+    ))
 }
 
 async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration) {

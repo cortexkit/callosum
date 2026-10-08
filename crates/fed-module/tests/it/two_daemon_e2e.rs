@@ -119,7 +119,7 @@ impl Drop for FedRig {
 
 async fn start_fed_rig() -> FedRig {
     let subc_core = ckdev_subc();
-    let stub = ckdev_binary(&build_subc_binary("fake-aft-stub"), "fake-aft-stub");
+    let stub = ckdev_binary(build_subc_binary("fake-aft-stub"));
     let fed_module = ckdev_callosum();
 
     // Device identities for both sides.

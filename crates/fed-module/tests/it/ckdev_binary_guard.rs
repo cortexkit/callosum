@@ -13,8 +13,11 @@
 //! fixed look-back, so a wrapped expression does not excuse an unwrapped one
 //! next to it or on the following line.
 //!
-//! Not scanned: `common/binary_cache.rs`, which defines the cache and the
-//! helper; its own tests compare cache paths and spawn nothing.
+//! Keep this scanner: the shared spawn guard does not check sibling builders or
+//! supervised module `program` values, which also need development names here.
+//!
+//! Not scanned: `common/binary_cache.rs`, whose build adapter and wiring tests
+//! deliberately inspect raw build paths before checking the execution copy.
 
 use std::{fs, path::Path};
 
@@ -203,19 +206,18 @@ fn unwrapped_lines(source: &str) -> Vec<usize> {
 fn prove_scanner_examples() {
     // Wrapped: the daemon, a config program, a sibling-built fixture.
     let wrapped = r#"
-        let subc = ckdev_binary(&build_subc_binary("ck-subc"), "subc");
+        let subc = ckdev_binary(build_subc_binary("ck-subc"));
         let callosum = crate::common::ckdev_binary(
             Path::new(env!("CARGO_BIN_EXE_ck-callosum")),
-            "callosum",
         );
         let config = json!({"modules": {"stub": {
-            "program": ckdev_binary(&binary_cache::build_binary(&root, None, "aft"), "aft")
+            "program": ckdev_binary(binary_cache::build_binary(&root, None, "aft"))
         }}});
         pub(crate) fn build_subc_binary(name: &str) -> PathBuf { todo!() }
         // Command::new(env!("CARGO_BIN_EXE_ck-callosum")) in a comment is not code.
         let text = "build_subc_binary(\"ck-subc\")";
         // A `)` char literal must not close the helper's parenthesis.
-        let quoted = ckdev_binary(&[')'].map(|_| Path::new(env!("CARGO_BIN_EXE_ck-callosum")))[0], "callosum");
+        let quoted = ckdev_binary(&[')'].map(|_| Path::new(env!("CARGO_BIN_EXE_ck-callosum")))[0]);
     "#;
     let found = binary_sources(wrapped);
     assert_eq!(found.len(), 4, "planted wrapped sources: {found:?}");
@@ -229,23 +231,23 @@ fn prove_scanner_examples() {
     assert_eq!(unwrapped_lines(config), vec![1]);
     let builder = r#"let subc = build_subc_binary("ck-subc");"#;
     assert_eq!(unwrapped_lines(builder), vec![1]);
-    let lookalike = r#"let subc = not_ckdev_binary(&build_subc_binary("ck-subc"), "subc");"#;
+    let lookalike = r#"let subc = not_ckdev_binary(build_subc_binary("ck-subc"));"#;
     assert_eq!(unwrapped_lines(lookalike), vec![1]);
 
     // A direct spawn on the line after a wrapped one is still caught.
-    let next_line = "let wrapped = ckdev_binary(Path::new(env!(\"CARGO_BIN_EXE_ck-callosum\")), \"callosum\");\n\
+    let next_line = "let wrapped = ckdev_binary(Path::new(env!(\"CARGO_BIN_EXE_ck-callosum\")));\n\
                      let child = Command::new(env!(\"CARGO_BIN_EXE_ck-callosum\"));";
     assert_eq!(unwrapped_lines(next_line), vec![2]);
 
     // One statement, one wrapped and one bare program: only the bare one.
     let same_statement = r#"let c = json!({
-        "a": ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-callosum")), "callosum"),
+        "a": ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-callosum"))),
         "b": env!("CARGO_BIN_EXE_ck-callosum"),
     });"#;
     assert_eq!(unwrapped_lines(same_statement), vec![3]);
 
     // A block inside the helper's arguments is its own statement.
-    let block = r#"let p = ckdev_binary(&{ let x = build_subc_binary("ck-subc"); x }, "subc");"#;
+    let block = r#"let p = ckdev_binary({ let x = build_subc_binary("ck-subc"); x });"#;
     assert_eq!(unwrapped_lines(block), vec![1]);
 }
 

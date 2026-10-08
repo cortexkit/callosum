@@ -181,7 +181,7 @@ async fn start_rig(
     read_timeout: Duration,
 ) -> (ServingPeerRig, Vec<ExtraPeer>) {
     let subc = ckdev_subc();
-    let stub = ckdev_binary(&build_subc_binary("fake-aft-stub"), "fake-aft-stub");
+    let stub = ckdev_binary(build_subc_binary("fake-aft-stub"));
     let fed_module = ckdev_callosum();
     let keys_dir = unique_temp_dir("fed-conformance-keys");
     std::fs::create_dir_all(&keys_dir).unwrap();

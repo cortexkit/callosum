@@ -324,16 +324,22 @@ pub(crate) fn subconscious_root() -> PathBuf {
 
 pub(crate) use binary_cache::{build_subc_binary, ckdev_binary};
 
-/// This package's `ck-callosum` binary, hard-linked as `ckdev-callosum`, so a
-/// test copy never shows as the production daemon (see
-/// `binary_cache::DEV_PREFIX`).
+/// Copy this package's binary as `ckdev-callosum`: macOS displays executable
+/// filenames, so test processes must not look like production `ck-callosum`.
+/// Publish under `/tmp` because executing from per-user `$TMPDIR` can stall
+/// in macOS executable assessment.
 pub(crate) fn ckdev_callosum() -> PathBuf {
-    ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-callosum")), "callosum")
+    // Cargo's package binary is stable for this test process. Publish and verify
+    // it once, rather than hashing both large debug executables for every CLI call.
+    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BINARY
+        .get_or_init(|| ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-callosum"))))
+        .clone()
 }
 
 /// The sibling workspace's `ck-subc` daemon, under the `ckdev-subc` file name.
 pub(crate) fn ckdev_subc() -> PathBuf {
-    ckdev_binary(&build_subc_binary("ck-subc"), "subc")
+    ckdev_binary(build_subc_binary("ck-subc"))
 }
 
 /// Refuse to start a rig daemon whose own binary, or any module `program` in

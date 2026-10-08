@@ -134,10 +134,11 @@ fn build_quota_binary() -> PathBuf {
     let root = ai_provider_quota_root();
     let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/quota-e2e-target");
     std::fs::create_dir_all(&target_dir).unwrap();
-    crate::common::ckdev_binary(
-        &crate::common::binary_cache::build_binary(&root, Some(&target_dir), "ck-quota"),
-        "quota",
-    )
+    crate::common::ckdev_binary(crate::common::binary_cache::build_binary(
+        &root,
+        Some(&target_dir),
+        "ck-quota",
+    ))
 }
 
 struct SyntheticServer {
