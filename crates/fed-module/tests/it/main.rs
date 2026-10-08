@@ -31,6 +31,7 @@ mod rig_ports;
 mod rig_profile_guard;
 mod room2_exposure_preflight;
 mod serving_drain_e2e;
+mod sqlite_memstatus;
 mod two_daemon_e2e;
 mod wan_acceptance;
 mod wan_mutating;

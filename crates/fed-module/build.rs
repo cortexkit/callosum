@@ -32,28 +32,32 @@ fn main() {
         println!("cargo:rerun-if-changed={}", ref_path.display());
     }
     println!("cargo:rerun-if-changed={}", lock_path.display());
-    println!("cargo:rerun-if-changed=build.rs");
+    let root = workspace_root(&lock_path);
+    let inputs = binary_inputs(&root);
+    for input in &inputs {
+        let path = root.join(input);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 
     println!(
         "cargo:rustc-env=CK_CALLOSUM_BUILD_GIT_SHA={}",
         head.as_ref()
             .map_or("", |resolution| resolution.revision.as_str())
     );
-    // Cleanliness needs git's index and ignore rules, which repository files
-    // alone cannot reproduce; ask the git binary when one is present and
-    // otherwise say so. A stamp that guessed `clean` would let a build from a
-    // dirty tree claim a commit it does not match. Edits to tracked sources
-    // rebuild this crate but do not by themselves rerun a build script, so the
-    // paths that can flip the answer are declared as inputs below.
+    // `clean` means the binary's source inputs match the commit, not that tests
+    // or documentation are unchanged. Watch and query the same production
+    // inputs, including manifests and build scripts, so a source edit cannot
+    // leave a stale clean stamp. Git compares both staged and unstaged changes;
+    // an unavailable Git answer is unknown, never a guessed clean checkout.
     let tree_state = match dot_git.as_deref() {
         None => "no_git_dir",
         Some(_) => {
-            let root = workspace_root(&lock_path);
-            println!("cargo:rerun-if-changed={}", root.join("crates").display());
             if let Some(git_dir) = dot_git.as_deref().and_then(resolve_git_dir) {
                 println!("cargo:rerun-if-changed={}", git_dir.join("index").display());
             }
-            match git_tree_state(&root) {
+            match git_tree_state(&root, &inputs) {
                 Some(true) => "clean",
                 Some(false) => "dirty",
                 None => "unknown",
@@ -74,16 +78,68 @@ fn workspace_root(lock_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `Some(true)` for a clean tree, `Some(false)` for a dirty one, `None` when
-/// no git binary answered. Untracked files are ignored: they cannot be in the
-/// build, so they do not make the stamped commit a false claim.
-fn git_tree_state(root: &Path) -> Option<bool> {
+/// Production inputs for the workspace's crates. Integration tests live outside
+/// `src` and do not affect the deployed binary's provenance.
+fn binary_inputs(root: &Path) -> Vec<PathBuf> {
+    let mut inputs = vec![
+        PathBuf::from("Cargo.toml"),
+        PathBuf::from("Cargo.lock"),
+        PathBuf::from(".cargo/config.toml"),
+    ];
+    let mut crates: Vec<_> = std::fs::read_dir(root.join("crates"))
+        .expect("workspace crates directory must be readable")
+        .map(|entry| {
+            entry
+                .expect("crate directory entry must be readable")
+                .path()
+        })
+        .filter(|path| path.join("Cargo.toml").is_file())
+        .collect();
+    crates.sort();
+    for directory in crates {
+        let directory = directory.strip_prefix(root).expect("crate is in workspace");
+        for input in ["src", "build.rs", "Cargo.toml"] {
+            inputs.push(directory.join(input));
+        }
+    }
+    inputs
+}
+
+/// `Some(true)` for matching production inputs, `Some(false)` for changed
+/// inputs, `None` when Git cannot answer. Disable optional locks so status
+/// cannot refresh the very index whose mtime Cargo watches.
+fn git_tree_state(root: &Path, inputs: &[PathBuf]) -> Option<bool> {
     let output = std::process::Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+        ])
+        .args(inputs)
         .current_dir(root)
         .output()
         .ok()?;
-    output.status.success().then_some(output.stdout.is_empty())
+    if !output.status.success() {
+        return None;
+    }
+    if !output.stdout.is_empty() {
+        return Some(false);
+    }
+    // New source files can enter the binary before they are added to the index.
+    // Include ignored files too: ignore rules do not prevent Rust from reading
+    // a module or build script, so those files must not produce a clean claim.
+    let untracked = std::process::Command::new("git")
+        .args(["--no-optional-locks", "ls-files", "--others", "--"])
+        .args(inputs)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    untracked
+        .status
+        .success()
+        .then_some(untracked.stdout.is_empty())
 }
 
 fn workspace_lock_path(start: &Path) -> Option<PathBuf> {
@@ -226,6 +282,138 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repository() -> (TempDir, Vec<PathBuf>) {
+        let root = TempDir::new("inputs");
+        std::fs::create_dir_all(root.0.join(".cargo")).unwrap();
+        std::fs::create_dir_all(root.0.join("crates/example/src")).unwrap();
+        std::fs::create_dir_all(root.0.join("crates/example/tests")).unwrap();
+        for path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/config.toml",
+            "crates/example/Cargo.toml",
+            "crates/example/build.rs",
+            "crates/example/src/lib.rs",
+            "crates/example/tests/integration.rs",
+        ] {
+            std::fs::write(root.0.join(path), "baseline\n").unwrap();
+        }
+        git(&root.0, &["init", "-q"]);
+        git(&root.0, &["add", "."]);
+        git(
+            &root.0,
+            &[
+                "-c",
+                "user.name=Build Test",
+                "-c",
+                "user.email=build@example.invalid",
+                "commit",
+                "-qm",
+                "baseline",
+            ],
+        );
+        let inputs = binary_inputs(&root.0);
+        (root, inputs)
+    }
+
+    #[test]
+    fn binary_cleanliness_excludes_integration_tests_but_covers_all_inputs() {
+        let (root, inputs) = repository();
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(true));
+        std::fs::write(
+            root.0.join("crates/example/tests/integration.rs"),
+            "changed",
+        )
+        .unwrap();
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(true));
+        git(&root.0, &["add", "crates/example/tests"]);
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(true));
+        for path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/config.toml",
+            "crates/example/Cargo.toml",
+            "crates/example/build.rs",
+            "crates/example/src/lib.rs",
+        ] {
+            std::fs::write(root.0.join(path), "changed").unwrap();
+            assert_eq!(
+                git_tree_state(&root.0, &inputs),
+                Some(false),
+                "unstaged {path}"
+            );
+            git(&root.0, &["add", path]);
+            assert_eq!(
+                git_tree_state(&root.0, &inputs),
+                Some(false),
+                "staged {path}"
+            );
+            git(&root.0, &["reset", "-q", "HEAD", "--", path]);
+            git(&root.0, &["checkout", "--", path]);
+            assert_eq!(
+                git_tree_state(&root.0, &inputs),
+                Some(true),
+                "restored {path}"
+            );
+        }
+        std::fs::remove_file(root.0.join("crates/example/src/lib.rs")).unwrap();
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(false));
+    }
+
+    #[test]
+    fn binary_cleanliness_includes_untracked_and_ignored_source() {
+        let (root, inputs) = repository();
+        std::fs::write(root.0.join(".gitignore"), "new.rs\n").unwrap();
+        let source = root.0.join("crates/example/src/new.rs");
+        std::fs::write(&source, "new module").unwrap();
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(false));
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(true));
+        std::fs::write(root.0.join("crates/example/src/other.rs"), "new module").unwrap();
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(false));
+    }
+
+    #[test]
+    fn binary_cleanliness_does_not_refresh_the_index() {
+        let (root, inputs) = repository();
+        let index = root.0.join(".git/index");
+        let before = std::fs::metadata(&index).unwrap().modified().unwrap();
+        // Make the stat cache stale without changing source bytes.
+        std::fs::File::open(root.0.join("crates/example/src/lib.rs"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(git_tree_state(&root.0, &inputs), Some(true));
+        assert_eq!(
+            std::fs::metadata(index).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn binary_cleanliness_returns_unknown_on_git_failure() {
+        let root = TempDir::new("not-a-repository");
+        // Stop Git walking into an enclosing checkout when TMPDIR is inside it.
+        std::fs::write(root.0.join(".git"), "invalid git directory marker\n").unwrap();
+        assert_eq!(
+            git_tree_state(&root.0, &[PathBuf::from("Cargo.toml")]),
+            None
+        );
     }
 
     #[test]

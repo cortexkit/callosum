@@ -84,6 +84,6 @@ signal-hook = "0.3"
 # The end-to-end rigs spawn `ck-subc` with tokio::process. The feature was
 # reaching this crate through the now-removed subc-core dev-dep's own tokio
 # features; a test target's requirements are declared here, not inherited.
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 # Test log captures are `tracing` layers installed as the global subscriber.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
