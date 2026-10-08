@@ -3851,10 +3851,24 @@ impl RendezvousRuntime {
             .or_else(|| self.shared.roster.entry(pubkey));
         if let Some(current) = current {
             if new_entry.roster_version <= current.roster_version {
-                new_entry.roster_version = current
-                    .roster_version
-                    .checked_add(1)
-                    .expect("roster_version exhausted");
+                // The store caps versions at i64::MAX; exhaustion is a defensive in-memory API edge.
+                let Some(next) = current.roster_version.checked_add(1) else {
+                    new_entry.roster_version = current.roster_version;
+                    if !new_entry.effective_verified() {
+                        if pubkey == self.shared.keypair.public() {
+                            let hard_fence = matches!(
+                                new_entry.provenance,
+                                Provenance::OrgGrant(OrgMembership::Tombstoned)
+                            );
+                            self.latch_local_membership(new_entry.clone(), hard_fence);
+                        } else {
+                            self.publish_grace_refusal_latch(pubkey, &new_entry);
+                        }
+                    }
+                    tracing::error!(target: "runtime", "roster_version exhausted for {}; refusing transition", pubkey.fingerprint());
+                    return false;
+                };
+                new_entry.roster_version = next;
             }
         }
         let target = self
@@ -4268,14 +4282,6 @@ impl RendezvousRuntime {
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
         };
-        if pubkey == self.shared.keypair.public()
-            && !self.latch_local_membership(
-                entry.clone(),
-                claims.reason == EpochPushReason::Compromised,
-            )
-        {
-            return EpochPushDisposition::Refused;
-        }
         if !self
             .apply_roster_change_with_freshness(pubkey, entry, Some(freshness_generation))
             .await
@@ -5451,7 +5457,7 @@ struct LiveOffer {
     candidate: Candidate,
     /// Live-offer freshness is measured from local receipt; replacement offers
     /// get a new anchor, but refreshing the dial plan never re-stamps it.
-    received_at_ms: u64,
+    received_at: tokio::time::Instant,
 }
 
 #[derive(Debug, Default)]
@@ -5465,6 +5471,22 @@ impl CandidateSet {
     }
 
     fn refresh_at(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer], now_ms: u64) -> Self {
+        Self::refresh_with_clocks(
+            shared,
+            peer,
+            live_offers,
+            now_ms,
+            tokio::time::Instant::now(),
+        )
+    }
+
+    fn refresh_with_clocks(
+        shared: &Shared,
+        peer: &Peer,
+        live_offers: &[LiveOffer],
+        now_ms: u64,
+        now: tokio::time::Instant,
+    ) -> Self {
         let mut set = Self::default();
         if let Some(address) = &peer.address {
             set.direct.push(DirectCandidate {
@@ -5498,8 +5520,10 @@ impl CandidateSet {
                 std::slice::from_ref(&offer.candidate),
                 shared.roster.effective_verified(peer.public_key),
                 CandidateSource::LiveOffer,
-                offer.received_at_ms,
-                now_ms,
+                0,
+                now.saturating_duration_since(offer.received_at)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
             )
         }));
         set
@@ -5561,7 +5585,10 @@ fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64, now_ms: u64) -
         return false;
     };
     let lifetime_ms = expires_at_ms.saturating_sub(observed_at_ms);
-    now_ms.saturating_sub(received_at_ms) < lifetime_ms
+    // A clock that jumped backwards across a restart can't be detected here; only a receipt time in the future can.
+    now_ms
+        .checked_sub(received_at_ms)
+        .is_some_and(|age| age < lifetime_ms)
 }
 
 fn rendezvous_direct_candidates(
@@ -5571,9 +5598,9 @@ fn rendezvous_direct_candidates(
     received_at_ms: u64,
     now_ms: u64,
 ) -> Vec<DirectCandidate> {
-    // Wire timestamps use server wall-clock time. The local receipt timestamp is
-    // the persisted anchor; comparing elapsed wall time against the server's
-    // expires_at-observed_at lifetime avoids trusting a skewed local clock.
+    // Persisted candidates use a local wall receipt anchor; live offers pass
+    // monotonic elapsed time with a zero anchor. Both compare age to the server's
+    // expires_at-observed_at lifetime, avoiding constant server/local clock skew.
     let fresh = candidates
         .iter()
         .filter(|candidate| candidate_is_fresh(candidate, received_at_ms, now_ms))
@@ -12258,12 +12285,11 @@ impl ConnectionManager {
     ) {
         match command {
             PeerControl::LiveCandidates(candidates) => {
-                let received_at_ms = unix_now_ms();
                 self.live_offers = candidates
                     .into_iter()
                     .map(|candidate| LiveOffer {
                         candidate,
-                        received_at_ms,
+                        received_at: tokio::time::Instant::now(),
                     })
                     .collect();
                 self.backoff = DIAL_BACKOFF_INITIAL;
@@ -12305,7 +12331,11 @@ impl ConnectionManager {
                 self.link.teardown_providers().await;
             }
             PeerControl::RelayGrant(ticket) => {
-                if !self.runtime.admission.new_session_allowed() {
+                if !Self::dial_admitted(
+                    &self.runtime.shared.store,
+                    self.peer().public_key,
+                    &self.runtime.admission,
+                ) {
                     return;
                 }
                 if dormant
@@ -12533,6 +12563,9 @@ impl ConnectionManager {
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 match command {
                     Some(PeerControl::RelayGrant(ticket)) => {
+                        if !Self::dial_admitted(&self.runtime.shared.store, self.peer().public_key, &self.runtime.admission) {
+                            return None;
+                        }
                         let relay = self.relay_grant_to_raw(
                             *ticket,
                             None,
@@ -13088,11 +13121,35 @@ impl EffectStatusLimiter {
         self.last_refill = now;
         self.tokens =
             (self.tokens + elapsed * EFFECT_STATUS_RATE_PER_SECOND).min(EFFECT_STATUS_RATE_BURST);
+        if self.tokens >= 1.0 {
+            self.rate_limited_once = false;
+        }
     }
 }
 
 /// State for one in-flight OUTBOUND effect (a local consumer's call we
 /// forwarded to the peer).
+struct OutboundRegistration {
+    outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+    effect: EffectRef,
+}
+
+impl Drop for OutboundRegistration {
+    fn drop(&mut self) {
+        // A dropped consumer must not retain a waiter. MutationGuard separately
+        // transfers durable intents to recovery, which does not need this sender.
+        if let Ok(mut outbound) = self.outbound.try_lock() {
+            outbound.remove(&self.effect);
+        } else {
+            let outbound = Arc::clone(&self.outbound);
+            let effect = self.effect.clone();
+            tokio::spawn(async move {
+                outbound.lock().await.remove(&effect);
+            });
+        }
+    }
+}
+
 struct OutboundEffect {
     peer_fp: String,
     reply: oneshot::Sender<OutboundReply>,
@@ -13283,6 +13340,7 @@ impl PeerSession {
                 .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier, &catalog_rx)
                 .await
             {
+                retention.close_reachable_time();
                 forwarder.shutdown();
                 return reason;
             }
@@ -14166,6 +14224,7 @@ impl PeerSession {
                         .await;
                     } else {
                         let _ = self.handle.bye("fed_admission_fenced").await;
+                        return PeerSessionState::Closing;
                     }
                     return PeerSessionState::Active;
                 };
@@ -14180,6 +14239,7 @@ impl PeerSession {
                         .await;
                     } else {
                         let _ = self.handle.bye("fed_admission_fenced").await;
+                        return PeerSessionState::Closing;
                     }
                     return PeerSessionState::Active;
                 };
@@ -15976,6 +16036,10 @@ impl ReexportHandler {
                 written_on: Arc::clone(&written_on),
             },
         );
+        let _registration = OutboundRegistration {
+            outbound: Arc::clone(&self.outbound),
+            effect: effect.clone(),
+        };
         let watermark = if mutating {
             match self.store.send_log_settled_watermark(&self.peer_fp) {
                 Ok(watermark) => watermark,
@@ -19163,6 +19227,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admission_fenced_call_enters_closing_and_ignores_buffered_catalog() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, forwarder, retention, mut outputs) = serving_path(&mut harness);
+        session
+            .link
+            .admission
+            .state
+            .lock()
+            .unwrap()
+            .authority_generation += 1;
+        let effect = EffectRef {
+            incarnation: INC_B.into(),
+            seq: 99_100,
+        };
+        let mut state = PeerSessionState::Active;
+        let call = SessionEvent::Frame(inbound_call_frame(effect.clone(), "remote", false, effect));
+        assert!(session
+            .handle_session_event(
+                Some(call),
+                &forwarder,
+                &retention,
+                &mut outputs,
+                &mut state,
+                None
+            )
+            .await
+            .is_none());
+        assert_eq!(
+            state,
+            PeerSessionState::Closing,
+            "admission-fenced call must enter closing"
+        );
+        let catalog = SessionEvent::Frame(FedFrame {
+            header: FedHeader::Catalog { generation: 99 },
+            body: b"{}".to_vec(),
+        });
+        assert!(session
+            .handle_session_event(
+                Some(catalog),
+                &forwarder,
+                &retention,
+                &mut outputs,
+                &mut state,
+                None
+            )
+            .await
+            .is_none());
+        assert_eq!(session.link.provider_reconcile_completed_attempts(), 0);
+        harness
+            .wait_for_peer_bye("fed_admission_fenced", Duration::from_secs(1))
+            .await;
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
     async fn refused_mutating_call_persists_its_watermark_via_fallback() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let effect = EffectRef {
@@ -20802,6 +20922,54 @@ mod tests {
         .expect("activated bilateral sessions did not close");
         first.cleanup();
         second.cleanup();
+    }
+
+    #[tokio::test]
+    async fn startup_barrier_failure_flushes_elapsed_reachable_time() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: INC_B.into(),
+            seq: 99_001,
+        };
+        harness
+            .store
+            .ledger_admit(&harness.peer_fp, &effect, 0, None)
+            .unwrap();
+        harness
+            .store
+            .ledger_record(&harness.peer_fp, &effect, "response", b"done", 0)
+            .unwrap();
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let signal = buffered.notified();
+        let (session, events, _, _) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending_status_queries(),
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        let task = tokio::spawn(session.run(events));
+        harness.send_call_body(99_002, call_body("pure")).await;
+        timeout(Duration::from_secs(1), signal).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        harness.send_peer_bye("startup-failed").await;
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(barrier_tx);
+        let meta = harness
+            .store
+            .ledger_meta_get(&harness.peer_fp, INC_B)
+            .unwrap()
+            .unwrap();
+        assert!(
+            meta.reachable_time_ms >= 25,
+            "failed startup barrier must flush reachable time: {}",
+            meta.reachable_time_ms
+        );
+        harness.cleanup();
     }
 
     #[tokio::test]
@@ -23203,6 +23371,41 @@ mod tests {
         assert!(planned.is_empty());
     }
 
+    #[test]
+    fn live_candidate_clock_rollback_does_not_extend_ttl() {
+        let (root, shared) = catalog_test_shared("live-clock-rollback", vec![]);
+        let manager = registry_test_manager(shared);
+        let receipt = tokio::time::Instant::now();
+        let offer = LiveOffer {
+            candidate: Candidate {
+                kind: CandidateKind::Public,
+                provenance: CandidateProvenance::Observed,
+                addr: Some("8.8.8.10:7841".into()),
+                generation: DecimalString::new("1").unwrap(),
+                observed_at_ms: DecimalString::new("1000").unwrap(),
+                expires_at_ms: DecimalString::new("2000").unwrap(),
+            },
+            received_at: receipt,
+        };
+        let set = CandidateSet::refresh_with_clocks(
+            &manager.runtime.shared,
+            manager.peer(),
+            std::slice::from_ref(&offer),
+            500,
+            receipt + Duration::from_millis(2000),
+        );
+        assert!(
+            manager.dialable_candidates(&set).is_empty(),
+            "wall-clock rollback must not extend a live TTL"
+        );
+        assert!(
+            !candidate_is_fresh(&offer.candidate, 1000, 500),
+            "future persisted receipt anchors must fail closed"
+        );
+        manager.runtime.shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[tokio::test]
     async fn live_offer_expiry_survives_repeated_candidate_refreshes() {
         let (root, shared) = catalog_test_shared("live-offer-expiry", vec![]);
@@ -23225,20 +23428,23 @@ mod tests {
             )
             .await;
 
-        let received_at_ms = manager.live_offers[0].received_at_ms;
-        let first_refresh = CandidateSet::refresh_at(
+        let received_at = manager.live_offers[0].received_at;
+        let received_at_ms = unix_now_ms();
+        let first_refresh = CandidateSet::refresh_with_clocks(
             &manager.runtime.shared,
             manager.peer(),
             &manager.live_offers,
             received_at_ms,
+            received_at,
         );
         assert_eq!(manager.dialable_candidates(&first_refresh).len(), 1);
 
-        let second_refresh = CandidateSet::refresh_at(
+        let second_refresh = CandidateSet::refresh_with_clocks(
             &manager.runtime.shared,
             manager.peer(),
             &manager.live_offers,
             received_at_ms + 41,
+            received_at + Duration::from_millis(41),
         );
         assert!(manager.dialable_candidates(&second_refresh).is_empty());
 
@@ -26653,36 +26859,6 @@ mod tests {
     }
 
     #[test]
-    fn underfunded_effect_status_lists_busy_once_then_drop() {
-        let now = Instant::now();
-        let mut limiter = EffectStatusLimiter::new();
-        limiter.last_refill = now;
-        assert!(matches!(
-            limiter.admit_at(1, now),
-            EffectStatusAdmission::Admit
-        ));
-        limiter.finish();
-        assert!(matches!(
-            limiter.admit_at(32, now),
-            EffectStatusAdmission::Busy
-        ));
-        assert!(
-            matches!(limiter.admit_at(32, now), EffectStatusAdmission::Drop),
-            "underfunded lists must not amplify busy replies"
-        );
-        assert_eq!(limiter.outstanding, 0);
-        assert!(matches!(
-            limiter.admit_at(1, now),
-            EffectStatusAdmission::Admit
-        ));
-        limiter.finish();
-        assert!(matches!(
-            limiter.admit_at(32, now),
-            EffectStatusAdmission::Busy
-        ));
-    }
-
-    #[test]
     fn effect_status_limiter_busy_then_drops_over_rate_queries() {
         let mut limiter = EffectStatusLimiter::new();
         limiter.tokens = 0.0;
@@ -27284,6 +27460,65 @@ mod tests {
         .unwrap();
         link.wait_for_provider_reconcile_quiescence().await;
         assert_eq!(link.provider_registration_attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn roster_version_exhaustion_refuses_without_panicking() {
+        let (root, shared) = catalog_test_shared("roster-exhaustion", Vec::new());
+        let runtime = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let current = RosterEntry::local(LocalTrust::Verified, u64::MAX);
+        shared.roster.publish(peer, current);
+        let peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        assert!(
+            !runtime
+                .apply_roster_change(peer, RosterEntry::local(LocalTrust::Revoked, 0))
+                .await
+        );
+        assert!(peer_runtime.admission.membership_refused());
+        assert!(shared.store.roster_entry(peer).unwrap().is_none());
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn local_epoch_push_fans_out_one_membership_transition() {
+        let (root, shared) = catalog_test_shared("local-push-fanout", Vec::new());
+        let runtime = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let local = shared.keypair.public();
+        let current = test_org_member_entry(1, unix_now_ms());
+        shared.store.roster_upsert(local, current.clone()).unwrap();
+        shared.roster.publish(local, current.clone());
+        shared.local_membership.publish_entry(current);
+        let before = shared.local_membership.generation();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        assert_eq!(
+            apply_epoch_push_for(&runtime, local, "acct", 2, EpochPushReason::Revoked).await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(shared.local_membership.generation(), before + 1);
+        assert!(matches!(
+            peer_runtime.control_rx.try_recv(),
+            Ok(PeerControl::LocalMembershipChanged { hard_fence: false })
+        ));
+        assert!(
+            matches!(
+                peer_runtime.control_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "one epoch push must fan out one membership transition"
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -31519,6 +31754,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn force_cancelled_pure_provider_request_releases_outbound_entry() {
+        for mutating in [false, true] {
+            let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+            let handler = harness.provider_handler(300_000);
+            let generation = handler.provider_generation;
+            let request = tokio::spawn(async move {
+                handler
+                    .handle_provider_request(
+                        CancellationToken::new(),
+                        CallSurfaceKind::Tool,
+                        call_body(if mutating { "mutate" } else { "pure" }),
+                    )
+                    .await
+            });
+            let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(1)).await);
+            assert_eq!(harness.outbound.lock().await.len(), 1);
+            harness.admission.force_cancel_provider(generation);
+            request.await.unwrap();
+            assert!(
+                harness.outbound.lock().await.is_empty(),
+                "force-cancel must release the abandoned outbound waiter"
+            );
+            assert!(!harness.handle.is_closed() || mutating);
+            if mutating {
+                assert!(harness.admission.owns_recovery(&effect));
+                assert_eq!(
+                    harness.store.send_log_get(&effect).unwrap().unwrap().state,
+                    "intent"
+                );
+            }
+            harness.cleanup();
+        }
+    }
+
+    #[tokio::test]
     async fn pure_call_force_cancelled_by_provider_drain_reports_no_effect_id() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let handler = harness.provider_handler(300_000);
@@ -33054,6 +33324,48 @@ mod tests {
         assert!(manager.runtime.admission.membership_refused());
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_dial_relay_grant_rechecks_durable_tombstone_before_redemption() {
+        for backoff in [true, false] {
+            let RelayManagerFixture {
+                root,
+                shared,
+                mut manager,
+                peer_key,
+                control_tx,
+                ..
+            } = dormant_relay_test_manager("durable-relay-refusal");
+            let peer = peer_key.public();
+            shared
+                .store
+                .rdv_append_tombstone(&supersession_tombstone_for_retry_test(
+                    peer,
+                    "enrollment",
+                    1,
+                    1,
+                ))
+                .unwrap();
+            assert!(manager.runtime.admission.new_session_allowed());
+            let (entered_tx, mut entered_rx) = oneshot::channel();
+            let (result_tx, result_rx) = oneshot::channel();
+            manager.set_relay_grant_attempt(entered_tx, result_rx);
+            result_tx.send(None).ok();
+            let command = PeerControl::RelayGrant(Box::new(dormant_relay_ticket(peer)));
+            if backoff {
+                control_tx.send(command).await.unwrap();
+                assert!(manager.sleep_after_failed_dial().await.is_none());
+            } else {
+                manager.apply_control(command, &mut None, &mut None).await;
+            }
+            assert!(
+                !matches!(entered_rx.try_recv(), Ok(())),
+                "durable tombstone must refuse redemption (backoff={backoff})"
+            );
+            shared.shutdown.cancel();
+            std::fs::remove_dir_all(root).ok();
+        }
     }
 
     #[tokio::test]
