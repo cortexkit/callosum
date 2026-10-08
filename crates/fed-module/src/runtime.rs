@@ -801,6 +801,7 @@ struct AuditRetentionStatus {
 struct AuditRetentionWakeOutcome {
     continuation_target: Option<AuditPruneContinuation>,
     self_reschedule: bool,
+    chain_broken_at: Option<i64>,
 }
 
 fn audit_low_water(max_rows: u64) -> u64 {
@@ -874,6 +875,7 @@ async fn run_audit_retention_wake_with_clock(
                 return AuditRetentionWakeOutcome {
                     continuation_target: None,
                     self_reschedule: false,
+                    chain_broken_at: None,
                 };
             }
         };
@@ -881,6 +883,7 @@ async fn run_audit_retention_wake_with_clock(
             return AuditRetentionWakeOutcome {
                 continuation_target: None,
                 self_reschedule: false,
+                chain_broken_at: None,
             };
         }
     }
@@ -905,6 +908,7 @@ async fn run_audit_retention_wake_with_clock(
             return AuditRetentionWakeOutcome {
                 continuation_target,
                 self_reschedule: false,
+                chain_broken_at: None,
             };
         }
         let batch_store = Arc::clone(store);
@@ -926,6 +930,7 @@ async fn run_audit_retention_wake_with_clock(
                 return AuditRetentionWakeOutcome {
                     continuation_target,
                     self_reschedule: false,
+                    chain_broken_at: crate::store::audit_chain_broken_row(&error),
                 };
             }
             Err(error) => {
@@ -933,6 +938,7 @@ async fn run_audit_retention_wake_with_clock(
                 return AuditRetentionWakeOutcome {
                     continuation_target,
                     self_reschedule: false,
+                    chain_broken_at: None,
                 };
             }
         };
@@ -964,6 +970,7 @@ async fn run_audit_retention_wake_with_clock(
     AuditRetentionWakeOutcome {
         continuation_target,
         self_reschedule: continuation_target.is_some() && !shutdown.is_cancelled(),
+        chain_broken_at: None,
     }
 }
 
@@ -1011,8 +1018,10 @@ async fn run_relay_attempt_retention_wake(
 /// Run the single process-global operational retention worker. It is deliberately
 /// parameterized for tests so the real loop can use short poll intervals and a
 /// small wake ceiling without changing production policy.
+#[allow(clippy::too_many_arguments)]
 async fn run_audit_retention_task(
     store: Arc<FedStore>,
+    health: Arc<HealthState>,
     retention_ms: u64,
     max_rows: u64,
     shutdown: CancellationToken,
@@ -1040,6 +1049,16 @@ async fn run_audit_retention_task(
             continuation_target,
         )
         .await;
+        if let Some(row_id) = outcome.chain_broken_at {
+            // Preserve the forensic fault until process restart. Appends and
+            // federation keep serving; only retention stops erasing evidence.
+            *health
+                .audit_chain_broken
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(row_id);
+            shutdown.cancelled().await;
+            return;
+        }
         continuation_target = outcome.continuation_target;
         run_relay_attempt_retention_wake(
             &store,
@@ -1068,6 +1087,7 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
         .register_audit_prune_wake(move || append_wake.notify_one());
     tokio::spawn(run_audit_retention_task(
         Arc::clone(&shared.store),
+        Arc::clone(&shared.health),
         shared.profile.audit_retention_ms,
         shared.profile.audit_max_rows,
         shared.shutdown.clone(),
@@ -1081,6 +1101,7 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
 /// health from day one — per-peer tunnel state, keepalive freshness proxy).
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
+    audit_chain_broken: std::sync::Mutex<Option<i64>>,
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
@@ -1258,6 +1279,7 @@ impl Default for HealthState {
     fn default() -> Self {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
+            audit_chain_broken: std::sync::Mutex::new(None),
             profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
@@ -1814,6 +1836,11 @@ impl HealthState {
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let profile = self.profile_snapshot();
+        let audit = self
+            .audit_chain_broken
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}));
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let candidate_publication = *self
@@ -1836,6 +1863,7 @@ impl HealthState {
             "draining": self.serving_drain.is_draining(),
             "peers": peers.clone(),
             "profile": profile,
+            "audit": audit,
             "rendezvous": rendezvous,
             "candidate_publication": candidate_publication,
             "wan_port_mapping": wan_port_mapping,
@@ -1920,7 +1948,12 @@ impl HealthState {
             || candidate_publication_down
             || wan_port_mapping_down
             || profile_down
-            || key_record_echoed;
+            || key_record_echoed
+            || self
+                .audit_chain_broken
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
         (all_down, degraded)
     }
 }
@@ -19311,6 +19344,7 @@ mod tests {
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(run_audit_retention_task(
             store,
+            Arc::new(HealthState::default()),
             retention_ms,
             max_rows,
             shutdown,
@@ -19318,6 +19352,65 @@ mod tests {
             poll_interval,
             max_batches_per_wake,
         ))
+    }
+
+    #[tokio::test]
+    async fn audit_chain_fault_latches_pruning_and_degrades_without_fencing_federation() {
+        let root = temp_dir("audit-corruption-latch");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, 1200, 1);
+        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])
+            .unwrap();
+        let health = Arc::new(HealthState::default());
+        health.set("peer", "established");
+        let shutdown = CancellationToken::new();
+        let wake = Arc::new(Notify::new());
+        let worker = tokio::spawn(run_audit_retention_task(
+            Arc::clone(&store),
+            Arc::clone(&health),
+            0,
+            1000,
+            shutdown.clone(),
+            Arc::clone(&wake),
+            Duration::from_millis(10),
+            2,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store.audit_len().unwrap(),
+            1200,
+            "corrupt audit evidence must survive retention"
+        );
+        assert_eq!(
+            health.status(),
+            (false, true),
+            "audit fault degrades, never fails federation"
+        );
+        assert_eq!(health.snapshot()["audit"]["reason"], "audit_chain_broken");
+        assert_eq!(health.snapshot()["audit"]["row_id"], 2);
+        let selections = store.audit_prune_target_selection_count();
+        for _ in 0..3 {
+            wake.notify_one();
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store.audit_prune_target_selection_count(),
+            selections,
+            "fault latch stops further prune attempts"
+        );
+        store.append_audit(&audit_retention_event(1201, 2)).unwrap();
+        assert_eq!(
+            store.audit_len().unwrap(),
+            1201,
+            "audit fault must not fence normal appends"
+        );
+        shutdown.cancel();
+        worker.await.unwrap();
+        drop(conn);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

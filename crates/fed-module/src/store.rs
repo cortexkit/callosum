@@ -7351,6 +7351,7 @@ impl FedStore {
         let max_rows_i64 = decimal_sql_value(max_rows, "max_rows")?;
         let low_water_i64 = decimal_sql_value(low_water, "low_water")?;
 
+        let mut chain_broken = None;
         with_audit_write_transaction(self, |transaction| {
             let mut continuation_target = if let Some(target) = continuation_target {
                 target
@@ -7489,6 +7490,31 @@ impl FedStore {
                 });
             }
 
+            let checkpoint: Option<(i64, String)> = transaction
+                .query_row(
+                    "SELECT sealed_row_id, sealed_row_hash FROM fed_audit_checkpoint WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?)),
+                )
+                .optional()?;
+            // Verify exactly the evidence this bounded transaction will erase.
+            // Never bless a stored boundary hash while its prefix is corrupt.
+            let (_, broken_at) = verify_audit_rows_through(
+                transaction,
+                checkpoint.as_ref().map(|(id, _)| *id),
+                checkpoint
+                    .as_ref()
+                    .map(|(_, hash)| hash.clone())
+                    .unwrap_or_else(|| GENESIS_HASH.to_string()),
+                Some(k_batch),
+            )?;
+            if let Some(row_id) = broken_at {
+                chain_broken = Some(row_id);
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "audit_chain_broken".into(),
+                ));
+            }
+
             // --- Read the boundary row's hash BEFORE the delete: the boundary
             // row itself is deleted, so its hash must be captured now to seal
             // the checkpoint. K_batch is a real existing row by construction.
@@ -7563,6 +7589,10 @@ impl FedStore {
                 continuation_target: Some(continuation_target),
                 target_exhausted: !target_has_more,
             })
+        })
+        .map_err(|error| match chain_broken {
+            Some(row_id) => StoreError::Backend(format!("audit_chain_broken at row_id {row_id}")),
+            None => error,
         })
     }
 
@@ -11701,28 +11731,43 @@ fn null_tolerant_max(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 fn verify_audit_rows(
     transaction: &rusqlite::Transaction<'_>,
     sealed_row_id: Option<i64>,
-    mut expected_prev: String,
+    expected_prev: String,
 ) -> rusqlite::Result<(bool, Option<i64>)> {
-    let query = if sealed_row_id.is_some() {
-        "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
+    verify_audit_rows_through(transaction, sealed_row_id, expected_prev, None)
+}
+
+pub(crate) fn audit_chain_broken_row(error: &StoreError) -> Option<i64> {
+    match error {
+        StoreError::Backend(message) => message
+            .strip_prefix("audit_chain_broken at row_id ")?
+            .parse()
+            .ok(),
+        _ => None,
+    }
+}
+
+fn verify_audit_rows_through(
+    transaction: &rusqlite::Transaction<'_>,
+    sealed_row_id: Option<i64>,
+    mut expected_prev: String,
+    through_row_id: Option<i64>,
+) -> rusqlite::Result<(bool, Option<i64>)> {
+    let query = "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
                 tool, decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version
-         FROM fed_audit WHERE row_id > ?1 ORDER BY row_id ASC"
-    } else {
-        "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
-                tool, decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version
-         FROM fed_audit ORDER BY row_id ASC"
-    };
+         FROM fed_audit WHERE row_id > ?1 AND row_id <= ?2 ORDER BY row_id ASC";
     let mut statement = transaction.prepare(query)?;
-    let mut rows = if let Some(sealed_row_id) = sealed_row_id {
-        statement.query(rusqlite::params![sealed_row_id])?
-    } else {
-        statement.query([])?
-    };
+    let mut rows = statement.query(rusqlite::params![
+        sealed_row_id.unwrap_or(i64::MIN),
+        through_row_id.unwrap_or(i64::MAX)
+    ])?;
     let mut saw_row = false;
     let mut broken_at = None;
     while let Some(row) = rows.next()? {
-        saw_row = true;
         let row_id: i64 = row.get(0)?;
+        if !saw_row && sealed_row_id.is_none() && row_id != 1 {
+            return Ok((true, Some(row_id)));
+        }
+        saw_row = true;
         let event = AuditEvent {
             ts_unix_ms: row.get::<_, i64>(1)? as u64,
             peer_fingerprint: row.get(2)?,
@@ -13956,6 +14001,92 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn audit_prune_preserves_evidence_of_corrupt_prefix() {
+        let dir = temp_dir("audit-corrupt-prefix");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 4, 1);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let result = store.fed_audit_prune_batch(10_000, 100, 75, 3, None);
+        assert!(
+            result.is_err(),
+            "corrupt prefix must not be sealed or deleted"
+        );
+        assert_eq!(store.audit_len().unwrap(), 4);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::BrokenAt { row_id: 2 }
+        );
+        assert!(
+            audit_checkpoint(&dir).is_none(),
+            "no new seal on corruption"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audit_prune_refuses_out_of_band_deletion() {
+        let dir = temp_dir("audit-deleted-prefix");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 4, 1);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("DELETE FROM fed_audit WHERE row_id = 2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+                .is_err(),
+            "broken deletion links must preserve the remaining evidence"
+        );
+        assert_eq!(stored_audit_rows(&dir).len(), 3);
+        assert!(audit_checkpoint(&dir).is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "measures actual local audit verification cost on 400k rows"]
+    fn measure_audit_verification_cost() {
+        for count in [1000, 400_000] {
+            let dir = temp_dir("audit-verification-cost");
+            let store = FedStore::open(&descriptor(&dir)).unwrap();
+            let events: Vec<_> = (0..count)
+                .map(|seq| AuditEvent {
+                    ts_unix_ms: seq,
+                    peer_fingerprint: "fp".into(),
+                    incarnation: "inc".into(),
+                    seq,
+                    module: "stub".into(),
+                    tool: "read".into(),
+                    decision: "allowed".into(),
+                    outcome: Some("response".into()),
+                    duration_ms: Some(42),
+                    detail: None,
+                })
+                .collect();
+            store.append_audit_batch(&events).unwrap();
+            let start = std::time::Instant::now();
+            assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+            eprintln!(
+                "native verify_audit_chain: {count} rows, {:?}, debug build",
+                start.elapsed()
+            );
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// Non-vacuous tamper check: mutate a middle row directly in sqlite and
@@ -22530,16 +22661,20 @@ mod tests {
     fn audit_prune_age_boundary_picks_an_existing_row_below_a_gap() {
         let dir = temp_dir("audit-prune-gappy-ids");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
-        // Seed rows 1..=3 (old), then manually delete row 2 to open a gap, then
-        // append a within-window row that lands at row_id 4.
-        append_audit_rows(&store, 3, 1_000);
+        // Skip an allocated ID without deleting a hashed event: this fixture
+        // tests boundary selection on a valid chain, not erased evidence.
+        append_audit_rows(&store, 1, 1_000);
         store
             .store
             .with_conn(|conn| {
-                conn.execute("DELETE FROM fed_audit WHERE row_id = 2", [])?;
+                conn.execute(
+                    "UPDATE sqlite_sequence SET seq = 2 WHERE name = 'fed_audit'",
+                    [],
+                )?;
                 Ok(())
             })
             .unwrap();
+        store.append_audit(&audit_event(3, 1_002)).unwrap();
         store.append_audit(&audit_event(4, 2_000)).unwrap();
 
         // cutoff=1500: earliest within-window row is row_id 4. The greatest
