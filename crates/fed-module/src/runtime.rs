@@ -23440,6 +23440,18 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(
+            health.status(),
+            (false, false),
+            "health reads return the cached state before reconciliation"
+        );
+        health
+            .profile
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .reconcile_now();
         let (failing, degraded) = health.status();
         assert!(!failing);
         assert!(degraded);

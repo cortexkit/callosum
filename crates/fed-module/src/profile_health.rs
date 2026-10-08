@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -67,6 +67,19 @@ struct CachedProfileHealth {
 }
 
 pub(crate) struct ProfileHealthGauge {
+    state: Arc<ProfileHealthState>,
+    stop: Arc<(Mutex<ReconcileControl>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct ReconcileControl {
+    stopped: bool,
+    requested: u64,
+    completed: u64,
+}
+
+struct ProfileHealthState {
     path: PathBuf,
     own_public_key: PublicKey,
     cached: Mutex<CachedProfileHealth>,
@@ -110,6 +123,104 @@ fn same_non_exposure(baseline: &Profile, candidate: &Profile) -> bool {
 
 impl ProfileHealthGauge {
     pub(crate) fn new(path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) -> Self {
+        let state = Arc::new(ProfileHealthState::new(path, boot_bytes, own_public_key));
+        let stop = Arc::new((Mutex::new(ReconcileControl::default()), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let worker_stop = Arc::clone(&stop);
+        // Reconcile independently of supervisor polling. The owned thread keeps
+        // filesystem reads and exposure transactions off the async health path.
+        let worker = std::thread::Builder::new()
+            .name("profile-reconcile".into())
+            .spawn(move || {
+                let (stopped, wake) = &*worker_stop;
+                loop {
+                    let guard = stopped.lock().unwrap_or_else(|p| p.into_inner());
+                    let (guard, _) = wake
+                        .wait_timeout_while(guard, PROFILE_DIGEST_CHECK_INTERVAL, |control| {
+                            !control.stopped && control.requested == control.completed
+                        })
+                        .unwrap_or_else(|p| p.into_inner());
+                    if guard.stopped {
+                        break;
+                    }
+                    let ticket = guard.requested;
+                    let forced = ticket != guard.completed;
+                    drop(guard);
+                    if forced {
+                        worker_state
+                            .cached
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .checked_at = None;
+                    }
+                    worker_state.check_at(Instant::now());
+                    let mut guard = stopped.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.completed = ticket;
+                    wake.notify_all();
+                }
+            })
+            .expect("start profile reconciliation thread");
+        let gauge = Self {
+            state,
+            stop,
+            worker: Some(worker),
+        };
+        gauge.reconcile_now();
+        #[cfg(test)]
+        {
+            gauge.state.cached.lock().unwrap().checked_at = None;
+        }
+        gauge
+    }
+
+    pub(crate) fn install_applier(&self, applier: Arc<dyn ExposureApplier>) {
+        self.state.install_applier(applier);
+    }
+
+    pub(crate) fn check(&self) -> ProfileHealthReport {
+        self.state
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .report
+            .clone()
+    }
+
+    // Startup and deterministic tests use the same owned worker as periodic
+    // reconciliation, with an acknowledgement rather than a wall-clock wait.
+    pub(crate) fn reconcile_now(&self) {
+        let (control, wake) = &*self.stop;
+        let mut guard = control.lock().unwrap_or_else(|p| p.into_inner());
+        guard.requested += 1;
+        let ticket = guard.requested;
+        wake.notify_all();
+        drop(
+            wake.wait_while(guard, |control| {
+                !control.stopped && control.completed < ticket
+            })
+            .unwrap_or_else(|p| p.into_inner()),
+        );
+    }
+
+    #[cfg(test)]
+    fn check_at(&self, now: Instant) -> ProfileHealthReport {
+        self.state.check_at(now)
+    }
+}
+
+impl Drop for ProfileHealthGauge {
+    fn drop(&mut self) {
+        let (stopped, wake) = &*self.stop;
+        stopped.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        wake.notify_one();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl ProfileHealthState {
+    pub(crate) fn new(path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) -> Self {
         let baseline = Profile::parse(
             std::str::from_utf8(boot_bytes).expect("validated boot profile is UTF-8"),
             own_public_key,
@@ -137,10 +248,6 @@ impl ProfileHealthGauge {
             .applier = Some(applier);
     }
 
-    pub(crate) fn check(&self) -> ProfileHealthReport {
-        self.check_at(Instant::now())
-    }
-
     fn check_at(&self, now: Instant) -> ProfileHealthReport {
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
         if cached.checked_at.is_some_and(|checked_at| {
@@ -148,7 +255,7 @@ impl ProfileHealthGauge {
         }) {
             return cached.report.clone();
         }
-        let report = match std::fs::read(&self.path) {
+        let mut report = match std::fs::read(&self.path) {
             Err(error) => ProfileHealthReport::unreadable(format!(
                 "could not read profile '{}': {error}",
                 self.path.display()
@@ -202,6 +309,7 @@ impl ProfileHealthGauge {
                 }
             },
         };
+        report.restart_required |= cached.fatal;
         cached.checked_at = Some(now);
         cached.report = report.clone();
         report
@@ -328,6 +436,34 @@ mod tests {
     }
 
     #[test]
+    fn fatal_exposure_apply_reports_restart_required() {
+        let boot = br#"{"device_key_path":"key","peers":[]}"#;
+        let edited =
+            br#"{"device_key_path":"key","expose_profiles":{"new":{"expose":[]}},"peers":[]}"#;
+        let (path, now) = temp_profile("fatal-restart", boot);
+        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        gauge.install_applier(Arc::new(FatalApplier));
+        std::fs::write(&path, edited).unwrap();
+        assert!(
+            gauge.check_at(now).restart_required,
+            "fatal apply requires restart"
+        );
+        assert!(
+            gauge
+                .check_at(now + Duration::from_secs(1))
+                .restart_required
+        );
+        std::fs::write(&path, boot).unwrap();
+        assert!(
+            gauge
+                .check_at(now + PROFILE_DIGEST_CHECK_INTERVAL)
+                .restart_required,
+            "restoring baseline cannot repair a latched fatal apply"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn exhausted_generation_stays_fatal_after_exact_baseline_restore() {
         let boot = br#"{"device_key_path":"key","peers":[]}"#;
         let edited =
@@ -371,6 +507,26 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[test]
+    fn exposure_reload_progresses_without_health_reads() {
+        let boot = br#"{"device_key_path":"key","peers":[]}"#;
+        let edited =
+            br#"{"device_key_path":"key","expose_profiles":{"new":{"expose":[]}},"peers":[]}"#;
+        let (path, _) = temp_profile("autonomous-reload", boot);
+        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        let applier = Arc::new(CountingApplier(AtomicU64::new(0)));
+        gauge.install_applier(Arc::clone(&applier) as Arc<dyn ExposureApplier>);
+        std::fs::write(&path, edited).unwrap();
+        gauge.reconcile_now();
+        assert_eq!(
+            applier.0.load(Ordering::SeqCst),
+            1,
+            "exposure reload must progress without health reads"
+        );
+        drop(gauge);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
