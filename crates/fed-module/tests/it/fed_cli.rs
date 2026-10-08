@@ -3105,7 +3105,9 @@ fn failed_reenrollment_preserves_active_push_seal_key() {
                 devices: vec![],
             }),
             sig_hex: "cd".repeat(64),
-        },
+        }
+        .to_raw()
+        .unwrap(),
     };
     let (url, server) = spawn_enroll_server(challenge, enrollment);
     run_fake_enroll(&credential, &key, &url);
