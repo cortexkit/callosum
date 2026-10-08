@@ -158,8 +158,9 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
         );
         match read_source(&source) {
             Ok((bytes, permissions)) => {
-                return install(&cache, name, &bytes, permissions, || {}, |_| {})
-                    .unwrap_or_else(|e| panic!("cache {name} from {}: {e}", source.display()))
+                let cached = install(&cache, name, &bytes, permissions, || {}, |_| {})
+                    .unwrap_or_else(|e| panic!("cache {name} from {}: {e}", source.display()));
+                return owned_dev_link(&cached, name);
             }
             Err(error) if attempt < 3 && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => panic!(
@@ -171,9 +172,14 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
     unreachable!()
 }
 
+fn owned_dev_link(cached: &Path, name: &str) -> PathBuf {
+    // Called while the build/prune lock is held: no other builder can remove
+    // the cache pathname before this process owns an independent hard link.
+    ckdev_binary(cached, name.strip_prefix("ck-").unwrap_or(name))
+}
+
 /// Build `name` (a `[[bin]]` of the sibling subconscious workspace) and return
-/// its cache path. The cache path is never run directly: pass it through
-/// [`ckdev_binary`] first.
+/// an owned development link, created before releasing the cache build lock.
 pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
     build_binary(&super::subconscious_root(), None, name)
 }
@@ -307,6 +313,17 @@ mod tests {
     fn copy(source: &Path, cache: &Path) -> PathBuf {
         let (bytes, permissions) = read_source(source).unwrap();
         install(cache, "fixture", &bytes, permissions, || {}, |_| {}).unwrap()
+    }
+
+    #[test]
+    fn build_and_dev_link_survives_concurrent_prune() {
+        let (_dir, source, cache) = fixture();
+        let cached = copy(&source, &cache);
+        let dev = owned_dev_link(&cached, "fixture");
+        let pruner = std::thread::spawn(move || fs::remove_file(cached).unwrap());
+        pruner.join().unwrap();
+        assert_eq!(fs::read(&dev).ok(), Some(b"abc".to_vec()),
+            "build must return an owned dev link before a concurrent prune can delete the cache entry");
     }
 
     #[test]
@@ -474,7 +491,12 @@ mod tests {
         let first = super::super::build_subc_binary("fake-aft-stub");
         let second = super::super::build_subc_binary("fake-aft-stub");
         assert_eq!(first, second);
-        assert_eq!(first.parent().unwrap(), cache_root());
+        assert_eq!(first.file_name().unwrap(), "ckdev-fake-aft-stub");
+        assert_ne!(
+            first.parent().unwrap(),
+            cache_root(),
+            "builds return an owned dev link, not a pruneable cache path"
+        );
         assert_eq!(
             fs::read(first).unwrap(),
             fs::read(super::super::subconscious_root().join("target/debug/fake-aft-stub")).unwrap()
