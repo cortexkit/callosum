@@ -2002,10 +2002,7 @@ fn ensure_roster_retirement_journal(store_dir: &Path) -> Result<(), StoreError> 
     Ok(())
 }
 
-fn append_roster_retirement_journal(
-    store_dir: &Path,
-    entry: &RosterJournalEntry,
-) -> Result<(), StoreError> {
+fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, StoreError> {
     fs::create_dir_all(store_dir).map_err(|error| {
         StoreError::Backend(format!(
             "create store directory '{}' for journal: {error}",
@@ -2013,7 +2010,7 @@ fn append_roster_retirement_journal(
         ))
     })?;
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&journal_path)
@@ -2023,6 +2020,24 @@ fn append_roster_retirement_journal(
                 journal_path.display()
             ))
         })?;
+    file.lock()
+        .map_err(|error| StoreError::Backend(format!("lock roster retirement journal: {error}")))?;
+    Ok(file)
+}
+
+#[cfg(test)]
+fn append_roster_retirement_journal(
+    store_dir: &Path,
+    entry: &RosterJournalEntry,
+) -> Result<(), StoreError> {
+    let mut file = lock_roster_retirement_journal(store_dir)?;
+    append_locked_roster_retirement_journal(&mut file, entry)
+}
+
+fn append_locked_roster_retirement_journal(
+    file: &mut File,
+    entry: &RosterJournalEntry,
+) -> Result<(), StoreError> {
     let line = match entry {
         RosterJournalEntry::Retire {
             peer_pubkey_hex,
@@ -2055,8 +2070,7 @@ fn append_roster_retirement_journal(
         .and_then(|_| file.sync_all())
         .map_err(|error| {
             StoreError::Backend(format!(
-                "append and fsync roster retirement journal '{}': {error}",
-                journal_path.display()
+                "append and fsync roster retirement journal: {error}"
             ))
         })?;
     Ok(())
@@ -3522,6 +3536,10 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     machine_id: Option<&MachineId>,
     now: impl FnOnce() -> u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // Hold the journal lock from the database decision until the journal append,
+    // so a later retirement can't be overtaken by this confirmation's Repair record.
+    let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
     refuse_pre_ceremony_schema(&conn)?;
     let transaction = conn
@@ -3565,20 +3583,6 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
                     ceremony.expected_roster_version,
                     machine_id,
                 )? {
-                    let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                    let journal_entries = read_roster_retirement_journal(store_dir)?;
-                    if journal_entries
-                        .iter()
-                        .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
-                    {
-                        append_roster_retirement_journal(
-                            store_dir,
-                            &RosterJournalEntry::Repair {
-                                peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                                at_ms: now_ms as u64,
-                            },
-                        )?;
-                    }
                     RdvPairingConfirmationOutcome::Granted
                 } else {
                     RdvPairingConfirmationOutcome::Stale
@@ -3588,9 +3592,33 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     };
 
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CK_CALLOSUM_TEST_FAULT_REPAIR_BEFORE_COMMIT").is_some() {
+        return Err(StoreError::Backend(
+            "injected pairing fault before commit".into(),
+        ));
+    }
     transaction
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit pairing confirmation: {error}")))?;
+    // Retire records are appended and fsynced before the database commit; Repair
+    // records only after it. So a crash or a failed commit always leaves the
+    // retirement as the journal's last word. A crash between this commit and the
+    // Repair append makes the next trust import retire this peer again. That's
+    // the safe direction, and pairing again fixes it.
+    if outcome == RdvPairingConfirmationOutcome::Granted
+        && read_roster_retirement_journal(store_dir)?
+            .iter()
+            .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
+    {
+        append_locked_roster_retirement_journal(
+            &mut journal,
+            &RosterJournalEntry::Repair {
+                peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                at_ms: now_ms as u64,
+            },
+        )?;
+    }
     Ok(outcome)
 }
 
@@ -3642,6 +3670,8 @@ pub fn rdv_cli_retire_roster_entry(
     peer_is_configured: bool,
 ) -> Result<RosterRetirementOutcome, StoreError> {
     let expected_roster_version = decimal_sql_value(expected_roster_version, "roster_version")?;
+    let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3720,9 +3750,8 @@ pub fn rdv_cli_retire_roster_entry(
                         })?;
                 }
 
-                let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                append_roster_retirement_journal(
-                    store_dir,
+                append_locked_roster_retirement_journal(
+                    &mut journal,
                     &RosterJournalEntry::Retire {
                         peer_pubkey_hex: peer_pubkey_hex.to_string(),
                         roster_version_retired: expected,
@@ -5720,16 +5749,32 @@ impl FedStore {
         peer: PublicKey,
         anchor_ms: u64,
     ) -> Result<Option<RosterEntry>, StoreError> {
+        self.roster_record_assertion_refresh_after_read(peer, anchor_ms, || {})
+    }
+
+    fn roster_record_assertion_refresh_after_read(
+        &self,
+        peer: PublicKey,
+        anchor_ms: u64,
+        after_read: impl FnOnce(),
+    ) -> Result<Option<RosterEntry>, StoreError> {
         let Some(mut entry) = self.roster_entry(peer)? else {
             return Ok(None);
         };
+        after_read();
         if matches!(
             entry.provenance,
             Provenance::OrgGrant(OrgMembership::Member)
         ) {
+            let predecessor = entry.clone();
             entry.session_assertion_anchor_ms = Some(anchor_ms);
             entry.resync_required = false;
-            return self.roster_commit(peer, entry).map(Some);
+            return self
+                .roster_commit_if_current_with_exposure(peer, entry, Some(&predecessor))
+                .map(|commit| match commit {
+                    RosterCasCommit::Applied { entry, .. } => Some(entry),
+                    RosterCasCommit::Superseded { .. } => None,
+                });
         }
         Ok(None)
     }
@@ -13492,6 +13537,52 @@ impl FaultHooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assertion_refresh_cannot_overwrite_a_concurrent_suspension() {
+        let dir = temp_dir("assertion-refresh-cas");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut member = RosterEntry::local(LocalTrust::Verified, 0);
+        member.provenance = Provenance::OrgGrant(OrgMembership::Member);
+        member.org = Some("org".into());
+        member.account = Some("account".into());
+        member.membership_epoch = Some(7);
+        member.resync_required = true;
+        let member = store.roster_commit(peer, member).unwrap();
+        let mut suspended = member.clone();
+        suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+        suspended.membership_epoch = Some(8);
+        let refreshed = store
+            .roster_record_assertion_refresh_after_read(peer, 100, || {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| store.roster_commit(peer, suspended).unwrap())
+                        .join()
+                        .unwrap();
+                });
+            })
+            .unwrap();
+        assert!(
+            refreshed.is_none(),
+            "stale refresh must not publish a Member result"
+        );
+        let winner = store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            winner.provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        );
+        assert_eq!(winner.membership_epoch, Some(8));
+        assert!(winner.resync_required);
+        store.roster_commit(peer, member).unwrap();
+        let fresh = store
+            .roster_record_assertion_refresh(peer, 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.session_assertion_anchor_ms, Some(200));
+        assert!(!fresh.resync_required);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The backup planner declares the journal as a portable file, and an
     /// absent portable path fails the fleet capture; so a store open must

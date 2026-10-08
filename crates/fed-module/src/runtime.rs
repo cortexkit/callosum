@@ -99,8 +99,7 @@ use crate::forwarder::TestInlineOutputWait;
 
 use crate::{
     admission::{
-        verify_org_transport_binding, OrgAuthoritySnapshot, OrgBindingRefusal,
-        OrgTransportAdmission, OrgTransportBindingInputs, OrgTransportGate,
+        OrgAuthoritySnapshot, OrgBindingRefusal, OrgTransportAdmission, OrgTransportGate,
     },
     forwarder::{
         CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
@@ -3323,55 +3322,6 @@ impl RendezvousRuntime {
         };
         admission.hold_org_transport_result(generation, result);
         true
-    }
-
-    /// Hold a predicate result before `bind_session` allocates its generation.
-    /// This is the preferred adapter seam because it lets the final-install
-    /// path reject before creating a session driver or exposing a provider.
-    pub fn hold_pending_org_transport_admission(
-        &self,
-        pubkey: PublicKey,
-        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
-    ) -> bool {
-        let admission = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| Arc::clone(&entry.admission));
-        let Some(admission) = admission else {
-            return false;
-        };
-        admission.hold_pending_org_transport_result(result);
-        true
-    }
-
-    /// Run the pure predicate and arm the pending generation atomically from
-    /// the caller's perspective. A refusal is held just like an admission so
-    /// the final-install boundary cannot accidentally fall back to JWT-only.
-    ///
-    /// Has NO callers, including in tests: the admission path that will use it
-    /// is not implemented yet, because it needs org membership assertions the
-    /// account service cannot yet supply consistently. Sequencing is in
-    /// `docs/design/f12-authority-domains.md` §12.
-    ///
-    /// The predicate it wraps IS covered directly by its own tests. What is
-    /// unproven is this wrapper's atomicity -- and that atomicity is the whole
-    /// reason a refusal cannot degrade into JWT-only admission at the final
-    /// install boundary. Kept rather than deleted because rebuilding it at the
-    /// future call site is exactly where that ordering gets lost.
-    pub fn verify_and_hold_org_transport_admission(
-        &self,
-        pubkey: PublicKey,
-        inputs: OrgTransportBindingInputs<'_>,
-    ) -> Result<OrgTransportAdmission, OrgBindingRefusal> {
-        let result = verify_org_transport_binding(inputs);
-        if !self.hold_pending_org_transport_admission(pubkey, result.clone()) {
-            return Err(OrgBindingRefusal::BadBinding(
-                "org transport peer runtime is not registered".to_string(),
-            ));
-        }
-        result
     }
 
     /// Publish the in-memory half of a supersession decision computed in the
@@ -7494,16 +7444,6 @@ impl PeerAdmission {
     ) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         state.org_transport_gate.hold(generation, result);
-        drop(state);
-        self.changed.notify_waiters();
-    }
-
-    fn hold_pending_org_transport_result(
-        &self,
-        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
-    ) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
-        state.org_transport_gate.hold_pending(result);
         drop(state);
         self.changed.notify_waiters();
     }
