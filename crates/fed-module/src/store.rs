@@ -16771,8 +16771,10 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
 
-        // Typed admission fences duplicates before accrual, so a fresh effect
-        // with a commit fault exercises rollback of both accrual and the row.
+        // Admission writes the reachable-time accrual and the admitted row in one
+        // transaction. A re-sent seq 1 can't test that: admission refuses a
+        // duplicate before it accrues anything. So admit a fresh seq 2 and fail
+        // the commit; both the accrual and the row must roll back.
         store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
         let second = EffectRef {
             seq: 2,
