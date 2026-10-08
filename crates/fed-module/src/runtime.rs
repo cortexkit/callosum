@@ -5290,15 +5290,17 @@ pub(crate) async fn inspect_listener_stream(
         .read_exact(&mut preface)
         .await
         .map_err(ListenerHandshakeError::Preface)?;
-    // The first record has arrived (a handshake msg1, or a reachability
-    // probe's preface): charge it to the source's fed-wire §11 msg1 rate here,
+    // A matching single-use nonce proves this is our requested probe, not a
+    // Noise attempt. Accept-time caps still bound the socket and preface read.
+    if probe_watch.match_preface(&preface) {
+        return Ok(None);
+    }
+    // A nonmatching first record has arrived: charge it to the source's
+    // fed-wire §11 msg1 rate here,
     // not at accept, so a connection that sends nothing costs nothing, and
     // before any Noise work is spent on an over-rate source.
     if !source_slot.charge_msg1(tokio::time::Instant::now()) {
         return Err(ListenerHandshakeError::RateLimited);
-    }
-    if probe_watch.match_preface(&preface) {
-        return Ok(None);
     }
     let mut stream = PrefixedStream::new(preface, stream);
     let session = respond(&mut stream, keypair, pins)

@@ -9,7 +9,8 @@
 //!   in every shared half-open slot and starving other peers' handshakes.
 //! - **msg1 rate** (fed-wire §11: 6/min, burst 12). A token is charged only
 //!   when the listener has read the connection's first record, i.e. its
-//!   handshake msg1 (or a reachability-probe preface). A connection that opens
+//!   handshake msg1 (or an unmatched probe preface). An armed matching probe
+//!   is attributed separately, without consuming Noise tokens. A connection that opens
 //!   and closes without sending anything costs no token, so a dialer that
 //!   TCP-probes several candidate addresses in parallel and then handshakes on
 //!   one pays for one handshake, not for every probe.
@@ -29,6 +30,18 @@ use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+
+// A single routed /48 must not occupy the shared 4096-source table. Sixty-four
+// simultaneously stateful /64s is already far beyond this fleet's needs; keep
+// depleted buckets rather than resetting flooders through eviction.
+const IPV6_ALLOCATION_SOURCE_CAP: usize = 64;
+
+fn ipv6_allocation(source: IpAddr) -> Option<u128> {
+    match source {
+        IpAddr::V6(v6) => Some(u128::from(v6) >> 80),
+        IpAddr::V4(_) => None,
+    }
+}
 
 /// One source's msg1 token bucket. Tokens are whole handshakes; `refilled_at`
 /// is the instant from which the next token accrues.
@@ -135,6 +148,21 @@ impl SourceLimits {
         let key = source_key(source);
         let mut table = lock(&self.table);
         if !table.entries.contains_key(&key) {
+            if let Some(allocation) = ipv6_allocation(key) {
+                let count = |table: &Table| {
+                    table
+                        .entries
+                        .keys()
+                        .filter(|source| ipv6_allocation(**source) == Some(allocation))
+                        .count()
+                };
+                if count(&table) >= IPV6_ALLOCATION_SOURCE_CAP {
+                    table.evict_stateless(now);
+                    if count(&table) >= IPV6_ALLOCATION_SOURCE_CAP {
+                        return None;
+                    }
+                }
+            }
             if table.entries.len() >= table.max_sources {
                 table.evict_stateless(now);
             }
@@ -488,6 +516,80 @@ mod tests {
             .expect("refused connection is closed promptly")
             .expect("read after refusal");
         assert_eq!(read, 0, "refused connection wrote {read} bytes");
+    }
+
+    #[tokio::test]
+    async fn armed_probe_is_attributed_after_source_msg1_budget_exhaustion() {
+        let limits = production_limits();
+        let source = v4(192, 0, 2, 81);
+        let now = Instant::now();
+        assert_eq!(
+            charge(&limits, source, MSG1_RATE_BURST, now),
+            MSG1_RATE_BURST
+        );
+        let keypair = DeviceKeypair::generate().unwrap();
+        let watch = ProbeWatch::default();
+        let nonce = [0x37; crate::reachability::PROBE_NONCE_BYTES];
+        let receiver = watch.arm(nonce, now).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, mut client) = accepted_pair(&listener).await;
+        let mut preface = [0; PROBE_PREFACE_BYTES];
+        preface[..8].copy_from_slice(crate::reachability::PROBE_MAGIC);
+        preface[8..].copy_from_slice(&nonce);
+        client.write_all(&preface).await.unwrap();
+        let slot = limits.try_open(source, now).unwrap();
+        let result = inspect_listener_stream(server, &keypair, &[], &watch, &slot).await;
+        assert!(
+            matches!(result, Ok(None)),
+            "armed probe must bypass exhausted msg1 budget"
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(1), receiver)
+            .await
+            .unwrap()
+            .is_ok());
+        assert_closed_with_zero_bytes(&mut client).await;
+        drop(slot);
+        let (server, mut client) = accepted_pair(&listener).await;
+        preface[8] ^= 1;
+        client.write_all(&preface).await.unwrap();
+        let slot = limits.try_open(source, now).unwrap();
+        assert!(
+            matches!(
+                inspect_listener_stream(server, &keypair, &[], &watch, &slot).await,
+                Err(ListenerHandshakeError::RateLimited)
+            ),
+            "unmatched preface remains rate-limited"
+        );
+        assert_closed_with_zero_bytes(&mut client).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ipv6_prefix_spray_does_not_exclude_unrelated_peer() {
+        let limits = production_limits();
+        let now = Instant::now();
+        let mut accepted = 0;
+        for subnet in 0..4096u16 {
+            let source = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, subnet, 0, 0, 0, 1));
+            if let Some(slot) = limits.try_open(source, now) {
+                assert!(slot.charge_msg1(now));
+                accepted += 1;
+            }
+        }
+        assert!(
+            limits.try_open(v6("2001:db8:2::1"), now).is_some(),
+            "one /48 must not exclude an unrelated peer"
+        );
+        assert_eq!(accepted, 64, "exactly 64 stateful /64s per /48");
+        assert!(
+            limits.try_open(v6("2001:db8:1:1000::1"), now).is_none(),
+            "the 65th stateful /64 is refused"
+        );
+        assert!(
+            limits
+                .try_open(v6("2001:db8:1:1000::1"), now + Duration::from_secs(10))
+                .is_some(),
+            "allocation capacity returns when depleted entries refill and drain"
+        );
     }
 
     /// The listener's first-record path charges msg1 tokens, not the TCP
