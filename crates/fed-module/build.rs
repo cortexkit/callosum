@@ -408,6 +408,8 @@ mod tests {
     #[test]
     fn binary_cleanliness_returns_unknown_on_git_failure() {
         let root = TempDir::new("not-a-repository");
+        // Stop Git walking into an enclosing checkout when TMPDIR is inside it.
+        std::fs::write(root.0.join(".git"), "invalid git directory marker\n").unwrap();
         assert_eq!(
             git_tree_state(&root.0, &[PathBuf::from("Cargo.toml")]),
             None
