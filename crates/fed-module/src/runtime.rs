@@ -11175,6 +11175,7 @@ impl ConnectionManager {
                 let raw = loop {
                     tokio::select! {
                         biased;
+                        () = self.runtime.shared.shutdown.cancelled() => return DialAttempt::Shutdown,
                         accepted = self.runtime.accepted_rx.recv(), if accepted_open => {
                             match accepted {
                                 Some((stream, noise)) => {
@@ -11664,19 +11665,25 @@ impl ConnectionManager {
                 .await
             {
                 tracing::warn!(target: "runtime",
-                    "org-member session with {} lacks admission-facts relay capability: {error}",
+                    "org-member admission-facts capability probe for {} failed: {error}",
                     peer.name
                 );
-                log_undelivered_bye(
-                    &peer.name,
-                    send_bye_bounded(
-                        &mut raw.stream,
-                        &mut raw.noise,
-                        INCOMPATIBLE_DAEMON_BYE,
-                        "admission-facts relay capability is required",
-                    )
-                    .await,
-                );
+                if matches!(
+                    error,
+                    crate::subc::CatalogClientError::IncompatibleDaemon(_)
+                        | crate::subc::CatalogClientError::MissingCapability(_)
+                ) {
+                    log_undelivered_bye(
+                        &peer.name,
+                        send_bye_bounded(
+                            &mut raw.stream,
+                            &mut raw.noise,
+                            INCOMPATIBLE_DAEMON_BYE,
+                            "admission-facts relay capability is required",
+                        )
+                        .await,
+                    );
+                }
                 return None;
             }
         }
@@ -11793,7 +11800,7 @@ impl ConnectionManager {
         // occupies the slot. A session whose driver has stopped can never carry
         // another frame, so it does not take part in arbitration: retire it
         // through the ordinary close path and admit the new session.
-        let mut retired_rotation = None;
+        let mut retired_retained = None;
         if active
             .as_ref()
             .is_some_and(|session| session.handle.is_closed())
@@ -11812,20 +11819,26 @@ impl ConnectionManager {
                 "session with {} ({carrier:?}) closed before a new session was admitted: {reason:?}",
                 self.peer().name
             );
-            if self.after_session_close(&reason, carrier).await == SessionCloseClass::Rotation {
-                retired_rotation = Some(closed.negotiated);
+            let class = self.after_session_close(&reason, carrier).await;
+            if matches!(
+                class,
+                SessionCloseClass::Rotation | SessionCloseClass::Dormant
+            ) {
+                retired_retained = Some((class, closed.negotiated));
             }
         }
         let Some(active_session) = active.as_ref() else {
             if let Some(session) = self.activate_prepared(prepared).await {
                 self.install_active_session(active, session);
-            } else if let Some(negotiated) = retired_rotation {
-                self.link.admission.set_rotating(
-                    &self.link.session,
-                    usize::try_from(negotiated.peer_max_in_flight)
-                        .unwrap_or(usize::MAX)
-                        .max(1),
-                );
+            } else if let Some((class, negotiated)) = retired_retained {
+                if class == SessionCloseClass::Rotation {
+                    self.link.admission.set_rotating(
+                        &self.link.session,
+                        usize::try_from(negotiated.peer_max_in_flight)
+                            .unwrap_or(usize::MAX)
+                            .max(1),
+                    );
+                }
                 self.backoff = DIAL_BACKOFF_INITIAL;
                 *dormant = Some(self.enter_dormant(negotiated));
             }
@@ -12530,6 +12543,7 @@ impl ConnectionManager {
                         loop {
                             tokio::select! {
                                 biased;
+                                () = self.runtime.shared.shutdown.cancelled() => break None,
                                 accepted = self.runtime.accepted_rx.recv(), if accepted_open => {
                                     match accepted {
                                         Some((stream, noise)) => {
@@ -12651,6 +12665,9 @@ async fn run_origin_compaction_pass(
             Ok(OriginCompactionEpochOutcome::Compacted { .. }) => {}
             Ok(OriginCompactionEpochOutcome::Failed { error }) => {
                 tracing::error!(target: "runtime", "send-log compaction failed for {peer_fp} epoch {epoch}: {error}");
+                if made_progress {
+                    admission.finish_origin_capacity_compaction_pass();
+                }
                 return false;
             }
             Err(error) => {
@@ -15816,6 +15833,7 @@ impl ReexportHandler {
         provider_facts: Option<SessionFacts>,
         ledgered_effect: Option<&std::sync::OnceLock<EffectRef>>,
     ) -> subc_client_rs::HandlerOutcome {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
         let mut mutation = if mutating {
             self.session.notify_demand();
@@ -15824,7 +15842,10 @@ impl ReexportHandler {
                 .begin_mutation(
                     Arc::clone(&self.mutating_lane),
                     provider_generation,
-                    self.deadline_ms,
+                    deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
                 )
                 .await
             {
@@ -16004,7 +16025,10 @@ impl ReexportHandler {
             Some(token) => {
                 let _ = written_on.set(token.generation);
                 match token
-                    .send(frame, Duration::from_millis(self.deadline_ms))
+                    .send(
+                        frame,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
                     .await
                 {
                     Ok(session) => (Ok(()), Some(session)),
@@ -16015,7 +16039,7 @@ impl ReexportHandler {
                 self.session
                     .send_stamped(
                         frame,
-                        Duration::from_millis(self.deadline_ms),
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
                         Some(&written_on),
                     )
                     .await,
@@ -16045,11 +16069,11 @@ impl ReexportHandler {
         }
         self.await_outcome(
             effect,
-            mutating,
             reply_rx,
             cancellation,
             mutation.as_mut(),
             exact_session,
+            deadline,
         )
         .await
     }
@@ -16164,13 +16188,14 @@ impl ReexportHandler {
     async fn await_outcome(
         &self,
         effect: EffectRef,
-        mutating: bool,
         mut reply_rx: oneshot::Receiver<OutboundReply>,
         cancellation: CancellationToken,
         mut mutation: Option<&mut MutationAdmission>,
         exact_session: Option<ExactSession>,
+        deadline: tokio::time::Instant,
     ) -> subc_client_rs::HandlerOutcome {
-        let backstop = sleep(Duration::from_millis(self.deadline_ms) + Duration::from_secs(5));
+        let mutating = mutation.is_some();
+        let backstop = tokio::time::sleep_until(deadline + Duration::from_secs(5));
         tokio::pin!(backstop);
         let mut cancel_sent = false;
         loop {
@@ -22510,6 +22535,106 @@ mod tests {
         harness.cleanup();
     }
 
+    #[tokio::test]
+    async fn relay_dormant_retirement_failed_activation_restores_grace_owner() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::{protocol::CloseFrame, Message};
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            ..
+        } = dormant_relay_test_manager("retired-relay-dormant");
+        let left_key = DeviceKeypair::generate().unwrap();
+        let right_key = DeviceKeypair::generate().unwrap();
+        let (left_raw, right_raw) = tokio::io::duplex(1 << 20);
+        let mut left =
+            WsCarrier::new(WebSocketStream::from_raw_socket(left_raw, Role::Client, None).await);
+        let mut right =
+            WsCarrier::new(WebSocketStream::from_raw_socket(right_raw, Role::Server, None).await);
+        let pinned = [left_key.public()];
+        let (left_noise, right_noise) = tokio::join!(
+            initiate(&mut left, &left_key, right_key.public()),
+            respond(&mut right, &right_key, &pinned)
+        );
+        let (mut left_noise, mut right_noise) = (left_noise.unwrap(), right_noise.unwrap());
+        let ours = params("left", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+        let theirs = params("right", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+        let (negotiated, _) = tokio::join!(
+            exchange_hello(&mut left, &mut left_noise, &ours),
+            exchange_hello(&mut right, &mut right_noise, &theirs)
+        );
+        let mut incumbent = active_from_driver(
+            Box::new(left),
+            left_noise,
+            negotiated.unwrap(),
+            ours,
+            left_key.public(),
+        );
+        incumbent.carrier = CarrierKind::RelayWs;
+        manager.link.session.install(incumbent.handle.clone());
+        let mut active = None;
+        manager.install_active_session(&mut active, incumbent);
+        right
+            .into_inner()
+            .send(Message::Close(Some(CloseFrame {
+                code: 4000.into(),
+                reason: "dormant".into(),
+            })))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), async {
+            while !active.as_ref().unwrap().handle.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (stream, noise, negotiated, ours, public, peer_task) = established_session(
+            ArbitrationCarrier::Tcp,
+            60_000,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .await;
+        let prepared = PreparedSession {
+            stream,
+            noise,
+            negotiated,
+            ours,
+            candidate: SessionCandidate {
+                connection_attempt_id_hex: None,
+                initiator_pubkey: public,
+            },
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        manager
+            .link
+            .fail_next_activation
+            .store(true, Ordering::SeqCst);
+        let mut dormant = None;
+        manager
+            .admit_prepared(&mut active, &mut dormant, prepared)
+            .await;
+        assert!(active.is_none());
+        let mut dormant = dormant.expect("failed dormant activation must restore grace owner");
+        assert!(dormant.deadline > dormant.since);
+        assert_eq!(
+            dormant.deadline.duration_since(dormant.since),
+            Duration::from_millis(manager.peer().reconnect_grace_ms)
+        );
+        assert!(peer_link_is(&manager.link, "dormant"));
+        dormant.deadline = Instant::now();
+        assert!(matches!(
+            manager.run_dormant_turn(dormant).await,
+            DormantTransition::Cleared
+        ));
+        assert!(peer_link_is(&manager.link, "down"));
+        peer_task.abort();
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn rotation_retirement_installs_successor_without_dormancy_or_duplicate_bye() {
         redial_after_visible_close_case(FED_REKEY_NEEDED_BYE, false).await;
@@ -24526,6 +24651,58 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn shutdown_interrupts_inflight_relay_redemption() {
+        for backoff in [false, true] {
+            let RelayManagerFixture {
+                root,
+                shared,
+                mut manager,
+                peer_key,
+                accepted_tx: _accepted_tx,
+                control_tx,
+            } = dormant_relay_test_manager("shutdown-relay-redemption");
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (result_tx, result_rx) = oneshot::channel();
+            manager.set_relay_grant_attempt(entered_tx, result_rx);
+            let mut task = tokio::spawn(async move {
+                if backoff {
+                    assert!(manager.sleep_after_failed_dial().await.is_none());
+                } else {
+                    assert!(matches!(
+                        manager.next_connection(&CandidateSet::default()).await,
+                        DialAttempt::Shutdown
+                    ));
+                }
+            });
+            control_tx
+                .send(PeerControl::RelayGrant(Box::new(dormant_relay_ticket(
+                    peer_key.public(),
+                ))))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(1), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            shared.shutdown.cancel();
+            let completed = timeout(Duration::from_millis(100), &mut task).await;
+            if completed.is_err() {
+                task.abort();
+            }
+            assert!(
+                completed.is_ok(),
+                "shutdown must interrupt relay redemption (backoff={backoff})"
+            );
+            completed.unwrap().unwrap();
+            assert!(
+                result_tx.send(None).is_err(),
+                "cancelled relay future must be dropped"
+            );
+            std::fs::remove_dir_all(root).ok();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inbound_during_dial_control_relay_wait_preempts_redemption() {
         let RelayManagerFixture {
@@ -25317,6 +25494,37 @@ mod tests {
             harness.next_peer_frame(Duration::from_secs(1)).await.header,
             FedHeader::Call { .. }
         ));
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn origin_send_wait_consumes_outcome_backstop_budget() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.handler(true, 1_000);
+        let gate = handler
+            .session
+            .enter_dormant(Instant::now() + Duration::from_secs(30), 1);
+        let caller = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("pure"))
+                .await
+        });
+        wait_for_parked(&gate, 1).await;
+        tokio::time::advance(Duration::from_millis(900)).await;
+        harness.link_handle.install(harness.handle.clone());
+        let frame = harness.next_peer_non_keepalive().await;
+        assert!(matches!(frame.header, FedHeader::Call { .. }));
+        tokio::time::advance(Duration::from_millis(5_200)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            caller.is_finished(),
+            "send wait must consume the original outcome budget"
+        );
+        assert!(
+            matches!(caller.await.unwrap(), subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_deadline")
+        );
         harness.cleanup();
     }
 
@@ -26449,17 +26657,29 @@ mod tests {
         let now = Instant::now();
         let mut limiter = EffectStatusLimiter::new();
         limiter.last_refill = now;
-        assert!(matches!(limiter.admit_at(1, now), EffectStatusAdmission::Admit));
+        assert!(matches!(
+            limiter.admit_at(1, now),
+            EffectStatusAdmission::Admit
+        ));
         limiter.finish();
-        assert!(matches!(limiter.admit_at(32, now), EffectStatusAdmission::Busy));
+        assert!(matches!(
+            limiter.admit_at(32, now),
+            EffectStatusAdmission::Busy
+        ));
         assert!(
             matches!(limiter.admit_at(32, now), EffectStatusAdmission::Drop),
             "underfunded lists must not amplify busy replies"
         );
         assert_eq!(limiter.outstanding, 0);
-        assert!(matches!(limiter.admit_at(1, now), EffectStatusAdmission::Admit));
+        assert!(matches!(
+            limiter.admit_at(1, now),
+            EffectStatusAdmission::Admit
+        ));
         limiter.finish();
-        assert!(matches!(limiter.admit_at(32, now), EffectStatusAdmission::Busy));
+        assert!(matches!(
+            limiter.admit_at(32, now),
+            EffectStatusAdmission::Busy
+        ));
     }
 
     #[test]
@@ -32625,6 +32845,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn org_capability_probe_transient_failure_is_not_incompatible() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            manager,
+            peer_key,
+            ..
+        } = dormant_relay_test_manager("org-capability-probe-transient");
+        seed_durable_test_org_member(&manager);
+        let local_key = Arc::clone(&shared.keypair);
+        let local_public = local_key.public();
+        let pinned = [peer_key.public()];
+        let (mut local, mut peer) = tokio::io::duplex(1 << 20);
+        let (local_noise, peer_noise) = tokio::join!(
+            respond(&mut local, &local_key, &pinned),
+            initiate(&mut peer, &peer_key, local_public)
+        );
+        let mut peer_noise = peer_noise.unwrap();
+        let peer_task = tokio::spawn(async move {
+            let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+            exchange_hello(&mut peer, &mut peer_noise, &ours)
+                .await
+                .unwrap();
+            let mut records = RecordReader::new();
+            let mut assembler = FrameAssembler::new(DEFAULT_MAX_BODY_BYTES as usize);
+            let mut byes = Vec::new();
+            let mut chunk = Vec::new();
+            while records
+                .recv_chunk(&mut peer_noise, &mut peer, &mut chunk)
+                .await
+                .is_ok()
+            {
+                for frame in assembler.feed(&chunk).unwrap() {
+                    if let FedHeader::Bye { code, .. } = frame.header {
+                        byes.push(code);
+                    }
+                }
+            }
+            byes
+        });
+        assert!(manager
+            .prepare_session(RawConnection {
+                stream: Box::new(local),
+                noise: local_noise.unwrap(),
+                local_attempt_id: None,
+                source: CandidateSource::LiveOffer,
+                carrier: CarrierKind::Tcp
+            })
+            .await
+            .is_none());
+        let byes = timeout(Duration::from_secs(1), peer_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !byes.iter().any(|code| code == INCOMPATIBLE_DAEMON_BYE),
+            "transient capability probe must not claim daemon incompatibility"
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
     async fn stale_org_assertion_refuses_new_session_at_boundary_six() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let generation = harness.admission.state.lock().unwrap().session_generation;
@@ -33495,6 +33778,92 @@ mod tests {
                 .unwrap()
                 .recorded_body_bytes
         );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn partial_compaction_failure_preserves_successful_release_and_recovers_capacity() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        harness
+            .admission
+            .configure_origin_send_log_capacity_for_test(100, 60, 10);
+        let mut effects = Vec::new();
+        for (seq, epoch, size) in [(90_010, "a-epoch", 80), (90_011, "b-epoch", 20)] {
+            let effect = EffectRef {
+                incarnation: harness.store.incarnation().to_string(),
+                seq,
+            };
+            harness
+                .store
+                .send_log_intent(
+                    &harness.peer_fp,
+                    "peer-incarnation",
+                    epoch,
+                    &effect,
+                    "mod",
+                    "op",
+                )
+                .unwrap();
+            harness
+                .store
+                .send_log_settle(&effect, "response", &vec![1; size])
+                .unwrap();
+            harness
+                .store
+                .age_send_log_settlement_for_test(
+                    &effect,
+                    crate::store::BODY_RETENTION_FLOOR_MS + 1,
+                )
+                .unwrap();
+            harness
+                .admission
+                .record_origin_terminal(&effect, size as u64);
+            effects.push(effect);
+        }
+        {
+            let mut state = harness.admission.state.lock().unwrap();
+            assert!(matches!(
+                PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())),
+                Err(MutationAdmissionError::Busy)
+            ));
+            assert!(state.origin_send_log.drained);
+        }
+        let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+        conn.execute(
+            "UPDATE send_log SET body_digest = ?3 WHERE incarnation = ?1 AND seq = ?2",
+            rusqlite::params![effects[1].incarnation, effects[1].seq as i64, vec![0_u8]],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(
+            !run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission).await
+        );
+        assert_eq!(origin_recorded_body_bytes(&harness.admission), 20);
+        assert!(
+            harness
+                .store
+                .send_log_get(&effects[0])
+                .unwrap()
+                .unwrap()
+                .body_compacted
+        );
+        assert!(
+            !harness
+                .store
+                .send_log_get(&effects[1])
+                .unwrap()
+                .unwrap()
+                .body_compacted
+        );
+        let mut state = harness.admission.state.lock().unwrap();
+        assert!(
+            !state.origin_send_log.drained,
+            "successful partial release must recover capacity"
+        );
+        assert!(
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())).is_ok()
+        );
+        drop(state);
         harness.cleanup();
     }
 

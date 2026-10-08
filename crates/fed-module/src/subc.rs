@@ -239,7 +239,15 @@ impl CatalogClient {
     /// guarantee that it relays admission facts instead of silently stripping
     /// the additive route.open field.
     pub async fn ensure_admission_facts_relay(&self) -> Result<(), CatalogClientError> {
-        let mut stream = self.connect().await?;
+        self.admission_facts_with_connector(CONTROL_TIMEOUT, self.connect())
+            .await
+    }
+
+    async fn admission_facts_with_connector(
+        &self,
+        control_timeout: Duration,
+        connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
+    ) -> Result<(), CatalogClientError> {
         let corr = next_nonzero_corr(&self.next_corr);
         let body = serde_json::to_vec(&ClientControlRequest::ServerDescribe {})
             .expect("server.describe serialization cannot fail");
@@ -252,7 +260,8 @@ impl CatalogClient {
             body,
         )
         .expect("server.describe frame build cannot fail");
-        timeout(CONTROL_TIMEOUT, async {
+        timeout(control_timeout, async {
+            let mut stream = connector.await?;
             write_frame(&mut stream, &frame).await.map_err(io_err)?;
             loop {
                 let frame = read_frame(&mut stream)
@@ -1552,6 +1561,26 @@ mod tests {
     #[tokio::test]
     async fn catalog_connect_allows_matching_wire_version() {
         assert_catalog_connect_succeeds(Some(subc_protocol::PROTOCOL_VERSION)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_facts_probe_connect_consumes_timeout_budget() {
+        let client = CatalogClient::new(Path::new("unused-connector"));
+        let connector = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Err(CatalogClientError::Connect(
+                "stalled connector finished".into(),
+            ))
+        };
+        let started = tokio::time::Instant::now();
+        let result = client
+            .admission_facts_with_connector(Duration::from_secs(1), connector)
+            .await;
+        assert!(
+            matches!(result, Err(CatalogClientError::Timeout)),
+            "capability probe must cover connector wait: {result:?}"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test]
