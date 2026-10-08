@@ -10,6 +10,7 @@ use base64::{
 use subc_protocol::Principal;
 
 const PUSH_SUBMIT_CALLER: &str = "prefrontal-core";
+const PUSH_SUBMIT_REPLY_LIMIT: usize = 64 * 1024;
 
 fn bad(message: String) -> HandlerOutcome {
     HandlerOutcome::Error {
@@ -107,8 +108,32 @@ fn outcome(error: &str, retryable: bool) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"ok":false,"error":error,"retryable":retryable}))
         .unwrap()
 }
-fn refused(status: u16) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":status})).unwrap()
+fn non_200(status: u16) -> Vec<u8> {
+    let (error, retryable) = match status {
+        // The worker rejects bad requests and missing authentication before any platform call.
+        400 | 401 => ("rendezvous_refused", false),
+        // Server failures can follow a platform call, so they do not prove non-delivery.
+        500..=599 => ("rendezvous_indeterminate", true),
+        // Undefined statuses establish no delivery outcome, so treat them conservatively.
+        _ => ("rendezvous_indeterminate", true),
+    };
+    serde_json::to_vec(&serde_json::json!({"ok":false,"error":error,"retryable":retryable,"observed_status":status})).unwrap()
+}
+async fn bounded_reply(mut response: reqwest::Response) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() > PUSH_SUBMIT_REPLY_LIMIT - bytes.len() {
+                    // An oversized reply cannot establish whether the platform already sent the push.
+                    return outcome("rendezvous_indeterminate", true);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => return bytes,
+            Err(_) => return outcome("rendezvous_indeterminate", true),
+        }
+    }
 }
 fn transport(error: &reqwest::Error) -> Vec<u8> {
     // Connection establishment and request construction failures establish that the
@@ -180,12 +205,9 @@ pub(super) async fn handle(
                 {
                     Err(error) => transport(&error),
                     Ok(response) if response.status() != StatusCode::OK => {
-                        refused(response.status().as_u16())
+                        non_200(response.status().as_u16())
                     }
-                    Ok(response) => match response.bytes().await {
-                        Ok(bytes) => bytes.to_vec(),
-                        Err(_) => outcome("rendezvous_indeterminate", true),
-                    },
+                    Ok(response) => bounded_reply(response).await,
                 };
                 HandlerOutcome::Response(bytes)
             }
@@ -286,30 +308,6 @@ mod tests {
         all.push(p);
         all
     }
-    const CODES: &[&str] = &[
-        "no_route",
-        "not_permitted",
-        "key_mismatch",
-        "rate_limited",
-        "token_rejected",
-        "upstream_unavailable",
-        "upstream_indeterminate",
-        "upstream_rejected",
-        "too_large",
-        "unknown_version",
-        "internal",
-    ];
-    fn worker_replies() -> Vec<Vec<u8>> {
-        let mut replies = vec![b"{ \"ok\": true }".to_vec()];
-        for code in CODES {
-            let retryable = matches!(
-                *code,
-                "rate_limited" | "upstream_unavailable" | "upstream_indeterminate" | "internal"
-            );
-            replies.push(format!("{{ \"ok\": false, \"error\": \"{code}\", \"retryable\": {retryable}, \"observed_status\": 503 }}").into_bytes());
-        }
-        replies
-    }
     #[test]
     fn push_submit_exact_validation_boundaries() {
         let mut p = params();
@@ -382,12 +380,32 @@ mod tests {
     }
     #[tokio::test]
     async fn push_submit_worker_outcomes_and_exact_six_key_body() {
-        for (i, reply) in worker_replies().into_iter().enumerate() {
-            let root = temp_dir(&format!("submit-reply-{i}"));
-            let (url, task) = push_device_stub("200 OK", reply.clone()).await;
+        let replies: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../test-vectors/push-submit/worker-replies.json"
+        ))
+        .unwrap();
+        assert_eq!(replies.len(), 15);
+        assert_eq!(
+            replies.iter().filter(|r| r["http_status"] == 200).count(),
+            13
+        );
+        for reply in replies {
+            let name = reply["name"].as_str().unwrap();
+            let root = temp_dir(&format!("submit-reply-{name}"));
+            let status = reply["http_status"].as_u64().unwrap();
+            let expected = reply["body"].as_str().unwrap().as_bytes();
+            let (url, task) = push_device_stub(&format!("{status} Stub"), expected.to_vec()).await;
             let reader = test_push_device_reader(&url, &root);
             match handle(Some(&reader), Some(&caller()), &body(params())).await {
-                HandlerOutcome::Response(bytes) => assert_eq!(bytes, reply),
+                HandlerOutcome::Response(bytes) => match status {
+                    200 => assert_eq!(bytes, expected, "{name}"),
+                    400 | 401 => assert_eq!(
+                        serde_json::from_slice::<Value>(&bytes).unwrap(),
+                        json!({"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":status}),
+                        "{name}"
+                    ),
+                    _ => panic!("unexpected worker status in {name}: {status}"),
+                },
                 other => panic!("{other:?}"),
             }
             let wire = String::from_utf8(task.await.unwrap()).unwrap();
@@ -411,11 +429,11 @@ mod tests {
             response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
             json!({"ok":false,"error":"rendezvous_unavailable","retryable":true})
         );
-        let (url, task) = push_device_stub("403 Forbidden", b"{}".to_vec()).await;
+        let (url, task) = push_device_stub("400 Bad Request", b"{}".to_vec()).await;
         let reader = test_push_device_reader(&url, &root);
         assert_eq!(
             response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
-            json!({"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":403})
+            json!({"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":400})
         );
         task.await.unwrap();
         for reader in [
@@ -427,6 +445,119 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn push_submit_5xx_is_indeterminate() {
+        for status in [500, 502, 504, 599] {
+            let root = temp_dir(&format!("submit-status-{status}"));
+            let (url, task) = push_device_stub(&format!("{status} Stub"), b"{}".to_vec()).await;
+            let reader = test_push_device_reader(&url, &root);
+            assert_eq!(
+                response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
+                json!({"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":status}),
+                "HTTP {status} does not prove non-delivery"
+            );
+            task.await.unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn push_submit_undefined_status_is_indeterminate() {
+        for status in [201, 302, 403, 404, 429] {
+            let root = temp_dir(&format!("submit-status-{status}"));
+            let (url, task) = push_device_stub(&format!("{status} Stub"), b"{}".to_vec()).await;
+            let reader = test_push_device_reader(&url, &root);
+            assert_eq!(
+                response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
+                json!({"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":status}),
+                "HTTP {status} has no defined delivery outcome"
+            );
+            task.await.unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    async fn chunked_reply_stub(reply: &[u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for chunk in reply.chunks(4096) {
+            response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            let request_len = loop {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_end = header_end + 4;
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    break header_end + length;
+                }
+            };
+            while request.len() < request_len {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            // The client may close early when the streamed reply exceeds its cap.
+            if let Err(error) = stream.write_all(&response).await {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ));
+            }
+        });
+        (format!("ws://{address}/v1/ws"), task)
+    }
+    #[tokio::test]
+    async fn push_submit_chunked_reply_over_cap_is_indeterminate() {
+        let root = temp_dir("submit-oversized-reply");
+        // Uses the literal 64 KiB from docs/push-wire.md, not the constant, so changing the constant alone fails this test.
+        let mut reply = b"{\"ok\":true}".to_vec();
+        reply.resize(64 * 1024 + 1, b' ');
+        let (url, task) = chunked_reply_stub(&reply).await;
+        let reader = test_push_device_reader(&url, &root);
+        assert_eq!(
+            response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
+            json!({"ok":false,"error":"rendezvous_indeterminate","retryable":true}),
+            "an oversized streamed reply does not prove non-delivery"
+        );
+        task.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn push_submit_reply_spacing_and_cap_boundary_are_byte_identical() {
+        for size in [0, 64 * 1024] {
+            let root = temp_dir(&format!("submit-spaced-reply-{size}"));
+            let mut reply = b"{ \"retryable\" : false,  \"ok\" : true }\n".to_vec();
+            if size > 0 {
+                reply.resize(size, b' ');
+            }
+            let (url, task) = chunked_reply_stub(&reply).await;
+            let reader = test_push_device_reader(&url, &root);
+            match handle(Some(&reader), Some(&caller()), &body(params())).await {
+                HandlerOutcome::Response(bytes) => assert_eq!(bytes, reply),
+                other => panic!("{other:?}"),
+            }
+            task.await.unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
     #[tokio::test]
     async fn push_submit_post_send_timeout_is_indeterminate() {
@@ -479,13 +610,13 @@ mod tests {
                 json!({"params":p,"refusal":{"code":"fed_bad_request","message":error}})
             })
             .collect();
-        let mut responses: Vec<Value> = worker_replies()
-            .iter()
-            .map(|bytes| serde_json::from_slice(bytes).unwrap())
-            .collect();
-        responses.push(serde_json::from_slice(&outcome("rendezvous_unavailable", true)).unwrap());
-        responses.push(serde_json::from_slice(&outcome("rendezvous_indeterminate", true)).unwrap());
-        responses.push(serde_json::from_slice(&refused(403)).unwrap());
+        let mut responses = vec![
+            serde_json::from_slice::<Value>(&outcome("rendezvous_unavailable", true)).unwrap(),
+            serde_json::from_slice(&outcome("rendezvous_indeterminate", true)).unwrap(),
+        ];
+        for status in [400, 401, 500, 502, 504, 429, 403] {
+            responses.push(serde_json::from_slice(&non_200(status)).unwrap());
+        }
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/push-submit");
         for (file, value) in [

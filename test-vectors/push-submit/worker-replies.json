@@ -1,0 +1,77 @@
+[
+  {
+    "name": "accepted",
+    "http_status": 200,
+    "body": "{\"ok\":true}"
+  },
+  {
+    "name": "refusal_no_route",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"no_route\",\"retryable\":false}"
+  },
+  {
+    "name": "refusal_key_mismatch",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"key_mismatch\",\"retryable\":false}"
+  },
+  {
+    "name": "refusal_rate_limited",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"rate_limited\",\"retryable\":true}"
+  },
+  {
+    "name": "refusal_token_rejected",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"token_rejected\",\"retryable\":false,\"observed_status\":400}"
+  },
+  {
+    "name": "refusal_upstream_unavailable_http",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"upstream_unavailable\",\"retryable\":true,\"observed_status\":503}"
+  },
+  {
+    "name": "refusal_upstream_unavailable_unreachable",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"upstream_unavailable\",\"retryable\":true}"
+  },
+  {
+    "name": "refusal_upstream_indeterminate",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"upstream_indeterminate\",\"retryable\":true}"
+  },
+  {
+    "name": "refusal_upstream_rejected",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"upstream_rejected\",\"retryable\":false,\"observed_status\":403}"
+  },
+  {
+    "name": "too_large_with_cap",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"too_large\",\"retryable\":false,\"cap\":2097,\"observed_size\":2098}"
+  },
+  {
+    "name": "too_large_from_apns",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"too_large\",\"retryable\":false,\"observed_status\":413}"
+  },
+  {
+    "name": "unknown_version_with_observed_version",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"unknown_version\",\"retryable\":false,\"observed_version\":255}"
+  },
+  {
+    "name": "refusal_internal",
+    "http_status": 200,
+    "body": "{\"ok\":false,\"error\":\"internal\",\"retryable\":true}"
+  },
+  {
+    "name": "http_401_missing_auth",
+    "http_status": 401,
+    "body": "{\"error\":\"auth_failed\",\"message\":\"missing Bearer token\"}"
+  },
+  {
+    "name": "http_400_unknown_field",
+    "http_status": 400,
+    "body": "{\"error\":\"bad_request\",\"message\":\"push submit request contains unknown or missing top-level fields\"}"
+  }
+]
