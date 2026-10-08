@@ -1232,6 +1232,22 @@ const MIGRATIONS: &[Migration] = &[
                 CHECK (device_class IS NULL OR device_class IN ('phone', 'sim', 'mac'));
         ",
     },
+    Migration {
+        version: 40,
+        statements: "
+            -- These relay milestones use this daemon's Unix wall clock in
+            -- milliseconds, like local_dial_started_at_ms, not the service clock.
+            -- Pipe-open is stamped after the WebSocket upgrade completes.
+            -- Relay-ready is stamped when relay_ready arrives: both sides are present.
+            -- NULL means the milestone was not recorded: the dial may have ended
+            -- or been abandoned before it, or its diagnostic write may have failed.
+            -- Attempts captured before this migration also keep NULL stamps.
+            ALTER TABLE rdv_relay_attempts ADD COLUMN local_pipe_open_at_ms INTEGER NULL
+                CHECK (local_pipe_open_at_ms IS NULL OR local_pipe_open_at_ms >= 0);
+            ALTER TABLE rdv_relay_attempts ADD COLUMN local_relay_ready_at_ms INTEGER NULL
+                CHECK (local_relay_ready_at_ms IS NULL OR local_relay_ready_at_ms >= 0);
+        ",
+    },
 ];
 
 fn upsert_registry_platform_tx(
@@ -3049,6 +3065,8 @@ pub struct RelayAttemptRow {
     pub service_issued_at_ms: String,
     pub local_grant_received_at_ms: u64,
     pub local_dial_started_at_ms: Option<u64>,
+    pub local_pipe_open_at_ms: Option<u64>,
+    pub local_relay_ready_at_ms: Option<u64>,
     pub receipt_to_dial_monotonic_ms: Option<u64>,
     pub outcome: Option<String>,
     pub failure_class: Option<String>,
@@ -3067,6 +3085,13 @@ pub enum RelayAttemptOutcome {
         relay_refusal_site: Option<String>,
         relay_close_stage: Option<String>,
     },
+}
+
+/// A locally observed setup milestone, before Noise and the terminal outcome.
+#[derive(Debug, Clone, Copy)]
+pub enum RelayAttemptStage {
+    PipeOpen,
+    RelayReady,
 }
 
 /// The durable, authoritative watermark that a registry row has published for
@@ -6630,6 +6655,39 @@ impl FedStore {
         })
     }
 
+    /// Record a setup milestone without replacing its first observation.
+    pub fn rdv_mark_relay_attempt_stage(
+        &self,
+        row_id: i64,
+        stage: RelayAttemptStage,
+        local_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let local_at_ms = decimal_sql_value(local_at_ms, "relay setup local timestamp")?;
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
+            return Err(StoreError::Backend(
+                "fault injected at relay-attempt stamp write".to_string(),
+            ));
+        }
+        let sql = match stage {
+            RelayAttemptStage::PipeOpen => {
+                "UPDATE rdv_relay_attempts SET local_pipe_open_at_ms = ?2
+                  WHERE row_id = ?1 AND local_pipe_open_at_ms IS NULL AND outcome IS NULL"
+            }
+            RelayAttemptStage::RelayReady => {
+                "UPDATE rdv_relay_attempts SET local_relay_ready_at_ms = ?2
+                  WHERE row_id = ?1 AND local_relay_ready_at_ms IS NULL AND outcome IS NULL"
+            }
+        };
+        with_write_transaction(self, |tx| {
+            if tx.execute(sql, rusqlite::params![row_id, local_at_ms])? == 1 {
+                Ok(())
+            } else {
+                Err(rusqlite::Error::QueryReturnedNoRows)
+            }
+        })
+    }
+
     /// Finish one relay attempt without replacing an earlier terminal outcome.
     pub fn rdv_finish_relay_attempt(
         &self,
@@ -6693,7 +6751,8 @@ impl FedStore {
                 "SELECT row_id, pipe_id, service_issued_at_ms,
                         local_grant_received_at_ms, local_dial_started_at_ms,
                         receipt_to_dial_monotonic_ms, outcome, failure_class,
-                        relay_close_code, relay_refusal_site, relay_close_stage
+                        relay_close_code, relay_refusal_site, relay_close_stage,
+                        local_pipe_open_at_ms, local_relay_ready_at_ms
                    FROM rdv_relay_attempts
                   ORDER BY local_grant_received_at_ms ASC, row_id ASC",
             )?;
@@ -6726,6 +6785,14 @@ impl FedStore {
                             .transpose()?,
                         relay_refusal_site: row.get(9)?,
                         relay_close_stage: row.get(10)?,
+                        local_pipe_open_at_ms: row
+                            .get::<_, Option<i64>>(11)?
+                            .map(|value| nonnegative_i64(value, "local_pipe_open_at_ms"))
+                            .transpose()?,
+                        local_relay_ready_at_ms: row
+                            .get::<_, Option<i64>>(12)?
+                            .map(|value| nonnegative_i64(value, "local_relay_ready_at_ms"))
+                            .transpose()?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -18908,6 +18975,41 @@ mod tests {
         assert_eq!(row.outcome.as_deref(), Some("success"));
         assert!(row.failure_class.is_none());
         assert!(row.relay_close_code.is_none());
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn relay_attempt_pipe_stamps_round_trip_and_remain_null_when_unset() {
+        let dir = temp_dir("relay-attempt-pipe-stamps");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let row_id = store
+            .rdv_begin_relay_attempt("pipe-ready", "1000", 1001)
+            .unwrap();
+        store
+            .rdv_mark_relay_attempt_dial_started(row_id, 1002, 1)
+            .unwrap();
+        store
+            .rdv_mark_relay_attempt_stage(row_id, RelayAttemptStage::PipeOpen, 1003)
+            .unwrap();
+        store
+            .rdv_mark_relay_attempt_stage(row_id, RelayAttemptStage::RelayReady, 1004)
+            .unwrap();
+        store
+            .rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
+            .unwrap();
+        store
+            .rdv_begin_relay_attempt("pipe-unset", "2000", 2001)
+            .unwrap();
+        drop(store);
+
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let rows = store.rdv_relay_attempts().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].local_pipe_open_at_ms, Some(1003));
+        assert_eq!(rows[0].local_relay_ready_at_ms, Some(1004));
+        assert_eq!(rows[1].local_pipe_open_at_ms, None);
+        assert_eq!(rows[1].local_relay_ready_at_ms, None);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
