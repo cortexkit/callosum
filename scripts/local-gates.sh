@@ -14,7 +14,7 @@
 #          ck-subc from ../subconscious.
 set -uo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/callosum-gates.XXXXXX")"
 failed=()
@@ -33,6 +33,9 @@ run_gate() {
 }
 
 run_gate path-deps python3 scripts/check-path-deps.py
+run_gate audit-verifier env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_verify_audit_chain.py
+run_gate local-gates-script bash scripts/tests/local-gates.test.sh
+run_gate deploy-local-script bash scripts/tests/deploy-local.test.sh
 run_gate fmt cargo fmt --check
 run_gate clippy cargo clippy --locked --workspace --all-targets -- -D warnings
 run_gate test cargo test --locked --workspace
