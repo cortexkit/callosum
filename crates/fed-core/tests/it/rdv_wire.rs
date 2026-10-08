@@ -528,7 +528,9 @@ fn canonical_vectors_match_committed_bytes() {
         let reparsed = parse_json(canonical.as_bytes()).unwrap();
         assert_eq!(
             fed_core::rdv::canonical_string(&reparsed).unwrap(),
-            vector.canonical
+            vector.canonical,
+            "vector {} drifted after strict parsing",
+            vector.name
         );
     }
 }
@@ -611,7 +613,8 @@ fn candidate_record_vectors_pin_provenance_and_public_dial_order() {
 fn reject_vectors_fail_strict_parser() {
     let mut saw_non_nfc = false;
     for vector in reject_vectors() {
-        let err = parse_json(vector.raw.as_bytes()).unwrap_err();
+        let err = parse_json(vector.raw.as_bytes())
+            .expect_err(&format!("reject vector {} was accepted", vector.name));
         assert!(
             err.to_string().contains(&vector.reason),
             "reject vector {} expected reason containing {:?}, got {}",
