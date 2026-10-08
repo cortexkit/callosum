@@ -603,7 +603,8 @@ async fn run_module() -> Result<Stop, String> {
             shutdown.clone(),
         ));
     }
-    let candidate_updates = spawn_local_candidate_advertiser(Arc::clone(&shared)).await;
+    let (candidate_updates, advertiser_task) =
+        spawn_local_candidate_advertiser(Arc::clone(&shared)).await;
     for runtime in runtimes {
         tokio::spawn(runtime.run());
     }
@@ -666,6 +667,7 @@ async fn run_module() -> Result<Stop, String> {
     let teardown_started = std::time::Instant::now();
     tracing::info!(target: "callosum", "tearing down: {cause}");
     shutdown.cancel();
+    await_advertiser_shutdown(advertiser_task).await;
     let _ = roster_poller.await;
     assertion_grace_sweeper.abort();
     let _ = assertion_grace_sweeper.await;
@@ -678,6 +680,19 @@ async fn run_module() -> Result<Stop, String> {
         teardown_started.elapsed().as_millis()
     );
     result
+}
+
+async fn await_advertiser_shutdown(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(
+        fed_module::rdv_control::ADVERTISER_SHUTDOWN_TIMEOUT,
+        &mut task,
+    )
+    .await
+    .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 /// A SIGTERM listener, or `None` where one cannot be installed. A failure to
@@ -1278,6 +1293,32 @@ fn extract_device_key_path(profile_raw: &str) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+
+    #[tokio::test(start_paused = true)]
+    async fn module_teardown_waits_for_advertiser_mapping_delete() {
+        let (entered, entering) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let deletion = tokio::spawn(async move {
+            let _ = entered.send(());
+            let _ = released.await;
+        });
+        entering.await.unwrap();
+        let teardown = tokio::spawn(await_advertiser_shutdown(deletion));
+        tokio::task::yield_now().await;
+        assert!(
+            !teardown.is_finished(),
+            "module teardown must wait for advertiser mapping deletion"
+        );
+        release.send(()).unwrap();
+        teardown.await.unwrap();
+        let start = tokio::time::Instant::now();
+        await_advertiser_shutdown(tokio::spawn(std::future::pending())).await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(3),
+            "mute advertiser deletion must be bounded"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
