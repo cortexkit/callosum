@@ -887,9 +887,9 @@ never by an ad-hoc vendor denylist:
      handshake under the peer's pinned static key.
   4. A failed handshake excludes the address on that path for at least
      5 minutes.
-  5. The attempt never suppresses or delays the `public` rung. Its
-     connect is bounded by the `lan` rung's budget, and its handshake is
-     charged to the same handshake pacer as any other direct dial. The
+  5. The attempt never suppresses the `public` rung, and delays it by at
+     most the `lan` rung's connect budget. Its handshake is charged to the
+     same handshake pacer as any other direct dial. The
      dialer probes the candidates within one connect deadline and dials
      at most one per attempt, so publishing many addresses costs probes,
      not handshakes.
