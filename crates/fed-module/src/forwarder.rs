@@ -1266,6 +1266,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 self.refuse(
                     &effect,
                     &call,
+                    "",
                     "fed_bad_call",
                     "mutating calls require effects-v1",
                 )
@@ -1283,6 +1284,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         self.refuse(
                             &effect,
                             &call,
+                            "",
                             "fed_bad_call",
                             "management surface requires mgmt-v1",
                         )
@@ -1296,6 +1298,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     self.refuse(
                         &effect,
                         &call,
+                        "",
                         "fed_bad_call",
                         &format!("unknown call surface '{raw}'"),
                     )
@@ -1309,7 +1312,10 @@ impl<D: LocalDispatch> Forwarder<D> {
         let canonical = match surface.canonicalize(&call.body) {
             Ok(canonical) => canonical,
             Err(message) => {
-                return Some(self.refuse(&effect, &call, "fed_bad_call", &message).await);
+                return Some(
+                    self.refuse(&effect, &call, "", "fed_bad_call", &message)
+                        .await,
+                );
             }
         };
         if !peer.configured_module(
@@ -1321,6 +1327,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 self.refuse(
                     &effect,
                     &call,
+                    &canonical.name,
                     "fed_unknown_module",
                     &format!("module '{}' is not exposed to this peer", call.module),
                 )
@@ -1338,6 +1345,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 self.refuse(
                     &effect,
                     &call,
+                    &canonical.name,
                     "fed_not_exposed",
                     "operation is not exposed to this peer",
                 )
@@ -1356,6 +1364,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 self.refuse(
                     &effect,
                     &call,
+                    &canonical.name,
                     "fed_not_exposed",
                     &format!(
                         "{} '{}' on module '{}' is not exposed to this peer",
@@ -1382,6 +1391,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 self.refuse(
                     &effect,
                     &call,
+                    &canonical.name,
                     FED_MUTABILITY_STALE,
                     "caller mutability declaration is stale for the current local surface",
                 )
@@ -1400,8 +1410,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             if elapsed_ms >= call.deadline_ms {
                 return Some(
-                    self.refuse(&effect, &call, "fed_deadline", "deadline exceeded")
-                        .await,
+                    self.refuse(
+                        &effect,
+                        &call,
+                        &canonical.name,
+                        "fed_deadline",
+                        "deadline exceeded",
+                    )
+                    .await,
                 );
             }
 
@@ -1438,6 +1454,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     self.refuse(
                         &effect,
                         &call,
+                        &canonical.name,
                         "fed_duplicate_effect",
                         "effect id already used",
                     )
@@ -1468,6 +1485,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         self.refuse(
                             &effect,
                             &call,
+                            &canonical.name,
                             "fed_admission_fenced",
                             "authority changed before ledger admission",
                         )
@@ -1577,12 +1595,21 @@ impl<D: LocalDispatch> Forwarder<D> {
                         effect.seq
                     );
                     return Some(
-                        self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
-                            .await,
+                        self.refuse(
+                            &effect,
+                            &call,
+                            &canonical.name,
+                            "fed_internal",
+                            INTERNAL_WIRE_MESSAGE,
+                        )
+                        .await,
                     );
                 }
                 PrecommitTransition::Released(code, message) => {
-                    return Some(self.refuse(&effect, &call, code, message).await);
+                    return Some(
+                        self.refuse(&effect, &call, &canonical.name, code, message)
+                            .await,
+                    );
                 }
             };
             match typed.decision {
@@ -1594,8 +1621,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                             effect.seq
                         );
                         return Some(
-                            self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
-                                .await,
+                            self.refuse(
+                                &effect,
+                                &call,
+                                &canonical.name,
+                                code,
+                                INTERNAL_WIRE_MESSAGE,
+                            )
+                            .await,
                         );
                     }
                     // The ledger reports every refused slot as `max_in_flight
@@ -1605,7 +1638,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                     } else {
                         message.as_str()
                     };
-                    return Some(self.refuse(&effect, &call, code, message).await);
+                    return Some(
+                        self.refuse(&effect, &call, &canonical.name, code, message)
+                            .await,
+                    );
                 }
                 AdmissionDecision::ReplayRecorded { kind, body } => {
                     return Some(self.replay_recorded(&effect, &call, kind, body).await);
@@ -1633,7 +1669,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                 None
             };
             if let Some((code, message)) = release {
-                return Some(self.refuse(&effect, &call, code, message).await);
+                return Some(
+                    self.refuse(&effect, &call, &canonical.name, code, message)
+                        .await,
+                );
             }
 
             let (permit, occupied) = {
@@ -1675,8 +1714,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                     );
                 }
                 return Some(
-                    self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
-                        .await,
+                    self.refuse(
+                        &effect,
+                        &call,
+                        &canonical.name,
+                        "fed_internal",
+                        INTERNAL_WIRE_MESSAGE,
+                    )
+                    .await,
                 );
             };
             owner_guard.transferred();
@@ -1752,11 +1797,20 @@ impl<D: LocalDispatch> Forwarder<D> {
                             effect.seq
                         );
                         return Some(
-                            self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
-                                .await,
+                            self.refuse(
+                                &effect,
+                                &call,
+                                &canonical.name,
+                                code,
+                                INTERNAL_WIRE_MESSAGE,
+                            )
+                            .await,
                         );
                     }
-                    return Some(self.refuse(&effect, &call, code, &message).await);
+                    return Some(
+                        self.refuse(&effect, &call, &canonical.name, code, &message)
+                            .await,
+                    );
                 }
                 Err(AdmissionDecision::ReplayRecorded { kind, body }) => {
                     return Some(self.replay_recorded(&effect, &call, kind, body).await);
@@ -1784,7 +1838,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .expect("admitted pure call must own a reservation"),
                 );
                 drop(execution_permit.take());
-                return Some(self.refuse(&effect, &call, code, message).await);
+                return Some(
+                    self.refuse(&effect, &call, &canonical.name, code, message)
+                        .await,
+                );
             }
             final_start_guard = match self.final_start(
                 peer,
@@ -1805,6 +1862,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         self.refuse(
                             &effect,
                             &call,
+                            &canonical.name,
                             "fed_admission_fenced",
                             "authority changed before dispatch",
                         )
@@ -2088,7 +2146,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     settlement_effect.incarnation,
                                     settlement_effect.seq
                                 );
-                                return None;
+                                // Dispatch ran, but its outcome is not durable. Keep the
+                                // admitted row and notify the caller without claiming success.
+                                return Some((
+                                    control_terminal(
+                                        &settlement_effect,
+                                        FED_DISPATCH_AMBIGUOUS,
+                                        "local dispatch outcome could not be recorded",
+                                    )
+                                    .0,
+                                    false,
+                                ));
                             }
                         } else {
                             settlement_admission
@@ -2128,6 +2196,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 effect.incarnation,
                                 effect.seq
                             );
+                            state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove_owner(&effect, EffectClass::Ledgered);
+                            admission.abandon_admitted(&peer_fingerprint, &effect);
+                            let frame = control_terminal(
+                                &effect,
+                                FED_DISPATCH_AMBIGUOUS,
+                                "local dispatch outcome could not be recorded",
+                            )
+                            .0
+                            .with_wire_handoff(wire_handoff.take());
+                            let _ = out.send(frame).await;
                         }
                     }
                 }
@@ -2306,10 +2387,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         &self,
         effect: &EffectRef,
         call: &InboundCall,
+        canonical_name: &str,
         code: &str,
         message: &str,
     ) -> OutboundCallFrame {
-        self.audit(effect, &call.module, "", code, Some(code), None)
+        self.audit(effect, &call.module, canonical_name, code, Some(code), None)
             .await;
         cap_compliant_terminal(
             OutboundCallFrame::error(effect, code, message),
@@ -3287,6 +3369,55 @@ mod tests {
     struct DelayedLedgerAdmission {
         inner: LedgerAdmission,
         delay: Duration,
+    }
+
+    struct FailingSettlementAdmission {
+        inner: LedgerAdmission,
+        panic: bool,
+    }
+
+    impl EffectAdmission for FailingSettlementAdmission {
+        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+            self.inner.pure_dedup()
+        }
+
+        fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
+            self.inner.admit(peer_fp, call)
+        }
+
+        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+            self.inner.pure_is_settled(effect)
+        }
+
+        fn settle_pure(&self, effect: &EffectRef) {
+            self.inner.settle_pure(effect);
+        }
+
+        fn admit_ledgered(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            reservation_bytes: u64,
+            try_acquire: &mut dyn FnMut() -> bool,
+        ) -> Result<TypedAdmissionResult, String> {
+            self.inner
+                .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
+        }
+
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
+            self.inner.abandon_admitted(peer_fp, effect);
+        }
+
+        fn settle(
+            &self,
+            _peer_fp: &str,
+            _call: &CallMeta,
+            _kind: &str,
+            _body: &[u8],
+        ) -> Result<(), String> {
+            assert!(!self.panic, "scripted settlement panic");
+            Err("private storage failure".to_string())
+        }
     }
 
     impl DelayedLedgerAdmission {
@@ -7130,6 +7261,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn valid_not_exposed_refusal_audits_canonical_operation_name() {
+        let profile = test_peer();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("refusal-operation-name");
+        let (forwarder, mut rx) = forwarder(Arc::clone(&dispatch), store, 1);
+        let calls = [
+            call(1, "stub", "private_tool"),
+            management_call(2, "stub", "private_op"),
+        ];
+        for call in calls {
+            let expected = if call.effect.seq == 1 {
+                "private_tool"
+            } else {
+                "private_op"
+            };
+            forwarder.on_call(&profile.peers[0], call).await;
+            assert_eq!(
+                error_code(&recv_frame(&mut rx, "exposure refusal").await),
+                "fed_not_exposed"
+            );
+            let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+            let (tool, detail): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT tool, detail FROM fed_audit WHERE seq = ?1",
+                    [if expected == "private_tool" { 1 } else { 2 }],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                tool, expected,
+                "refusal audit must retain canonical operation name"
+            );
+            assert_eq!(detail, None, "refusal audit must not contain arguments");
+        }
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn authority_static_exposure_overrides_disagreeing_boot_peer_at_both_gates() {
         let configured = test_peer();
         let empty = profile_with_expose("");
@@ -7590,21 +7760,11 @@ mod tests {
             .unwrap();
         assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), rx.recv())
-                .await
-                .is_err(),
-            "an unreserved orphan cannot produce a durable terminal"
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "unreserved settlement ambiguity").await),
+            FED_DISPATCH_AMBIGUOUS,
+            "an unreserved orphan must notify without claiming a durable outcome"
         );
-        // Poll rather than assert immediately. The timeout above is a negative
-        // assertion -- no terminal may arrive -- and its 150ms is sized for
-        // that. It is NOT a wait for the 40ms dispatch task to finish its
-        // cleanup, though it usually doubles as one: when the window expires the
-        // timeout has proven its own point, but the task may not have been
-        // scheduled to decrement in_flight yet. On a loaded machine that gap is
-        // the difference between a real result and an intermittent failure, so
-        // the settle gets its own generous deadline instead of borrowing one
-        // sized for something else.
         wait_for_in_flight_drain(&forwarder).await;
         assert_eq!(store.queued_orphan_releases("fp"), 1);
         store
@@ -7618,6 +7778,74 @@ mod tests {
             }
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn assert_settlement_failure_terminal(panic: bool) {
+        let profile = test_peer();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"unpersisted".to_vec(),
+        )));
+        let (store, dir) = temp_store("settle-failure-terminal");
+        let (mut forwarder, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            1,
+            64,
+            u64::MAX,
+            Duration::from_secs(30),
+        );
+        forwarder.admission = Arc::new(FailingSettlementAdmission {
+            inner: LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX, PureDedupTracker::new()),
+            panic,
+        });
+        let call = effects_call(1, "stub", "stub_echo", true);
+        let effect = call.effect.clone();
+        forwarder.on_call(&profile.peers[0], call.clone()).await;
+        let terminal = recv_frame(&mut rx, "ambiguous terminal after settlement failure").await;
+        assert_eq!(error_code(&terminal), FED_DISPATCH_AMBIGUOUS);
+        assert!(!String::from_utf8_lossy(&terminal.body).contains("private"));
+        wait_for_in_flight_drain(&forwarder).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "one terminal per completed dispatch"
+        );
+        assert_eq!(
+            store.ledger_lookup("fp", &effect).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            }
+        );
+        let connection = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        let state: String = connection.query_row(
+            "SELECT state FROM dedup_ledger WHERE peer_fp = 'fp' AND incarnation = ?1 AND seq = ?2",
+            rusqlite::params![effect.incarnation, effect.seq], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            state, "admitted",
+            "failed settle keeps the original admitted row"
+        );
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
+        forwarder.on_call(&profile.peers[0], call).await;
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "duplicate refusal").await),
+            "fed_seq_fenced"
+        );
+        assert_eq!(
+            dispatch.calls.load(Ordering::SeqCst),
+            1,
+            "settlement failure must not permit redispatch"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn settle_failure_emits_ambiguous_terminal_and_keeps_admitted_row() {
+        assert_settlement_failure_terminal(false).await;
+    }
+
+    #[tokio::test]
+    async fn settle_task_panic_emits_ambiguous_terminal_and_keeps_admitted_row() {
+        assert_settlement_failure_terminal(true).await;
     }
 
     #[tokio::test]

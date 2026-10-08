@@ -113,6 +113,7 @@ pub enum RelayControlError {
     DuplicatePending,
     Refused { code: String, message: String },
     Protocol(String),
+    GrantWaitExpired,
 }
 
 impl fmt::Display for RelayControlError {
@@ -127,6 +128,7 @@ impl fmt::Display for RelayControlError {
             Self::Protocol(message) => {
                 write!(f, "rendezvous relay control protocol error: {message}")
             }
+            Self::GrantWaitExpired => write!(f, "rendezvous relay grant wait expired"),
         }
     }
 }

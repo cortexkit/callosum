@@ -27,7 +27,7 @@ use fed_core::{
         ServerMessage, SignedPayload, TombstoneAck,
     },
 };
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -74,14 +74,15 @@ const CONTROL_HEALTHY_SESSION: Duration = Duration::from_secs(300);
 
 /// The backoff to wait with after a control session ends.
 ///
-/// A clean end (`Ok`) resets it. So does an error after a session that lasted
-/// at least `CONTROL_HEALTHY_SESSION`: without that, a reset connection after
+/// Only a session that stayed connected for at least `CONTROL_HEALTHY_SESSION`
+/// resets it, even on clean EOF: accepting and closing immediately is still a
+/// failure loop. Without a healthy-session reset, a connection lost after
 /// hours of healthy service waited as long as the last failure streak left
 /// the backoff, and on a long-running daemon that ratchets to the 60s cap and
 /// stays there, keeping the Mac out of the directory (and unreachable by
 /// relay) for about a minute after every network blip.
-fn backoff_after_session(current: Duration, ended_ok: bool, lasted: Duration) -> Duration {
-    if ended_ok || lasted >= CONTROL_HEALTHY_SESSION {
+fn backoff_after_session(current: Duration, _ended_ok: bool, lasted: Duration) -> Duration {
+    if lasted >= CONTROL_HEALTHY_SESSION {
         CONTROL_BACKOFF_INITIAL
     } else {
         current
@@ -187,6 +188,12 @@ struct SessionState {
     last_retry_sent_at: Option<Instant>,
     authoritative_peers: HashSet<PublicKey>,
     server_cursor: ServerCursor,
+    pending_candidates: HashMap<PublicKey, PendingCandidates>,
+}
+
+struct PendingCandidates {
+    candidates: Vec<Candidate>,
+    offer_nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +250,7 @@ impl SessionState {
             last_retry_sent_at: None,
             authoritative_peers: HashSet::new(),
             server_cursor: ServerCursor::default(),
+            pending_candidates: HashMap::new(),
         }
     }
 
@@ -343,6 +351,7 @@ impl SessionState {
 
     fn drop_connect_peer(&mut self, peer: PublicKey) {
         self.clear_connect_state(peer);
+        self.pending_candidates.remove(&peer);
     }
 
     fn enqueue_connect_retry(&mut self, peer: PublicKey, due: Instant, front: bool) {
@@ -544,7 +553,7 @@ impl PendingRelayGrants {
         for seq in expired {
             if let Some((peer, response, _)) = self.by_seq.remove(&seq) {
                 self.by_peer.remove(&peer);
-                let _ = response.send(Err(RelayControlError::Disconnected));
+                let _ = response.send(Err(RelayControlError::GrantWaitExpired));
             }
         }
     }
@@ -685,6 +694,7 @@ enum ControlError {
     ControlWriteTimeout,
     ControlPongStale,
     CandidateUpdateRefused(String),
+    CredentialExpired,
 }
 
 #[derive(Debug, Default)]
@@ -728,6 +738,10 @@ fn record_control_failure_health(
     health: &crate::runtime::HealthState,
     error: &ControlError,
 ) -> bool {
+    if matches!(error, ControlError::CredentialExpired) {
+        health.set_rendezvous(RendezvousHealth::Refused);
+        return true;
+    }
     let deterministic = tracker.observe(error);
     health.set_rendezvous(if deterministic {
         RendezvousHealth::Refused
@@ -740,6 +754,10 @@ fn record_control_failure_health(
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CredentialExpired => write!(
+                f,
+                "rendezvous device credential expired; replace the credential"
+            ),
             Self::Io(e) => write!(f, "{e}"),
             Self::Protocol(e) => write!(f, "{e}"),
             Self::Message(e) => write!(f, "{e}"),
@@ -793,16 +811,21 @@ pub fn spawn_control_client(
             if shared.shutdown.is_cancelled() {
                 return;
             }
-            let session_started = tokio::time::Instant::now();
-            let outcome = run_control_session(
+            let mut healthy_since = None;
+            let outcome = run_control_session_with_health(
                 Arc::clone(&shared),
                 Arc::clone(&runtime),
                 &config,
                 &mut relay_requests,
                 &mut candidate_updates,
+                &mut healthy_since,
             )
             .await;
-            backoff = backoff_after_session(backoff, outcome.is_ok(), session_started.elapsed());
+            backoff = backoff_after_session(
+                backoff,
+                outcome.is_ok(),
+                healthy_since.map_or(Duration::ZERO, |since: Instant| since.elapsed()),
+            );
             match outcome {
                 Ok(()) => {
                     deterministic_refusal.reset();
@@ -816,6 +839,28 @@ pub fn spawn_control_client(
                         .health
                         .set_rendezvous(RendezvousHealth::AccountKeyMismatch);
                     return;
+                }
+                Err(ControlError::CredentialExpired) => {
+                    shared.health.set_rendezvous(RendezvousHealth::Refused);
+                    tracing::error!(target: "rdv-control", "rendezvous device credential expired; waiting for credential replacement");
+                    // Local expiry is diagnostic, not authorization. A valid-looking
+                    // replacement still has to authenticate with the service.
+                    loop {
+                        tokio::select! {
+                            () = shared.shutdown.cancelled() => return,
+                            () = sleep(ACK_OUTBOX_POLL_INTERVAL) => {}
+                        }
+                        if load_credential(&config.device_token_path)
+                            .ok()
+                            .and_then(|credential| {
+                                decode_device_token_claims(&credential.device_token).ok()
+                            })
+                            .is_some()
+                        {
+                            break;
+                        }
+                    }
+                    continue;
                 }
                 Err(e) => {
                     tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {e}");
@@ -926,12 +971,13 @@ where
     Ok(())
 }
 
-async fn run_control_session(
+async fn run_control_session_with_health(
     shared: Arc<Shared>,
     runtime: Arc<RendezvousRuntime>,
     config: &fed_core::profile::RendezvousConfig,
     relay_requests: &mut RelayControlReceiver,
     candidate_updates: &mut watch::Receiver<CandidateSet>,
+    healthy_since: &mut Option<Instant>,
 ) -> Result<(), ControlError> {
     let reconnect_generation = runtime.begin_control_reconnect();
     let credential = load_credential(&config.device_token_path).map_err(ControlError::Io)?;
@@ -1019,6 +1065,7 @@ async fn run_control_session(
         reconnect_generation,
         relay_requests,
         candidate_updates,
+        healthy_since,
     )
     .await
 }
@@ -1071,6 +1118,7 @@ async fn run_authenticated_control_session<W, E>(
     reconnect_generation: u64,
     relay_requests: &mut RelayControlReceiver,
     candidate_updates: &mut watch::Receiver<CandidateSet>,
+    healthy_since: &mut Option<Instant>,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
@@ -1102,6 +1150,7 @@ where
         // resync mark must be durable before the loop accepts freshness or reports Connected.
         commit_reconnect_resync(runtime, reconnect_generation).await?;
         shared.health.set_rendezvous(RendezvousHealth::Connected);
+        *healthy_since = Some(Instant::now());
         // The count is what this node SENT, returned by send_candidate_update.
         // `state.local_candidates` is NOT that: it is the service's mirror of us,
         // assigned only from the registry row matching our own key, which arrives
@@ -1120,15 +1169,29 @@ where
         // for reconnect setup and the first verified snapshot.
         ack_outbox_poll.tick().await;
         let mut heartbeat_tick = tokio::time::interval(CONTROL_PONG_STALENESS);
+        heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The first probe is due after the full ping interval, not immediately
         // after authentication.
         heartbeat_tick.tick().await;
         let mut liveness = ControlSocketLiveness::new();
+        let mut candidate_retry = tokio::time::interval(Duration::from_secs(1));
+        candidate_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                () = shared.shutdown.cancelled() => return Ok(()),
+                _ = candidate_retry.tick(), if !state.pending_candidates.is_empty() => {
+                    let peers = state.pending_candidates.keys().copied().collect::<Vec<_>>();
+                    for peer in peers {
+                        if !candidate_exchange_allowed(shared, runtime, peer).await {
+                            state.drop_connect_peer(peer);
+                            continue;
+                        }
+                        flush_pending_candidates(ws, runtime, &mut state, peer).await?;
+                    }
+                }
                 changed = candidate_updates.changed() => {
                     if changed.is_err() {
-                        break;
+                        return Err(ControlError::Protocol("local candidate producer closed".into()));
                     }
                     let candidates = candidate_updates.borrow_and_update().clone();
                     let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
@@ -1162,70 +1225,27 @@ where
                     send_next_connect_retry(ws, local_pubkey, &mut state).await?;
                 }
                 _ = heartbeat_tick.tick() => {
+                    // Read only already-buffered frames, with a fixed budget so
+                    // continuous input cannot starve heartbeat adjudication.
+                    for _ in 0..32 {
+                        let Some(message) = ws.next().now_or_never() else { break; };
+                        let context = ControlSessionContext { shared, runtime, config, credential, claims };
+                        if !process_control_message(ws, context, &mut state, &mut pending_relay, &mut liveness, message).await? {
+                            return Ok(());
+                        }
+                    }
                     if liveness.ping_due()? {
                         write_control_message(ws, Message::Ping(Vec::new().into())).await?;
                     }
                 }
                 message = ws.next() => {
-                    let Some(message) = message else { break; };
-                    let message = message
-                        .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
-                    if let Message::Close(Some(frame)) = &message {
-                        if frame.code == CloseCode::from(4008) {
-                            tracing::warn!(target: "rdv-control", 
-                                "rendezvous server rejected device_joined_ack (legacy server); retaining ACK outbox rows"
-                            );
-                            break;
-                        }
-                        if frame.code == CloseCode::from(4002) {
-                            // Deliberately does NOT break. Falling through to the
-                            // generic close error keeps the caller's exponential
-                            // backoff, and that is load-bearing here: `break` returns
-                            // Ok(()), which RESETS the backoff to 1s, so two daemons
-                            // sharing one device key would evict each other in a hot
-                            // loop instead of drifting apart to the 60s cap.
-                            //
-                            // Logged specifically because the generic text is
-                            // "websocket closed", which reads as a network fault. The
-                            // AccountDO evicts on 4002 only when another connection
-                            // completes hello with THIS device key, so the cause is
-                            // always a second holder of the key, never the network.
-                            tracing::warn!(target: "rdv-control", 
-                                "rendezvous evicted this control session (4002 superseded): another \
-                                 connection authenticated with this device key. Each daemon needs its \
-                                 own enrolled key -- two sharing one device_key_path will evict each \
-                                 other indefinitely. Reconnecting with backoff."
-                            );
-                        }
+                    let context = ControlSessionContext { shared, runtime, config, credential, claims };
+                    if !process_control_message(ws, context, &mut state, &mut pending_relay, &mut liveness, message).await? {
+                        break;
                     }
-                    let bytes = match message {
-                        Message::Ping(_) => continue,
-                        Message::Pong(_) => {
-                            liveness.record_pong();
-                            continue;
-                        }
-                        message => message_bytes(message)?,
-                    };
-                    let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
-                    let context = ControlSessionContext {
-                        shared,
-                        runtime,
-                        config,
-                        credential,
-                        claims,
-                    };
-                    handle_server_message(
-                        ws,
-                        context,
-                        &mut state,
-                        &mut pending_relay,
-                        server,
-                        &bytes,
-                    )
-                    .await?;
                 }
                 request = relay_requests.recv() => {
-                    let Some(request) = request else { break; };
+                    let Some(request) = request else { return Err(ControlError::Protocol("relay request producer closed".into())); };
                     send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
                 }
             }
@@ -1238,6 +1258,62 @@ where
     // updates. Clear Connected before the caller enters reconnect backoff.
     shared.health.set_rendezvous(RendezvousHealth::Unreachable);
     result
+}
+
+async fn process_control_message<W, E>(
+    ws: &mut W,
+    context: ControlSessionContext<'_>,
+    state: &mut SessionState,
+    pending_relay: &mut PendingRelayGrants,
+    liveness: &mut ControlSocketLiveness,
+    message: Option<Result<Message, E>>,
+) -> Result<bool, ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+    E: fmt::Display,
+{
+    let Some(message) = message else {
+        return Ok(false);
+    };
+    let message = message.map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+    if let Message::Close(Some(frame)) = &message {
+        if frame.code == CloseCode::from(4008) {
+            tracing::warn!(target: "rdv-control",
+                "rendezvous control closed with 4008; retaining ACK outbox rows and reconnecting with backoff"
+            );
+            return Err(ControlError::Protocol(
+                "rendezvous control closed with 4008".into(),
+            ));
+        }
+        if frame.code == CloseCode::from(4002) {
+            // A short superseded session must retain its failure backoff.
+            // Log the device-key collision separately from network failures.
+            //
+            // Logged specifically because the generic text is
+            // "websocket closed", which reads as a network fault. The
+            // AccountDO evicts on 4002 only when another connection
+            // completes hello with THIS device key, so the cause is
+            // always a second holder of the key, never the network.
+            tracing::warn!(target: "rdv-control",
+                "rendezvous evicted this control session (4002 superseded): another \
+                 connection authenticated with this device key. Each daemon needs its \
+                 own enrolled key -- two sharing one device_key_path will evict each \
+                 other indefinitely. Reconnecting with backoff."
+            );
+        }
+    }
+    let bytes = match message {
+        Message::Ping(_) => return Ok(true),
+        Message::Pong(_) => {
+            liveness.record_pong();
+            return Ok(true);
+        }
+        message => message_bytes(message)?,
+    };
+    let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
+    handle_server_message(ws, context, state, pending_relay, server, &bytes).await?;
+    Ok(true)
 }
 
 struct ControlSessionContext<'a> {
@@ -1592,6 +1668,98 @@ where
     write_control_message(ws, Message::Text(text.into())).await
 }
 
+async fn candidate_exchange_allowed(
+    shared: &Shared,
+    runtime: &RendezvousRuntime,
+    peer: PublicKey,
+) -> bool {
+    runtime.refresh_roster_entry_from_store(peer).await;
+    runtime.effective_verified(peer) == Some(true)
+        || shared.store.rdv_pairing_window_open(&peer.to_hex(), unix_now_ms())
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "rdv-control", "pairing-window lookup failed for peer {}: {error}", peer.fingerprint());
+                false
+            })
+}
+
+fn queue_pending_candidates(
+    state: &mut SessionState,
+    peer: PublicKey,
+    candidates: Vec<Candidate>,
+    offer_nonce: Option<String>,
+) -> Result<(), ControlError> {
+    if !state.pending_candidates.contains_key(&peer)
+        && state.pending_candidates.len() >= MAX_CONNECT_RETRY_PEERS
+    {
+        return Err(ControlError::Protocol(
+            "pending candidate handoffs reached the roster bound; reconnecting".into(),
+        ));
+    }
+    // Only the latest set matters. Keep it in this session until handoff succeeds;
+    // never acknowledge an offer just because it was saved here.
+    state.pending_candidates.insert(
+        peer,
+        PendingCandidates {
+            candidates,
+            offer_nonce,
+        },
+    );
+    Ok(())
+}
+
+async fn flush_pending_candidates<W>(
+    ws: &mut W,
+    runtime: &RendezvousRuntime,
+    state: &mut SessionState,
+    peer: PublicKey,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let Some(pending) = state.pending_candidates.get(&peer) else {
+        return Ok(());
+    };
+    // Poll the real bounded channel once. Dropping a pending Tokio send is
+    // cancellation-safe, and the retained set is retried after authority checks.
+    if runtime
+        .apply_live_candidates(peer, pending.candidates.clone())
+        .now_or_never()
+        .is_none()
+    {
+        return Ok(());
+    }
+    let pending = state
+        .pending_candidates
+        .remove(&peer)
+        .expect("handoff still pending");
+    if let Some(offer_nonce) = pending.offer_nonce {
+        // The acceptance candidates come from `state.local_candidates`, which is
+        // populated ONLY by our own row in the registry snapshot (see the
+        // assignment in `apply_registry_row`). It is empty until that row
+        // arrives, so an accept sent before it would advertise nothing and
+        // the peer would have no address to dial.
+        //
+        // That cannot happen today, for three reasons: the sequence cursor
+        // refuses to process any frame before the snapshot, the rendezvous
+        // service places the snapshot in the session's first sequence slot,
+        // and the snapshot carries every live device including this one.
+        // NONE OF THE THREE WAS BUILT FOR THIS PATH — they exist for sequence
+        // integrity, replay correctness, and registry completeness — and the
+        // last two are service behaviour rather than anything this crate
+        // controls. The correctness here is a by-product.
+        let accept = ClientMessage::ConnectAccept(ConnectAccept {
+            seq: state.next_seq()?,
+            offer_nonce,
+            candidates: state.local_candidates.clone(),
+        });
+        send_client_message(ws, &accept).await?;
+    } else {
+        state.clear_connect_state(peer);
+    }
+    Ok(())
+}
+
 async fn handle_signed_payload<W>(
     ws: &mut W,
     shared: &Arc<Shared>,
@@ -1700,38 +1868,23 @@ where
                 shared.health.observe_unverified_offer_drop();
                 return Ok(());
             }
-            runtime
-                .apply_live_candidates(pubkey, offer.candidates.clone())
-                .await;
-            // The candidates below come from `state.local_candidates`, which is
-            // populated ONLY by our own row in the registry snapshot (see the
-            // assignment in `apply_registry_row`). It is empty until that row
-            // arrives, so an accept sent before it would advertise nothing and
-            // the peer would have no address to dial.
-            //
-            // That cannot happen today, for three reasons: the sequence cursor
-            // refuses to process any frame before the snapshot, the rendezvous
-            // service places the snapshot in the session's first sequence slot,
-            // and the snapshot carries every live device including this one.
-            // NONE OF THE THREE WAS BUILT FOR THIS PATH — they exist for sequence
-            // integrity, replay correctness, and registry completeness — and the
-            // last two are service behaviour rather than anything this crate
-            // controls. The correctness here is a by-product.
-            let accept = ClientMessage::ConnectAccept(ConnectAccept {
-                seq: state.next_seq()?,
-                offer_nonce: offer.offer_nonce,
-                candidates: state.local_candidates.clone(),
-            });
-            send_client_message(ws, &accept).await?;
+            queue_pending_candidates(state, pubkey, offer.candidates, Some(offer.offer_nonce))?;
+            flush_pending_candidates(ws, runtime, state, pubkey).await?;
         }
         SignedPayload::ConnectAccepted(accepted) => {
             let pubkey = PublicKey::from_hex(&accepted.from).map_err(|e| {
                 ControlError::Protocol(format!("connect_accepted.from is not a public key: {e}"))
             })?;
-            runtime
-                .apply_live_candidates(pubkey, accepted.candidates)
-                .await;
-            state.clear_connect_state(pubkey);
+            let allowed = candidate_exchange_allowed(shared, runtime, pubkey).await;
+            if !allowed {
+                // Pairing approval can expire while a connect_request is in
+                // flight. Drop the accepted candidates and clear this peer's
+                // outstanding request and queued connect_request retries.
+                state.drop_connect_peer(pubkey);
+                return Ok(());
+            }
+            queue_pending_candidates(state, pubkey, accepted.candidates, None)?;
+            flush_pending_candidates(ws, runtime, state, pubkey).await?;
         }
         SignedPayload::DeviceJoined(joined) => {
             if let Some(join_event_id) = join_event_id {
@@ -3155,7 +3308,9 @@ fn decode_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlE
         .map_err(|e| ControlError::Protocol(format!("invalid device token body: {e}")))?;
     let claims: DeviceTokenClaims = serde_json::from_slice(&bytes)
         .map_err(|e| ControlError::Protocol(format!("invalid device token claims: {e}")))?;
-    let _ = claims.expires_at_ms.as_str();
+    if decimal_u64(claims.expires_at_ms.as_str())? <= unix_now_ms() {
+        return Err(ControlError::CredentialExpired);
+    }
     Ok(claims)
 }
 
@@ -3171,6 +3326,60 @@ fn rand_f64() -> f64 {
 
 fn lower_pubkey_initiates(local: PublicKey, peer: PublicKey) -> bool {
     fed_core::rdv::lower_pubkey_initiates(local, peer)
+}
+
+#[cfg(test)]
+async fn run_control_session(
+    shared: Arc<Shared>,
+    runtime: Arc<RendezvousRuntime>,
+    config: &fed_core::profile::RendezvousConfig,
+    relay_requests: &mut RelayControlReceiver,
+    candidate_updates: &mut watch::Receiver<CandidateSet>,
+) -> Result<(), ControlError> {
+    run_control_session_with_health(
+        shared,
+        runtime,
+        config,
+        relay_requests,
+        candidate_updates,
+        &mut None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+async fn test_authenticated_control_session<W, E>(
+    ws: &mut W,
+    shared: &Arc<Shared>,
+    runtime: &Arc<RendezvousRuntime>,
+    config: &fed_core::profile::RendezvousConfig,
+    credential: &RendezvousCredential,
+    claims: &DeviceTokenClaims,
+    challenge: ChallengeBody,
+    reconnect_generation: u64,
+    relay_requests: &mut RelayControlReceiver,
+    candidate_updates: &mut watch::Receiver<CandidateSet>,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
+    W::Error: fmt::Display,
+    E: fmt::Display,
+{
+    run_authenticated_control_session(
+        ws,
+        shared,
+        runtime,
+        config,
+        credential,
+        claims,
+        challenge,
+        reconnect_generation,
+        relay_requests,
+        candidate_updates,
+        &mut None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3241,9 +3450,13 @@ mod tests {
             waits[8], CONTROL_BACKOFF_INITIAL,
             "a reset after a long healthy session must not wait out the old streak"
         );
-        // A clean end resets too.
+        // A fast clean EOF is a failure loop too, not proof of health.
         assert_eq!(
             backoff_after_session(CONTROL_BACKOFF_CAP, true, Duration::ZERO),
+            CONTROL_BACKOFF_CAP
+        );
+        assert_eq!(
+            backoff_after_session(CONTROL_BACKOFF_CAP, true, CONTROL_HEALTHY_SESSION),
             CONTROL_BACKOFF_INITIAL
         );
     }
@@ -3274,6 +3487,214 @@ mod tests {
             ),
             CONTROL_BACKOFF_CAP
         );
+    }
+
+    #[tokio::test]
+    async fn control_4008_and_closed_inputs_preserve_failure_backoff() {
+        let (root, shared, runtime) = test_runtime("control-failure-backoff");
+        let account_key = AccountSigningKeyPair::from_seed("account-test", [7; 32]);
+        for case in ["4008", "candidates", "relay", "eof"] {
+            let (relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+            let (candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
+            let (credential, claims, config, challenge) =
+                authenticated_session_inputs(&shared, &account_key);
+            let mut socket = if case == "4008" {
+                ScriptedControlSocket::replay(vec![Message::Close(Some(
+                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: CloseCode::from(4008),
+                        reason: "internal failure".into(),
+                    },
+                ))])
+            } else if case == "eof" {
+                ScriptedControlSocket::replay(vec![])
+            } else {
+                ScriptedControlSocket::silent()
+            };
+            if case == "candidates" {
+                drop(candidate_sender);
+            }
+            if case == "relay" {
+                drop(relay_handle);
+            }
+            let outcome = test_authenticated_control_session(
+                &mut socket,
+                &shared,
+                &runtime,
+                &config,
+                &credential,
+                &claims,
+                challenge,
+                runtime.begin_control_reconnect(),
+                &mut relay_requests,
+                &mut candidate_updates,
+            )
+            .await;
+            let waits = backoff_waits(&[(outcome.is_ok(), Duration::ZERO); 8]);
+            if case != "eof" {
+                assert!(
+                    outcome.is_err(),
+                    "{case}: an unexpected control close is a failure"
+                );
+            }
+            assert_eq!(
+                *waits.last().unwrap(),
+                CONTROL_BACKOFF_CAP,
+                "{case}: fast failures must escalate to the cap"
+            );
+            assert_eq!(
+                backoff_after_session(
+                    CONTROL_BACKOFF_CAP,
+                    outcome.is_ok(),
+                    CONTROL_HEALTHY_SESSION
+                ),
+                CONTROL_BACKOFF_INITIAL
+            );
+        }
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn pending_relay_ttl_reports_timeout_while_control_remains_connected() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (response, receive) = tokio::sync::oneshot::channel();
+        let mut pending = PendingRelayGrants::new();
+        assert!(pending
+            .insert(
+                DecimalString::new("1").unwrap(),
+                RelayOpenRequest { peer, response }
+            )
+            .is_ok());
+        pending.by_seq.get_mut("1").unwrap().2 = Instant::now();
+        pending.prune_expired();
+        let error = receive.await.unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rendezvous relay grant wait expired",
+            "healthy control TTL is a timeout, not disconnection"
+        );
+        assert!(matches!(error, RelayControlError::GrantWaitExpired));
+        assert!(pending.by_seq.is_empty());
+        assert!(pending.by_peer.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_connected_clean_eof_resets_backoff_after_authentication() {
+        let (root, shared, runtime) = test_runtime("healthy-clean-eof");
+        let key = AccountSigningKeyPair::from_seed("account-test", [11; 32]);
+        let (credential, claims, config, challenge) = authenticated_session_inputs(&shared, &key);
+        let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_sender, mut updates) = watch::channel(CandidateSet::empty());
+        let mut socket = ScriptedControlSocket::ponging(Duration::ZERO, 10);
+        let mut healthy_since = None;
+        run_authenticated_control_session(
+            &mut socket,
+            &shared,
+            &runtime,
+            &config,
+            &credential,
+            &claims,
+            challenge,
+            runtime.begin_control_reconnect(),
+            &mut relay_requests,
+            &mut updates,
+            &mut healthy_since,
+        )
+        .await
+        .unwrap();
+        let connected_for = healthy_since.unwrap().elapsed();
+        assert!(connected_for >= CONTROL_HEALTHY_SESSION);
+        assert_eq!(
+            backoff_after_session(CONTROL_BACKOFF_CAP, true, connected_for),
+            CONTROL_BACKOFF_INITIAL
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn expired_device_credential_reports_expiry_without_reconnect_dial() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (root, shared, runtime) =
+            test_runtime_with_control("expired-credential", listener.local_addr().unwrap());
+        let key = AccountSigningKeyPair::from_seed("account-test", [8; 32]);
+        let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
+        let mut credential = load_credential(&config.device_token_path).unwrap();
+        let body = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "account_id": "account-test", "x25519_pubkey_hex": shared.keypair.public().to_hex(),
+                "token_id": "expired", "token_version": "1", "expires_at_ms": "1",
+            }))
+            .unwrap(),
+        );
+        credential.device_token = format!("{body}.sig");
+        write_credential(&config.device_token_path, &credential).unwrap();
+        let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_sender, mut updates) = watch::channel(CandidateSet::empty());
+        let error = tokio::select! {
+            result = run_control_session(Arc::clone(&shared), Arc::clone(&runtime), &config, &mut relay_requests, &mut updates) => result.unwrap_err(),
+            _ = listener.accept() => panic!("expired credential must not attempt a reconnect dial"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "rendezvous device credential expired; replace the credential"
+        );
+        record_control_failure_health(
+            &mut ConsecutiveDeterministicRefusal::default(),
+            &shared.health,
+            &error,
+        );
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"],
+            "refused",
+            "expiry is actionable, not network loss"
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_credential_wait_resumes_on_replacement_and_observes_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (root, shared, runtime) =
+            test_runtime_with_control("expiry-replacement", listener.local_addr().unwrap());
+        let key = AccountSigningKeyPair::from_seed("account-test", [12; 32]);
+        let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
+        let valid = load_credential(&config.device_token_path).unwrap();
+        let mut expired = valid.clone();
+        let body = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "account_id": "account-test", "x25519_pubkey_hex": shared.keypair.public().to_hex(),
+                "token_id": "expired", "token_version": "1", "expires_at_ms": "1",
+            }))
+            .unwrap(),
+        );
+        expired.device_token = format!("{body}.sig");
+        write_credential(&config.device_token_path, &expired).unwrap();
+        let (_relay, requests) = crate::rdv_relay::relay_control_channel();
+        let (_sender, updates) = watch::channel(CandidateSet::empty());
+        let task = spawn_control_client(Arc::clone(&shared), runtime, requests, updates).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(shared.health.snapshot()["rendezvous"], "refused");
+        tokio::time::advance(CONTROL_BACKOFF_CAP * 3).await;
+        assert!(
+            listener.accept().now_or_never().is_none(),
+            "expiry must wait, not redial at the backoff cap"
+        );
+        write_credential(&config.device_token_path, &valid).unwrap();
+        tokio::time::advance(ACK_OUTBOX_POLL_INTERVAL).await;
+        tokio::time::resume();
+        let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("replacement must resume dialing")
+            .unwrap();
+        drop(stream);
+        shared.shutdown.cancel();
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("credential wait client must observe shutdown")
+            .unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// Every production function in `source` that calls `ws.send(` directly,
@@ -3396,6 +3817,8 @@ mod tests {
         pong_delay: Option<Duration>,
         pending_pong: Option<Pin<Box<tokio::time::Sleep>>>,
         close_after_pongs: Option<usize>,
+        ping_flush_delay: Option<Duration>,
+        pending_flush: Option<Pin<Box<tokio::time::Sleep>>>,
     }
 
     impl ScriptedControlSocket {
@@ -3415,6 +3838,8 @@ mod tests {
                     pong_delay: None,
                     pending_pong: None,
                     close_after_pongs: None,
+                    ping_flush_delay: None,
+                    pending_flush: None,
                 },
                 receive_blocked,
             )
@@ -3431,6 +3856,8 @@ mod tests {
                 pong_delay: None,
                 pending_pong: None,
                 close_after_pongs: None,
+                ping_flush_delay: None,
+                pending_flush: None,
             }
         }
 
@@ -3445,6 +3872,8 @@ mod tests {
                 pong_delay: None,
                 pending_pong: None,
                 close_after_pongs: None,
+                ping_flush_delay: None,
+                pending_flush: None,
             }
         }
 
@@ -3459,6 +3888,8 @@ mod tests {
                 pong_delay: None,
                 pending_pong: None,
                 close_after_pongs: None,
+                ping_flush_delay: None,
+                pending_flush: None,
             }
         }
 
@@ -3473,6 +3904,8 @@ mod tests {
                 pong_delay: Some(pong_delay),
                 pending_pong: None,
                 close_after_pongs: Some(close_after_pongs),
+                ping_flush_delay: None,
+                pending_flush: None,
             }
         }
     }
@@ -3499,6 +3932,9 @@ mod tests {
 
         fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
             if matches!(&item, Message::Ping(_)) {
+                if let Some(delay) = self.ping_flush_delay {
+                    self.pending_flush = Some(Box::pin(sleep(delay)));
+                }
                 if let Some(delay) = self.pong_delay {
                     self.pending_pong = Some(Box::pin(sleep(delay)));
                 }
@@ -3508,9 +3944,15 @@ mod tests {
         }
 
         fn poll_flush(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
+            if let Some(flush) = self.pending_flush.as_mut() {
+                if flush.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.pending_flush = None;
+            }
             Poll::Ready(Ok(()))
         }
 
@@ -3919,7 +4361,7 @@ mod tests {
         let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
         let (credential, claims, config, challenge) =
             authenticated_session_inputs(shared, account_key);
-        run_authenticated_control_session(
+        test_authenticated_control_session(
             socket,
             shared,
             runtime,
@@ -4714,6 +5156,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unverified_connect_accepted_without_window_has_no_candidate_side_effect() {
+        let (root, shared, runtime) = test_runtime("accepted-window-closed");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        runtime
+            .apply_registry_row(&registry_row(peer, vec![]), 0)
+            .await
+            .unwrap();
+        let mut state = SessionState::new();
+        state.record_connect_request(peer, 1);
+        let mut sink = RecordingSink::default();
+        deliver_payload(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            SignedPayload::ConnectAccepted(ConnectAccepted {
+                from: peer.to_hex(),
+                server_seq: DecimalString::new("1").unwrap(),
+                issued_at_ms: DecimalString::new("1").unwrap(),
+                candidates: vec![registry_candidate(
+                    CandidateKind::Public,
+                    Some("203.0.113.8:7841"),
+                    2,
+                )],
+                offer_nonce: "ab".repeat(16),
+            }),
+        )
+        .await;
+        assert_eq!(
+            runtime.live_candidate_application_count(),
+            0,
+            "unverified accepted must not change candidates outside a pairing window"
+        );
+        assert!(sink.sent.is_empty());
+        assert!(
+            state.requested.is_empty(),
+            "expired approval cannot leave an outstanding retry"
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn full_peer_candidate_queue_does_not_stall_control_pongs_or_other_peer() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let other = DeviceKeypair::generate().unwrap().public();
+        let key = AccountSigningKeyPair::from_seed("account-test", [10; 32]);
+        let (root, shared, old_runtime) =
+            test_runtime_with_peer("candidate-full", Some((peer, true)));
+        drop(old_runtime);
+        let (mut peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        for _ in 0..16 {
+            runtime.apply_live_candidates(peer, vec![]).await;
+        }
+        let first = registry_candidate(CandidateKind::Public, Some("203.0.113.8:7841"), 2);
+        let latest = registry_candidate(CandidateKind::Public, Some("203.0.113.9:7841"), 3);
+        let frames = [first.clone(), latest.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(i, candidate)| {
+                let payload = SignedPayload::ConnectAccepted(ConnectAccepted {
+                    from: peer.to_hex(),
+                    candidates: vec![candidate],
+                    offer_nonce: "ab".repeat(16),
+                    server_seq: DecimalString::from(i as u64 + 1),
+                    issued_at_ms: DecimalString::new("1").unwrap(),
+                });
+                Message::Text(
+                    serde_json::to_string(&ServerMessage::Signed(
+                        SignedEnvelope::sign(payload, &key)
+                            .unwrap()
+                            .to_raw()
+                            .unwrap(),
+                    ))
+                    .unwrap()
+                    .into(),
+                )
+            })
+            .chain([
+                Message::Pong(Vec::new().into()),
+                Message::Text(
+                    serde_json::to_string(&signed_tombstone_at_seq(&key, other, 3))
+                        .unwrap()
+                        .into(),
+                ),
+            ])
+            .collect();
+        let task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let runtime = Arc::clone(&runtime);
+            async move {
+                let mut socket = ScriptedControlSocket::replay(frames);
+                socket.close_when_drained = false;
+                run_liveness_session(&mut socket, &shared, &runtime, &key).await
+            }
+        });
+        timeout(Duration::from_secs(3), async {
+            while !shared.store.rdv_is_tombstoned(other).unwrap() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("full peer queue must not stall buffered Pong and another peer's tombstone");
+        assert_eq!(peers[0].drain_live_candidates_for_test(), vec![vec![]; 16]);
+        let updates = timeout(Duration::from_secs(3), async {
+            loop {
+                let updates = peers[0].drain_live_candidates_for_test();
+                if !updates.is_empty() {
+                    break updates;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("latest candidates must arrive after the peer queue frees");
+        assert_eq!(
+            updates,
+            vec![vec![latest]],
+            "recover latest candidates, never stale intermediate sets"
+        );
+        task.abort();
+        let _ = task.await;
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn full_peer_offer_is_not_accepted_before_candidate_handoff() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, old_runtime) = test_runtime_with_peer("offer-full", Some((peer, true)));
+        drop(old_runtime);
+        let (mut peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        for _ in 0..16 {
+            runtime.apply_live_candidates(peer, vec![]).await;
+        }
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        let latest = vec![registry_candidate(
+            CandidateKind::Public,
+            Some("203.0.113.9:7841"),
+            3,
+        )];
+        timeout(
+            Duration::from_secs(3),
+            deliver_payload(
+                &runtime,
+                &shared,
+                &mut state,
+                &mut sink,
+                connect_offer(peer, latest.clone()),
+            ),
+        )
+        .await
+        .expect("full candidate queue must not park an offer handler");
+        assert!(
+            sink.sent.is_empty(),
+            "do not accept an offer before handing off its candidates"
+        );
+        peers[0].drain_live_candidates_for_test();
+        flush_pending_candidates(&mut sink, &runtime, &mut state, peer)
+            .await
+            .unwrap();
+        assert_eq!(peers[0].drain_live_candidates_for_test(), vec![latest]);
+        assert!(matches!(
+            parse_client_message(&message_bytes(sink.sent.pop().unwrap()).unwrap()).unwrap(),
+            ClientMessage::ConnectAccept(_)
+        ));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
     async fn live_pairing_window_is_read_per_offer_without_reconnect() {
         let (root, shared, runtime) = test_runtime("offer-window-open");
         let peer = DeviceKeypair::generate().unwrap().public();
@@ -5373,6 +5987,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn delayed_heartbeat_consumes_buffered_pong_before_stale_close() {
+        let key = AccountSigningKeyPair::from_seed("account-test", [9; 32]);
+        let (root, shared, runtime) = test_runtime("buffered-pong");
+        for _ in 0..64 {
+            let mut socket = ScriptedControlSocket::ponging(Duration::ZERO, 1);
+            socket.ping_flush_delay = Some(CONTROL_PONG_STALENESS + Duration::from_secs(5));
+            let result = run_liveness_session(&mut socket, &shared, &runtime, &key).await;
+            assert!(
+                result.is_ok(),
+                "buffered Pong must be consumed before stale adjudication: {result:?}"
+            );
+            assert_eq!(
+                socket.close_after_pongs,
+                Some(0),
+                "the buffered Pong was actually read"
+            );
+        }
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn pongs_across_several_heartbeat_intervals_keep_session_alive() {
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [27; 32]);
         let (root, shared, runtime) = test_runtime("pong-healthy");
@@ -5653,7 +6289,7 @@ mod tests {
         let (session_result, relay_result, blocked_result) =
             timeout(CONTROL_WRITE_TIMEOUT + Duration::from_secs(1), async {
                 tokio::join!(
-                    run_authenticated_control_session(
+                    test_authenticated_control_session(
                         &mut stalled,
                         &shared,
                         &runtime,
@@ -5735,7 +6371,7 @@ mod tests {
         let replay_generation = runtime.begin_control_reconnect();
         timeout(
             CONTROL_WRITE_TIMEOUT + Duration::from_secs(1),
-            run_authenticated_control_session(
+            test_authenticated_control_session(
                 &mut replay,
                 &shared,
                 &runtime,
@@ -5791,7 +6427,7 @@ mod tests {
         let (session_result, _relay_result, blocked_result) =
             timeout(CONTROL_WRITE_TIMEOUT + Duration::from_secs(1), async {
                 tokio::join!(
-                    run_authenticated_control_session(
+                    test_authenticated_control_session(
                         &mut stalled,
                         &shared,
                         &runtime,
@@ -9597,7 +10233,7 @@ mod tests {
                 let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
                 let (credential, claims, config, challenge) =
                     authenticated_session_inputs(&shared, &account_key);
-                run_authenticated_control_session(
+                test_authenticated_control_session(
                     &mut socket,
                     &shared,
                     &runtime,

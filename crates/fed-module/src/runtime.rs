@@ -12752,6 +12752,17 @@ async fn run_origin_compaction_task(
 }
 
 impl PeerRuntime {
+    #[cfg(test)]
+    pub(crate) fn drain_live_candidates_for_test(&mut self) -> Vec<Vec<Candidate>> {
+        let mut candidates = Vec::new();
+        while let Ok(command) = self.control_rx.try_recv() {
+            if let PeerControl::LiveCandidates(update) = command {
+                candidates.push(update);
+            }
+        }
+        candidates
+    }
+
     /// Run this peer's connection lifecycle until shutdown.
     pub async fn run(self) {
         self.admission.ensure_exposure_retry_worker();
