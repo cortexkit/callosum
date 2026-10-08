@@ -873,7 +873,33 @@ never by an ad-hoc vendor denylist:
 - **Unverified peer:** the `lan` class is not dialed at all — public +
   relay only. This is the SSRF/port-scan closure (design [#9]): a
   malicious sibling cannot make the dialer probe internal addresses.
+- **Routed-private extension (optional, dialer-side).** A home can route
+  between two private subnets: the phone on 192.168.1.x and the Mac on
+  192.168.3.x, for example. The own-subnet rule above then refuses a
+  `lan` candidate that is in fact reachable. A dialer MAY try such a
+  candidate under all of these conditions, and otherwise MUST NOT:
+  1. The peer is verified. The unverified rule above stays absolute.
+  2. The candidate is an RFC1918/ULA address from that peer's own
+     self-reported `lan` rows. The address rejections above still apply.
+  3. A TCP connect that answers proves nothing: carrier middleboxes
+     answer for private addresses that don't exist. The address becomes
+     usable on that network path only after a completed Noise IK
+     handshake under the peer's pinned static key.
+  4. A failed handshake excludes the address on that path for at least
+     5 minutes.
+  5. The attempt never suppresses or delays the `public` rung. Its
+     connect is bounded by the `lan` rung's budget, and its handshake is
+     charged to the same handshake pacer as any other direct dial. The
+     dialer probes the candidates within one connect deadline and dials
+     at most one per attempt, so publishing many addresses costs probes,
+     not handshakes.
 
+  Serving devices are not asked to filter their `lan` rows for this: a
+  container or VM bridge can be a peer's only link, so publishing every
+  interface is correct, and the dialer's own-subnet rule plus these
+  conditions decide what is worth dialing. A serving device MUST NOT
+  publish an IPv4 network or broadcast address (for prefixes /30 and
+  shorter) as a candidate, since no peer can dial one.
 ### 6.5.2 Serving vs dial-only devices (normative)
 
 **A device that accepts inbound peer sessions MUST publish at least one
