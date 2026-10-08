@@ -1145,15 +1145,29 @@ may submit; all other or missing principals return `fed_not_authorized` naming
 the caller before HTTP. Route teardown removes the retained principal. The
 operation is never federated, even if included in an expose list.
 
-HTTP 200 response bytes are returned unchanged. Known connection establishment
-or request construction failures produce
+HTTP 200 response bytes are read through an explicit **64 KiB cap** and returned
+unchanged up to and including that limit, preserving key order and spacing.
+The cap applies to streamed bodies even without `Content-Length`. An oversized
+reply produces `{"ok":false,"error":"rendezvous_indeterminate","retryable":true}`
+because the push may already have gone out. Known connection establishment or
+request construction failures produce
 `{"ok":false,"error":"rendezvous_unavailable","retryable":true}`. Ambiguous
 send failures, post-send timeouts/resets and response-read failures produce
 `{"ok":false,"error":"rendezvous_indeterminate","retryable":true}`: delivery
-may have occurred. Non-200 HTTP returns
-`{"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":N}`.
+may have occurred. HTTP **400 and 401** return
+`{"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":N}`:
+the worker refuses these before any platform call. **Every 5xx** returns
+`{"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":N}`:
+a Cloudflare 502/504 or a worker exception can follow the APNs call, so the
+status does not prove non-delivery. **Every other non-200**, including 429 and
+other 4xx, uses the same indeterminate, retryable mapping; the worker defines
+no such reply today, so no delivery outcome can be inferred. Non-200 response
+bodies are ignored.
 Missing rendezvous or credential returns `fed_target_unavailable`, as with
 push-device reads. Each validated submission logs kind, outcome code and the
 first eight hex characters of the target fingerprint, never payload or token.
 
-Generated local-operation vectors live in `test-vectors/push-submit/`.
+Local-operation vectors live in `test-vectors/push-submit/`.
+`worker-replies.json` vendors the exact route replies produced in cortexkit-cloud;
+the generated `responses.json` holds only callosum-produced outcomes. This
+contract is published as `push-submit-vectors-v2.0` after review.
