@@ -98,10 +98,7 @@ use crate::store::{RosterCasCommit, RosterRetryCommit};
 use crate::forwarder::TestInlineOutputWait;
 
 use crate::{
-    admission::{
-        verify_org_transport_binding, OrgAuthoritySnapshot, OrgBindingRefusal,
-        OrgTransportAdmission, OrgTransportBindingInputs, OrgTransportGate,
-    },
+    admission::{OrgAuthoritySnapshot, OrgBindingRefusal, OrgTransportAdmission, OrgTransportGate},
     forwarder::{
         CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
         OutboundCallFrame, PureDedupTracker, RingAdmission,
@@ -3410,55 +3407,6 @@ impl RendezvousRuntime {
         };
         admission.hold_org_transport_result(generation, result);
         true
-    }
-
-    /// Hold a predicate result before `bind_session` allocates its generation.
-    /// This is the preferred adapter seam because it lets the final-install
-    /// path reject before creating a session driver or exposing a provider.
-    pub fn hold_pending_org_transport_admission(
-        &self,
-        pubkey: PublicKey,
-        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
-    ) -> bool {
-        let admission = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| Arc::clone(&entry.admission));
-        let Some(admission) = admission else {
-            return false;
-        };
-        admission.hold_pending_org_transport_result(result);
-        true
-    }
-
-    /// Run the pure predicate and arm the pending generation atomically from
-    /// the caller's perspective. A refusal is held just like an admission so
-    /// the final-install boundary cannot accidentally fall back to JWT-only.
-    ///
-    /// Has NO callers, including in tests: the admission path that will use it
-    /// is not implemented yet, because it needs org membership assertions the
-    /// account service cannot yet supply consistently. Sequencing is in
-    /// `docs/design/f12-authority-domains.md` §12.
-    ///
-    /// The predicate it wraps IS covered directly by its own tests. What is
-    /// unproven is this wrapper's atomicity -- and that atomicity is the whole
-    /// reason a refusal cannot degrade into JWT-only admission at the final
-    /// install boundary. Kept rather than deleted because rebuilding it at the
-    /// future call site is exactly where that ordering gets lost.
-    pub fn verify_and_hold_org_transport_admission(
-        &self,
-        pubkey: PublicKey,
-        inputs: OrgTransportBindingInputs<'_>,
-    ) -> Result<OrgTransportAdmission, OrgBindingRefusal> {
-        let result = verify_org_transport_binding(inputs);
-        if !self.hold_pending_org_transport_admission(pubkey, result.clone()) {
-            return Err(OrgBindingRefusal::BadBinding(
-                "org transport peer runtime is not registered".to_string(),
-            ));
-        }
-        result
     }
 
     /// Publish the in-memory half of a supersession decision computed in the
@@ -7832,16 +7780,6 @@ impl PeerAdmission {
     ) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         state.org_transport_gate.hold(generation, result);
-        drop(state);
-        self.changed.notify_waiters();
-    }
-
-    fn hold_pending_org_transport_result(
-        &self,
-        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
-    ) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
-        state.org_transport_gate.hold_pending(result);
         drop(state);
         self.changed.notify_waiters();
     }
@@ -21636,7 +21574,17 @@ mod tests {
             .unwrap();
         responder
             .store
-            .ledger_admit(&responder.peer_fp, &effect, 0, None)
+            .ledger_admit_typed(
+                &responder.peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         responder
             .store
@@ -26222,7 +26170,10 @@ mod tests {
                 server_seq: DecimalString::from(1),
                 pipe_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
                 relay_url: format!("ws://{address}/v1/pipe/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
-                pipe_token: "test-token".to_string(),
+                pipe_token: base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    b"test-token",
+                ),
                 side: fed_core::rdv::PipeSide::A,
                 peer: peer.public().to_hex(),
                 issued_at_ms: DecimalString::from(1),
@@ -28069,7 +28020,19 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 1,
         };
-        store.ledger_admit(peer_fp, &recorded, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &recorded,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record(peer_fp, &recorded, "response", b"recorded-body", 0)
             .unwrap();
@@ -28118,7 +28081,19 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 3,
         };
-        store.ledger_admit(peer_fp, &orphan, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &orphan,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         let (header_json, body) = effect_status_answer(&store, peer_fp, &orphan, 100);
         assert!(body.is_empty());
         assert!(matches!(
@@ -28167,7 +28142,19 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 7,
         };
-        store.ledger_admit(peer_fp, &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record(peer_fp, &effect, "response", b"settled", 0)
             .unwrap();
@@ -28243,7 +28230,17 @@ mod tests {
             .collect::<Vec<_>>();
         harness
             .store
-            .ledger_admit(&harness.peer_fp, &recorded, 0, None)
+            .ledger_admit_typed(
+                &harness.peer_fp,
+                &recorded,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         harness
             .store
@@ -33853,7 +33850,17 @@ mod tests {
         };
         serving
             .store
-            .ledger_admit_reserved(&serving.peer_fp, &filler, quota, 0, None)
+            .ledger_admit_typed(
+                &serving.peer_fp,
+                &filler,
+                quota,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         assert_eq!(
             serving

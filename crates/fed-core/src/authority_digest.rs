@@ -226,6 +226,15 @@ pub fn digest_authority_payload(
     payload: AuthorityPayload<'_>,
     exposure: &ExposureSetDigest,
 ) -> Result<AuthorityPayloadDigest, DigestError> {
+    digest_authority_payload_from_exposure_hash(payload, exposure.hash())
+}
+
+/// Reconstruct a payload digest from an exposure hash already validated against
+/// its canonical exposure set. Policy validation and the byte grammar stay here.
+pub fn digest_authority_payload_from_exposure_hash(
+    payload: AuthorityPayload<'_>,
+    exposure_hash: &Digest,
+) -> Result<AuthorityPayloadDigest, DigestError> {
     validate_payload(payload)?;
 
     let mut canonical_bytes = Vec::new();
@@ -235,7 +244,7 @@ pub fn digest_authority_payload(
     canonical_bytes.push(payload.ceiling_tier);
     canonical_bytes.push(payload.ceiling_credential);
     canonical_bytes.push(payload.ceiling_financial);
-    canonical_bytes.extend_from_slice(exposure.hash());
+    canonical_bytes.extend_from_slice(exposure_hash);
 
     Ok(AuthorityPayloadDigest {
         hash: *blake3::hash(&canonical_bytes).as_bytes(),
@@ -299,6 +308,26 @@ fn write_u32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_hash_payload_helper_preserves_frozen_digest_bytes() {
+        let exposure = digest_exposure_set(&[]).unwrap();
+        let payload = AuthorityPayload {
+            role: "observer",
+            ceiling_tier: 1,
+            ceiling_credential: 0,
+            ceiling_financial: 0,
+        };
+        let original = digest_authority_payload(payload, &exposure).unwrap();
+        let reconstructed =
+            digest_authority_payload_from_exposure_hash(payload, exposure.hash()).unwrap();
+        assert_eq!(reconstructed, original);
+        assert_eq!(
+            hex::encode(reconstructed.hash()),
+            "d02227c3779c62eb6612b4bd9e93dc39b10f9bf6217ecd723e9a993d4925521e"
+        );
+        assert_eq!(hex::encode(reconstructed.canonical_bytes()), "636b2d6665642f617574686f726974792d7061796c6f61642f763100000000086f627365727665720100004b20e2b16019b57a3505b227c9447fd7e8e69515caefa54b3294ae2939f08eb0");
+    }
 
     fn tool(module: &str, name: &str) -> ExposeEntry {
         ExposeEntry::Tool {

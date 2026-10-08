@@ -7389,7 +7389,19 @@ mod tests {
         let recorded_body = br#"{  "answer" : true }"#.to_vec();
         let effect = effect(1);
 
-        store.ledger_admit("fp", &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "fp",
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("fp", &effect, "response", &recorded_body, 0)
             .unwrap();
@@ -7432,7 +7444,19 @@ mod tests {
         let (store, dir) = temp_store("ledger-expired");
         let effect = effect(3);
 
-        store.ledger_admit("fp", &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "fp",
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("fp", &effect, "response", b"ok", 0)
             .unwrap();
@@ -7468,7 +7492,19 @@ mod tests {
         let (store, dir) = temp_store("ledger-expired-pure");
         let expired_effect = effect(3);
 
-        store.ledger_admit("fp", &expired_effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "fp",
+                &expired_effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("fp", &expired_effect, "response", b"ok", 0)
             .unwrap();
@@ -7503,7 +7539,19 @@ mod tests {
         let (store, dir) = temp_store("ledger-fence");
         let high_water = effect(5);
 
-        store.ledger_admit("fp", &high_water, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "fp",
+                &high_water,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("fp", &high_water, "response", b"ok", 0)
             .unwrap();
@@ -8080,7 +8128,17 @@ mod tests {
         let recorded_body = vec![b'r'; 5_000];
         let recorded_effect = effect(1);
         store
-            .ledger_admit_reserved("fp", &recorded_effect, recorded_body.len() as u64, 0, None)
+            .ledger_admit_typed(
+                "fp",
+                &recorded_effect,
+                recorded_body.len() as u64,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
             .ledger_record("fp", &recorded_effect, "response", &recorded_body, 0)
@@ -8217,7 +8275,19 @@ mod tests {
         )));
         let (store, dir) = temp_store("ledger-incarnation");
         let old_effect = effect(1);
-        store.ledger_admit("fp", &old_effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "fp",
+                &old_effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("fp", &old_effect, "response", b"old-incarnation", 0)
             .unwrap();

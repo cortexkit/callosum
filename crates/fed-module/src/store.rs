@@ -34,7 +34,8 @@ use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
 use fed_core::{
     authority_digest::{
-        digest_authority_payload, digest_exposure_set, AuthorityPayload, Digest, ExposureSetDigest,
+        digest_authority_payload, digest_authority_payload_from_exposure_hash, digest_exposure_set,
+        AuthorityPayload, Digest, ExposureSetDigest,
     },
     frame::{EffectRef, HelloAnnouncement, KeyRecord, VersionedKey, KEY_RECORD_MAX_KINDS},
     identity::PublicKey,
@@ -1317,6 +1318,12 @@ fn recorded_machine_id_conn(conn: &rusqlite::Connection) -> Result<Option<Machin
 }
 
 fn open_read_only_store(path: &Path) -> Result<rusqlite::Connection, StoreError> {
+    if !path.is_file() {
+        return Err(trust_error(format!(
+            "store '{}' does not exist",
+            path.display()
+        )));
+    }
     rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2002,10 +2009,7 @@ fn ensure_roster_retirement_journal(store_dir: &Path) -> Result<(), StoreError> 
     Ok(())
 }
 
-fn append_roster_retirement_journal(
-    store_dir: &Path,
-    entry: &RosterJournalEntry,
-) -> Result<(), StoreError> {
+fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, StoreError> {
     fs::create_dir_all(store_dir).map_err(|error| {
         StoreError::Backend(format!(
             "create store directory '{}' for journal: {error}",
@@ -2013,7 +2017,7 @@ fn append_roster_retirement_journal(
         ))
     })?;
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&journal_path)
@@ -2023,6 +2027,24 @@ fn append_roster_retirement_journal(
                 journal_path.display()
             ))
         })?;
+    file.lock()
+        .map_err(|error| StoreError::Backend(format!("lock roster retirement journal: {error}")))?;
+    Ok(file)
+}
+
+#[cfg(test)]
+fn append_roster_retirement_journal(
+    store_dir: &Path,
+    entry: &RosterJournalEntry,
+) -> Result<(), StoreError> {
+    let mut file = lock_roster_retirement_journal(store_dir)?;
+    append_locked_roster_retirement_journal(&mut file, entry)
+}
+
+fn append_locked_roster_retirement_journal(
+    file: &mut File,
+    entry: &RosterJournalEntry,
+) -> Result<(), StoreError> {
     let line = match entry {
         RosterJournalEntry::Retire {
             peer_pubkey_hex,
@@ -2055,8 +2077,7 @@ fn append_roster_retirement_journal(
         .and_then(|_| file.sync_all())
         .map_err(|error| {
             StoreError::Backend(format!(
-                "append and fsync roster retirement journal '{}': {error}",
-                journal_path.display()
+                "append and fsync roster retirement journal: {error}"
             ))
         })?;
     Ok(())
@@ -2123,7 +2144,7 @@ fn verify_trust_import(
         })?;
         let expected = if spec.name == "fed_migration_markers" {
             imported_marker_count(document)
-        } else if spec.name == "roster" || spec.name == "rdv_supersession" {
+        } else if matches!(spec.name, "roster" | "rdv_supersession" | "fed_exposure") {
             document.tables[spec.name]
                 .iter()
                 .filter(|row| match row.get("peer_pubkey_hex") {
@@ -2316,6 +2337,7 @@ pub fn import_trust_document(
                     "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
                     [&peer_pubkey_hex],
                 )?;
+                delete_peer_projections_conn(&transaction, &peer_pubkey_hex)?;
                 if deleted_roster > 0 || deleted_supersession > 0 {
                     reapplied += 1;
                 }
@@ -3120,13 +3142,12 @@ fn row_to_tombstone_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tombsto
 /// Read join notices from a separate CLI process without taking the daemon's
 /// single-writer lease. The daemon has already applied the `fed` migrations.
 pub fn rdv_cli_join_notices(path: &Path) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let conn = open_read_only_store(path)?;
     let mut statement = conn
         .prepare(
             "SELECT join_event_id, device_pubkey, device_name, platform,
                     issued_at_ms, acked_at_ms
-             FROM rdv_join_notices ORDER BY issued_at_ms ASC, join_event_id ASC",
+             FROM rdv_join_notices ORDER BY length(issued_at_ms) ASC, issued_at_ms ASC, join_event_id ASC",
         )
         .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
     let rows = statement
@@ -3137,7 +3158,10 @@ pub fn rdv_cli_join_notices(path: &Path) -> Result<Vec<DeviceJoinedNoticeRow>, S
                 device_name: row.get(2)?,
                 platform: row.get(3)?,
                 issued_at_ms: row.get(4)?,
-                acked_at_ms: row.get::<_, Option<i64>>(5)?.map(|value| value as u64),
+                acked_at_ms: row
+                    .get::<_, Option<i64>>(5)?
+                    .map(|value| nonnegative_i64(value, "acked_at_ms"))
+                    .transpose()?,
             })
         })
         .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?
@@ -3217,8 +3241,7 @@ pub fn rdv_cli_upsert_pairing_window(
 /// single-writer lease. The daemon applies migrations before operators use this
 /// command, so this deliberately reads the durable schema as it stands.
 pub fn rdv_cli_roster_list(path: &Path) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let conn = open_read_only_store(path)?;
     roster_entries_conn(&conn)
         .map_err(|error| StoreError::Backend(format!("read roster list: {error}")))
 }
@@ -3522,6 +3545,10 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     machine_id: Option<&MachineId>,
     now: impl FnOnce() -> u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // Hold the journal lock from the database decision until the journal append,
+    // so a later retirement can't be overtaken by this confirmation's Repair record.
+    let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
     refuse_pre_ceremony_schema(&conn)?;
     let transaction = conn
@@ -3565,20 +3592,6 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
                     ceremony.expected_roster_version,
                     machine_id,
                 )? {
-                    let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                    let journal_entries = read_roster_retirement_journal(store_dir)?;
-                    if journal_entries
-                        .iter()
-                        .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
-                    {
-                        append_roster_retirement_journal(
-                            store_dir,
-                            &RosterJournalEntry::Repair {
-                                peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                                at_ms: now_ms as u64,
-                            },
-                        )?;
-                    }
                     RdvPairingConfirmationOutcome::Granted
                 } else {
                     RdvPairingConfirmationOutcome::Stale
@@ -3588,9 +3601,33 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     };
 
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CK_CALLOSUM_TEST_FAULT_REPAIR_BEFORE_COMMIT").is_some() {
+        return Err(StoreError::Backend(
+            "injected pairing fault before commit".into(),
+        ));
+    }
     transaction
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit pairing confirmation: {error}")))?;
+    // Retire records are appended and fsynced before the database commit; Repair
+    // records only after it. So a crash or a failed commit always leaves the
+    // retirement as the journal's last word. A crash between this commit and the
+    // Repair append makes the next trust import retire this peer again. That's
+    // the safe direction, and pairing again fixes it.
+    if outcome == RdvPairingConfirmationOutcome::Granted
+        && read_roster_retirement_journal(store_dir)?
+            .iter()
+            .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
+    {
+        append_locked_roster_retirement_journal(
+            &mut journal,
+            &RosterJournalEntry::Repair {
+                peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                at_ms: now_ms as u64,
+            },
+        )?;
+    }
     Ok(outcome)
 }
 
@@ -3642,6 +3679,8 @@ pub fn rdv_cli_retire_roster_entry(
     peer_is_configured: bool,
 ) -> Result<RosterRetirementOutcome, StoreError> {
     let expected_roster_version = decimal_sql_value(expected_roster_version, "roster_version")?;
+    let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3720,9 +3759,12 @@ pub fn rdv_cli_retire_roster_entry(
                         })?;
                 }
 
-                let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                append_roster_retirement_journal(
-                    store_dir,
+                delete_peer_projections_conn(&transaction, peer_pubkey_hex).map_err(|error| {
+                    StoreError::Backend(format!("delete retired projections: {error}"))
+                })?;
+
+                append_locked_roster_retirement_journal(
+                    &mut journal,
                     &RosterJournalEntry::Retire {
                         peer_pubkey_hex: peer_pubkey_hex.to_string(),
                         roster_version_retired: expected,
@@ -3964,8 +4006,7 @@ fn roster_cli_compare_and_grant_tx(
 /// Return pending roster entries whose authoritative generation strictly
 /// supersedes a local tombstone. This is the CLI's re-pair-required surface.
 pub fn roster_cli_reenrolled_pending(path: &Path) -> Result<Vec<String>, StoreError> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let conn = open_read_only_store(path)?;
     let mut statement = conn
         .prepare(
             "SELECT r.peer_pubkey_hex, r.reenrollment_enrollment_id,
@@ -5080,6 +5121,7 @@ impl FedStore {
                 "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
             )?;
+            delete_peer_projections_conn(&transaction, &peer.to_hex())?;
             transaction.commit()
         })
     }
@@ -5720,16 +5762,32 @@ impl FedStore {
         peer: PublicKey,
         anchor_ms: u64,
     ) -> Result<Option<RosterEntry>, StoreError> {
+        self.roster_record_assertion_refresh_after_read(peer, anchor_ms, || {})
+    }
+
+    fn roster_record_assertion_refresh_after_read(
+        &self,
+        peer: PublicKey,
+        anchor_ms: u64,
+        after_read: impl FnOnce(),
+    ) -> Result<Option<RosterEntry>, StoreError> {
         let Some(mut entry) = self.roster_entry(peer)? else {
             return Ok(None);
         };
+        after_read();
         if matches!(
             entry.provenance,
             Provenance::OrgGrant(OrgMembership::Member)
         ) {
+            let predecessor = entry.clone();
             entry.session_assertion_anchor_ms = Some(anchor_ms);
             entry.resync_required = false;
-            return self.roster_commit(peer, entry).map(Some);
+            return self
+                .roster_commit_if_current_with_exposure(peer, entry, Some(&predecessor))
+                .map(|commit| match commit {
+                    RosterCasCommit::Applied { entry, .. } => Some(entry),
+                    RosterCasCommit::Superseded { .. } => None,
+                });
         }
         Ok(None)
     }
@@ -5949,6 +6007,18 @@ impl FedStore {
                 |row| row.get::<_, String>(0),
             )
             .optional()
+        })
+    }
+
+    pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            for table in ["rdv_candidates", "rdv_registry_platform"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
+                    [peer.to_hex()],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -6181,7 +6251,10 @@ impl FedStore {
             )?;
             let rows = stmt
                 .query_map(rusqlite::params![peer_hex], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        nonnegative_i64(row.get(1)?, "received_at_ms")?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
@@ -6278,7 +6351,7 @@ impl FedStore {
             let mut stmt = conn.prepare(
                 "SELECT join_event_id, device_pubkey, device_name, platform,
                         issued_at_ms, acked_at_ms
-                 FROM rdv_join_notices ORDER BY issued_at_ms ASC, join_event_id ASC",
+                 FROM rdv_join_notices ORDER BY length(issued_at_ms) ASC, issued_at_ms ASC, join_event_id ASC",
             )?;
             let rows = stmt
                 .query_map([], |row| {
@@ -6288,7 +6361,7 @@ impl FedStore {
                         device_name: row.get(2)?,
                         platform: row.get(3)?,
                         issued_at_ms: row.get(4)?,
-                        acked_at_ms: row.get::<_, Option<i64>>(5)?.map(|value| value as u64),
+                        acked_at_ms: row.get::<_, Option<i64>>(5)?.map(|value| nonnegative_i64(value, "acked_at_ms")).transpose()?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -6498,16 +6571,27 @@ impl FedStore {
                         row_id: row.get(0)?,
                         pipe_id: row.get(1)?,
                         service_issued_at_ms: row.get(2)?,
-                        local_grant_received_at_ms: row.get::<_, i64>(3)? as u64,
+                        local_grant_received_at_ms: nonnegative_i64(
+                            row.get(3)?,
+                            "local_grant_received_at_ms",
+                        )?,
                         local_dial_started_at_ms: row
                             .get::<_, Option<i64>>(4)?
-                            .map(|value| value as u64),
+                            .map(|value| nonnegative_i64(value, "local_dial_started_at_ms"))
+                            .transpose()?,
                         receipt_to_dial_monotonic_ms: row
                             .get::<_, Option<i64>>(5)?
-                            .map(|value| value as u64),
+                            .map(|value| nonnegative_i64(value, "receipt_to_dial_monotonic_ms"))
+                            .transpose()?,
                         outcome: row.get(6)?,
                         failure_class: row.get(7)?,
-                        relay_close_code: row.get::<_, Option<i64>>(8)?.map(|value| value as u16),
+                        relay_close_code: row
+                            .get::<_, Option<i64>>(8)?
+                            .map(|value| {
+                                u16::try_from(value)
+                                    .map_err(|_| counter_error("invalid relay close code"))
+                            })
+                            .transpose()?,
                         relay_refusal_site: row.get(9)?,
                         relay_close_stage: row.get(10)?,
                     })
@@ -6590,19 +6674,25 @@ impl FedStore {
         fingerprint: &str,
         requested_at_ms: u64,
     ) -> Result<usize, StoreError> {
-        let notices = self.rdv_join_notices()?;
-        let mut requested = 0;
-        self.store.with_conn(|conn| {
-            for notice in notices {
-                let Ok(pubkey) = PublicKey::from_hex(&notice.device_pubkey) else {
+        let requested_at_ms = decimal_sql_value(requested_at_ms, "requested_at_ms")?;
+        with_write_transaction(self, |tx| {
+            let notices = {
+                let mut stmt = tx.prepare("SELECT join_event_id, device_pubkey FROM rdv_join_notices WHERE acked_at_ms IS NULL")?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            let mut requested = 0;
+            for (event, peer) in notices {
+                let Ok(pubkey) = PublicKey::from_hex(&peer) else {
                     continue;
                 };
-                if notice.acked_at_ms.is_none() && pubkey.fingerprint() == fingerprint {
-                    requested += conn.execute(
-                        "INSERT OR IGNORE INTO rdv_ack_outbox
-                         (join_event_id, requested_at_ms) VALUES (?1, ?2)",
-                        rusqlite::params![notice.join_event_id, requested_at_ms as i64],
-                    )?;
+                if pubkey.fingerprint() == fingerprint {
+                    requested += tx.execute("INSERT OR IGNORE INTO rdv_ack_outbox (join_event_id, requested_at_ms) VALUES (?1, ?2)",
+                        rusqlite::params![event, requested_at_ms])?;
                 }
             }
             Ok(requested)
@@ -6619,7 +6709,7 @@ impl FedStore {
                 .query_map([], |row| {
                     Ok(JoinAckOutboxRow {
                         join_event_id: row.get(0)?,
-                        requested_at_ms: row.get::<_, i64>(1)? as u64,
+                        requested_at_ms: nonnegative_i64(row.get(1)?, "requested_at_ms")?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -6970,7 +7060,7 @@ impl FedStore {
                 })?;
                 latest = Some(latest.map_or(value, |current: u64| current.max(value)));
             }
-            if latest.is_some_and(|value| value > authoritative_supersession_generation) {
+            if latest.is_some_and(|value| value >= authoritative_supersession_generation) {
                 return Ok(false);
             }
             let current: Option<(String, String, String)> = tx
@@ -6993,8 +7083,10 @@ impl FedStore {
             let enrollment_id = if let Some((_, enrollment_id, _)) = current.as_ref() {
                 enrollment_id.clone()
             } else {
-                latest_tombstone_enrollment(tx, &pubkey.to_hex())?
-                    .unwrap_or_else(|| "legacy-clear".to_string())
+                let Some(enrollment_id) = latest_tombstone_enrollment(tx, &pubkey.to_hex())? else {
+                    return Ok(false);
+                };
+                enrollment_id
             };
             upsert_supersession_tx(
                 tx,
@@ -7683,9 +7775,9 @@ impl FedStore {
     ///
     /// Duplicate settlements compare `outcome_kind` + BLAKE3 `body_digest` (not
     /// the full body), so a later body-compaction pass cannot turn an identical
-    /// retry into a false conflict. Migrated rows with a present body and a
-    /// NULL digest get the digest computed and persisted in this same
-    /// transaction before comparison.
+    /// retry into a false conflict. A row whose stored digest is NULL first gets
+    /// its digest computed and saved by a separate guarded UPDATE; the
+    /// settlement itself is one atomic UPDATE.
     pub fn send_log_settle(
         &self,
         effect: &EffectRef,
@@ -7694,7 +7786,7 @@ impl FedStore {
     ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
         let incoming_digest = send_log_body_digest(outcome_body);
-        let result = self.store.with_conn(|conn| {
+        self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4,
@@ -7710,6 +7802,9 @@ impl FedStore {
                 ],
             )?;
             if changed == 1 {
+                #[cfg(test)]
+                self.durable_transaction_commits
+                    .fetch_add(1, Ordering::SeqCst);
                 return Ok(SettlementTransition::Applied);
             }
             let Some(mut row) = send_log_get_conn(conn, effect)? else {
@@ -7722,10 +7817,17 @@ impl FedStore {
                 return Ok(SettlementTransition::Conflict);
             }
 
+            #[cfg(test)]
+            let changes_before = conn.total_changes();
             let stored_digest = match resolve_stored_body_digest(conn, effect, &row)? {
                 Some(digest) => digest,
                 None => return Ok(SettlementTransition::Conflict),
             };
+            #[cfg(test)]
+            if conn.total_changes() > changes_before {
+                self.durable_transaction_commits
+                    .fetch_add(1, Ordering::SeqCst);
+            }
             row.body_digest = Some(stored_digest.to_vec());
 
             // Digest equality is the settlement identity after record time.
@@ -7735,13 +7837,7 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
-        });
-        #[cfg(test)]
-        if result.is_ok() {
-            self.durable_transaction_commits
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        result
+        })
     }
 
     /// Durably settle a recovery state without overwriting another winner.
@@ -7750,12 +7846,13 @@ impl FedStore {
         effect: &EffectRef,
         state: &str,
     ) -> Result<SettlementTransition, StoreError> {
-        assert!(
-            matches!(state, "not_sent" | "ambiguous"),
-            "send-log recovery state must be not_sent or ambiguous"
-        );
+        if !matches!(state, "not_sent" | "ambiguous") {
+            return Err(StoreError::Backend(
+                "send-log recovery state must be not_sent or ambiguous".into(),
+            ));
+        }
         let settled_ms = now_unix_ms();
-        let result = self.store.with_conn(|conn| {
+        self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = ?3, outcome_kind = NULL, outcome_body = NULL, settled_ms = ?4
@@ -7768,6 +7865,9 @@ impl FedStore {
                 ],
             )?;
             if changed == 1 {
+                #[cfg(test)]
+                self.durable_transaction_commits
+                    .fetch_add(1, Ordering::SeqCst);
                 return Ok(SettlementTransition::Applied);
             }
             let Some(row) = send_log_get_conn(conn, effect)? else {
@@ -7778,13 +7878,7 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
-        });
-        #[cfg(test)]
-        if result.is_ok() {
-            self.durable_transaction_commits
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        result
+        })
     }
 
     /// Non-terminal rows (`intent` or `sent`) consumed by the recovery slice.
@@ -8134,25 +8228,24 @@ impl FedStore {
         })?;
         self.poisoned_epochs
             .lock()
-            .expect("poisoned epoch lock poisoned")
+            .map_err(|_| {
+                StoreError::Backend("epoch cache poisoned; durable poison retained".into())
+            })?
             .insert((peer_fp.to_string(), peer_ledger_epoch.to_string()));
         Ok(())
     }
 
     pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {
-        self.poisoned_epochs
-            .lock()
-            .expect("poisoned epoch lock poisoned")
-            .contains(&(peer_fp.to_string(), peer_ledger_epoch.to_string()))
+        self.poisoned_epochs.lock().map_or(true, |epochs| {
+            epochs.contains(&(peer_fp.to_string(), peer_ledger_epoch.to_string()))
+        })
     }
 
-    pub fn poisoned_peer_epochs(&self) -> Vec<(String, String)> {
+    pub fn poisoned_peer_epochs(&self) -> Result<Vec<(String, String)>, StoreError> {
         self.poisoned_epochs
             .lock()
-            .expect("poisoned epoch lock poisoned")
-            .iter()
-            .cloned()
-            .collect()
+            .map(|epochs| epochs.iter().cloned().collect())
+            .map_err(|_| StoreError::Backend("epoch cache poisoned; reload the store".into()))
     }
 
     /// Read one origin incarnation's serving-side ledger metadata.
@@ -8204,10 +8297,10 @@ impl FedStore {
                         peer_fp: row.get(0)?,
                         incarnation: row.get(1)?,
                         meta: LedgerMeta {
-                            high_water_seq: decode_seq_option(row.get::<_, i64>(2)?),
-                            expired_floor_seq: decode_seq_option(row.get::<_, i64>(3)?),
-                            confirmed_watermark_seq: decode_seq_option(row.get::<_, i64>(4)?),
-                            reachable_time_ms: row.get::<_, i64>(5)? as u64,
+                            high_water_seq: decode_seq_option(row.get::<_, i64>(2)?)?,
+                            expired_floor_seq: decode_seq_option(row.get::<_, i64>(3)?)?,
+                            confirmed_watermark_seq: decode_seq_option(row.get::<_, i64>(4)?)?,
+                            reachable_time_ms: nonnegative_i64(row.get(5)?, "reachable_time_ms")?,
                         },
                     })
                 })?
@@ -8425,7 +8518,8 @@ impl FedStore {
                     effect.incarnation,
                     effect.seq as i64,
                     admitted_ms as i64,
-                    meta.reachable_time_ms as i64,
+                    i64::try_from(meta.reachable_time_ms)
+                        .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
                     reservation_i64,
                 ],
             )?;
@@ -8499,151 +8593,6 @@ impl FedStore {
                 .fetch_add(1, Ordering::SeqCst);
         }
         Ok(result)
-    }
-
-    /// Durable admitted row before serving-side dispatch. This compatibility
-    /// helper uses the protocol's minimum terminal-body cap as its reservation;
-    /// production admission passes the negotiated cap to the typed transaction.
-    pub fn ledger_admit(
-        &self,
-        peer_fp: &str,
-        effect: &EffectRef,
-        reachable_delta_ms: u64,
-        confirmed_watermark: Option<&EffectRef>,
-    ) -> Result<(), StoreError> {
-        self.ledger_admit_reserved(
-            peer_fp,
-            effect,
-            4_096,
-            reachable_delta_ms,
-            confirmed_watermark,
-        )
-    }
-
-    pub(crate) fn ledger_admit_reserved(
-        &self,
-        peer_fp: &str,
-        effect: &EffectRef,
-        reservation_bytes: u64,
-        reachable_delta_ms: u64,
-        confirmed_watermark: Option<&EffectRef>,
-    ) -> Result<(), StoreError> {
-        let admitted_ms = now_unix_ms();
-        let release_keys = self.pending_release_keys(peer_fp);
-        let result = with_write_transaction(self, |conn| {
-            drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
-            accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
-            let mut meta =
-                query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
-            meta.high_water_seq = Some(
-                meta.high_water_seq
-                    .map_or(effect.seq, |high| high.max(effect.seq)),
-            );
-            if let Some(watermark) =
-                confirmed_watermark.filter(|watermark| watermark.incarnation == effect.incarnation)
-            {
-                advance_confirmed_watermark(&mut meta, watermark);
-            }
-            let usage = query_usage_row(conn, peer_fp)?;
-            if usage.is_none()
-                && conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM dedup_ledger WHERE peer_fp = ?1)",
-                    rusqlite::params![peer_fp],
-                    |row| row.get::<_, bool>(0),
-                )?
-            {
-                return Err(counter_error(
-                    "dedup rows exist without ledger_peer_usage row",
-                ));
-            }
-            let quota_exempt = match usage {
-                Some(usage) => incarnation_is_quota_exempt(
-                    conn,
-                    peer_fp,
-                    &effect.incarnation,
-                    usage.superseded_through_generation,
-                )?,
-                None => false,
-            };
-            conn.execute(
-                "INSERT INTO dedup_ledger
-                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
-                  recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes)
-                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6)",
-                rusqlite::params![
-                    peer_fp,
-                    effect.incarnation,
-                    effect.seq as i64,
-                    admitted_ms as i64,
-                    meta.reachable_time_ms as i64,
-                    i64::try_from(reservation_bytes).map_err(|_| counter_error(
-                        "reservation_bytes does not fit sqlite INTEGER"
-                    ))?,
-                ],
-            )?;
-            #[cfg(any(test, feature = "fault-hooks"))]
-            if self
-                .fault_hooks
-                .fail(FaultPoint::AfterLedgerAdmitRowBeforeCounter)
-            {
-                return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
-            }
-
-            if !quota_exempt {
-                match usage {
-                    Some(usage) => {
-                        let next = LedgerUsageRow {
-                            row_count: checked_counter_add(usage.row_count, 1, "row_count")?,
-                            reserved_bytes: checked_counter_add(
-                                usage.reserved_bytes,
-                                reservation_bytes,
-                                "reserved_bytes",
-                            )?,
-                            settled_bytes: checked_nonnegative(
-                                usage.settled_bytes,
-                                "settled_bytes",
-                            )?,
-                            superseded_through_generation: usage.superseded_through_generation,
-                        };
-                        update_usage_row(conn, peer_fp, next)?;
-                    }
-                    None => {
-                        conn.execute(
-                            "INSERT INTO ledger_peer_usage
-                             (peer_fp, row_count, reserved_bytes, settled_bytes,
-                              superseded_through_generation)
-                             VALUES (?1, 1, ?2, 0, '0')",
-                            rusqlite::params![
-                                peer_fp,
-                                i64::try_from(reservation_bytes).map_err(|_| counter_error(
-                                    "reservation_bytes does not fit sqlite INTEGER"
-                                ))?,
-                            ],
-                        )?;
-                    }
-                }
-            }
-            upsert_ledger_meta(conn, peer_fp, &effect.incarnation, &meta)?;
-
-            if let Some(watermark) =
-                confirmed_watermark.filter(|watermark| watermark.incarnation != effect.incarnation)
-            {
-                let mut watermark_meta =
-                    query_ledger_meta(conn, peer_fp, &watermark.incarnation)?.unwrap_or_default();
-                if advance_confirmed_watermark(&mut watermark_meta, watermark) {
-                    upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &watermark_meta)?;
-                }
-            }
-            #[cfg(any(test, feature = "fault-hooks"))]
-            if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
-                return Err(fault_error(FaultPoint::BeforeLedgerCommit));
-            }
-            Ok(())
-        });
-        if result.is_ok() {
-            self.acknowledge_releases(&release_keys);
-        }
-        result
     }
 
     /// Durable terminal outcome before the serving side can externalize it.
@@ -8758,7 +8707,8 @@ impl FedStore {
                     kind,
                     body,
                     recorded_ms as i64,
-                    meta.reachable_time_ms as i64,
+                    i64::try_from(meta.reachable_time_ms)
+                        .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
                     reservation_bytes,
                 ],
             )?;
@@ -9697,9 +9647,9 @@ fn eligible_retention_candidates(
                 Ok((
                     row.get::<_, String>(0)?,
                     LedgerMeta {
-                        high_water_seq: decode_seq_option(row.get::<_, i64>(1)?),
-                        expired_floor_seq: decode_seq_option(row.get::<_, i64>(2)?),
-                        confirmed_watermark_seq: decode_seq_option(row.get::<_, i64>(3)?),
+                        high_water_seq: decode_seq_option(row.get::<_, i64>(1)?)?,
+                        expired_floor_seq: decode_seq_option(row.get::<_, i64>(2)?)?,
+                        confirmed_watermark_seq: decode_seq_option(row.get::<_, i64>(3)?)?,
                         reachable_time_ms: nonnegative_i64(
                             row.get::<_, i64>(4)?,
                             "ledger_meta.reachable_time_ms",
@@ -9877,7 +9827,7 @@ fn delete_eligible_confirmed_rows(
         rusqlite::params![
             peer_fp,
             incarnation,
-            encode_seq_option(watermark),
+            encode_seq_option(watermark)?,
             i64::try_from(cutoff_reachable_ms).map_err(|_| counter_error(
                 "reachable-time retention cutoff does not fit sqlite INTEGER"
             ))?
@@ -10461,16 +10411,17 @@ fn rederive_authority_payload_hash(
             "authority policy role must not be empty",
         ));
     }
-    let role_len = u32::try_from(policy.role.len())
-        .map_err(|_| authority_corruption("authority policy role is too long"))?;
-    let mut preimage = b"ck-fed/authority-payload/v1\0".to_vec();
-    preimage.extend_from_slice(&role_len.to_be_bytes());
-    preimage.extend_from_slice(policy.role.as_bytes());
-    preimage.push(policy.ceiling_tier);
-    preimage.push(policy.ceiling_credential.as_digest_value());
-    preimage.push(policy.ceiling_financial.as_digest_value());
-    preimage.extend_from_slice(&exposure_hash);
-    Ok(*blake3::hash(&preimage).as_bytes())
+    digest_authority_payload_from_exposure_hash(
+        AuthorityPayload {
+            role: &policy.role,
+            ceiling_tier: policy.ceiling_tier,
+            ceiling_credential: policy.ceiling_credential.as_digest_value(),
+            ceiling_financial: policy.ceiling_financial.as_digest_value(),
+        },
+        &exposure_hash,
+    )
+    .map(|digest| *digest.hash())
+    .map_err(|error| authority_corruption(error.to_string()))
 }
 
 struct PreparedAuthorityPolicy {
@@ -11337,6 +11288,21 @@ fn roster_entries_conn(
         .collect()
 }
 
+fn delete_peer_projections_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<()> {
+    for table in ["fed_exposure", "rdv_registry_platform"] {
+        if table_exists(conn, table)? {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
+                [peer_hex],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn roster_entry_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
@@ -11591,15 +11557,12 @@ fn decode_roster_entry(
     })
 }
 
-/// CLI processes do not receive a managed storage descriptor.  They still use
-/// the same table and version namespace, creating only the schema needed for a
-/// durable Local(Verified) pairing row when the daemon has not opened the DB.
+/// Read durable roster authority from the CLI without creating a store or schema.
 pub fn roster_cli_effective_verified(
     path: &Path,
     peer_pubkey_hex: &str,
 ) -> Result<bool, StoreError> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let conn = open_read_only_store(path)?;
     let provenance: Option<String> = conn
         .query_row(
             "SELECT provenance FROM roster WHERE peer_pubkey_hex = ?1",
@@ -13066,29 +13029,36 @@ fn upsert_ledger_meta(
         rusqlite::params![
             peer_fp,
             incarnation,
-            encode_seq_option(meta.high_water_seq),
-            encode_seq_option(meta.expired_floor_seq),
-            encode_seq_option(meta.confirmed_watermark_seq),
-            meta.reachable_time_ms as i64,
+            encode_seq_option(meta.high_water_seq)?,
+            encode_seq_option(meta.expired_floor_seq)?,
+            encode_seq_option(meta.confirmed_watermark_seq)?,
+            i64::try_from(meta.reachable_time_ms).map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
         ],
     )?;
     Ok(())
 }
 
-fn encode_seq_option(value: Option<u64>) -> i64 {
-    value.map(|seq| seq as i64).unwrap_or(NONE_SEQ)
+fn encode_seq_option(value: Option<u64>) -> rusqlite::Result<i64> {
+    value
+        .map(|seq| i64::try_from(seq).map_err(|_| counter_error("sequence exceeds SQLite INTEGER")))
+        .transpose()
+        .map(|seq| seq.unwrap_or(NONE_SEQ))
 }
 
-fn decode_seq_option(value: i64) -> Option<u64> {
-    (value != NONE_SEQ).then_some(value as u64)
+fn decode_seq_option(value: i64) -> rusqlite::Result<Option<u64>> {
+    if value == NONE_SEQ {
+        Ok(None)
+    } else {
+        nonnegative_i64(value, "sequence").map(Some)
+    }
 }
 
 fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
     Ok(LedgerMeta {
-        high_water_seq: decode_seq_option(row.get(0)?),
-        expired_floor_seq: decode_seq_option(row.get(1)?),
-        confirmed_watermark_seq: decode_seq_option(row.get(2)?),
-        reachable_time_ms: row.get::<_, i64>(3)? as u64,
+        high_water_seq: decode_seq_option(row.get(0)?)?,
+        expired_floor_seq: decode_seq_option(row.get(1)?)?,
+        confirmed_watermark_seq: decode_seq_option(row.get(2)?)?,
+        reachable_time_ms: nonnegative_i64(row.get(3)?, "reachable_time_ms")?,
     })
 }
 
@@ -13102,7 +13072,8 @@ fn candidate_key(candidate: &Candidate) -> String {
 
 struct PreparedCandidateRow {
     peer_hex: String,
-    received_at_ms: u64,
+    received_at_ms: i64,
+    generation: Option<u64>,
     candidates: Vec<(String, String)>,
 }
 
@@ -13110,6 +13081,17 @@ fn prepare_candidate_row(
     peer: PublicKey,
     candidates: &[Candidate],
 ) -> Result<PreparedCandidateRow, StoreError> {
+    let generation = candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .generation
+                .parse_u64()
+                .map_err(|error| StoreError::Backend(format!("candidate generation: {error}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .max();
     let candidates = candidates
         .iter()
         .map(|candidate| {
@@ -13123,7 +13105,8 @@ fn prepare_candidate_row(
         .collect::<Result<Vec<_>, StoreError>>()?;
     Ok(PreparedCandidateRow {
         peer_hex: peer.to_hex(),
-        received_at_ms: now_unix_ms(),
+        received_at_ms: decimal_sql_value(now_unix_ms(), "candidate receipt timestamp")?,
+        generation,
         candidates,
     })
 }
@@ -13132,6 +13115,30 @@ fn replace_candidate_row(
     conn: &rusqlite::Connection,
     row: &PreparedCandidateRow,
 ) -> rusqlite::Result<()> {
+    // rdv-wire §5 gives every accepted set a candidate generation; §5.1
+    // includes a relay candidate even for offline devices. An empty set carries
+    // no version, so only explicit withdrawal/snapshot absence removes stored candidates.
+    let Some(incoming_generation) = row.generation else {
+        tracing::debug!(target: "store", peer = %row.peer_hex, "empty registry set carries no candidate information");
+        return Ok(());
+    };
+    let mut stmt =
+        conn.prepare("SELECT candidate_json FROM rdv_candidates WHERE peer_pubkey_hex = ?1")?;
+    let mut current_generation = None;
+    for candidate in stmt.query_map([&row.peer_hex], |row| row.get::<_, String>(0))? {
+        let candidate: Candidate = serde_json::from_str(&candidate?)
+            .map_err(|error| counter_error(&format!("candidate deserialization: {error}")))?;
+        let generation = candidate
+            .generation
+            .parse_u64()
+            .map_err(|error| counter_error(&format!("candidate generation: {error}")))?;
+        current_generation =
+            Some(current_generation.map_or(generation, |current: u64| current.max(generation)));
+    }
+    if current_generation.is_some_and(|current| incoming_generation <= current) {
+        return Ok(());
+    }
+    drop(stmt);
     conn.execute(
         "DELETE FROM rdv_candidates WHERE peer_pubkey_hex = ?1",
         rusqlite::params![row.peer_hex],
@@ -13155,8 +13162,8 @@ fn replace_candidate_row(
                 row.peer_hex,
                 candidate_key,
                 candidate_json,
-                row.received_at_ms as i64,
-                row.received_at_ms as i64
+                row.received_at_ms,
+                row.received_at_ms
             ],
         )?;
     }
@@ -13169,6 +13176,7 @@ fn purge_candidates_absent_from(
 ) -> rusqlite::Result<()> {
     if present.is_empty() {
         conn.execute("DELETE FROM rdv_candidates", [])?;
+        conn.execute("DELETE FROM rdv_registry_platform WHERE peer_pubkey_hex NOT IN (SELECT peer_pubkey_hex FROM roster)", [])?;
         return Ok(());
     }
     let placeholders = std::iter::repeat_n("?", present.len())
@@ -13179,7 +13187,8 @@ fn purge_candidates_absent_from(
         .iter()
         .map(|pubkey| rusqlite::types::Value::Text(pubkey.to_hex()))
         .collect::<Vec<_>>();
-    conn.execute(&sql, rusqlite::params_from_iter(values))?;
+    conn.execute(&sql, rusqlite::params_from_iter(&values))?;
+    conn.execute(&format!("DELETE FROM rdv_registry_platform WHERE peer_pubkey_hex NOT IN ({placeholders}) AND peer_pubkey_hex NOT IN (SELECT peer_pubkey_hex FROM roster)"), rusqlite::params_from_iter(&values))?;
     Ok(())
 }
 
@@ -13262,7 +13271,7 @@ fn send_log_get_conn(
 fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
     Ok(SendLogRow {
         incarnation: row.get(0)?,
-        seq: row.get::<_, i64>(1)? as u64,
+        seq: nonnegative_i64(row.get(1)?, "send_log seq")?,
         peer_fp: row.get(2)?,
         peer_incarnation: row.get(3)?,
         peer_ledger_epoch: row.get(4)?,
@@ -13272,8 +13281,11 @@ fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
         mutating: row.get::<_, i64>(8)? != 0,
         outcome_kind: row.get(9)?,
         outcome_body: row.get(10)?,
-        created_ms: row.get::<_, i64>(11)? as u64,
-        settled_ms: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+        created_ms: nonnegative_i64(row.get(11)?, "created_ms")?,
+        settled_ms: row
+            .get::<_, Option<i64>>(12)?
+            .map(|v| nonnegative_i64(v, "settled_ms"))
+            .transpose()?,
         body_compacted: row.get::<_, i64>(13)? != 0,
         body_digest: row.get(14)?,
     })
@@ -13540,6 +13552,662 @@ impl FaultHooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compatibility_admission_is_absent_from_the_production_api() {
+        let matcher = |source: &str| {
+            let compact = source.split_whitespace().collect::<String>();
+            compact.contains("pubfnledger_admit(")
+                || compact.contains("pub(crate)fnledger_admit_reserved(")
+        };
+        for signature in [
+            "pub fn ledger_admit(",
+            "pub(crate) fn ledger_admit_reserved(",
+        ] {
+            assert!(
+                matcher(signature),
+                "compatibility API matcher must recognize both old signatures"
+            );
+        }
+        let production = include_str!("store.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert!(
+            !matcher(production),
+            "compatibility admission must not be available in the production API"
+        );
+    }
+    #[test]
+    fn authority_payload_rederivation_rejects_invalid_tiers() {
+        let exposure = digest_exposure_set(&[]).unwrap();
+        let mut policy = AuthorityPolicyRecord {
+            role: "member".into(),
+            ceiling_tier: 1,
+            ceiling_credential: AuthorityCeiling::Ask,
+            ceiling_financial: AuthorityCeiling::Allowed,
+            exposure_id: 1,
+            payload_hash: [0; 32],
+        };
+        for tier in [0, 6] {
+            policy.ceiling_tier = tier;
+            assert!(
+                rederive_authority_payload_hash(&policy, *exposure.hash()).is_err(),
+                "invalid policy tier {tier} must be rejected"
+            );
+        }
+        for tier in [1, 5] {
+            policy.ceiling_tier = tier;
+            let canonical = digest_authority_payload(
+                AuthorityPayload {
+                    role: "member",
+                    ceiling_tier: tier,
+                    ceiling_credential: 0,
+                    ceiling_financial: 1,
+                },
+                &exposure,
+            )
+            .unwrap();
+            assert_eq!(
+                rederive_authority_payload_hash(&policy, *exposure.hash()).unwrap(),
+                *canonical.hash()
+            );
+        }
+    }
+
+    #[test]
+    fn durable_numeric_readers_reject_negative_values() {
+        let dir = temp_dir("negative-numeric");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let incarnation = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        for column in [
+            "high_water_seq",
+            "expired_floor_seq",
+            "confirmed_watermark_seq",
+            "reachable_time_ms",
+        ] {
+            store
+                .ledger_meta_set("peer", incarnation, &LedgerMeta::default())
+                .unwrap();
+            let invalid = if column == "reachable_time_ms" {
+                -1
+            } else {
+                -2
+            };
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.execute(&format!("UPDATE ledger_meta SET {column} = ?1"), [invalid])?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                store.ledger_meta_get("peer", incarnation).is_err(),
+                "negative {column} must not decode as unsigned"
+            );
+            assert!(store.ledger_meta_for_peer("peer").is_err());
+        }
+        store
+            .ledger_meta_set("peer", incarnation, &LedgerMeta::default())
+            .unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_upsert_candidates(peer, &[rdv_candidate("192.0.2.1:1000", 1, 1)])
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE rdv_candidates SET received_at_ms = -1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.rdv_candidates_with_timing(peer).is_err());
+        store.rdv_begin_relay_attempt("pipe", "1", 1).unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.pragma_update(None, "ignore_check_constraints", true)?;
+                conn.execute(
+                    "UPDATE rdv_relay_attempts SET local_grant_received_at_ms = -1",
+                    [],
+                )?;
+                conn.pragma_update(None, "ignore_check_constraints", false)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.rdv_relay_attempts().is_err());
+        let effect = intent_effect(&store, 1);
+        for column in ["created_ms", "settled_ms"] {
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.execute(&format!("UPDATE send_log SET {column} = -1"), [])?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(store.send_log_get(&effect).is_err());
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.execute(&format!("UPDATE send_log SET {column} = 1"), [])?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(store
+            .ledger_meta_set(
+                "peer",
+                incarnation,
+                &LedgerMeta {
+                    high_water_seq: Some(u64::MAX),
+                    ..LedgerMeta::default()
+                }
+            )
+            .is_err());
+        assert!(store
+            .ledger_meta_set(
+                "peer",
+                incarnation,
+                &LedgerMeta {
+                    reachable_time_ms: u64::MAX,
+                    ..LedgerMeta::default()
+                }
+            )
+            .is_err());
+        let effect = EffectRef {
+            incarnation: incarnation.into(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed(
+                "peer",
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
+        store
+            .ledger_record("peer", &effect, "response", b"body", 0)
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer", &effect)
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE ledger_meta SET reachable_time_ms = -1 WHERE peer_fp = 'peer'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.ledger_prune_due("peer", 0, 0).is_err());
+        assert!(matches!(
+            store.ledger_lookup("peer", &effect).unwrap(),
+            LedgerAnswer::Recorded { .. }
+        ));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn cli_readers_never_create_a_missing_store() {
+        let dir = temp_dir("cli-no-create");
+        for (name, result) in [
+            (
+                "notices",
+                rdv_cli_join_notices(&dir.join("notices.db")).map(|_| ()),
+            ),
+            (
+                "roster",
+                rdv_cli_roster_list(&dir.join("roster.db")).map(|_| ()),
+            ),
+            (
+                "pending",
+                roster_cli_reenrolled_pending(&dir.join("pending.db")).map(|_| ()),
+            ),
+            (
+                "verified",
+                roster_cli_effective_verified(&dir.join("verified.db"), &"11".repeat(32))
+                    .map(|_| ()),
+            ),
+        ] {
+            assert!(result.is_err());
+            assert!(
+                !dir.join(format!("{name}.db")).exists(),
+                "CLI reader {name} must not create a missing store"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retirement_removes_the_peer_exposure_projection() {
+        let dir = temp_dir("retire-exposure");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let exposure = DurableExposureRecord {
+            org_grant_exposure: Some(Vec::new()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 4,
+            authority_generation: 9,
+        };
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        store.exposure_record_set_for_test(peer, &exposure).unwrap();
+        store.roster_delete(peer).unwrap();
+        assert!(
+            store.exposure_record(peer).unwrap().is_none(),
+            "roster deletion must remove exposure"
+        );
+        let entry = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        store.exposure_record_set_for_test(peer, &exposure).unwrap();
+        drop(store);
+        rdv_cli_retire_roster_entry(
+            &dir.join("store.db"),
+            &peer.to_hex(),
+            entry.roster_version,
+            false,
+        )
+        .unwrap();
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(
+            store.exposure_record(peer).unwrap().is_none(),
+            "retirement must remove exposure"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn equal_generation_cannot_report_tombstone_cleared() {
+        let dir = temp_dir("clear-equal");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 1, Some(10), "enrollment"))
+            .unwrap();
+        assert!(
+            !store.clear_tombstone(peer, 10, 1).unwrap(),
+            "equal generation must not report cleared"
+        );
+        assert!(store.rdv_supersession_for(peer).unwrap().is_none());
+        assert!(store.clear_tombstone(peer, 11, 2).unwrap());
+        assert!(!store.rdv_is_tombstoned(peer).unwrap());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_without_lineage_does_not_fabricate_an_enrollment() {
+        let dir = temp_dir("clear-lineage");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        assert!(
+            !store.clear_tombstone(peer, 10, 1).unwrap(),
+            "clear without lineage must refuse"
+        );
+        assert!(store.rdv_supersession_for(peer).unwrap().is_none());
+        store
+            .rdv_apply_authoritative_registry_row(
+                peer,
+                &[],
+                Some(10),
+                Some("real-enrollment"),
+                2,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_supersession_for(peer)
+                .unwrap()
+                .unwrap()
+                .reenrollment_enrollment_id,
+            "real-enrollment"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn join_notice_order_is_numeric_across_decimal_widths() {
+        let dir = temp_dir("notices-numeric");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        for time in ["100", "9", "10"] {
+            store
+                .rdv_insert_join_notice(time, peer, "peer", "macos", time)
+                .unwrap();
+        }
+        let expected = ["9", "10", "100"];
+        assert_eq!(
+            store
+                .rdv_join_notices()
+                .unwrap()
+                .iter()
+                .map(|n| n.issued_at_ms.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            rdv_cli_join_notices(&dir.join("store.db"))
+                .unwrap()
+                .iter()
+                .map(|n| n.issued_at_ms.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn join_ack_request_is_all_or_nothing() {
+        let dir = temp_dir("ack-atomic");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        for id in ["first", "second"] {
+            store
+                .rdv_insert_join_notice(id, peer, "peer", "macos", "10")
+                .unwrap();
+        }
+        store.store.with_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_second_ack BEFORE INSERT ON rdv_ack_outbox WHEN NEW.join_event_id = 'second' BEGIN SELECT RAISE(ABORT, 'second ack fault'); END")).unwrap();
+        assert!(store
+            .rdv_request_join_acks_for_fingerprint(&peer.fingerprint(), 100)
+            .is_err());
+        assert!(
+            store.rdv_ack_outbox().unwrap().is_empty(),
+            "failed acknowledgement batch must roll back all inserts"
+        );
+        store
+            .store
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_second_ack"))
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_request_join_acks_for_fingerprint(&peer.fingerprint(), 100)
+                .unwrap(),
+            2
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn send_log_conflict_does_not_count_a_durable_write() {
+        let dir = temp_dir("settlement-count");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let recorded = intent_effect(&store, 1);
+        assert!(matches!(
+            store
+                .send_log_settle(&recorded, "response", b"one")
+                .unwrap(),
+            SettlementTransition::Applied
+        ));
+        let before = store.durable_transaction_commit_count();
+        assert!(matches!(
+            store.send_log_settle(&recorded, "error", b"two").unwrap(),
+            SettlementTransition::Conflict
+        ));
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            before,
+            "conflict must not count a durable write"
+        );
+        let missing = EffectRef {
+            incarnation: store.incarnation().into(),
+            seq: 999,
+        };
+        assert!(matches!(
+            store.send_log_settle(&missing, "response", b"one").unwrap(),
+            SettlementTransition::Conflict
+        ));
+        assert!(matches!(
+            store.send_log_settle_state(&recorded, "ambiguous").unwrap(),
+            SettlementTransition::Conflict
+        ));
+        assert!(matches!(
+            store.send_log_settle_state(&missing, "ambiguous").unwrap(),
+            SettlementTransition::Conflict
+        ));
+        assert_eq!(store.durable_transaction_commit_count(), before);
+        let state = intent_effect(&store, 2);
+        store.send_log_settle_state(&state, "not_sent").unwrap();
+        let before = store.durable_transaction_commit_count();
+        store.send_log_settle_state(&state, "not_sent").unwrap();
+        assert_eq!(store.durable_transaction_commit_count(), before);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_state_api_rejects_bad_state_without_panicking() {
+        let dir = temp_dir("settlement-validation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = intent_effect(&store, 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.send_log_settle_state(&effect, "invalid")
+        }));
+        assert!(result.is_ok(), "invalid recovery state must not panic");
+        assert!(result.unwrap().is_err());
+        assert_eq!(
+            store.send_log_get(&effect).unwrap().unwrap().state,
+            "intent"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn poisoned_epoch_cache_fails_closed_without_panicking() {
+        let dir = temp_dir("poisoned-cache");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store
+            .poison_peer_epoch("peer", "epoch", "durable fact")
+            .unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.poisoned_epochs.lock().unwrap();
+            panic!("poison cache");
+        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(store.is_peer_epoch_poisoned("peer", "epoch"));
+            assert!(store.is_peer_epoch_poisoned("unknown", "unknown"));
+            assert!(store.poisoned_peer_epochs().is_err());
+            assert!(store
+                .poison_peer_epoch("peer", "second", "new fact")
+                .is_err());
+            assert!(store.is_peer_epoch_poisoned("peer", "second"));
+        }));
+        assert!(
+            result.is_ok(),
+            "poisoned epoch cache must not panic or lose durable facts"
+        );
+        drop(store);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(store.is_peer_epoch_poisoned("peer", "second"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn registry_snapshot_prunes_orphan_platform_hints() {
+        let dir = temp_dir("platform-prune");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let a = DeviceKeypair::generate().unwrap().public();
+        let b = DeviceKeypair::generate().unwrap().public();
+        store.rdv_upsert_registry_platform(a, "macos").unwrap();
+        store.rdv_upsert_registry_platform(b, "ios").unwrap();
+        store
+            .rdv_apply_authoritative_registry_snapshot(&[(a, &[], None, None, false)], 1)
+            .unwrap();
+        assert!(
+            store.rdv_registry_platform(b).unwrap().is_none(),
+            "snapshot must prune absent peer platform hints"
+        );
+        assert_eq!(
+            store.rdv_registry_platform(a).unwrap().as_deref(),
+            Some("macos")
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn registry_snapshot_retains_rostered_offline_platform_hints() {
+        let dir = temp_dir("platform-retain-rostered");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let phone = DeviceKeypair::generate().unwrap().public();
+        store
+            .roster_commit(phone, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        store.rdv_upsert_registry_platform(phone, "ios").unwrap();
+        store
+            .rdv_apply_authoritative_registry_snapshot(&[], 1)
+            .unwrap();
+        assert_eq!(
+            store.rdv_registry_platform(phone).unwrap().as_deref(),
+            Some("ios"),
+            "a rostered offline phone must retain its platform hint"
+        );
+        store.roster_delete(phone).unwrap();
+        assert!(store.rdv_registry_platform(phone).unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_candidate_set_cannot_replace_newer_durable_candidates() {
+        let dir = temp_dir("candidate-stale");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let newest = rdv_candidate("192.0.2.1:1000", 10, 1);
+        store
+            .rdv_upsert_candidates(peer, std::slice::from_ref(&newest))
+            .unwrap();
+        let original = store.rdv_candidates_with_timing(peer).unwrap();
+        for candidate in [
+            rdv_candidate("192.0.2.1:1000", 9, 2),
+            rdv_candidate("192.0.2.2:1000", 9, 2),
+        ] {
+            store.rdv_upsert_candidates(peer, &[candidate]).unwrap();
+            assert_eq!(
+                store.rdv_candidates_with_timing(peer).unwrap(),
+                original,
+                "stale set must retain candidates and receipt anchors"
+            );
+        }
+        store.rdv_upsert_candidates(peer, &[newest]).unwrap();
+        assert_eq!(store.rdv_candidates_with_timing(peer).unwrap(), original);
+        store.rdv_upsert_candidates(peer, &[]).unwrap();
+        assert_eq!(store.rdv_candidates_with_timing(peer).unwrap(), original);
+        let replacement = rdv_candidate("192.0.2.3:1000", 11, 3);
+        store
+            .rdv_upsert_candidates(peer, std::slice::from_ref(&replacement))
+            .unwrap();
+        assert_eq!(store.rdv_candidates(peer).unwrap(), vec![replacement]);
+        store.rdv_purge_candidates_absent_from(&[]).unwrap();
+        assert!(store.rdv_candidates(peer).unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn typed_admit_cannot_reinsert_an_expired_effect() {
+        let dir = temp_dir("compat-expired");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            seq: 5,
+        };
+        store
+            .ledger_meta_set(
+                "peer",
+                &effect.incarnation,
+                &LedgerMeta {
+                    expired_floor_seq: Some(5),
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+        let result = store
+            .ledger_admit_typed(
+                "peer",
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+        assert_eq!(
+            result.decision,
+            LedgerAdmitDecision::Expired,
+            "admission must refuse expired effects"
+        );
+        assert!(!result.committed);
+        assert!(matches!(
+            store.ledger_lookup("peer", &effect).unwrap(),
+            LedgerAnswer::Expired
+        ));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn assertion_refresh_cannot_overwrite_a_concurrent_suspension() {
+        let dir = temp_dir("assertion-refresh-cas");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut member = RosterEntry::local(LocalTrust::Verified, 0);
+        member.provenance = Provenance::OrgGrant(OrgMembership::Member);
+        member.org = Some("org".into());
+        member.account = Some("account".into());
+        member.membership_epoch = Some(7);
+        member.resync_required = true;
+        let member = store.roster_commit(peer, member).unwrap();
+        let mut suspended = member.clone();
+        suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+        suspended.membership_epoch = Some(8);
+        let refreshed = store
+            .roster_record_assertion_refresh_after_read(peer, 100, || {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| store.roster_commit(peer, suspended).unwrap())
+                        .join()
+                        .unwrap();
+                });
+            })
+            .unwrap();
+        assert!(
+            refreshed.is_none(),
+            "stale refresh must not publish a Member result"
+        );
+        let winner = store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            winner.provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        );
+        assert_eq!(winner.membership_epoch, Some(8));
+        assert!(winner.resync_required);
+        store.roster_commit(peer, member).unwrap();
+        let fresh = store
+            .roster_record_assertion_refresh(peer, 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.session_assertion_anchor_ms, Some(200));
+        assert!(!fresh.resync_required);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The backup planner declares the journal as a portable file, and an
     /// absent portable path fails the fleet capture; so a store open must
@@ -15337,7 +16005,19 @@ mod tests {
             .map(|offset| (offset % 251) as u8)
             .collect::<Vec<_>>();
 
-        store.ledger_admit("peer-a", &recorded, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "peer-a",
+                &recorded,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("peer-a", &recorded, "response", &body, 0)
             .unwrap();
@@ -15372,7 +16052,19 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        store.ledger_admit("peer-a", &admitted, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "peer-a",
+                &admitted,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
 
         assert_eq!(
             store.ledger_lookup("peer-a", &recorded).unwrap(),
@@ -15439,7 +16131,19 @@ mod tests {
             .map(|offset| ((offset * 17) % 251) as u8)
             .collect::<Vec<_>>();
 
-        store.ledger_admit("peer-capped", &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "peer-capped",
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("peer-capped", &effect, "response", &body, 0)
             .unwrap();
@@ -15491,8 +16195,32 @@ mod tests {
             incarnation: incarnation.into(),
             seq: 7,
         };
-        store.ledger_admit(peer, &orphan, 0, None).unwrap();
-        store.ledger_admit(peer, &recorded, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer,
+                &orphan,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
+        store
+            .ledger_admit_typed(
+                peer,
+                &recorded,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record(peer, &recorded, "response", b"ok", 0)
             .unwrap();
@@ -15587,7 +16315,19 @@ mod tests {
 
         {
             let store = FedStore::open(&desc).unwrap();
-            store.ledger_admit("peer-a", &effect, 0, None).unwrap();
+            store
+                .ledger_admit_typed(
+                    "peer-a",
+                    &effect,
+                    4096,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+                .unwrap();
         }
 
         let store = FedStore::open(&desc).unwrap();
@@ -15625,7 +16365,19 @@ mod tests {
             )
             .unwrap();
 
-        store.ledger_admit(peer_fp, &effect, 7, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                7,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         let admitted_stamp = store
             .store
             .with_conn(|conn| {
@@ -15704,15 +16456,20 @@ mod tests {
             .unwrap();
 
         store
-            .ledger_admit(
+            .ledger_admit_typed(
                 peer_fp,
                 &EffectRef {
                     incarnation: inc_b.to_string(),
                     seq: 1,
                 },
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
                 7,
                 None,
+                &mut || true,
             )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
 
         // This assertion fails if admission accrues time only for the effect's incarnation.
@@ -15763,7 +16520,17 @@ mod tests {
             .unwrap();
 
         store
-            .ledger_admit(peer_fp, &effect, 6, Some(&watermark))
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                6,
+                Some(&watermark),
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
 
         assert_eq!(
@@ -15810,7 +16577,17 @@ mod tests {
             .unwrap();
 
         store
-            .ledger_admit(peer_fp, &effect, 2, Some(&regressed))
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                2,
+                Some(&regressed),
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
 
         let meta = store
@@ -15844,12 +16621,53 @@ mod tests {
                 },
             )
             .unwrap();
-        store.ledger_admit(peer_fp, &effect, 6, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                6,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
 
-        // The duplicate insert fails after accrual begins. An unchanged metadata value is
-        // the observable proxy for both writes sharing one transaction boundary; a separately
-        // committed accrual would leave the value at 19.
-        assert!(store.ledger_admit(peer_fp, &effect, 9, None).is_err());
+        // Typed admission fences duplicates before accrual, so a fresh effect
+        // with a commit fault exercises rollback of both accrual and the row.
+        store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
+        let second = EffectRef {
+            seq: 2,
+            ..effect.clone()
+        };
+        assert!(store
+            .ledger_admit_typed(
+                peer_fp,
+                &second,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                9,
+                None,
+                &mut || true
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .high_water_seq,
+            Some(1)
+        );
+        assert!(matches!(
+            store.ledger_lookup(peer_fp, &second).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        ));
         assert_eq!(
             store
                 .ledger_meta_get(peer_fp, &effect.incarnation)
@@ -15874,7 +16692,19 @@ mod tests {
             seq: 1,
         };
 
-        store.ledger_admit("peer-a", &a1, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "peer-a",
+                &a1,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record("peer-a", &a1, "response", b"ok", 0)
             .unwrap();
@@ -15938,7 +16768,19 @@ mod tests {
             seq: 1,
         };
         let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
-        store.ledger_admit(peer_fp, &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record(peer_fp, &effect, "response", b"durable", 0)
             .unwrap();
@@ -18056,7 +18898,17 @@ mod tests {
         };
 
         store
-            .ledger_admit_reserved(peer_fp, &effect, 10, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                10,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         assert_eq!(
             store.ledger_usage(peer_fp).unwrap(),
@@ -18110,7 +18962,17 @@ mod tests {
             seq: 7,
         };
         store
-            .ledger_admit_reserved(peer_fp, &effect, 8, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                8,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store.abandon_admitted(peer_fp, &effect);
         store
@@ -18250,7 +19112,17 @@ mod tests {
         {
             let store = FedStore::open(&desc).unwrap();
             store
-                .ledger_admit_reserved(peer_fp, &effect, 12, 0, None)
+                .ledger_admit_typed(
+                    peer_fp,
+                    &effect,
+                    12,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
                 .unwrap();
         }
 
@@ -18508,7 +19380,17 @@ mod tests {
             seq: 1,
         };
         store
-            .ledger_admit_reserved(peer_fp, &effect, 2, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                2,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         assert!(matches!(
             store.ledger_record(peer_fp, &effect, "response", b"abc", 0),
@@ -18556,11 +19438,30 @@ mod tests {
             .fault_hooks()
             .arm(FaultPoint::AfterLedgerAdmitRowBeforeCounter);
         assert!(store
-            .ledger_admit_reserved(peer_fp, &effect, 9, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                9,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true
+            )
             .is_err());
         assert_eq!(store.ledger_usage(peer_fp).unwrap(), LedgerUsage::default());
         store
-            .ledger_admit_reserved(peer_fp, &effect, 9, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                9,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
             .fault_hooks()
@@ -18593,7 +19494,16 @@ mod tests {
         store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
         let second = EffectRef { seq: 2, ..effect };
         assert!(store
-            .ledger_admit_reserved(peer_fp, &second, 9, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &second,
+                9,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true
+            )
             .is_err());
         assert_usage_matches_rows(&store, peer_fp);
 
@@ -18876,7 +19786,17 @@ mod tests {
             seq: 1,
         };
         store
-            .ledger_admit_reserved("peer-orphan-rollback", &orphan, 7, 0, None)
+            .ledger_admit_typed(
+                "peer-orphan-rollback",
+                &orphan,
+                7,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store.abandon_admitted("peer-orphan-rollback", &orphan);
         let refused = EffectRef {
@@ -19095,7 +20015,17 @@ mod tests {
             seq: 1,
         };
         store
-            .ledger_admit_reserved(peer, &abandoned, 10, 0, None)
+            .ledger_admit_typed(
+                peer,
+                &abandoned,
+                10,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
             .ledger_record(peer, &abandoned, "response", b"old", 0)
@@ -19141,7 +20071,17 @@ mod tests {
             seq: 1,
         };
         store
-            .ledger_admit_reserved(peer, &first, 10, 0, None)
+            .ledger_admit_typed(
+                peer,
+                &first,
+                10,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
             .ledger_note_incarnation_generation(peer, &first.incarnation, 4)
@@ -19177,7 +20117,17 @@ mod tests {
             seq: 2,
         };
         store
-            .ledger_admit_reserved(peer, &legacy, 10, 0, None)
+            .ledger_admit_typed(
+                peer,
+                &legacy,
+                10,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
             .ledger_note_incarnation_generation(peer, current_incarnation, 5)
@@ -19207,7 +20157,17 @@ mod tests {
         let current_incarnation = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         let body = vec![0, 1, 2, 0, 255, 17];
         store
-            .ledger_admit_reserved(peer, &abandoned, body.len() as u64, 0, None)
+            .ledger_admit_typed(
+                peer,
+                &abandoned,
+                body.len() as u64,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
             .ledger_record(peer, &abandoned, "response", &body, 0)
@@ -19272,7 +20232,17 @@ mod tests {
             seq: 1,
         };
         store
-            .ledger_admit_reserved(peer_fp, &abandoned, 10, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &abandoned,
+                10,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
             .ledger_note_incarnation_generation(peer_fp, &abandoned.incarnation, 4)
@@ -19302,7 +20272,7 @@ mod tests {
     fn aggregate_scans_in_typed_admission(source: &str) -> Vec<&'static str> {
         let start = source.find("pub fn ledger_admit_typed").unwrap();
         let end = source[start..]
-            .find("/// Durable admitted row")
+            .find("pub fn ledger_record(")
             .map(|offset| start + offset)
             .unwrap();
         let admission_source = &source[start..end];
@@ -19317,7 +20287,7 @@ mod tests {
         // Planted control, checked before the real file: an empty result is
         // what this test asserts, so the matcher must first report an
         // aggregate planted inside the function it extracts.
-        let planted = "pub fn ledger_admit_typed() {\n    \"SELECT COUNT(*) FROM dedup_ledger\";\n}\n/// Durable admitted row";
+        let planted = "pub fn ledger_admit_typed() {\n    \"SELECT COUNT(*) FROM dedup_ledger\";\n}\npub fn ledger_record(";
         assert_eq!(aggregate_scans_in_typed_admission(planted), vec!["COUNT("]);
 
         assert_eq!(
@@ -19399,15 +20369,20 @@ mod tests {
         // One autocommit UPDATE that dirties a page = one WAL+FULL commit (this is
         // exactly the reachability checkpoint's shape). Seed a meta row first.
         store
-            .ledger_admit(
+            .ledger_admit_typed(
                 peer,
                 &EffectRef {
                     incarnation: incarnation.clone(),
                     seq: 0,
                 },
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
                 0,
                 None,
+                &mut || true,
             )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         let mut accrue_us = Vec::new();
         for i in 0..(n + warmup) {
@@ -19426,7 +20401,19 @@ mod tests {
                 seq,
             };
             let t = Instant::now();
-            store.ledger_admit(peer, &effect, 0, None).unwrap();
+            store
+                .ledger_admit_typed(
+                    peer,
+                    &effect,
+                    4096,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+                .unwrap();
             if seq > warmup {
                 admit_us.push(t.elapsed().as_micros());
             }
@@ -19504,7 +20491,19 @@ mod tests {
                 detail: None,
             };
             let t = Instant::now();
-            store.ledger_admit(peer, &effect, 1, None).unwrap();
+            store
+                .ledger_admit_typed(
+                    peer,
+                    &effect,
+                    4096,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                    1,
+                    None,
+                    &mut || true,
+                )
+                .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+                .unwrap();
             store.append_audit(&allowed).unwrap();
             store
                 .ledger_record(peer, &effect, "response", b"ok", 1)

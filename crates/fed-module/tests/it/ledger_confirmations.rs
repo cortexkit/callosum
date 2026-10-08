@@ -49,7 +49,24 @@ fn range(incarnation: &str, from: u64, to: u64) -> ConfirmedRange {
 
 fn recorded(store: &FedStore, incarnation: &str, seq: u64) {
     let item = effect(incarnation, seq);
-    store.ledger_admit(PEER, &item, 0, None).unwrap();
+    store
+        .ledger_admit_typed(
+            PEER,
+            &item,
+            4096,
+            fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+            fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+            0,
+            None,
+            &mut || true,
+        )
+        .map(|result| {
+            assert_eq!(
+                result.decision,
+                fed_module::store::LedgerAdmitDecision::Admit
+            )
+        })
+        .unwrap();
     store
         .ledger_record(PEER, &item, "response", b"ok", 0)
         .unwrap();
@@ -58,7 +75,24 @@ fn recorded(store: &FedStore, incarnation: &str, seq: u64) {
 #[test]
 fn clipping_excludes_dead_ranges_and_preserves_zero_without_a_floor() {
     let (store, dir, _) = fixture();
-    store.ledger_admit(PEER, &effect(INC, 0), 0, None).unwrap();
+    store
+        .ledger_admit_typed(
+            PEER,
+            &effect(INC, 0),
+            4096,
+            fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+            fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+            0,
+            None,
+            &mut || true,
+        )
+        .map(|result| {
+            assert_eq!(
+                result.decision,
+                fed_module::store::LedgerAdmitDecision::Admit
+            )
+        })
+        .unwrap();
     store
         .ledger_apply_confirmed_ranges(PEER, &[range(INC, 0, 0)])
         .unwrap();
@@ -94,7 +128,22 @@ fn clipping_excludes_dead_ranges_and_preserves_zero_without_a_floor() {
         }
     );
     store
-        .ledger_admit(PEER, &effect(other, 1), 0, None)
+        .ledger_admit_typed(
+            PEER,
+            &effect(other, 1),
+            4096,
+            fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+            fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+            0,
+            None,
+            &mut || true,
+        )
+        .map(|result| {
+            assert_eq!(
+                result.decision,
+                fed_module::store::LedgerAdmitDecision::Admit
+            )
+        })
         .unwrap();
     store
         .ledger_apply_confirmed_ranges(PEER, &[range(other, 0, 0)])
@@ -154,7 +203,24 @@ fn clipping_excludes_dead_ranges_and_preserves_zero_without_a_floor() {
 #[test]
 fn range_only_prune_preserves_orphan_and_floor_and_survives_restart() {
     let (store, dir, descriptor) = fixture();
-    store.ledger_admit(PEER, &effect(INC, 5), 0, None).unwrap();
+    store
+        .ledger_admit_typed(
+            PEER,
+            &effect(INC, 5),
+            4096,
+            fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+            fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+            0,
+            None,
+            &mut || true,
+        )
+        .map(|result| {
+            assert_eq!(
+                result.decision,
+                fed_module::store::LedgerAdmitDecision::Admit
+            )
+        })
+        .unwrap();
     for seq in 6..=10 {
         recorded(&store, INC, seq);
     }
@@ -277,7 +343,22 @@ fn watermark_owns_overlapping_rows_and_floor_evicts_only_after_prune() {
 fn over_limit_frame_is_ignored_without_losing_existing_ranges() {
     let (store, dir, _) = fixture();
     store
-        .ledger_admit(PEER, &effect(INC, 200), 0, None)
+        .ledger_admit_typed(
+            PEER,
+            &effect(INC, 200),
+            4096,
+            fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+            fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+            0,
+            None,
+            &mut || true,
+        )
+        .map(|result| {
+            assert_eq!(
+                result.decision,
+                fed_module::store::LedgerAdmitDecision::Admit
+            )
+        })
         .unwrap();
     let first: Vec<_> = (0..64).map(|seq| range(INC, seq * 2, seq * 2)).collect();
     store.ledger_apply_confirmed_ranges(PEER, &first).unwrap();
@@ -334,7 +415,24 @@ fn mixed_watermark_and_range_only_incarnations_prune_in_one_pass() {
 #[test]
 fn admitted_orphan_splits_range_but_unminted_sequences_are_absorbed() {
     let (store, dir, _) = fixture();
-    store.ledger_admit(PEER, &effect(INC, 7), 0, None).unwrap();
+    store
+        .ledger_admit_typed(
+            PEER,
+            &effect(INC, 7),
+            4096,
+            fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+            fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+            0,
+            None,
+            &mut || true,
+        )
+        .map(|result| {
+            assert_eq!(
+                result.decision,
+                fed_module::store::LedgerAdmitDecision::Admit
+            )
+        })
+        .unwrap();
     recorded(&store, INC, 10);
     store
         .ledger_apply_confirmed_ranges(PEER, &[range(INC, 6, 10)])

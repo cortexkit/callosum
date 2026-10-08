@@ -415,6 +415,16 @@ pub fn verify_org_transport_binding(
     }
 
     let member_device_record = if let Some(a4) = inputs.member_a4 {
+        let roster_account =
+            inputs.roster_entry.account.as_deref().ok_or_else(|| {
+                OrgBindingRefusal::A4Refused("membership account is absent".into())
+            })?;
+        if roster_account != a4.expected_account_ulid {
+            return Err(OrgBindingRefusal::A4WrongAccount {
+                expected: roster_account.to_string(),
+                actual: a4.expected_account_ulid.to_string(),
+            });
+        }
         let record = verify_device_record_for_account(
             a4.envelope,
             a4.fed_cloud_key,
@@ -626,15 +636,8 @@ impl OrgTransportGate {
         }
     }
 
-    pub fn hold_pending(&mut self, result: Result<OrgTransportAdmission, OrgBindingRefusal>) {
-        self.generation = None;
-        self.result = Some(result);
-    }
-
     pub fn start_generation(&mut self, generation: u64) {
-        if self.generation.is_none() && self.result.is_some() {
-            self.generation = Some(generation);
-        } else {
+        if self.generation != Some(generation) {
             self.clear();
         }
     }
@@ -800,6 +803,114 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pending_org_result_cannot_authorize_a_different_attempt() {
+        let allow = OrgTransportAdmission {
+            peer_static: "ab".repeat(32),
+            org: "org".into(),
+            service_principal_ulid: "service".into(),
+            jwt_epoch: 9,
+            member_device_record: None,
+        };
+        let mut gate = OrgTransportGate::new();
+        gate.set_required(true);
+        gate.clear();
+        gate.hold(1, Ok(allow.clone()));
+        gate.start_generation(2);
+        assert!(
+            gate.consult(2).is_err(),
+            "abandoned attempt must not authorize a later generation"
+        );
+        gate.hold(3, Ok(allow));
+        gate.start_generation(3);
+        assert!(
+            gate.consult(3).is_ok(),
+            "matching fresh generation must admit"
+        );
+    }
+
+    #[test]
+    fn member_transport_refuses_a4_from_another_roster_account() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let vectors = root.join("test-vectors/rdv-wire");
+        let key_doc: Value =
+            serde_json::from_slice(&std::fs::read(vectors.join("device-record-key.json")).unwrap())
+                .unwrap();
+        let pin = fed_core::rdv::FedCloudKeyPin::new(
+            key_doc["key_id"].as_str().unwrap(),
+            key_doc["ed25519_pubkey_hex"].as_str().unwrap(),
+        );
+        let valid = std::fs::read_to_string(vectors.join("device-record.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|v| v["vector_id"] == "r1-a4-valid")
+            .unwrap();
+        let now_ms = valid["now_ms"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| valid["now_ms"].as_u64())
+            .unwrap();
+        let live_static = "11".repeat(32);
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let mut binding = binding(&key);
+        binding.x25519_static_hex = live_static.clone();
+        binding.iat = (now_ms - 1_000).to_string();
+        binding.exp = (now_ms + 1_000).to_string();
+        binding.sig_hex = hex::encode(key.sign(&binding.payload_digest().unwrap()).to_bytes());
+        let lookup = |_: &str, _: u64| {
+            Ok(EnrolledServicePubkey {
+                ed25519_pubkey_hex: hex::encode(key.verifying_key().to_bytes()),
+                watermark: 9,
+            })
+        };
+        let verifier = |_: &str| {
+            let mut c = claims();
+            c.iat_ms = now_ms - 1_000;
+            c.exp_ms = now_ms + 1_000;
+            Ok(c)
+        };
+        let admit = |account: Option<&str>| {
+            let mut entry = roster();
+            entry.account = account.map(str::to_string);
+            verify_org_transport_binding(OrgTransportBindingInputs {
+                live_session_static: &live_static,
+                expected_org: binding.org.as_str(),
+                service_principal_ulid: binding.service_principal_ulid.as_str(),
+                binding: &binding,
+                service_jwt: "jwt",
+                bundle_epoch_watermark: 9,
+                roster_entry: &entry,
+                now_ms,
+                enrolled_service_pubkey_lookup: &lookup,
+                account_jwks_verifier: &verifier,
+                member_a4: Some(A4AdmissionInputs {
+                    envelope: &valid["envelope"],
+                    fed_cloud_key: &pin,
+                    expected_account_ulid: "acct-a4-valid",
+                    recorded_epoch: None,
+                    recorded_device_x25519: None,
+                }),
+            })
+        };
+        assert!(admit(Some("acct-a4-valid")).is_ok());
+        assert!(
+            matches!(
+                admit(Some("account-A")),
+                Err(OrgBindingRefusal::A4WrongAccount { .. })
+            ),
+            "A4 account must match the roster account"
+        );
+        assert!(
+            admit(None).is_err(),
+            "missing membership identity must fail closed"
+        );
+    }
+
     fn claims() -> ServiceJwtClaims {
         ServiceJwtClaims {
             alg: SERVICE_BINDING_ALG.to_string(),
@@ -960,7 +1071,10 @@ mod tests {
                 binding: &binding,
                 service_jwt: "compact-jws",
                 bundle_epoch_watermark: 9,
-                roster_entry: &roster(),
+                roster_entry: &RosterEntry {
+                    account: Some(account.into()),
+                    ..roster()
+                },
                 now_ms,
                 enrolled_service_pubkey_lookup: &lookup,
                 account_jwks_verifier: &verifier,
@@ -1201,7 +1315,7 @@ mod tests {
             gate.consult(1),
             Err(OrgBindingRefusal::BadBinding(_))
         ));
-        gate.hold_pending(Err(OrgBindingRefusal::PubkeySeamUnavailable));
+        gate.hold(7, Err(OrgBindingRefusal::PubkeySeamUnavailable));
         gate.start_generation(7);
         assert_eq!(
             gate.consult(6),

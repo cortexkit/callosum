@@ -95,6 +95,124 @@ fn initialize_trust_store(path: &Path) {
     drop(FedStore::open(&trust_store_descriptor(path)).unwrap());
 }
 
+#[test]
+fn trust_retirement_drops_exposure() {
+    use fed_module::store::{export_trust_document, rdv_cli_retire_roster_entry};
+    let temp = TempDir::new("trust-retire-exposure");
+    let source = temp.path.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let path = source.join("store.db");
+    let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let entry = store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    rusqlite::Connection::open(&path).unwrap().execute("INSERT INTO fed_exposure (peer_pubkey_hex, org_grant_exposure, exposure_provenance, exposure_generation, authority_generation) VALUES (?1, '[]', 'org_grant', 4, 9)", [peer.to_hex()]).unwrap();
+    let document = temp.path.join("trust.json");
+    std::fs::write(&document, export_trust_document(&path).unwrap().bytes).unwrap();
+    rdv_cli_retire_roster_entry(&path, &peer.to_hex(), entry.roster_version, false).unwrap();
+    let target = temp.path.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::copy(
+        source.join("roster-retirements.jsonl"),
+        target.join("roster-retirements.jsonl"),
+    )
+    .unwrap();
+    let imported = import_trust(&document, &target);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let restored = FedStore::open(&trust_store_descriptor(&target.join("store.db"))).unwrap();
+    assert!(restored.roster_entry(peer).unwrap().is_none());
+    assert!(
+        restored.exposure_record(peer).unwrap().is_none(),
+        "import must discard retired exposure projections"
+    );
+}
+
+#[test]
+fn failed_repair_does_not_unretire_an_old_trust_document() {
+    use fed_module::store::{export_trust_document, rdv_cli_retire_roster_entry};
+    let temp = TempDir::new("failed-repair");
+    let source = temp.path.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let path = source.join("store.db");
+    let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    let local_key = temp.path.join("local.key");
+    let peer_key = temp.path.join("peer.key");
+    keygen(&local_key);
+    let (peer_hex, _) = keygen(&peer_key);
+    let peer = PublicKey::from_hex(&peer_hex).unwrap();
+    let entry = store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    let old = export_trust_document(&path).unwrap().bytes;
+    rdv_cli_retire_roster_entry(&path, &peer_hex, entry.roster_version, false).unwrap();
+    let post_retirement = export_trust_document(&path).unwrap().bytes;
+    let profile = temp.path.join("profile.json");
+    run_ok(&[
+        "add-peer",
+        profile.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_hex,
+    ]);
+    let args = [
+        "pair",
+        profile.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        path.to_str().unwrap(),
+    ];
+    let opened = stdout(&args);
+    let code = opened.lines().next().unwrap();
+    let failed = cli_command()
+        .args(args)
+        .args(["--confirm-code", code])
+        .env("CK_CALLOSUM_TEST_FAULT_REPAIR_BEFORE_COMMIT", "1")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("injected pairing fault before commit")
+    );
+    let source_store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    assert!(source_store.roster_entry(peer).unwrap().is_none());
+    drop(source_store);
+    for (name, bytes) in [("old", old), ("post", post_retirement)] {
+        let document = temp.path.join(format!("{name}.json"));
+        std::fs::write(&document, bytes).unwrap();
+        let target = temp.path.join(name);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::copy(
+            source.join("roster-retirements.jsonl"),
+            target.join("roster-retirements.jsonl"),
+        )
+        .unwrap();
+        let imported = import_trust(&document, &target);
+        assert!(
+            imported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+        let restored = FedStore::open(&trust_store_descriptor(&target.join("store.db"))).unwrap();
+        assert!(
+            restored.roster_entry(peer).unwrap().is_none(),
+            "failed Repair must not suppress retirement in the {name} document"
+        );
+    }
+}
+
 fn seed_full_trust_store(path: &Path) -> TrustFixture {
     let store = FedStore::open(&trust_store_descriptor(path)).unwrap();
     let fixture = TrustFixture {

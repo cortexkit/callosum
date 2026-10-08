@@ -201,6 +201,7 @@ pub(crate) async fn reconcile_peer(
     }
 
     let query_pacer = EffectStatusQueryPacer::new();
+    let mut poisoned = store.is_peer_epoch_poisoned(&peer_fp, &peer_ledger_epoch);
 
     // The highest recorded row is a same-epoch tripwire against false complete misses.
     // Its outcome is already durable locally, so an omitted response body still
@@ -243,13 +244,14 @@ pub(crate) async fn reconcile_peer(
                 );
                 if let Err(error) = store.poison_peer_epoch(&peer_fp, &peer_ledger_epoch, &reason) {
                     tracing::error!(target: "recovery", "failed to persist epoch poison for peer {peer_fp}: {error}");
+                    return ReconcileResult::Incomplete;
                 } else if let Some(owner) = context.owner.as_ref() {
                     owner.poison_epoch(&peer_ledger_epoch);
                 }
                 tracing::error!(target: "recovery",
                     "FED_LEDGER_EPOCH_POISON peer={peer_fp} epoch={peer_ledger_epoch}: {reason}"
                 );
-                return ReconcileResult::Incomplete;
+                poisoned = true;
             }
         }
     }
@@ -343,12 +345,15 @@ pub(crate) async fn reconcile_peer(
         if let Some(owner) = context.owner.as_ref() {
             owner.deliver(effect, settlement).await;
         }
-        advance_watermark(&store, &peer_fp, &handle).await;
+        if !poisoned {
+            advance_watermark(&store, &peer_fp, &handle).await;
+        }
     }
 
     match store.send_log_unsettled_for_peer(&peer_fp) {
         Ok(rows)
-            if rows.is_empty()
+            if !poisoned
+                && rows.is_empty()
                 && context
                     .owner
                     .as_ref()
@@ -586,6 +591,79 @@ async fn advance_watermark(store: &FedStore, peer_fp: &str, handle: &SessionHand
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn poisoned_reconnect_classifies_unsettled_misses_without_crossing_the_sentinel() {
+        for complete in [false, true] {
+            let mut harness = Harness::new_with_peer_features_and_keepalive(
+                vec![FEATURE_EFFECTS_V1.to_string()],
+                1_000,
+            )
+            .await;
+            let sentinel = harness.insert_unsettled(5);
+            assert!(settle_recorded(
+                &harness.store,
+                &harness.admission,
+                &sentinel,
+                CallFrameKind::Response,
+                b"recorded"
+            ));
+            let recovery = harness.spawn_recovery();
+            assert_eq!(harness.next_status_query().await, sentinel);
+            harness
+                .send_status(&sentinel, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+            assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+            assert!(harness
+                .store
+                .is_peer_epoch_poisoned(&harness.peer_fp, "peer-ledger-epoch"));
+            let unsettled = harness.insert_unsettled(6);
+            let reconnect = harness.spawn_recovery();
+            assert_eq!(harness.next_status_query().await, sentinel);
+            harness
+                .send_status(&sentinel, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+            assert_eq!(
+                timeout(Duration::from_millis(500), harness.next_status_query())
+                    .await
+                    .expect("poisoned reconnect must query unsettled rows"),
+                unsettled
+            );
+            harness
+                .send_status(
+                    &unsettled,
+                    EffectStatusKind::NotFound,
+                    None,
+                    complete,
+                    vec![],
+                )
+                .await;
+            assert_eq!(
+                reconnect.await.unwrap(),
+                ReconcileResult::Incomplete,
+                "poison must keep transport admission closed"
+            );
+            assert_eq!(
+                harness
+                    .store
+                    .send_log_get(&unsettled)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "ambiguous"
+            );
+            match harness.next_peer_frame(Duration::from_secs(2)).await.header {
+                FedHeader::Keepalive {
+                    confirmed_watermark,
+                    ..
+                } => assert!(
+                    confirmed_watermark.is_none(),
+                    "poisoned reconciliation must not publish a watermark past the sentinel"
+                ),
+                other => panic!("expected keepalive, got {other:?}"),
+            }
+            harness.cleanup();
+        }
+    }
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::{
         frame::{encode_frame, FedFrame, FedHeader, FrameAssembler},
@@ -629,6 +707,17 @@ mod tests {
         }
 
         async fn new_with_peer_features(peer_features: Vec<String>) -> Self {
+            Self::new_with_peer_features_and_keepalive(
+                peer_features,
+                fed_core::profile::MAX_KEEPALIVE_MS,
+            )
+            .await
+        }
+
+        async fn new_with_peer_features_and_keepalive(
+            peer_features: Vec<String>,
+            keepalive_ms: u64,
+        ) -> Self {
             let root = temp_dir("recovery");
             let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
             let alice = DeviceKeypair::generate().unwrap();
@@ -642,8 +731,10 @@ mod tests {
                 respond(&mut peer_stream, &bob, &pinned),
             );
             let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
-            let origin_params = params("origin", store.incarnation());
+            let mut origin_params = params("origin", store.incarnation());
             let mut peer_params = params("peer", PEER_INCARNATION);
+            origin_params.keepalive_interval_ms = keepalive_ms;
+            peer_params.keepalive_interval_ms = keepalive_ms;
             peer_params.features = peer_features;
             let (origin_negotiated, peer_negotiated) = tokio::join!(
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),

@@ -525,7 +525,19 @@ mod tests {
     }
 
     fn seed_recorded(store: &FedStore, peer_fp: &str, effect: &EffectRef) {
-        store.ledger_admit(peer_fp, effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record(peer_fp, effect, "response", b"ok", 0)
             .unwrap();
@@ -674,7 +686,17 @@ mod tests {
 
         let orphan = effect(INCARNATION, 6);
         store
-            .ledger_admit_reserved(peer_fp, &orphan, 9, 0, None)
+            .ledger_admit_typed(
+                peer_fp,
+                &orphan,
+                9,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store.abandon_admitted(peer_fp, &orphan);
         assert!(store.has_queued_orphan_releases(peer_fp));
@@ -1225,7 +1247,19 @@ mod tests {
         let (store, dir) = temp_store("retention-orphan-maintenance");
         let peer_fp = "peer-orphan-maintenance";
         let effect = effect(INCARNATION, 1);
-        store.ledger_admit(peer_fp, &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store.abandon_admitted(peer_fp, &effect);
         let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 10);
         let retention = make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability));
@@ -1264,7 +1298,19 @@ mod tests {
             incarnation: INCARNATION.to_string(),
             seq: 7,
         };
-        store.ledger_admit("peer-fp", &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                "peer-fp",
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
 
         let dispatch = Arc::new(CountingDispatch {
             calls: AtomicUsize::new(0),
