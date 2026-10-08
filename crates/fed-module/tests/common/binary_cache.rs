@@ -115,9 +115,48 @@ fn prune(root: &Path, name: &str, current: &Path) {
     }
 }
 
+type BuildKey = (PathBuf, PathBuf, String);
+type ResolvedBuilds = Mutex<BTreeMap<BuildKey, PathBuf>>;
+
+/// Source inputs are stable for a test process. Resolve each repo/target/name
+/// once, before later rig starts reuse the immutable content-addressed path.
 pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> PathBuf {
-    let cache = cache_root();
-    fs::create_dir_all(&cache).expect("create test binary cache");
+    static BUILDS: ResolvedBuilds = Mutex::new(BTreeMap::new());
+    build_binary_with_runner(&BUILDS, &cache_root(), root, target, name, |command| {
+        command.output()
+    })
+}
+
+fn build_binary_with_runner(
+    builds: &ResolvedBuilds,
+    cache: &Path,
+    root: &Path,
+    target: Option<&Path>,
+    name: &str,
+    mut run: impl FnMut(&mut std::process::Command) -> io::Result<std::process::Output>,
+) -> PathBuf {
+    let root = root
+        .canonicalize()
+        .expect("binary source repository exists");
+    let target_dir = target
+        .map(|path| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            }
+        })
+        .unwrap_or_else(|| root.join("target"));
+    let target_dir = target_dir.canonicalize().unwrap_or(target_dir);
+    let key = (root.clone(), target_dir.clone(), name.to_string());
+    // Hold this lock through publication so concurrent starts also build once.
+    let mut builds = builds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(path) = builds.get(&key) {
+        return path.clone();
+    }
+    fs::create_dir_all(cache).expect("create test binary cache");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -126,28 +165,23 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
         .open(cache.join(".build.lock"))
         .expect("open test binary build lock");
     fs2::FileExt::lock_exclusive(&lock).expect("lock test binary builds");
-    let source = target
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.join("target"))
-        .join("debug")
-        .join(name);
+    let source = target_dir.join("debug").join(name);
     for attempt in 1..=3 {
         let mut command = std::process::Command::new(env!("CARGO"));
         // Refuse a stale sibling lockfile instead of rewriting another checkout's Cargo.lock.
         command
-            .current_dir(root)
+            .current_dir(&root)
             .args(["build", "--locked", "--bin", name]);
-        if let Some(target) = target {
-            command.env("CARGO_TARGET_DIR", target);
+        if target.is_some() {
+            command.env("CARGO_TARGET_DIR", &target_dir);
         }
         // Capture the build's output rather than inheriting the test's stdio.
         // Inherited, cargo's progress lines ("Finished ...", "Blocking waiting
         // for file lock ...") land in the middle of libtest's own
         // `test NAME ... ok` lines, which breaks anything that parses the test
         // run's output. A failed build still shows everything cargo printed.
-        let output = command
-            .output()
-            .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
+        let output =
+            run(&mut command).unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
         assert!(
             output.status.success(),
             "building {name} in {} failed ({}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -158,8 +192,10 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
         );
         match read_source(&source) {
             Ok((bytes, permissions)) => {
-                return install(&cache, name, &bytes, permissions, || {}, |_| {})
-                    .unwrap_or_else(|e| panic!("cache {name} from {}: {e}", source.display()))
+                let path = install(cache, name, &bytes, permissions, || {}, |_| {})
+                    .unwrap_or_else(|e| panic!("cache {name} from {}: {e}", source.display()));
+                builds.insert(key, path.clone());
+                return path;
             }
             Err(error) if attempt < 3 && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => panic!(
@@ -307,6 +343,84 @@ mod tests {
     fn copy(source: &Path, cache: &Path) -> PathBuf {
         let (bytes, permissions) = read_source(source).unwrap();
         install(cache, "fixture", &bytes, permissions, || {}, |_| {}).unwrap()
+    }
+
+    fn successful_build() -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn binary_resolution_builds_once_per_process_key() {
+        let (dir, source, cache) = fixture();
+        let builds = ResolvedBuilds::new(BTreeMap::new());
+        let target = dir.0.join("target");
+        fs::create_dir_all(target.join("debug")).unwrap();
+        let mut invocations = 0;
+        let mut resolve = || {
+            build_binary_with_runner(&builds, &cache, &dir.0, None, "fixture", |command| {
+                invocations += 1;
+                assert_eq!(
+                    command.get_current_dir(),
+                    Some(dir.0.canonicalize().unwrap().as_path())
+                );
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["build", "--locked", "--bin", "fixture"]
+                );
+                fs::copy(&source, target.join("debug/fixture"))?;
+                Ok(successful_build())
+            })
+        };
+        let first = resolve();
+        let before = fs::metadata(&first).unwrap();
+        // A hit must skip cargo, reading its mutable output, and publication.
+        fs::remove_file(target.join("debug/fixture")).unwrap();
+        let second = resolve();
+        assert_eq!(invocations, 1, "the second resolve must not invoke cargo");
+        assert_eq!(first, second);
+        assert_eq!(first.file_name().unwrap(), "fixture-ba7816bf8f01cfea");
+        let after = fs::metadata(second).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    }
+
+    #[test]
+    fn binary_resolution_separates_repository_target_and_name() {
+        let (dir, source, cache) = fixture();
+        let builds = ResolvedBuilds::new(BTreeMap::new());
+        let mut invocations = 0;
+        for (repo, target, name) in [
+            ("repo-a", "target-a", "fixture"),
+            ("repo-a", "target-a", "fixture"),
+            ("repo-b", "target-a", "fixture"),
+            ("repo-a", "target-b", "fixture"),
+            ("repo-a", "target-a", "other"),
+        ] {
+            let root = dir.0.join(repo);
+            let target = dir.0.join(target);
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(target.join("debug")).unwrap();
+            let path =
+                build_binary_with_runner(&builds, &cache, &root, Some(&target), name, |command| {
+                    invocations += 1;
+                    assert!(command
+                        .get_envs()
+                        .any(|(key, value)| key == "CARGO_TARGET_DIR"
+                            && value == Some(target.canonicalize().unwrap().as_os_str())));
+                    fs::copy(&source, target.join("debug").join(name))?;
+                    Ok(successful_build())
+                });
+            assert_eq!(fs::read(path).unwrap(), b"abc");
+        }
+        assert_eq!(
+            invocations, 4,
+            "only identical build keys share a resolution"
+        );
     }
 
     #[test]
