@@ -80,6 +80,12 @@ are versioned by path (`/v1/…`) and remain stable while supported.
 All rdv-wire JSON (HTTP bodies, WS text messages, signed payloads):
 
 - UTF-8, no BOM. Duplicate keys anywhere → reject the whole message.
+- Only the four ASCII JSON whitespace characters (space U+0020, tab U+0009,
+  line feed U+000A, and carriage return U+000D) are insignificant between tokens.
+  Any other character used as whitespace outside a string, including U+00A0,
+  U+2028 and U+FEFF (also as a leading byte-order mark), is a parse error.
+- `__proto__` is an ordinary object key, preserved and sorted like every other
+  key in the canonical form, never interpreted as an object's prototype.
 - Unknown top-level fields → reject for device→server messages
   (anti-smuggling: the server is the receiver, and a device is not
   trusted). server→device messages tolerate unknown fields (forward

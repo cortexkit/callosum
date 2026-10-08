@@ -41,11 +41,15 @@ agree on behaviour.
   `value` (any key order) through the canonicalizer MUST produce exactly
   the `canonical` string (byte-for-byte, UTF-8). Anchors key-sort at every
   depth, decimal-string numerics, control-char escaping, literal NFC
-  non-ASCII, array order preservation.
+  non-ASCII, array order preservation, and ordinary sorted keys named
+  `__proto__` or `constructor`.
 - `parse-reject.jsonl` — each line `{name, raw, reason}`: feeding the `raw`
   bytes to the strict rdv-wire parser MUST reject. Covers duplicate keys,
   JSON number literals in signed payloads, non-NFC strings, and
-  non-minimal string escapes (solidus, uppercase hex, escaped printable).
+  non-minimal string escapes (solidus, uppercase hex, escaped printable),
+  non-ASCII whitespace between tokens, BOMs, and non-object top-level values.
+  Unicode escapes in the outer JSONL `raw` string decode to literal UTF-8
+  bytes passed to the parser, not to escapes inside the tested document.
 - `nesting-depth.jsonl` — each line `{name, array_depth, valid}`: wraps a
   string leaf in `array_depth` arrays under one root object. Both parsers
   MUST accept 128 total containers and reject the 129th.
