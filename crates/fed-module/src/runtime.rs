@@ -580,8 +580,11 @@ pub struct Shared {
     /// receiver closure look like an incompatible daemon.
     pub catalog_tx: watch::Sender<CatalogWatchValue>,
     /// Established sessions only, keyed by the pinned peer fingerprint.
-    /// Values retain the owner's stable `Arc<Peer>` address and keepalive cadence,
-    /// so delayed teardown cannot remove a replacement manager's entry.
+    /// Each value is a pair: the first integer is the owning manager's `Peer`
+    /// address (`std::ptr::from_ref(peer) as usize`), used only for identity
+    /// comparison; the second is its keepalive interval in milliseconds. The
+    /// manager's `Arc<Peer>` keeps that address stable through teardown, so a late
+    /// teardown from an old manager cannot remove a new manager's entry.
     pub active_peers: StdMutex<HashMap<String, (usize, u64)>>,
     /// Wakes the hub whenever the active-set cadence may have changed.
     pub catalog_hub_wake: Notify,
@@ -6158,11 +6161,17 @@ impl PeerLinkHandle {
                         body: frame.body.clone(),
                     });
                     tokio::pin!(send);
-                    // Poll SessionHandle::send and publish its stamp while holding
-                    // PeerLinkHandle::state, the mutex also used to enter draining.
-                    // A pending poll is waiting for a session command-queue slot and
-                    // releases the mutex. A link-state wake drops that send future
-                    // before parking the still-unwritten call on the draining gate.
+                    // The written_on stamp records the session generation whose
+                    // command queue accepted this call, not a completed socket write.
+                    // Poll SessionHandle::send and set that stamp while holding
+                    // PeerLinkHandle::state, the mutex also used to enter Draining.
+                    // Draining retires the current session for rotation; new origin
+                    // calls wait for its successor rather than enter the old queue.
+                    // A pending send waits for a command-queue slot and releases the
+                    // mutex. Dropping that pending future on a link-state wake leaves
+                    // the call unqueued, so this send wrote nothing. If the link is
+                    // draining, the loop parks the call until a successor is ready
+                    // or the call's wait budget expires.
                     let enqueue = std::future::poll_fn(|cx| {
                         let state = self.state.lock().expect("peer link session slot poisoned");
                         let current = match &*state {
@@ -14273,10 +14282,15 @@ impl PeerSession {
         }
     }
 
-    /// Build and send the peer-filtered snapshot for a new daemon generation.
-    /// The wire generation remains independently minted per peer. Failed sends
-    /// deliberately leave the daemon generation stale so the prune tick retries;
-    /// byte-cap rejection retains the key until catalog or authority inputs change.
+    /// Build and send a peer-filtered catalog snapshot. The wire generation is
+    /// the per-peer counter carried in the snapshot frame, minted independently
+    /// by `next_catalog_generation()`. The daemon generation (`local.generation`)
+    /// is the local catalog version from which the snapshot body is built.
+    /// A failed send does not advance the remembered daemon generation in
+    /// `last_sent_catalog`, so the periodic tick retries it. A byte-cap rejection
+    /// caches the catalog/authority key: the cap is fixed for this session, so
+    /// rebuilding the same over-cap body cannot succeed until the local catalog
+    /// or the peer's exposure authority changes.
     async fn send_snapshot(
         &self,
         local: &LocalCatalog,
@@ -17275,7 +17289,8 @@ mod tests {
         shared.register_active_peer(&old);
         shared.unregister_active_peer(&old);
         shared.register_active_peer(&new);
-        // Model delayed retirement after a new owner has taken the key, in both debug and release.
+        // Simulate an old manager's teardown arriving after its replacement has
+        // registered the same peer fingerprint.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared.unregister_active_peer(&old)
         }));
@@ -17752,7 +17767,9 @@ mod tests {
         assert!(!guard.commit_succeeded());
         let drain = start_guard_drain(&authority).await;
         guard.disarm();
-        // Keep the guard alive, as it is while watermark enqueue is backpressured.
+        // A watermark update waits for a slot when the session's command queue
+        // is full. Holding the guard here models it remaining alive throughout
+        // that wait in the terminal settlement task.
         expect_prompt_guard_drain(&authority, drain).await;
     }
 
