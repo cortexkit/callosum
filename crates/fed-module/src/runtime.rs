@@ -13071,9 +13071,6 @@ impl EffectStatusLimiter {
         self.last_refill = now;
         self.tokens =
             (self.tokens + elapsed * EFFECT_STATUS_RATE_PER_SECOND).min(EFFECT_STATUS_RATE_BURST);
-        if self.tokens >= 1.0 {
-            self.rate_limited_once = false;
-        }
     }
 }
 
@@ -26445,6 +26442,24 @@ mod tests {
             "/tests/it/serving_effects_v2.rs"
         ));
         serving_effects_v2_tests!();
+    }
+
+    #[test]
+    fn underfunded_effect_status_lists_busy_once_then_drop() {
+        let now = Instant::now();
+        let mut limiter = EffectStatusLimiter::new();
+        limiter.last_refill = now;
+        assert!(matches!(limiter.admit_at(1, now), EffectStatusAdmission::Admit));
+        limiter.finish();
+        assert!(matches!(limiter.admit_at(32, now), EffectStatusAdmission::Busy));
+        assert!(
+            matches!(limiter.admit_at(32, now), EffectStatusAdmission::Drop),
+            "underfunded lists must not amplify busy replies"
+        );
+        assert_eq!(limiter.outstanding, 0);
+        assert!(matches!(limiter.admit_at(1, now), EffectStatusAdmission::Admit));
+        limiter.finish();
+        assert!(matches!(limiter.admit_at(32, now), EffectStatusAdmission::Busy));
     }
 
     #[test]
