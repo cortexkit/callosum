@@ -6158,9 +6158,11 @@ impl PeerLinkHandle {
                         body: frame.body.clone(),
                     });
                     tokio::pin!(send);
-                    // Poll enqueue and publish its stamp under the retirement lock.
-                    // A pending reserve releases the lock; rotation cancels it before
-                    // the old session can accept this still-unwritten call.
+                    // Poll SessionHandle::send and publish its stamp while holding
+                    // PeerLinkHandle::state, the mutex also used to enter draining.
+                    // A pending poll is waiting for a session command-queue slot and
+                    // releases the mutex. A link-state wake drops that send future
+                    // before parking the still-unwritten call on the draining gate.
                     let enqueue = std::future::poll_fn(|cx| {
                         let state = self.state.lock().expect("peer link session slot poisoned");
                         let current = match &*state {
@@ -6392,6 +6394,7 @@ struct PeerAdmissionState {
     latch_owner: Option<u64>,
     pending_exposure_retry: Option<ExposureRetryRequest>,
     exposure_retry_worker_active: bool,
+    exposure_retry_owner: Option<Arc<()>>,
     #[cfg(test)]
     exposure_retry_workers_spawned: u64,
     demand_generation: u64,
@@ -6430,6 +6433,10 @@ pub(crate) struct PeerAdmission {
     after_exposure_phase1: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     exposure_retry_shutdown: CancellationToken,
+    #[cfg(test)]
+    exposure_retry_dependency: StdMutex<Option<OneShotTestHook>>,
+    #[cfg(test)]
+    exposure_retry_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     reconnect_authority: Option<(PublicKey, Arc<RosterAuthority>)>,
     local_membership: Arc<LocalMembershipAuthority>,
     authority_domains: Arc<AuthorityDomains>,
@@ -6493,6 +6500,29 @@ struct ExposureRetryRequest {
     phase2_authority: u64,
     target: Option<Arc<[ExposeEntry]>>,
     record: DurableExposureRecord,
+}
+
+struct ExposureRetryOwner {
+    authority: Arc<PeerAdmission>,
+    token: Arc<()>,
+}
+
+impl Drop for ExposureRetryOwner {
+    fn drop(&mut self) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state
+            .exposure_retry_owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.token))
+        {
+            state.exposure_retry_worker_active = false;
+            state.exposure_retry_owner = None;
+        }
+    }
 }
 
 fn install_exposure_record_locked(
@@ -6579,6 +6609,7 @@ impl PeerAdmission {
                 latch_owner: None,
                 pending_exposure_retry: None,
                 exposure_retry_worker_active: false,
+                exposure_retry_owner: None,
                 #[cfg(test)]
                 exposure_retry_workers_spawned: 0,
                 demand_generation: 0,
@@ -6602,6 +6633,10 @@ impl PeerAdmission {
             after_exposure_phase1: StdMutex::new(None),
             exposure_context: None,
             exposure_retry_shutdown: CancellationToken::new(),
+            #[cfg(test)]
+            exposure_retry_dependency: StdMutex::new(None),
+            #[cfg(test)]
+            exposure_retry_task: StdMutex::new(None),
             reconnect_authority: None,
             local_membership: LocalMembershipAuthority::new(),
             authority_domains: Arc::new(AuthorityDomains::default()),
@@ -6970,19 +7005,34 @@ impl PeerAdmission {
             }
             state.pending_exposure_retry = Some(request);
             if state.exposure_retry_worker_active {
-                false
+                None
             } else {
                 state.exposure_retry_worker_active = true;
                 #[cfg(test)]
                 {
                     state.exposure_retry_workers_spawned += 1;
                 }
-                true
+                let owner = Arc::new(());
+                state.exposure_retry_owner = Some(Arc::clone(&owner));
+                Some(owner)
             }
         };
-        if spawn {
+        if let Some(token) = spawn {
             let authority = Arc::clone(self);
-            tokio::spawn(async move { authority.run_exposure_retry_worker().await });
+            let owner = ExposureRetryOwner {
+                authority: Arc::clone(self),
+                token,
+            };
+            let task =
+                tokio::spawn(async move { authority.run_exposure_retry_worker(owner).await });
+            #[cfg(test)]
+            {
+                *self.exposure_retry_task.lock().unwrap() = Some(task);
+            }
+            #[cfg(not(test))]
+            {
+                drop(task);
+            }
         }
     }
 
@@ -6990,19 +7040,34 @@ impl PeerAdmission {
         let spawn = {
             let mut state = self.state.lock().expect("peer admission lock poisoned");
             if state.pending_exposure_retry.is_none() || state.exposure_retry_worker_active {
-                false
+                None
             } else {
                 state.exposure_retry_worker_active = true;
                 #[cfg(test)]
                 {
                     state.exposure_retry_workers_spawned += 1;
                 }
-                true
+                let owner = Arc::new(());
+                state.exposure_retry_owner = Some(Arc::clone(&owner));
+                Some(owner)
             }
         };
-        if spawn {
+        if let Some(token) = spawn {
             let authority = Arc::clone(self);
-            tokio::spawn(async move { authority.run_exposure_retry_worker().await });
+            let owner = ExposureRetryOwner {
+                authority: Arc::clone(self),
+                token,
+            };
+            let task =
+                tokio::spawn(async move { authority.run_exposure_retry_worker(owner).await });
+            #[cfg(test)]
+            {
+                *self.exposure_retry_task.lock().unwrap() = Some(task);
+            }
+            #[cfg(not(test))]
+            {
+                drop(task);
+            }
         }
     }
 
@@ -7122,7 +7187,7 @@ impl PeerAdmission {
         published
     }
 
-    async fn run_exposure_retry_worker(self: Arc<Self>) {
+    async fn run_exposure_retry_worker(self: Arc<Self>, _owner: ExposureRetryOwner) {
         let Some((peer, store)) = self.exposure_context.as_ref().cloned() else {
             self.finish_exposure_retry_worker();
             return;
@@ -7158,6 +7223,13 @@ impl PeerAdmission {
                 }
             };
 
+            #[cfg(test)]
+            {
+                let hook = self.exposure_retry_dependency.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             match store.exposure_compare_and_swap(peer, request.cas_base, &request.record) {
                 Ok(true) => match store.exposure_record(peer) {
                     Ok(Some(committed)) => {
@@ -9009,6 +9081,26 @@ impl PeerAdmission {
         origin_clear && state.inbound_dispatches == 0
     }
 
+    fn lock_for_drop(&self) -> (std::sync::MutexGuard<'_, PeerAdmissionState>, bool) {
+        match self.state.lock() {
+            Ok(state) => (state, false),
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                // Poison means counters cannot be trusted. Fence admission directly
+                // without walking obligation transitions that assume intact counters.
+                state.gate = MutationGateState::Closed("peer admission state poisoned".to_string());
+                for generation in state.generations.values_mut() {
+                    generation.minting = false;
+                }
+                if let Some(session) = state.session.as_ref() {
+                    session.handle.fence();
+                    session.fence.cancel();
+                }
+                (state, true)
+            }
+        }
+    }
+
     async fn wait_for_drain(&self, deadline: tokio::time::Instant) -> bool {
         #[cfg(test)]
         self.drain_wait_entered.notify_one();
@@ -9161,15 +9253,15 @@ struct HandlerPermit {
 
 impl Drop for HandlerPermit {
     fn drop(&mut self) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let (mut state, poisoned) = self.authority.lock_for_drop();
         if let Some(provider) = state.providers.get_mut(&self.provider_generation) {
             provider.accepted_futures = provider.accepted_futures.saturating_sub(1);
         }
+        let gate = poisoned.then(|| state.gate.clone());
         drop(state);
+        if let Some(gate) = gate {
+            self.authority.mirror_gate(&gate);
+        }
         self.authority.changed.notify_waiters();
     }
 }
@@ -9236,12 +9328,13 @@ impl Drop for InboundDispatchGuard {
         let Some(authority) = self.authority.upgrade() else {
             return;
         };
-        let mut state = authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let (mut state, poisoned) = authority.lock_for_drop();
         state.inbound_dispatches = state.inbound_dispatches.saturating_sub(1);
+        let gate = poisoned.then(|| state.gate.clone());
         drop(state);
+        if let Some(gate) = gate {
+            authority.mirror_gate(&gate);
+        }
         authority.changed.notify_waiters();
     }
 }
@@ -9602,51 +9695,52 @@ impl MutationGuard {
 
 impl Drop for MutationGuard {
     fn drop(&mut self) {
-        let guard_state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .guards
-            .get(&self.id)
-            .map(|entry| entry.state);
-        match guard_state {
-            Some(MutationGuardState::Committing) => {
-                self.handoff("mutation task ended during intent commit");
-            }
-            Some(MutationGuardState::Armed) => {
-                self.handoff("mutation task ended before durable settlement");
-            }
-            Some(MutationGuardState::HandedOff) => {
-                let has_effect = self
-                    .authority
-                    .state
-                    .lock()
-                    .expect("peer admission lock poisoned")
-                    .guards
-                    .get(&self.id)
-                    .is_some_and(|entry| entry.effect.is_some());
-                if !has_effect {
-                    self.disarm();
+        let (mut state, poisoned) = self.authority.lock_for_drop();
+        let mut close_reason = None;
+        let mut guard_epoch = None;
+        if let Some(mut entry) = state.guards.remove(&self.id) {
+            guard_epoch = entry.peer_ledger_epoch.clone();
+            let retain_recovery =
+                entry.effect.is_some() && entry.state != MutationGuardState::Disarmed;
+            if let Some(obligations) = state.generations.get_mut(&entry.generation) {
+                match entry.state {
+                    MutationGuardState::Committing => {
+                        obligations.committing = obligations.committing.saturating_sub(1);
+                        close_reason =
+                            retain_recovery.then_some("mutation task ended during intent commit");
+                    }
+                    MutationGuardState::Armed => {
+                        obligations.armed = obligations.armed.saturating_sub(1);
+                        close_reason = retain_recovery
+                            .then_some("mutation task ended before durable settlement");
+                    }
+                    MutationGuardState::HandedOff if !retain_recovery => {
+                        obligations.recovery_owned = obligations.recovery_owned.saturating_sub(1);
+                    }
+                    MutationGuardState::HandedOff | MutationGuardState::Disarmed => {}
+                }
+                if retain_recovery && entry.state != MutationGuardState::HandedOff {
+                    obligations.recovery_owned = obligations.recovery_owned.saturating_add(1);
                 }
             }
-            Some(MutationGuardState::Disarmed) | None => {}
+            if retain_recovery {
+                entry.local_live = false;
+                entry.state = MutationGuardState::HandedOff;
+                state.guards.insert(self.id, entry);
+            }
         }
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
-        let remove = if let Some(entry) = state.guards.get_mut(&self.id) {
-            entry.local_live = false;
-            entry.state == MutationGuardState::Disarmed
-        } else {
-            false
-        };
-        if remove {
-            state.guards.remove(&self.id);
+        if let Some(reason) = close_reason.filter(|_| !poisoned) {
+            PeerAdmission::close_locked(&mut state, reason);
         }
+        PeerAdmission::retire_generations(&mut state);
+        let notify_compaction =
+            PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
+        let gate = state.gate.clone();
         drop(state);
+        self.authority.mirror_gate(&gate);
+        if notify_compaction {
+            self.authority.compaction_quiescent.notify_one();
+        }
         self.authority.changed.notify_waiters();
     }
 }
@@ -9709,6 +9803,30 @@ struct ProviderReconcileRetryState {
     next_token: u64,
     pending: Option<PendingProviderReconcile>,
     worker_active: bool,
+    worker_owner: Option<Arc<()>>,
+}
+
+struct ProviderRetryOwner {
+    link: Arc<PeerLink>,
+    token: Arc<()>,
+}
+
+impl Drop for ProviderRetryOwner {
+    fn drop(&mut self) {
+        let mut state = self
+            .link
+            .provider_reconcile_retry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state
+            .worker_owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.token))
+        {
+            state.worker_active = false;
+            state.worker_owner = None;
+        }
+    }
 }
 
 enum ProviderReconcileWorkerStep {
@@ -9733,6 +9851,10 @@ struct PeerLink {
     catalog_parse_permits: Arc<Semaphore>,
     provider_reconcile_retry: StdMutex<ProviderReconcileRetryState>,
     provider_reconcile_wake: Notify,
+    #[cfg(test)]
+    provider_retry_dependency: StdMutex<Option<OneShotTestHook>>,
+    #[cfg(test)]
+    provider_retry_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(test)]
     before_provider_reconcile: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
@@ -9784,6 +9906,10 @@ impl PeerLink {
             catalog_parse_permits: Arc::clone(&runtime.shared.catalog_parse_permits),
             provider_reconcile_retry: StdMutex::new(ProviderReconcileRetryState::default()),
             provider_reconcile_wake: Notify::new(),
+            #[cfg(test)]
+            provider_retry_dependency: StdMutex::new(None),
+            #[cfg(test)]
+            provider_retry_task: StdMutex::new(None),
             #[cfg(test)]
             before_provider_reconcile: StdMutex::new(None),
             #[cfg(test)]
@@ -10137,15 +10263,29 @@ impl PeerLink {
                 retry_sleep_counted: false,
             });
             if state.worker_active {
-                false
+                None
             } else {
                 state.worker_active = true;
-                true
+                let owner = Arc::new(());
+                state.worker_owner = Some(Arc::clone(&owner));
+                Some(owner)
             }
         };
         self.provider_reconcile_wake.notify_one();
-        if start_worker {
-            tokio::spawn(Arc::clone(self).run_provider_reconcile_worker());
+        if let Some(token) = start_worker {
+            let owner = ProviderRetryOwner {
+                link: Arc::clone(self),
+                token,
+            };
+            let task = tokio::spawn(Arc::clone(self).run_provider_reconcile_worker(owner));
+            #[cfg(test)]
+            {
+                *self.provider_retry_task.lock().unwrap() = Some(task);
+            }
+            #[cfg(not(test))]
+            {
+                drop(task);
+            }
         }
     }
 
@@ -10157,7 +10297,7 @@ impl PeerLink {
         self.provider_reconcile_wake.notify_one();
     }
 
-    async fn run_provider_reconcile_worker(self: Arc<Self>) {
+    async fn run_provider_reconcile_worker(self: Arc<Self>, _owner: ProviderRetryOwner) {
         loop {
             let step = {
                 let mut state = self
@@ -10200,6 +10340,14 @@ impl PeerLink {
                 ProviderReconcileWorkerStep::Run { token } => {
                     #[cfg(test)]
                     self.wait_before_provider_reconcile().await;
+
+                    #[cfg(test)]
+                    {
+                        let hook = self.provider_retry_dependency.lock().unwrap().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
 
                     let _peer_reconcile = self.catalog_processing.lock().await;
                     let pending = {
@@ -16792,6 +16940,222 @@ mod tests {
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
+    #[test]
+    fn retry_worker_owner_drop_preserves_replacement() {
+        let authority = PeerAdmission::new();
+        let old_token = Arc::new(());
+        let replacement = Arc::new(());
+        {
+            let mut state = authority.state.lock().unwrap();
+            state.exposure_retry_worker_active = true;
+            state.exposure_retry_owner = Some(Arc::clone(&replacement));
+        }
+        drop(ExposureRetryOwner {
+            authority: Arc::clone(&authority),
+            token: old_token,
+        });
+        assert!(authority.exposure_retry_state().0);
+        drop(ExposureRetryOwner {
+            authority: Arc::clone(&authority),
+            token: replacement,
+        });
+        assert!(!authority.exposure_retry_state().0);
+        let (root, shared) = catalog_test_shared("retry-owner-replacement", vec![]);
+        let manager = registry_test_manager(shared);
+        let link = manager.link;
+        let old_token = Arc::new(());
+        let replacement = Arc::new(());
+        {
+            let mut state = link.provider_reconcile_retry.lock().unwrap();
+            state.worker_active = true;
+            state.worker_owner = Some(Arc::clone(&replacement));
+        }
+        drop(ProviderRetryOwner {
+            link: Arc::clone(&link),
+            token: old_token,
+        });
+        assert!(link.provider_reconcile_retry.lock().unwrap().worker_active);
+        drop(ProviderRetryOwner {
+            link: Arc::clone(&link),
+            token: replacement,
+        });
+        assert!(!link.provider_reconcile_retry.lock().unwrap().worker_active);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_worker_panic_releases_owner() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        *link.provider_retry_dependency.lock().unwrap() =
+            Some(Box::new(|| panic!("fake provider dependency panic")));
+        let session_generation = link.admission.session_generation().unwrap();
+        link.enqueue_provider_reconcile(
+            session_generation,
+            1,
+            vec![provider_reconcile_test_module()],
+        );
+        let task = link.provider_retry_task.lock().unwrap().take().unwrap();
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(
+            !link.provider_reconcile_retry.lock().unwrap().worker_active,
+            "provider panic stranded retry ownership"
+        );
+        link.enqueue_provider_reconcile(
+            session_generation,
+            2,
+            vec![provider_reconcile_test_module()],
+        );
+        link.wait_for_provider_reconcile_attempts(1).await;
+        link.wait_for_provider_reconcile_quiescence().await;
+        assert_eq!(link.last_applied_generation(), Some(2));
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exposure_retry_worker_panic_releases_owner() {
+        let (root, store, authority, peer) = exposure_test_authority();
+        let request = ExposureRetryRequest {
+            token: 1,
+            cas_base: 0,
+            phase2_authority: 1,
+            target: None,
+            record: DurableExposureRecord {
+                org_grant_exposure: None,
+                exposure_provenance: ExposureProvenance::Local,
+                exposure_generation: 1,
+                authority_generation: 1,
+            },
+        };
+        {
+            let mut state = authority.state.lock().unwrap();
+            state.authority_generation = 1;
+            state.latch_owner = Some(1);
+        }
+        *authority.exposure_retry_dependency.lock().unwrap() =
+            Some(Box::new(|| panic!("fake exposure dependency panic")));
+        authority.enqueue_exposure_retry(request.clone());
+        let task = authority
+            .exposure_retry_task
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(
+            !authority.exposure_retry_state().0,
+            "exposure panic stranded retry ownership"
+        );
+        let mut newer = request;
+        newer.token = 2;
+        authority.state.lock().unwrap().latch_owner = Some(2);
+        authority.enqueue_exposure_retry(newer);
+        let task = authority
+            .exposure_retry_task
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        task.await.unwrap();
+        assert_eq!(authority.exposure_retry_state(), (false, None, 2));
+        assert_eq!(
+            store
+                .exposure_record(peer)
+                .unwrap()
+                .unwrap()
+                .exposure_generation,
+            1
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn poisoned_authority_drop_does_not_abort_process() {
+        if let Ok(kind) = std::env::var("CALLOSUM_TEST_POISON_DROP") {
+            let authority = PeerAdmission::new();
+            let owned: Box<dyn std::any::Any> = match kind.as_str() {
+                "handler" => Box::new(HandlerPermit {
+                    authority: Arc::clone(&authority),
+                    provider_generation: 0,
+                    force_cancel: CancellationToken::new(),
+                    facts: SessionFacts {
+                        peer_incarnation: "probe".into(),
+                        peer_ledger_epoch: "probe".into(),
+                        peer_effects_v1: true,
+                        peer_max_body: 1024,
+                    },
+                }),
+                "inbound" => {
+                    authority.state.lock().unwrap().inbound_dispatches = 1;
+                    Box::new(InboundDispatchGuard {
+                        authority: Arc::downgrade(&authority),
+                    })
+                }
+                "mutation-preintent" => Box::new(authority.mint_guard(0)),
+                "mutation-committing" => {
+                    let mut guard = authority.mint_guard(0);
+                    guard.set_effect(EffectRef {
+                        incarnation: "probe".into(),
+                        seq: 1,
+                    });
+                    Box::new(guard)
+                }
+                "mutation-recovery" => {
+                    let mut guard = authority.mint_guard(0);
+                    guard.set_effect(EffectRef {
+                        incarnation: "probe".into(),
+                        seq: 1,
+                    });
+                    assert!(!guard.commit_succeeded());
+                    Box::new(guard)
+                }
+                _ => panic!("unknown drop guard"),
+            };
+            authority.state.lock().unwrap().gate = MutationGateState::Open;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _lock = authority.state.lock().unwrap();
+                panic!("poison authority state");
+            }));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _owned = owned;
+                panic!("first handled unwind");
+            }));
+            assert!(result.is_err());
+            let state = authority.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                matches!(state.gate, MutationGateState::Closed(_)),
+                "poisoned authority did not fail closed"
+            );
+            return;
+        }
+        let mut failed = Vec::new();
+        for kind in [
+            "handler",
+            "inbound",
+            "mutation-preintent",
+            "mutation-committing",
+            "mutation-recovery",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::tests::poisoned_authority_drop_does_not_abort_process",
+                    "--nocapture",
+                ])
+                .env("CALLOSUM_TEST_POISON_DROP", kind)
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                failed.push(format!("{kind}: {}", output.status));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "poisoned authority guard aborted during unwind: {failed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn snapshot_withdrawal_removes_discovered_health_and_router_rows() {
         for tunnel in ["established", "DOWN"] {
@@ -17324,7 +17688,7 @@ mod tests {
             &[b.clone(), a.clone()]
         ));
         assert_eq!(
-            exposure_intersection(&[a.clone(), a.clone(), b.clone()], &[a.clone()]),
+            exposure_intersection(&[a.clone(), a.clone(), b.clone()], std::slice::from_ref(&a)),
             vec![a]
         );
         let op = ExposeEntry::Operation {
