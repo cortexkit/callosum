@@ -580,7 +580,9 @@ pub struct Shared {
     /// receiver closure look like an incompatible daemon.
     pub catalog_tx: watch::Sender<CatalogWatchValue>,
     /// Established sessions only, keyed by the pinned peer fingerprint.
-    pub active_peers: StdMutex<HashMap<String, u64>>,
+    /// Values retain the owner's stable `Arc<Peer>` address and keepalive cadence,
+    /// so delayed teardown cannot remove a replacement manager's entry.
+    pub active_peers: StdMutex<HashMap<String, (usize, u64)>>,
     /// Wakes the hub whenever the active-set cadence may have changed.
     pub catalog_hub_wake: Notify,
     pub dispatch: Arc<ConsumerDispatchShared>,
@@ -609,7 +611,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .copied()
+            .map(|(_, keepalive)| *keepalive)
             .min()
             .unwrap_or(DEFAULT_KEEPALIVE_MS);
         Duration::from_millis(keepalive_ms)
@@ -617,24 +619,31 @@ impl Shared {
 
     fn register_active_peer(&self, peer: &Peer) {
         let fingerprint = peer.public_key.fingerprint();
-        let previous = self
-            .active_peers
+        self.active_peers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(fingerprint.clone(), peer.keepalive_interval_ms);
-        debug_assert!(previous.is_none(), "peer {fingerprint} was already active");
+            .insert(
+                fingerprint,
+                (
+                    std::ptr::from_ref(peer) as usize,
+                    peer.keepalive_interval_ms,
+                ),
+            );
         self.catalog_hub_wake.notify_one();
     }
 
     fn unregister_active_peer(&self, peer: &Peer) {
         let fingerprint = peer.public_key.fingerprint();
-        let removed = self
+        let mut active = self
             .active_peers
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&fingerprint);
-        debug_assert!(removed.is_some(), "peer {fingerprint} was not active");
-        if removed.is_some() {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .get(&fingerprint)
+            .is_some_and(|(owner, _)| *owner == std::ptr::from_ref(peer) as usize)
+        {
+            active.remove(&fingerprint);
+            drop(active);
             self.catalog_hub_wake.notify_one();
         }
     }
@@ -2175,6 +2184,7 @@ pub struct RendezvousRuntime {
     shared: Arc<Shared>,
     router: AcceptRouter,
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    peer_lifecycle: Arc<Mutex<()>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -2185,6 +2195,8 @@ pub struct RendezvousRuntime {
     before_grace_cas: Arc<StdMutex<Option<TestStageWait>>>,
     #[cfg(test)]
     live_candidate_applications: Arc<AtomicU64>,
+    #[cfg(test)]
+    before_peer_retire: Arc<StdMutex<Option<TestStageWait>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2301,6 +2313,8 @@ struct RendezvousPeerEntry {
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
     origin: PeerOrigin,
+    withdrawing: bool,
+    retired: CancellationToken,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.
@@ -2962,6 +2976,7 @@ impl RendezvousRuntime {
             shared,
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
+            peer_lifecycle: Arc::new(Mutex::new(())),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -2972,6 +2987,8 @@ impl RendezvousRuntime {
             before_grace_cas: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             live_candidate_applications: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            before_peer_retire: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -3139,6 +3156,8 @@ impl RendezvousRuntime {
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
+                withdrawing: false,
+                retired: CancellationToken::new(),
             },
         );
         // Close both creation windows without nesting the peer-map and gate
@@ -3177,7 +3196,12 @@ impl RendezvousRuntime {
     }
 
     pub fn peer_count(&self) -> usize {
-        self.peers.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|entry| !entry.withdrawing)
+            .count()
     }
 
     /// Publish a row during the replay-before-bind barrier. No durable write is
@@ -3624,6 +3648,21 @@ impl RendezvousRuntime {
     }
 
     async fn notify_registry_row_with_pubkey(&self, row: &RegistryRow, pubkey: PublicKey) {
+        let _lifecycle = loop {
+            let lifecycle = self.peer_lifecycle.lock().await;
+            let retiring = self
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&pubkey)
+                .filter(|entry| entry.withdrawing)
+                .map(|entry| entry.retired.clone());
+            let Some(retiring) = retiring else {
+                break lifecycle;
+            };
+            drop(lifecycle);
+            tokio::select! { () = retiring.cancelled() => {}, () = self.shared.shutdown.cancelled() => return }
+        };
         let existing_control = self
             .peers
             .lock()
@@ -3642,7 +3681,47 @@ impl RendezvousRuntime {
         }
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
         let runtime = self.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
-        tokio::spawn(runtime.run());
+        let registry = self.clone();
+        let admission = Arc::clone(&runtime.admission);
+        tokio::spawn(async move {
+            runtime.run().await;
+            #[cfg(test)]
+            {
+                let wait = registry.before_peer_retire.lock().unwrap().take();
+                if let Some(wait) = wait {
+                    let _ = wait.entered.send(());
+                    let _ = wait.release.await;
+                }
+            }
+            registry.retire_discovered_peer(pubkey, &admission);
+        });
+    }
+
+    fn retire_discovered_peer(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let retiring = peers.get(&pubkey).is_some_and(|entry| {
+            entry.withdrawing
+                && entry.origin == PeerOrigin::RendezvousDiscovered
+                && Arc::ptr_eq(&entry.admission, owner)
+        });
+        if !retiring {
+            return;
+        }
+        let entry = peers.remove(&pubkey).unwrap();
+        self.router
+            .inner
+            .senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pubkey);
+        if let Some((health, name)) = owner.health.as_ref() {
+            health
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(name);
+        }
+        entry.retired.cancel();
     }
 
     /// Reconcile a verified registry snapshot as authoritative account state.
@@ -3653,6 +3732,7 @@ impl RendezvousRuntime {
         rows: &[RegistryRow],
         authoritative_server_seq: u64,
     ) -> bool {
+        let _lifecycle = self.peer_lifecycle.lock().await;
         let parsed = rows
             .iter()
             .filter_map(|row| {
@@ -3782,21 +3862,15 @@ impl RendezvousRuntime {
                 return false;
             }
             let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-            let absent = peers
-                .iter()
-                .filter(|(pubkey, entry)| {
-                    !present.contains(pubkey) && entry.origin == PeerOrigin::RendezvousDiscovered
-                })
-                .map(|(pubkey, entry)| (*pubkey, entry.control.clone()))
-                .collect::<Vec<_>>();
-            for (pubkey, _) in &absent {
-                peers.remove(pubkey);
-            }
             peers
-                .iter()
-                .filter(|(pubkey, _)| !present.contains(pubkey))
-                .map(|(pubkey, entry)| (*pubkey, entry.control.clone()))
-                .chain(absent)
+                .iter_mut()
+                .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
+                .map(|(pubkey, entry)| {
+                    if entry.origin == PeerOrigin::RendezvousDiscovered {
+                        entry.withdrawing = true;
+                    }
+                    (*pubkey, entry.control.clone())
+                })
                 .collect::<Vec<_>>()
         };
         for (pubkey, control) in withdrawals {
@@ -16718,6 +16792,138 @@ mod tests {
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
+    #[tokio::test]
+    async fn snapshot_withdrawal_removes_discovered_health_and_router_rows() {
+        for tunnel in ["established", "DOWN"] {
+            let (root, shared) = catalog_test_shared("withdrawal-cleanup", vec![]);
+            let registry = RendezvousRuntime::new(
+                Arc::clone(&shared),
+                AcceptRouter::new(Arc::clone(&shared.store)),
+            );
+            let fixed = registry.add_peer_runtime(
+                peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public()),
+                PeerOrigin::StaticProfile,
+            );
+            let peer = DeviceKeypair::generate().unwrap().public();
+            registry
+                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer)
+                .await;
+            let (control, name) = {
+                let peers = registry.peers.lock().unwrap();
+                let entry = peers.get(&peer).unwrap();
+                (
+                    entry.control.clone(),
+                    entry.admission.health.as_ref().unwrap().1.clone(),
+                )
+            };
+            shared.health.set(&name, tunnel);
+            let (entered, retired) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            *registry.before_peer_retire.lock().unwrap() = Some(TestStageWait {
+                entered,
+                release: released,
+            });
+            assert!(registry.apply_registry_snapshot(&[], 1).await);
+            retired.await.unwrap();
+            release.send(()).unwrap();
+            control.tx.closed().await;
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                shared.health.snapshot()["peers"].get(&name).is_none(),
+                "withdrawn discovered health row retained"
+            );
+            assert!(
+                !registry.router.pinned_keys().contains(&peer),
+                "withdrawn dynamic Noise pin retained"
+            );
+            assert!(shared.health.snapshot()["peers"]
+                .get(&fixed.peer.name)
+                .is_some());
+            assert!(registry
+                .router
+                .pinned_keys()
+                .contains(&fixed.peer.public_key));
+            shared.shutdown.cancel();
+            drop((fixed, registry, shared));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_readd_waits_for_withdrawal_owner() {
+        let (root, shared) = catalog_test_shared("withdrawal-readd", vec![]);
+        let registry = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let peer = DeviceKeypair::generate().unwrap().public();
+        registry
+            .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer)
+            .await;
+        let old = Arc::clone(&registry.peers.lock().unwrap().get(&peer).unwrap().admission);
+        let (entered, waiting) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *registry.before_peer_retire.lock().unwrap() = Some(TestStageWait {
+            entered,
+            release: released,
+        });
+        assert!(registry.apply_registry_snapshot(&[], 1).await);
+        waiting.await.unwrap();
+        let readd_registry = registry.clone();
+        let readd = tokio::spawn(async move {
+            readd_registry
+                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer)
+                .await;
+        });
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !readd.is_finished(),
+            "re-add overlapped the withdrawing runtime owner"
+        );
+        assert!(Arc::ptr_eq(
+            &old,
+            &registry.peers.lock().unwrap().get(&peer).unwrap().admission
+        ));
+        release.send(()).unwrap();
+        readd.await.unwrap();
+        let replacement = Arc::clone(&registry.peers.lock().unwrap().get(&peer).unwrap().admission);
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        registry.retire_discovered_peer(peer, &old);
+        assert!(registry.router.pinned_keys().contains(&peer));
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &registry.peers.lock().unwrap().get(&peer).unwrap().admission
+        ));
+        shared.shutdown.cancel();
+        drop((registry, shared));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn active_registry_retirement_cannot_remove_a_replacement_owner() {
+        let (root, shared) = catalog_test_shared("active-owner", vec![]);
+        let old = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let new = clone_profile_peer(&old);
+        shared.register_active_peer(&old);
+        shared.unregister_active_peer(&old);
+        shared.register_active_peer(&new);
+        // Model delayed retirement after a new owner has taken the key, in both debug and release.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.unregister_active_peer(&old)
+        }));
+        assert!(
+            result.is_ok() && active_registry_len(&shared) == 1,
+            "old active owner removed its replacement"
+        );
+        shared.unregister_active_peer(&new);
+        drop(shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn listener_accept_errors_are_backed_off() {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -18120,7 +18326,10 @@ mod tests {
             .active_peers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session.peer.public_key.fingerprint(), 1);
+            .insert(
+                session.peer.public_key.fingerprint(),
+                (std::ptr::from_ref(session.peer.as_ref()) as usize, 1),
+            );
         let shared = Arc::clone(&session.shared);
         let task = tokio::spawn(session.run(events));
         assert!(matches!(
@@ -19431,6 +19640,8 @@ mod tests {
                     admission,
                     control: PeerControlHandle { tx: control_tx },
                     origin: PeerOrigin::StaticProfile,
+                    withdrawing: false,
+                    retired: CancellationToken::new(),
                 },
             );
         runtime
@@ -21896,6 +22107,8 @@ mod tests {
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
+                withdrawing: false,
+                retired: CancellationToken::new(),
             },
         )])));
         let record = LocalTombstoneRecord {
@@ -22054,6 +22267,8 @@ mod tests {
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
+                withdrawing: false,
+                retired: CancellationToken::new(),
             },
         )])));
         let record = LocalTombstoneRecord {
