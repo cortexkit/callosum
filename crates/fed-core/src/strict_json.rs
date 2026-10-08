@@ -208,8 +208,12 @@ mod tests {
     #[test]
     fn strict_entry_points_refuse_deep_descent_on_small_stack() {
         if let Ok(entry) = std::env::var("FED_JSON_DEPTH_CHILD") {
+            // 2 MiB: room for the legal 128 levels plus a large caller frame
+            // (Profile::parse) in an unoptimized x86_64 build, where 256 KiB
+            // overflowed. A missing guard would still overflow: 100,000 levels
+            // need far more than 2 MiB.
             std::thread::Builder::new()
-                .stack_size(256 * 1024)
+                .stack_size(2 * 1024 * 1024)
                 .spawn(move || {
                     for (open, close) in [("[", "]"), (r#"{"a":"#, "}")] {
                         let nested =
@@ -265,7 +269,7 @@ mod tests {
                 .unwrap();
             assert!(
                 output.status.success(),
-                "depth guard failed on 256 KiB stack for {entry}: {}",
+                "depth guard failed on a 2 MiB stack for {entry}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
