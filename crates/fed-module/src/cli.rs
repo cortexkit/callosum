@@ -256,6 +256,12 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
                 )
             })?
             .public();
+        let device_key_path = fs::canonicalize(&device_key_path).map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not resolve device key path: {e}"),
+            )
+        })?;
         let mut document = Value::Object(new_profile_document(&device_key_path));
         if address.is_none() {
             document
@@ -423,7 +429,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     }
     let statuses = peer_verification_statuses(store_path, &[peer], "peer set-profile")?;
     if !statuses[0].1 {
-        return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; compare ck callosum verify-code on both machines, open a pairing window, then confirm before changing exposure")));
+        return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; open a pairing window on both machines, compare the code printed when each window opens, then confirm before changing exposure")));
     }
     find_peer_object_mut(&mut loaded.document, &peer_name)?
         .insert("expose_profile".to_string(), Value::String(profile_name));
@@ -489,23 +495,25 @@ fn peer_verification_statuses(
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum verify-code <profile> --peer <name> [--confirm]",
+            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--store <store-path>]]",
         ));
     };
     let profile_path = Path::new(profile_path);
     let mut peer_name = None;
     let mut confirm = false;
+    let mut store_path = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             "--confirm" => {
                 confirm = true;
                 i += 1;
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm])"
+                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--store <store-path>]])"
                 )));
             }
         }
@@ -517,7 +525,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let mut code = verification_code(loaded.own_public_key, peer.public_key);
 
     if confirm {
-        let store_path = resolve_store_path(None).ok_or_else(|| {
+        let confirmation_store = resolve_store_path(store_path).ok_or_else(|| {
             CliError::new(
                 EXIT_FAILURE,
                 format!("confirmation requires --store <store-path> or {FED_STORE_PATH_ENV}"),
@@ -526,7 +534,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
         let peer_pubkey_hex = peer.public_key.to_hex();
         // Confirm exactly what the open window pinned, and print the code
         // that covers it: v2 when the window pinned a peer machine id.
-        let pinned_id = pinned_peer_id(&store_path, &peer_pubkey_hex)?;
+        let pinned_id = pinned_peer_id(&confirmation_store, &peer_pubkey_hex)?;
         let local_id = read_local_machine_id();
         refuse_peer_id_without_local_id(pinned_id.as_ref(), local_id.as_ref())?;
         code = pairing_code(
@@ -535,7 +543,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             peer.public_key,
             pinned_id.as_ref(),
         );
-        confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, pinned_id.as_ref())?;
+        confirm_pairing_ceremony(&confirmation_store, &peer_pubkey_hex, pinned_id.as_ref())?;
     }
 
     println!("{code}");
@@ -1209,7 +1217,7 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum pair <profile> --peer <name> --window <secs> [--peer-machine-id <id>] [--confirm-code <verify-code>] [--store <store-path>]";
+    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--store <store-path>]";
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(usage));
     };
@@ -1243,9 +1251,6 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             }
         }
     }
-    let window_secs = require_flag(window, "--window")?
-        .parse::<u64>()
-        .map_err(|_| CliError::usage("--window must be a decimal number of seconds"))?;
     let store_path = resolve_store_path(store_path).ok_or_else(|| {
         CliError::new(
             EXIT_FAILURE,
@@ -1289,6 +1294,9 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         peer_id.as_ref(),
     );
     let Some(confirm_code) = confirm_code else {
+        let window_secs = require_flag(window, "--window")?
+            .parse::<u64>()
+            .map_err(|_| CliError::usage("--window must be a decimal number of seconds"))?;
         let window_ms = window_secs
             .checked_mul(1000)
             .ok_or_else(|| CliError::usage("--window is too large to represent in milliseconds"))?;
@@ -1311,7 +1319,8 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
         return Err(CliError::new(
             EXIT_UNVERIFIED,
-            "verify-code mismatch; pairing window remains unaccepted".to_string(),
+            "verify-code mismatch; pairing window closed; open a new window before retrying"
+                .to_string(),
         ));
     }
     confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, peer_id.as_ref())?;

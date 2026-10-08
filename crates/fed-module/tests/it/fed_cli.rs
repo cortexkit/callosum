@@ -2124,6 +2124,213 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
     assert!(first_pairing.reenrollment_enrollment_id.is_none());
 }
 
+fn open_pairing_fixture(tag: &str) -> (TempDir, PathBuf, PathBuf, String, String) {
+    let temp = TempDir::new(tag);
+    let key = temp.path.join("local.key");
+    keygen(&key);
+    let (peer, _) = keygen(&temp.path.join("peer.key"));
+    let profile = temp.path.join("profile.json");
+    let store = temp.path.join("store.db");
+    run_ok(&[
+        "add-peer",
+        profile.to_str().unwrap(),
+        "--device-key",
+        key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer,
+    ]);
+    initialize_store(&store);
+    let opened = stdout(&[
+        "pair",
+        profile.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    let code = opened.lines().next().unwrap().to_owned();
+    (temp, profile, store, peer, code)
+}
+
+#[test]
+fn pair_confirmation_does_not_require_window() {
+    let (_temp, profile, store, peer, code) = open_pairing_fixture("confirm-without-window");
+    let output = run(&[
+        "pair",
+        profile.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--confirm-code",
+        &code,
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "confirmation must not require --window: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let db = FedStore::open(&store_descriptor(&store)).unwrap();
+    assert!(db
+        .roster_entry(PublicKey::from_hex(&peer).unwrap())
+        .unwrap()
+        .unwrap()
+        .effective_verified());
+    drop(db);
+    assert!(!pairing_window_open(&store, &peer));
+}
+
+#[test]
+fn pair_mismatch_reports_window_closed_and_reopen_required() {
+    let (_temp, profile, store, peer, _) = open_pairing_fixture("mismatch-message");
+    let output = run(&[
+        "pair",
+        profile.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        "wrong",
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!pairing_window_open(&store, &peer));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("pairing window closed") && error.contains("open a new window"),
+        "mismatch must explain closure and reopening: {error}"
+    );
+}
+
+#[test]
+fn verify_code_confirm_accepts_explicit_store() {
+    let (temp, profile, store, peer, _) = open_pairing_fixture("verify-explicit-store");
+    let output = cli_command()
+        .env_remove("FED_STORE_PATH")
+        .args([
+            "verify-code",
+            profile.to_str().unwrap(),
+            "--peer",
+            "peer",
+            "--confirm",
+            "--store",
+            store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "verify-code must accept explicit store: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!pairing_window_open(&store, &peer));
+    for path in [
+        temp.path.join("missing.db"),
+        temp.path.join("unmigrated.db"),
+    ] {
+        if path.file_name().unwrap() == "unmigrated.db" {
+            rusqlite::Connection::open(&path).unwrap();
+        }
+        let existed = path.exists();
+        let output = cli_command()
+            .env_remove("FED_STORE_PATH")
+            .args([
+                "verify-code",
+                profile.to_str().unwrap(),
+                "--peer",
+                "peer",
+                "--confirm",
+                "--store",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            path.exists(),
+            existed,
+            "confirmation must not create a store"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("start the daemon once"));
+    }
+}
+
+#[test]
+fn set_profile_repair_hint_names_pairing_window_code() {
+    let (_temp, profile, store, _, _) = open_pairing_fixture("pairing-hint");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+    doc["expose_profiles"] = serde_json::json!({"shared": {"expose": []}});
+    std::fs::write(&profile, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let output = run(&[
+        "peer",
+        "set-profile",
+        profile.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--profile",
+        "shared",
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("code printed") && error.contains("pairing window"),
+        "repair hint must name the pinned window code: {error}"
+    );
+}
+
+#[test]
+fn relative_device_key_profile_survives_different_daemon_cwd() {
+    let temp = TempDir::new("relative-key");
+    let key = temp.path.join("device.key");
+    let (public, _) = keygen(&key);
+    let (peer, _) = keygen(&temp.path.join("peer.key"));
+    let profile = temp.path.join("profile.json");
+    let output = cli_command()
+        .current_dir(&temp.path)
+        .args([
+            "add-peer",
+            profile.to_str().unwrap(),
+            "--device-key",
+            "device.key",
+            "--name",
+            "peer",
+            "--pubkey",
+            &peer,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let doc: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+    let stored_path = doc["device_key_path"].as_str().unwrap();
+    assert!(
+        Path::new(stored_path).is_absolute(),
+        "stored device key must be independent of daemon CWD"
+    );
+    let other = temp.path.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let loaded = cli_command()
+        .current_dir(&other)
+        .args(["fingerprint", stored_path])
+        .output()
+        .unwrap();
+    assert!(loaded.status.success());
+    assert_eq!(
+        DeviceKeypair::load(Path::new(stored_path))
+            .unwrap()
+            .public()
+            .to_hex(),
+        public
+    );
+}
+
 #[test]
 fn fed_cli_expired_pairing_ceremony_cannot_grant_trust() {
     let temp = TempDir::new("expired-pairing-ceremony");
