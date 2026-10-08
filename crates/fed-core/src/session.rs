@@ -303,6 +303,8 @@ pub enum CloseReason {
     PeerBye { code: String },
     /// We detected staleness (no authenticated traffic within the window).
     Stale,
+    /// Our full event queue prevented reads; peer silence was not adjudicated.
+    LocalOverload { queue: &'static str },
     /// Peer committed a protocol violation; we sent bye and closed.
     Violation { what: String },
     /// Transport reported an orderly WebSocket close.
@@ -933,6 +935,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 break 'pump CloseReason::Stale;
             }
             if acquisition.is_none() {
+                if pending_event.is_some() && now >= stale_at {
+                    break 'pump CloseReason::LocalOverload {
+                        queue: "session_events",
+                    };
+                }
                 if let Some(active) = &episode {
                     if now >= active.grace_at {
                         active.log("grace expired", stale_at);
@@ -2985,6 +2992,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn delivery_backpressure_with_buffered_keepalive_is_not_peer_stale() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        for _ in 0..CHANNEL_DEPTH {
+            driver
+                .events
+                .try_send(SessionEvent::RekeyDue {
+                    triggered_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(
+                &call_header(INC_B, 1, "stub", None, None, None, 300_000),
+                b"{}",
+            ),
+        );
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&keepalive_header(None), &[]),
+        );
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(handle.is_closed(), "receiver overload remains bounded");
+        for _ in 0..CHANNEL_DEPTH {
+            events.try_recv().unwrap();
+        }
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Frame(_))));
+        let closed = events.try_recv().unwrap();
+        assert!(
+            !matches!(closed, SessionEvent::Closed(CloseReason::Stale)),
+            "our unread healthy keepalive is not evidence of peer silence: {closed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn catalog_event_backpressure_is_not_clock_credit() {
         let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
         for _ in 0..CHANNEL_DEPTH {
@@ -3026,7 +3075,9 @@ mod tests {
         }
         assert!(matches!(
             events.try_recv(),
-            Ok(SessionEvent::Closed(CloseReason::Stale))
+            Ok(SessionEvent::Closed(CloseReason::LocalOverload {
+                queue: "session_events"
+            }))
         ));
     }
 
@@ -5537,8 +5588,13 @@ mod tests {
             }
         };
         assert!(
-            matches!(event, SessionEvent::Closed(CloseReason::Stale)),
-            "expected stale close while an event was pending, got {event:?}"
+            matches!(
+                event,
+                SessionEvent::Closed(CloseReason::LocalOverload {
+                    queue: "session_events"
+                })
+            ),
+            "expected local overload close while an event was pending, got {event:?}"
         );
         assert!(
             saw_call > 0,
