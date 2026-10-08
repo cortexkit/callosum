@@ -3778,6 +3778,9 @@ impl RendezvousRuntime {
         };
 
         let withdrawals = {
+            if !persisted {
+                return false;
+            }
             let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             let absent = peers
                 .iter()
@@ -5352,6 +5355,35 @@ pub(crate) const MSG1_RATE_BURST: u32 = 12;
 /// refused (see `listener_rate`).
 pub(crate) const MSG1_SOURCE_TABLE_CAP: usize = 4096;
 
+async fn accept_with_backoff<T, F, Fut>(mut accept: F, shutdown: &CancellationToken) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut delay = Duration::from_millis(100);
+    let mut last_log = None;
+    loop {
+        match tokio::select! { result = accept() => result, () = shutdown.cancelled() => return None }
+        {
+            Ok(accepted) => return Some(accepted),
+            Err(error) => {
+                let now = tokio::time::Instant::now();
+                if last_log
+                    .is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(30))
+                {
+                    tracing::warn!(target: "runtime", "listener accept failed; retrying with backoff: {error}");
+                    last_log = Some(now);
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {},
+                    () = shutdown.cancelled() => return None,
+                }
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
 /// The WAN listener: accept → probe attribution → handshake (pinned keys) → route to peer.
 ///
 /// Handshake failures and attributed probes close without sending a wire
@@ -5376,12 +5408,9 @@ pub async fn run_listener(
         MSG1_SOURCE_TABLE_CAP,
     );
     loop {
-        let accepted = tokio::select! {
-            r = listener.accept() => r,
-            () = shutdown.cancelled() => return,
-        };
-        let Ok((stream, addr)) = accepted else {
-            continue;
+        let Some((stream, addr)) = accept_with_backoff(|| listener.accept(), &shutdown).await
+        else {
+            return;
         };
         // Over the source's or the process-wide half-open cap: the stream is
         // dropped unread and unanswered (fed-wire §3.4).
@@ -6030,20 +6059,14 @@ impl PeerLinkHandle {
                         if handle.is_closed() {
                             PeerLinkSnapshot::ClosedHandle
                         } else {
-                            if let Some(stamp) = written_on {
-                                let _ = stamp.set(*generation);
-                            }
-                            PeerLinkSnapshot::Active(handle.clone())
+                            PeerLinkSnapshot::Active(handle.clone(), *generation)
                         }
                     }
                     PeerLinkState::Active { handle, generation } => {
                         if handle.is_closed() {
                             PeerLinkSnapshot::ClosedHandle
                         } else {
-                            if let Some(stamp) = written_on {
-                                let _ = stamp.set(*generation);
-                            }
-                            PeerLinkSnapshot::Active(handle.clone())
+                            PeerLinkSnapshot::Active(handle.clone(), *generation)
                         }
                     }
                     PeerLinkState::Draining { gate, .. } | PeerLinkState::Dormant(gate) => {
@@ -6055,11 +6078,47 @@ impl PeerLinkHandle {
             self.run_after_snapshot_hook();
 
             match snapshot {
-                PeerLinkSnapshot::Active(handle) => {
-                    return handle
-                        .send(frame)
-                        .await
-                        .map_err(|_| PeerLinkSendError::Closed);
+                PeerLinkSnapshot::Active(handle, generation) => {
+                    let send = handle.send(OutboundFrame {
+                        header_json: frame.header_json.clone(),
+                        body: frame.body.clone(),
+                    });
+                    tokio::pin!(send);
+                    // Poll enqueue and publish its stamp under the retirement lock.
+                    // A pending reserve releases the lock; rotation cancels it before
+                    // the old session can accept this still-unwritten call.
+                    let enqueue = std::future::poll_fn(|cx| {
+                        let state = self.state.lock().expect("peer link session slot poisoned");
+                        let current = match &*state {
+                            PeerLinkState::Active {
+                                generation: active, ..
+                            } => *active == generation,
+                            PeerLinkState::Draining {
+                                generation: active, ..
+                            } => !origin_call && *active == generation,
+                            _ => false,
+                        };
+                        if !current {
+                            return std::task::Poll::Ready(None);
+                        }
+                        match std::future::Future::poll(send.as_mut(), cx) {
+                            std::task::Poll::Ready(result) => {
+                                if result.is_ok() {
+                                    if let Some(stamp) = written_on {
+                                        let _ = stamp.set(generation);
+                                    }
+                                }
+                                std::task::Poll::Ready(Some(result))
+                            }
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    });
+                    tokio::select! {
+                        result = enqueue => {
+                            if let Some(result) = result { return result.map_err(|_| PeerLinkSendError::Closed); }
+                        }
+                        () = notified => {},
+                    }
                 }
                 PeerLinkSnapshot::ClosedHandle => {
                     if Instant::now() >= wait_deadline {
@@ -6108,7 +6167,7 @@ impl PeerLinkHandle {
 enum PeerLinkSnapshot {
     Down,
     ClosedHandle,
-    Active(SessionHandle),
+    Active(SessionHandle, u64),
     Dormant(Arc<DormantDemandGate>),
 }
 
@@ -6263,6 +6322,7 @@ struct PeerAdmissionState {
     exposure_retry_workers_spawned: u64,
     demand_generation: u64,
     demand_capacity: Arc<Semaphore>,
+    demand_limit: usize,
     generations: BTreeMap<u64, GenerationObligations>,
     next_provider_generation: u64,
     providers: BTreeMap<u64, ProviderGeneration>,
@@ -6449,6 +6509,7 @@ impl PeerAdmission {
                 exposure_retry_workers_spawned: 0,
                 demand_generation: 0,
                 demand_capacity: Arc::new(Semaphore::new(1)),
+                demand_limit: 1,
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
                 next_provider_generation: 1,
                 providers: BTreeMap::new(),
@@ -7436,11 +7497,10 @@ impl PeerAdmission {
         state.org_transport_gate.start_generation(generation);
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
-        state.demand_capacity = Arc::new(Semaphore::new(
-            usize::try_from(negotiated.peer_max_in_flight)
-                .unwrap_or(usize::MAX)
-                .max(1),
-        ));
+        state.demand_limit = usize::try_from(negotiated.peer_max_in_flight)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        state.demand_capacity = Arc::new(Semaphore::new(state.demand_limit));
         state.generations.entry(generation).or_default().minting = !poisoned;
         let fence = CancellationToken::new();
         let authority = self.session_authority_snapshot(&state, generation);
@@ -12274,12 +12334,16 @@ impl ConnectionManager {
             }
             SessionCloseClass::Dormant => {}
             SessionCloseClass::Rotation => {
-                self.link.admission.set_rotating(
-                    &self.link.session,
-                    usize::try_from(self.peer().max_in_flight)
-                        .unwrap_or(usize::MAX)
-                        .max(1),
-                );
+                let capacity = self
+                    .link
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned")
+                    .demand_limit;
+                self.link
+                    .admission
+                    .set_rotating(&self.link.session, capacity);
                 self.link.complete_rotation().await;
             }
         }
@@ -13989,7 +14053,8 @@ impl PeerSession {
 
     /// Build and send the peer-filtered snapshot for a new daemon generation.
     /// The wire generation remains independently minted per peer. Failed sends
-    /// deliberately leave the daemon generation stale so the prune tick retries.
+    /// deliberately leave the daemon generation stale so the prune tick retries;
+    /// byte-cap rejection retains the key until catalog or authority inputs change.
     async fn send_snapshot(
         &self,
         local: &LocalCatalog,
@@ -14026,8 +14091,14 @@ impl PeerSession {
             Ok(modules) => validate_class_a(&modules).err(),
             Err(error) => panic!("locally built catalog cannot be translated: {error}"),
         };
-        let suppressed = if let Some(violation) = class_a_violation {
-            let reason = format!("catalog_sender_suppression:{violation}");
+        let suppressed = class_a_violation.is_some();
+        let suppression_reason = class_a_violation
+            .map(|violation| format!("catalog_sender_suppression:{violation}"))
+            .or_else(|| {
+                (full_body.len() as u64 > self.negotiated.peer_max_body_bytes)
+                    .then(|| "catalog_sender_suppression:peer_byte_cap".to_string())
+            });
+        if let Some(reason) = suppression_reason {
             if self
                 .shared
                 .health
@@ -14040,7 +14111,6 @@ impl PeerSession {
                     self.peer().name
                 );
             }
-            true
         } else {
             if self
                 .shared
@@ -14054,14 +14124,17 @@ impl PeerSession {
                     self.peer().name
                 );
             }
-            false
-        };
+        }
         let body = if suppressed {
             serde_json::to_vec(&serde_json::json!({"modules": []}))
                 .expect("empty snapshot serialization cannot fail")
         } else {
             full_body
         };
+        if body.len() as u64 > self.negotiated.peer_max_body_bytes {
+            *last_sent_catalog = Some(catalog_key);
+            return;
+        }
         let generation = match self.shared.store.next_catalog_generation() {
             Ok(g) => g,
             Err(e) => {
@@ -14069,13 +14142,6 @@ impl PeerSession {
                 return;
             }
         };
-        if body.len() as u64 > self.negotiated.peer_max_body_bytes {
-            tracing::error!(target: "runtime",
-                "exposed snapshot ({} bytes) exceeds peer cap; not sending",
-                body.len()
-            );
-            return;
-        }
         if self
             .send_catalog_frame(OutboundFrame {
                 header_json: catalog_header(generation),
@@ -16651,6 +16717,321 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_accept_errors_are_backed_off() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let shutdown = CancellationToken::new();
+        let counted = Arc::clone(&attempts);
+        let stop = shutdown.clone();
+        let task = tokio::spawn(async move {
+            accept_with_backoff(
+                || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    async {
+                        tokio::task::yield_now().await;
+                        Err::<(), _>(std::io::Error::other("persistent accept error"))
+                    }
+                },
+                &stop,
+            )
+            .await
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            1,
+            "accept errors retried without backoff"
+        );
+        tokio::time::advance(Duration::from_millis(99)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        shutdown.cancel();
+        assert!(task.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_registry_snapshot_has_no_partial_withdrawal() {
+        let (root, shared) = catalog_test_shared("snapshot-no-partial", vec![]);
+        let registry = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let discovered = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let static_peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let mut dynamic = registry.add_peer_runtime(discovered, PeerOrigin::RendezvousDiscovered);
+        let mut fixed = registry.add_peer_runtime(static_peer, PeerOrigin::StaticProfile);
+        for runtime in [&mut dynamic, &mut fixed] {
+            while let Ok(command) = runtime.control_rx.try_recv() {
+                assert!(!matches!(command, PeerControl::SnapshotWithdrawn));
+            }
+        }
+        let candidate = Candidate {
+            kind: CandidateKind::Public,
+            provenance: CandidateProvenance::Observed,
+            addr: Some("8.8.8.9:7841".into()),
+            generation: DecimalString::from(1),
+            observed_at_ms: DecimalString::from(1),
+            expires_at_ms: DecimalString::from(100_000),
+        };
+        shared
+            .store
+            .rdv_apply_authoritative_registry_snapshot(
+                &[
+                    (
+                        dynamic.peer.public_key,
+                        &[candidate.clone()][..],
+                        None,
+                        None,
+                        false,
+                    ),
+                    (fixed.peer.public_key, &[candidate][..], None, None, false),
+                ],
+                1,
+            )
+            .unwrap();
+        shared
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::RdvApplyAuthoritativeSnapshot);
+        assert!(!registry.apply_registry_snapshot(&[], 2).await);
+        assert_eq!(
+            registry.peer_count(),
+            2,
+            "failed snapshot partially withdrew peer map"
+        );
+        assert!(
+            dynamic.control_rx.try_recv().is_err(),
+            "failed snapshot sent withdrawal"
+        );
+        assert!(fixed.control_rx.try_recv().is_err());
+        assert!(!shared
+            .store
+            .rdv_candidates_with_timing(fixed.peer.public_key)
+            .unwrap()
+            .is_empty());
+        assert!(registry.apply_registry_snapshot(&[], 2).await);
+        assert!(matches!(
+            dynamic.control_rx.recv().await,
+            Some(PeerControl::SnapshotWithdrawn)
+        ));
+        assert!(matches!(
+            fixed.control_rx.recv().await,
+            Some(PeerControl::SnapshotWithdrawn)
+        ));
+        assert!(shared
+            .store
+            .rdv_candidates_with_timing(fixed.peer.public_key)
+            .unwrap()
+            .is_empty());
+        assert!(dynamic.control_rx.try_recv().is_err());
+        shared.shutdown.cancel();
+        drop((dynamic, fixed, registry, shared));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn unpolled_session() -> (SessionDriver<DuplexStream>, SessionHandle, DuplexStream) {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut local, mut remote) = tokio::io::duplex(1 << 20);
+        let pins = [alice.public()];
+        let (noise, _) = tokio::join!(
+            initiate(&mut local, &alice, bob.public()),
+            respond(&mut remote, &bob, &pins)
+        );
+        let (driver, handle, _events) = SessionDriver::new(
+            local,
+            noise.unwrap(),
+            negotiated_for_incarnation(INC_B),
+            params("origin", INC_B, &[FEATURE_EFFECTS_V1], 1000),
+        );
+        (driver, handle, remote)
+    }
+
+    #[tokio::test]
+    async fn pure_call_stamp_is_unset_while_session_queue_is_full() {
+        let (driver, handle, _remote) = unpolled_session().await;
+        let (root, shared) = catalog_test_shared("pure-enqueue-stamp", vec![]);
+        let manager = registry_test_manager(shared);
+        let link = &manager.link;
+        link.session.install_with_generation(handle.clone(), 9);
+        let frame = OutboundFrame {
+            header_json: br#"{"type":"call"}"#.to_vec(),
+            body: vec![],
+        };
+        let sent_stamp = Arc::new(std::sync::OnceLock::new());
+        link.session
+            .send_stamped(
+                OutboundFrame {
+                    header_json: frame.header_json.clone(),
+                    body: frame.body.clone(),
+                },
+                Duration::from_secs(10),
+                Some(&sent_stamp),
+            )
+            .await
+            .unwrap();
+        let unsent_stamp = Arc::new(std::sync::OnceLock::new());
+        for (seq, stamp) in [(1, sent_stamp.clone()), (2, unsent_stamp.clone())] {
+            let (reply, _rx) = oneshot::channel();
+            link.outbound.lock().await.insert(
+                EffectRef {
+                    incarnation: "probe".into(),
+                    seq,
+                },
+                OutboundEffect {
+                    peer_fp: manager.peer().public_key.fingerprint(),
+                    reply,
+                    mutating: false,
+                    written_on: stamp,
+                },
+            );
+        }
+        loop {
+            let send = handle.send(outbound_catalog(1));
+            tokio::pin!(send);
+            if futures_util::poll!(send.as_mut()).is_pending() {
+                break;
+            }
+        }
+        let send = link
+            .session
+            .send_stamped(frame, Duration::from_secs(10), Some(&unsent_stamp));
+        tokio::pin!(send);
+        assert!(futures_util::poll!(send.as_mut()).is_pending());
+        assert!(
+            unsent_stamp.get().is_none(),
+            "pure call stamped before command enqueue succeeded"
+        );
+        link.admission.set_rotating(&link.session, 5);
+        link.complete_rotation().await;
+        let pending = link.outbound.lock().await;
+        assert!(!pending.contains_key(&EffectRef {
+            incarnation: "probe".into(),
+            seq: 1
+        }));
+        assert!(pending.contains_key(&EffectRef {
+            incarnation: "probe".into(),
+            seq: 2
+        }));
+        drop(pending);
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_and_peer_initiated_rotation_use_same_parking_bound() {
+        for locally_initiated in [true, false] {
+            let (driver, handle, _remote) = unpolled_session().await;
+            let (root, shared) = catalog_test_shared("rotation-parking-bound", vec![]);
+            let mut manager = registry_test_manager(shared);
+            let mut peer = clone_profile_peer(manager.peer());
+            peer.max_in_flight = 2;
+            manager.runtime.peer = Arc::new(peer);
+            let mut negotiated = negotiated_for_incarnation(INC_B);
+            negotiated.peer_max_in_flight = 5;
+            manager
+                .link
+                .admission
+                .publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
+            let (generation, _, _) = manager
+                .link
+                .admission
+                .bind_session(handle.clone(), &negotiated, false)
+                .unwrap();
+            manager
+                .link
+                .session
+                .install_with_generation(handle, generation);
+            if locally_initiated {
+                manager
+                    .link
+                    .admission
+                    .set_rotating(&manager.link.session, 5);
+            } else {
+                manager
+                    .after_session_close(
+                        &CloseReason::PeerBye {
+                            code: FED_REKEY_BYE.into(),
+                        },
+                        CarrierKind::Tcp,
+                    )
+                    .await;
+            }
+            let gate = match &*manager.link.session.state.lock().unwrap() {
+                PeerLinkState::Draining { gate, .. } => Arc::clone(gate),
+                _ => panic!("rotation must enter draining"),
+            };
+            let mut parked = Vec::new();
+            for _ in 0..5 {
+                parked.push(
+                    gate.permits
+                        .clone()
+                        .try_acquire_owned()
+                        .expect("rotation used the opposite-direction parking limit"),
+                );
+            }
+            assert!(gate.permits.clone().try_acquire_owned().is_err());
+            let dormant = manager.enter_dormant(negotiated);
+            assert!(Arc::ptr_eq(&gate, &dormant.demand_gate));
+            drop(driver);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_byte_over_cap_catalog_is_suppressed_once() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (mut session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        session.negotiated.peer_max_body_bytes = 32;
+        let catalog = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "remote".into(),
+                vec!["mutate".into()],
+                vec![],
+            )],
+        );
+        let before = harness.store.next_catalog_generation().unwrap();
+        let mut last_sent = None;
+        for _ in 0..3 {
+            session.send_snapshot(&catalog, &mut last_sent).await;
+        }
+        assert_eq!(
+            session.snapshot_build_attempts.load(Ordering::Relaxed),
+            1,
+            "unchanged byte-over-cap catalog rebuilt"
+        );
+        let after = harness.store.next_catalog_generation().unwrap();
+        assert_eq!(
+            after,
+            before + 1,
+            "byte rejection consumed a wire generation"
+        );
+        assert_eq!(
+            session.shared.health.sender_catalog_suppression_log_count(),
+            1
+        );
+        session
+            .send_snapshot(&sender_local_catalog(2, vec![]), &mut last_sent)
+            .await;
+        let (generation, body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        assert_eq!(generation, after + 1);
+        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            session.shared.health.sender_catalog_suppression_log_count(),
+            2
+        );
+        harness.cleanup();
+    }
 
     #[test]
     fn health_established_update_preserves_authority_closure() {
