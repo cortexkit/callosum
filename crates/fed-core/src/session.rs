@@ -5936,7 +5936,7 @@ mod tests {
             .unwrap();
             let error = exchange_hello(&mut a, &mut na, &params("alice", INC_A))
                 .await
-                .unwrap_err();
+                .expect_err("a malformed connection_attempt_id must be refused, not normalized");
             assert!(matches!(error, HelloError::Protocol(_)));
             assert!(
                 send_hello_refusal_bye(&mut a, &mut na, &error)
