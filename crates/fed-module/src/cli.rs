@@ -256,6 +256,12 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
                 )
             })?
             .public();
+        let device_key_path = fs::canonicalize(&device_key_path).map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not resolve device key path: {e}"),
+            )
+        })?;
         let mut document = Value::Object(new_profile_document(&device_key_path));
         if address.is_none() {
             document
@@ -423,7 +429,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     }
     let statuses = peer_verification_statuses(store_path, &[peer], "peer set-profile")?;
     if !statuses[0].1 {
-        return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; compare ck callosum verify-code on both machines, open a pairing window, then confirm before changing exposure")));
+        return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; open a pairing window on both machines, compare the code printed when each window opens, then confirm before changing exposure")));
     }
     find_peer_object_mut(&mut loaded.document, &peer_name)?
         .insert("expose_profile".to_string(), Value::String(profile_name));
@@ -489,23 +495,25 @@ fn peer_verification_statuses(
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum verify-code <profile> --peer <name> [--confirm]",
+            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--store <store-path>]]",
         ));
     };
     let profile_path = Path::new(profile_path);
     let mut peer_name = None;
     let mut confirm = false;
+    let mut store_path = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             "--confirm" => {
                 confirm = true;
                 i += 1;
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm])"
+                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--store <store-path>]])"
                 )));
             }
         }
@@ -517,7 +525,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let mut code = verification_code(loaded.own_public_key, peer.public_key);
 
     if confirm {
-        let store_path = resolve_store_path(None).ok_or_else(|| {
+        let confirmation_store = resolve_store_path(store_path).ok_or_else(|| {
             CliError::new(
                 EXIT_FAILURE,
                 format!("confirmation requires --store <store-path> or {FED_STORE_PATH_ENV}"),
@@ -526,7 +534,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
         let peer_pubkey_hex = peer.public_key.to_hex();
         // Confirm exactly what the open window pinned, and print the code
         // that covers it: v2 when the window pinned a peer machine id.
-        let pinned_id = pinned_peer_id(&store_path, &peer_pubkey_hex)?;
+        let pinned_id = pinned_peer_id(&confirmation_store, &peer_pubkey_hex)?;
         let local_id = read_local_machine_id();
         refuse_peer_id_without_local_id(pinned_id.as_ref(), local_id.as_ref())?;
         code = pairing_code(
@@ -535,7 +543,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             peer.public_key,
             pinned_id.as_ref(),
         );
-        confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, pinned_id.as_ref())?;
+        confirm_pairing_ceremony(&confirmation_store, &peer_pubkey_hex, pinned_id.as_ref())?;
     }
 
     println!("{code}");
@@ -616,26 +624,22 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             ),
         )
     })?;
+    recover_enrollment(credential_path, &device_key_path)?;
     let push_seal = PushSealKeypair::generate();
-    // This notification-authorship key is minted fresh on every enrollment and
-    // never reused. Reuse was shipped first and reversed because it left a
-    // compromised key with no rotation path: an attacker could forge
-    // authenticated notification banners, and the key would outlive every remedy
-    // an operator could reach for. Losing this file costs a re-enrollment, not a
-    // recovery ceremony, unlike other private keys on this machine; permissions
-    // or corruption problems should be fixed by regenerating and re-enrolling,
-    // not by repairing this file.
-    push_seal
-        .replace(&push_seal_key_path(&device_key_path))
-        .map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!(
-                    "could not write push notification sealing key '{}': {e}",
-                    push_seal_key_path(&device_key_path).display()
-                ),
-            )
-        })?;
+    // Each attempt writes a fresh key to its own public-key-named file without
+    // replacing the active key. An unknown network outcome retains that file
+    // because the server may have recorded it. Only confirmed enrollment makes
+    // it active; fresh keys allow recovery from a leaked notification key.
+    let staged_key = enrollment_key_path(&device_key_path, &push_seal.public().to_hex());
+    push_seal.save(&staged_key).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "could not write push notification sealing key '{}': {e}",
+                staged_key.display()
+            ),
+        )
+    })?;
     let push_seal_pubkey_hex = push_seal.public().to_hex();
 
     let challenge_request = EnrollChallengeRequest {
@@ -697,8 +701,29 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
         acked_device_fingerprints: Vec::new(),
         tombstones: Vec::new(),
     };
-    write_credential(credential_path, &credential)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
+    let active = push_seal_key_path(&device_key_path);
+    let previous_public = if active.exists() {
+        Some(
+            PushSealKeypair::load(&active)
+                .map_err(|e| {
+                    CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
+                })?
+                .public()
+                .to_hex(),
+        )
+    } else {
+        None
+    };
+    let transition = serde_json::json!({
+        "push_seal_pubkey_hex": push_seal.public().to_hex(),
+        "previous_push_seal_pubkey_hex": previous_public,
+        "credential": credential,
+    });
+    atomic_replace(
+        &enrollment_transition_path(credential_path),
+        &serde_json::to_vec(&transition).map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?,
+    )?;
+    recover_enrollment(credential_path, &device_key_path)?;
     println!("wrote rendezvous credential: {}", credential_path.display());
     println!(
         "account_signing_key_id: {}",
@@ -710,6 +735,107 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
 
 fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
     device_key_path.with_extension("push-seal.key")
+}
+
+fn enrollment_key_path(device_key_path: &Path, public_hex: &str) -> PathBuf {
+    device_key_path.with_extension(format!("push-seal.{public_hex}.key"))
+}
+
+fn enrollment_transition_path(credential_path: &Path) -> PathBuf {
+    credential_path.with_extension("enroll-transition.json")
+}
+
+fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<(), CliError> {
+    let journal = enrollment_transition_path(credential_path);
+    let raw = match fs::read(&journal) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                format!("read enrollment transition: {e}"),
+            ))
+        }
+    };
+    let transition: Value = serde_json::from_slice(&raw)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("parse enrollment transition: {e}")))?;
+    let public = transition["push_seal_pubkey_hex"]
+        .as_str()
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "enrollment transition has no sealing key"))?;
+    PublicKey::from_hex(public)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment transition key: {e}")))?;
+    let staged = PushSealKeypair::load(&enrollment_key_path(device_key_path, public))
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("load staged enrollment key: {e}")))?;
+    if staged.public().to_hex() != public {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "staged enrollment key does not match confirmed key",
+        ));
+    }
+    let credential: RendezvousCredential = serde_json::from_value(transition["credential"].clone())
+        .map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("enrollment transition credential: {e}"),
+            )
+        })?;
+    let active_path = push_seal_key_path(device_key_path);
+    if active_path.exists() {
+        let old = PushSealKeypair::load(&active_path).map_err(|e| {
+            CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
+        })?;
+        let retained = enrollment_key_path(device_key_path, &old.public().to_hex());
+        if !retained.exists() {
+            old.save(&retained).map_err(|e| {
+                CliError::new(EXIT_FAILURE, format!("retain previous enrollment key: {e}"))
+            })?;
+        }
+    }
+    // If publishing the credential file or active key is interrupted, the next
+    // enroll invocation finishes the switch recorded in this journal. The
+    // previously active key remains available throughout and after that switch.
+    write_credential(credential_path, &credential)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
+    staged
+        .replace(&active_path)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("publish enrollment key: {e}")))?;
+    let previous = transition["previous_push_seal_pubkey_hex"].as_str();
+    let prefix = format!(
+        "{}.push-seal.",
+        device_key_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+    );
+    let parent = device_key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for entry in fs::read_dir(parent)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("list attempted enrollment keys: {e}")))?
+    {
+        let entry = entry.map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(hex) = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".key"))
+        else {
+            continue;
+        };
+        if PublicKey::from_hex(hex).is_ok() && hex != public && Some(hex) != previous {
+            fs::remove_file(entry.path()).map_err(|e| {
+                CliError::new(EXIT_FAILURE, format!("prune attempted enrollment key: {e}"))
+            })?;
+        }
+    }
+    sync_parent_directory(&active_path)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment key cleanup: {e}")))?;
+    fs::remove_file(&journal)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("clear enrollment transition: {e}")))?;
+    sync_parent_directory(&journal)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment transition: {e}")))?;
+    Ok(())
 }
 
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
@@ -1091,7 +1217,7 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum pair <profile> --peer <name> --window <secs> [--peer-machine-id <id>] [--confirm-code <verify-code>] [--store <store-path>]";
+    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--store <store-path>]";
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(usage));
     };
@@ -1125,9 +1251,6 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             }
         }
     }
-    let window_secs = require_flag(window, "--window")?
-        .parse::<u64>()
-        .map_err(|_| CliError::usage("--window must be a decimal number of seconds"))?;
     let store_path = resolve_store_path(store_path).ok_or_else(|| {
         CliError::new(
             EXIT_FAILURE,
@@ -1171,6 +1294,9 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         peer_id.as_ref(),
     );
     let Some(confirm_code) = confirm_code else {
+        let window_secs = require_flag(window, "--window")?
+            .parse::<u64>()
+            .map_err(|_| CliError::usage("--window must be a decimal number of seconds"))?;
         let window_ms = window_secs
             .checked_mul(1000)
             .ok_or_else(|| CliError::usage("--window is too large to represent in milliseconds"))?;
@@ -1193,7 +1319,8 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
         return Err(CliError::new(
             EXIT_UNVERIFIED,
-            "verify-code mismatch; pairing window remains unaccepted".to_string(),
+            "verify-code mismatch; pairing window closed; open a new window before retrying"
+                .to_string(),
         ));
     }
     confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, peer_id.as_ref())?;
@@ -1450,7 +1577,7 @@ fn write_validated_profile(
     atomic_replace(path, rendered.as_bytes())
 }
 
-fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
+pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -1477,17 +1604,35 @@ fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
         .unwrap_or_default();
     let temp_path = parent.join(format!(".{file_name}.ck-callosum-{stamp}.tmp"));
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .map_err(|e| {
-            CliError::new(
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(CliError::new(
                 EXIT_FAILURE,
-                format!("could not create temp file '{}': {e}", temp_path.display()),
-            )
-        })?;
-    if let Err(e) = file.write_all(contents).and_then(|_| file.sync_all()) {
+                format!("could not read permissions for '{}': {e}", path.display()),
+            ))
+        }
+    };
+    let mut file = options.open(&temp_path).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not create temp file '{}': {e}", temp_path.display()),
+        )
+    })?;
+    if let Err(e) = file.write_all(contents).and_then(|_| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    }) {
         let _ = fs::remove_file(&temp_path);
         return Err(CliError::new(
             EXIT_FAILURE,
@@ -1872,9 +2017,15 @@ struct LoadedProfile {
 }
 
 #[derive(Debug)]
-struct CliError {
+pub struct CliError {
     exit_code: u8,
     message: String,
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 impl CliError {
@@ -1935,6 +2086,47 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_enrollment_prunes_older_attempts_and_replays_switch() {
+        let dir = std::env::temp_dir().join(format!("enroll-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let device = dir.join("device.key");
+        let credential = dir.join("credential.json");
+        let old = PushSealKeypair::generate();
+        old.save(&push_seal_key_path(&device)).unwrap();
+        let abandoned = PushSealKeypair::generate();
+        let abandoned_path = enrollment_key_path(&device, &abandoned.public().to_hex());
+        abandoned.save(&abandoned_path).unwrap();
+        let fresh = PushSealKeypair::generate();
+        fresh
+            .save(&enrollment_key_path(&device, &fresh.public().to_hex()))
+            .unwrap();
+        let journal = serde_json::json!({
+            "push_seal_pubkey_hex": fresh.public().to_hex(),
+            "previous_push_seal_pubkey_hex": old.public().to_hex(),
+            "credential": { "device_token": "confirmed-token", "account_signing_key": { "key_id": "account", "ed25519_pubkey_hex": "ab".repeat(32) }, "device_joined": [], "acked_device_fingerprints": [], "tombstones": [] }
+        });
+        let bytes = serde_json::to_vec(&journal).unwrap();
+        atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
+        recover_enrollment(&credential, &device).unwrap();
+        assert_eq!(
+            PushSealKeypair::load(&push_seal_key_path(&device))
+                .unwrap()
+                .public(),
+            fresh.public()
+        );
+        assert!(!abandoned_path.exists());
+        assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
+        assert!(!enrollment_transition_path(&credential).exists());
+        atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
+        recover_enrollment(&credential, &device).unwrap();
+        assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
+        assert!(fs::read_to_string(&credential)
+            .unwrap()
+            .contains("confirmed-token"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// When the OS has no hostname the enrollment default refuses and names
     /// the flag, rather than binding a stand-in like "unknown-device" into

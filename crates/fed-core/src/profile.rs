@@ -1274,6 +1274,23 @@ fn normalize_control_url(value: &str) -> Result<String, ProfileError> {
     if authority.contains('@') {
         return Err(reject("a URL without userinfo"));
     }
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split_once(']')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+    } else {
+        authority
+            .split_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if scheme == "ws" && !loopback {
+        return Err(reject("wss:// for non-loopback hosts; ws:// is only allowed for localhost or literal loopback IPs"));
+    }
     if path.contains('?') || path.contains('#') {
         return Err(reject("a URL without a query or fragment"));
     }
@@ -1719,6 +1736,33 @@ mod tests {
               }},"#
             ),
         )
+    }
+
+    #[test]
+    fn remote_ws_control_requires_explicit_insecure_permission() {
+        let error = Profile::parse(
+            &rendezvous_profile_json("ws://remote.example/v1/ws", "wss://relay.example", false),
+            own_key(),
+        )
+        .expect_err("remote ws control must be refused");
+        assert!(error.to_string().contains("remote.example"));
+        assert!(error.to_string().contains("wss://"));
+        for url in [
+            "ws://127.0.0.1",
+            "ws://127.9.8.7:8787",
+            "ws://[::1]",
+            "ws://localhost",
+            "wss://remote.example",
+        ] {
+            assert!(
+                Profile::parse(
+                    &rendezvous_profile_json(url, "wss://relay.example", false),
+                    own_key()
+                )
+                .is_ok(),
+                "{url}"
+            );
+        }
     }
 
     /// A bare origin is the spelling the CLI's --control-url flag takes, so

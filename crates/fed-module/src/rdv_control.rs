@@ -2545,46 +2545,43 @@ where
 /// discovery remains available when the internet is not.
 pub async fn spawn_local_candidate_advertiser(
     shared: Arc<Shared>,
-) -> watch::Receiver<CandidateSet> {
+) -> (watch::Receiver<CandidateSet>, tokio::task::JoinHandle<()>) {
     let mdns_advertise = shared.profile.mdns_advertise && shared.profile.listen_addr.is_some();
     let transport_pubkey = shared.keypair.public();
     let (updates, receiver) = watch::channel(CandidateSet::empty());
     let (ready, ready_receiver) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut mdns = LocalMdnsPublisher::new(mdns_advertise);
         let mut candidate_publication = CandidatePublicationState::default();
         let mut consecutive_failures = 0;
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         let mut mapping = mapping_controller(&shared);
         candidate_refresh.tick().await;
-        refresh_local_candidates_with_mapping(
-            &shared,
-            &mut candidate_publication,
-            mdns_advertise,
-            transport_pubkey,
-            &mut mdns,
-            &updates,
-            &mut consecutive_failures,
-            mapping.as_mut(),
+        let _ = advertiser_refresh(
+            &shared.shutdown,
+            refresh_local_candidates_with_mapping(
+                &shared,
+                &mut candidate_publication,
+                mdns_advertise,
+                transport_pubkey,
+                &mut mdns,
+                &updates,
+                &mut consecutive_failures,
+                mapping.as_mut(),
+            ),
         )
         .await;
         let _ = ready.send(());
-
         loop {
             tokio::select! {
-                _ = candidate_refresh.tick() => {
-                    refresh_local_candidates_with_mapping(
-                        &shared,
-                        &mut candidate_publication,
-                        mdns_advertise,
-                        transport_pubkey,
-                        &mut mdns,
-                        &updates,
-                        &mut consecutive_failures,
-                        mapping.as_mut(),
-                    ).await;
-                }
+                biased;
                 () = shared.shutdown.cancelled() => break,
+                _ = candidate_refresh.tick() => {
+                    if !advertiser_refresh(&shared.shutdown, refresh_local_candidates_with_mapping(
+                        &shared, &mut candidate_publication, mdns_advertise, transport_pubkey,
+                        &mut mdns, &updates, &mut consecutive_failures, mapping.as_mut(),
+                    )).await { break; }
+                }
             }
         }
         if let Some(mapping) = mapping.as_mut() {
@@ -2593,7 +2590,20 @@ pub async fn spawn_local_candidate_advertiser(
         mdns.shutdown();
     });
     let _ = ready_receiver.await;
-    receiver
+    (receiver, task)
+}
+
+pub const ADVERTISER_SHUTDOWN_TIMEOUT: Duration = crate::wan_mapping::SOAP_TIMEOUT;
+
+async fn advertiser_refresh(
+    shutdown: &tokio_util::sync::CancellationToken,
+    operation: impl std::future::Future<Output = ()>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        () = operation => true,
+    }
 }
 
 fn mapping_controller(
@@ -3385,6 +3395,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn advertiser_refresh_cancellation_interrupts_mute_soap_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/control", listener.local_addr().unwrap());
+        let shutdown = CancellationToken::new();
+        let (seen, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncReadExt;
+            let mut bytes = [0; 1024];
+            assert!(socket.read(&mut bytes).await.unwrap() > 0);
+            let _ = seen.send(());
+            std::future::pending::<()>().await;
+        });
+        let cancellation = shutdown.clone();
+        let task = tokio::spawn(async move {
+            advertiser_refresh(&cancellation, async {
+                let _ = reqwest::Client::new()
+                    .post(url)
+                    .body("<SOAP request />")
+                    .send()
+                    .await;
+            })
+            .await
+        });
+        received.await.unwrap();
+        shutdown.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+        server.abort();
+        let _ = server.await;
+        assert!(
+            result.is_ok(),
+            "advertiser cancellation must interrupt an in-progress SOAP refresh"
+        );
+        assert!(!result.unwrap().unwrap());
+    }
     use std::{
         cell::Cell,
         convert::Infallible,

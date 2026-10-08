@@ -37,6 +37,8 @@ const NETWORK_VERDICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const PROBE_WINDOW: Duration = Duration::from_secs(5);
 const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAPPING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const SOAP_TIMEOUT: Duration = Duration::from_secs(3);
+const MAPPING_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const IGD_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// SSDP runs over UDP, so a single search can go unanswered even when a router
 /// is present. Discovery is only reported as failed after this many searches.
@@ -44,6 +46,14 @@ const IGD_DISCOVERY_ATTEMPTS: u32 = 3;
 const IGD_DISCOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const IGD_MAPPING_DESCRIPTION: &str = "cortexkit-callosum";
 const GENERIC_MAPPING_SCAN_LIMIT: u32 = 128;
+
+async fn soap_deadline<T>(
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    timeout(SOAP_TIMEOUT, operation)
+        .await
+        .map_err(|_| "IGD SOAP operation timed out".to_string())?
+}
 
 /// The mapping portion of the daemon health snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -523,15 +533,19 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
         internal_addr: SocketAddr,
         lease_seconds: u32,
     ) -> Result<(), PreferredPortRefusal> {
-        igd_next::aio::Gateway::add_port(
-            self,
-            igd_next::PortMappingProtocol::TCP,
-            external_port,
-            internal_addr,
-            lease_seconds,
-            IGD_MAPPING_DESCRIPTION,
+        timeout(
+            SOAP_TIMEOUT,
+            igd_next::aio::Gateway::add_port(
+                self,
+                igd_next::PortMappingProtocol::TCP,
+                external_port,
+                internal_addr,
+                lease_seconds,
+                IGD_MAPPING_DESCRIPTION,
+            ),
         )
         .await
+        .map_err(|_| PreferredPortRefusal::Other("IGD SOAP add timed out".into()))?
         .map_err(|error| match error {
             // igd-next maps SOAP error 718 (ConflictInMappingEntry) to `PortInUse`
             // in `common::parsing::convert_add_port_error`.
@@ -545,60 +559,72 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
         internal_addr: SocketAddr,
         lease_seconds: u32,
     ) -> Result<u16, String> {
-        igd_next::aio::Gateway::add_any_port(
-            self,
-            igd_next::PortMappingProtocol::TCP,
-            internal_addr,
-            lease_seconds,
-            IGD_MAPPING_DESCRIPTION,
-        )
+        soap_deadline(async {
+            igd_next::aio::Gateway::add_any_port(
+                self,
+                igd_next::PortMappingProtocol::TCP,
+                internal_addr,
+                lease_seconds,
+                IGD_MAPPING_DESCRIPTION,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
         .await
-        .map_err(|error| error.to_string())
     }
 
     async fn tcp_entry_at(&self, external_port: u16) -> Result<Option<ExistingTcpEntry>, String> {
         // igd-next has no GetSpecificPortMappingEntry, so walk the generic list.
         // That is also the lookup to trust here: at least one MiniUPnPd build
         // reports a wrong internal port from the specific-entry action.
-        for index in 0..GENERIC_MAPPING_SCAN_LIMIT {
-            let Ok(entry) = self.get_generic_port_mapping_entry(index).await else {
-                break;
-            };
-            if entry.protocol == igd_next::PortMappingProtocol::TCP
-                && entry.external_port == external_port
-            {
-                return Ok(Some(ExistingTcpEntry {
-                    internal_client: entry.internal_client,
-                    description: entry.port_mapping_description,
-                }));
-            }
-        }
-        Ok(None)
+        let entries = self.list_tcp_entries().await?;
+        Ok(entries
+            .into_iter()
+            .find(|entry| entry.external_port == external_port)
+            .map(|entry| ExistingTcpEntry {
+                internal_client: entry.internal_client,
+                description: entry.description,
+            }))
     }
 
     async fn remove_port(&self, external_port: u16) -> Result<(), String> {
-        igd_next::aio::Gateway::remove_port(self, igd_next::PortMappingProtocol::TCP, external_port)
+        soap_deadline(async {
+            igd_next::aio::Gateway::remove_port(
+                self,
+                igd_next::PortMappingProtocol::TCP,
+                external_port,
+            )
             .await
             .map_err(|error| error.to_string())
+        })
+        .await
     }
 
     async fn list_tcp_entries(&self) -> Result<Vec<ListedTcpEntry>, String> {
-        let mut entries = Vec::new();
-        for index in 0..GENERIC_MAPPING_SCAN_LIMIT {
-            // The router answers an index past the end of its list with an error.
-            let Ok(entry) = self.get_generic_port_mapping_entry(index).await else {
-                break;
-            };
-            if entry.protocol == igd_next::PortMappingProtocol::TCP {
-                entries.push(ListedTcpEntry {
-                    external_port: entry.external_port,
-                    internal_client: entry.internal_client,
-                    internal_port: entry.internal_port,
-                    description: entry.port_mapping_description,
-                });
+        soap_deadline(async {
+            let mut entries = Vec::new();
+            for index in 0..GENERIC_MAPPING_SCAN_LIMIT {
+                let entry =
+                    match timeout(SOAP_TIMEOUT, self.get_generic_port_mapping_entry(index)).await {
+                        Ok(Ok(entry)) => entry,
+                        Ok(Err(
+                            igd_next::GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid,
+                        )) => break,
+                        Ok(Err(error)) => return Err(error.to_string()),
+                        Err(_) => return Err("IGD SOAP listing timed out".into()),
+                    };
+                if entry.protocol == igd_next::PortMappingProtocol::TCP {
+                    entries.push(ListedTcpEntry {
+                        external_port: entry.external_port,
+                        internal_client: entry.internal_client,
+                        internal_port: entry.internal_port,
+                        description: entry.port_mapping_description,
+                    });
+                }
             }
-        }
-        Ok(entries)
+            Ok(entries)
+        })
+        .await
     }
 }
 
@@ -647,9 +673,15 @@ async fn assigned_port<R: IgdRouterOps + ?Sized>(
     internal_addr: SocketAddr,
     requested_external_port: u16,
 ) -> Result<u16, String> {
-    let entries = router.list_tcp_entries().await?;
-    pick_assigned_port(&entries, internal_addr, requested_external_port)
-        .ok_or_else(|| "IGD did not expose the assigned port for the requested mapping".to_string())
+    let result = router.list_tcp_entries().await.and_then(|entries| {
+        pick_assigned_port(&entries, internal_addr, requested_external_port).ok_or_else(|| {
+            "IGD did not expose the assigned port for the requested mapping".to_string()
+        })
+    });
+    if result.is_err() {
+        let _ = router.remove_port(requested_external_port).await;
+    }
+    result
 }
 
 /// What happened when we tried to reclaim a conflicting entry at our own port.
@@ -913,29 +945,43 @@ impl IgdPortMapper for NativeIgdPortMapper {
     }
 
     async fn delete_tcp(&mut self, external_port: u16) -> Result<(), String> {
-        self.gateway()?
-            .remove_port(igd_next::PortMappingProtocol::TCP, external_port)
-            .await
-            .map_err(|error| error.to_string())
+        soap_deadline(async {
+            self.gateway()?
+                .remove_port(igd_next::PortMappingProtocol::TCP, external_port)
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
     }
 
     async fn release_moved_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
         if let Ok(gateway) = self.gateway() {
-            release_moved_entry(gateway, old_external_port, internal_addr).await;
+            let _ = timeout(
+                SOAP_TIMEOUT,
+                release_moved_entry(gateway, old_external_port, internal_addr),
+            )
+            .await;
         }
     }
 
     async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr) {
         if let Ok(gateway) = self.gateway() {
-            remove_stale_own_entries(gateway, kept_external_port, internal_addr).await;
+            let _ = timeout(
+                SOAP_TIMEOUT,
+                remove_stale_own_entries(gateway, kept_external_port, internal_addr),
+            )
+            .await;
         }
     }
 
     async fn external_ip(&mut self) -> Result<IpAddr, String> {
-        self.gateway()?
-            .get_external_ip()
-            .await
-            .map_err(|error| error.to_string())
+        soap_deadline(async {
+            self.gateway()?
+                .get_external_ip()
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
     }
 
     fn bound_interface(&self) -> Result<BoundInterface, String> {
@@ -974,6 +1020,8 @@ pub(crate) struct PortMappingController<C, E, M> {
     last_verdict: Option<WanReachabilityReport>,
     monotonic_origin: Instant,
     unix_origin_ms: u64,
+    last_network_ips: Vec<IpAddr>,
+    gateway_route_failing: bool,
 }
 
 impl<C, E, M> PortMappingController<C, E, M>
@@ -1037,6 +1085,8 @@ where
             last_verdict: None,
             monotonic_origin: now,
             unix_origin_ms,
+            last_network_ips: Vec::new(),
+            gateway_route_failing: false,
         }
     }
 
@@ -1072,17 +1122,31 @@ where
     }
 
     pub(crate) async fn refresh(&mut self, now: Instant, lan_ips: &[IpAddr]) -> MappingUpdate {
+        match timeout(MAPPING_REFRESH_TIMEOUT, self.refresh_inner(now, lan_ips)).await {
+            Ok(update) => update,
+            Err(_) => {
+                self.shutdown().await;
+                self.withdraw(now, "mapping refresh timed out".into())
+            }
+        }
+    }
+
+    async fn refresh_inner(&mut self, now: Instant, lan_ips: &[IpAddr]) -> MappingUpdate {
         let Some(internal_ip) = lan_ips.iter().copied().find(IpAddr::is_ipv4) else {
             return self
                 .drop_stale_mapping(now, "no usable local LAN address")
                 .await;
         };
-        let internal_addr = SocketAddr::new(internal_ip, self.listen_port);
         let mut network_ips = lan_ips.to_vec();
         network_ips.sort_unstable();
         network_ips.dedup();
 
         if let Some(held) = self.held.as_ref() {
+            let internal_ip = match self.gateway_lan_ip(lan_ips) {
+                Ok(ip) => ip,
+                Err(error) => return self.drop_stale_mapping(now, &error).await,
+            };
+            let internal_addr = SocketAddr::new(internal_ip, self.listen_port);
             if held.internal_ip != internal_ip {
                 let old_port = held.external_port;
                 let _ = self.client.delete_tcp(old_port).await;
@@ -1129,11 +1193,28 @@ where
         let network_changed = self
             .failed_discovery_lan_ips
             .as_ref()
-            .is_some_and(|failed_ips| *failed_ips != network_ips);
+            .is_some_and(|failed_ips| *failed_ips != network_ips)
+            || (matches!(self.state, MappingState::UnreachableFromProbeVantage { .. })
+                && self.last_network_ips != network_ips);
         if now < self.retry_at && !network_changed {
             return MappingUpdate::UNCHANGED;
         }
-        self.acquire(now, internal_addr, false, network_ips).await
+        self.acquire(
+            now,
+            SocketAddr::new(internal_ip, self.listen_port),
+            false,
+            network_ips,
+        )
+        .await
+    }
+
+    fn gateway_lan_ip(&self, lan_ips: &[IpAddr]) -> Result<IpAddr, String> {
+        let interface = self.client.bound_interface()?;
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(interface.prefix_len.min(32)))
+            .unwrap_or(0);
+        lan_ips.iter().copied().find(|ip| matches!(ip, IpAddr::V4(ip) if u32::from(*ip) & mask == u32::from(interface.subnet) & mask))
+            .ok_or_else(|| format!("no local IPv4 address on IGD gateway {} subnet", interface.gateway_ip))
     }
 
     async fn acquire(
@@ -1195,12 +1276,36 @@ where
         self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
         self.discovery_failing = false;
         self.failed_discovery_lan_ips = None;
+        let internal_addr = match self.gateway_lan_ip(&network_ips) {
+            Ok(ip) => SocketAddr::new(ip, internal_addr.port()),
+            Err(reason) => {
+                if self.gateway_route_failing {
+                    tracing::debug!(target: "wan-mapping", "refusing WAN mapping: {reason}");
+                } else {
+                    tracing::info!(target: "wan-mapping", "refusing WAN mapping: {reason}");
+                }
+                self.gateway_route_failing = true;
+                self.retry_at = now + ECHO_MIN_INTERVAL;
+                return self.gate_echo(now, self.echoed_ip, reason);
+            }
+        };
+        self.gateway_route_failing = false;
+        self.last_network_ips = network_ips;
         match self
             .client
             .map_tcp(self.listen_port, internal_addr, MAPPING_LEASE)
             .await
         {
             Ok(external_port) => {
+                self.held = Some(HeldMapping {
+                    internal_ip: internal_addr.ip(),
+                    external_port,
+                    renew_at: now + MAPPING_RENEW_AFTER,
+                });
+                self.echoed_ip = None;
+                self.state = MappingState::Gated {
+                    reason: "awaiting mapping verification".into(),
+                };
                 self.client
                     .remove_stale_tcp(external_port, internal_addr)
                     .await;
@@ -1209,14 +1314,14 @@ where
                         "UPnP-IGD reports external address {router_external_ip}; using interface-bound echo for candidate composition"
                     );
                 }
-                self.held = Some(HeldMapping {
-                    internal_ip: internal_addr.ip(),
-                    external_port,
-                    renew_at: now + MAPPING_RENEW_AFTER,
-                });
                 self.retry_at = now;
                 self.ever_held = true;
-                self.refresh_echo(now).await
+                let update = self.refresh_echo(now).await;
+                MappingUpdate {
+                    candidate_changed: update.candidate_changed || replaced_mapping,
+                    withdraw_immediately: update.withdraw_immediately
+                        || (replaced_mapping && self.candidate().is_none()),
+                }
             }
             Err(error) => {
                 self.retry_at = now + MAPPING_RETRY_AFTER;
@@ -1259,7 +1364,19 @@ where
             .last_echo_at
             .is_some_and(|last| now.saturating_duration_since(last) < ECHO_MIN_INTERVAL)
         {
-            return MappingUpdate::UNCHANGED;
+            let withdrew = self.echoed_ip.is_some();
+            self.echo_retry_at = self
+                .last_echo_at
+                .expect("throttled echo has a prior attempt")
+                + ECHO_MIN_INTERVAL;
+            self.echoed_ip = None;
+            self.state = MappingState::Gated {
+                reason: "awaiting echo throttle deadline".into(),
+            };
+            return MappingUpdate {
+                candidate_changed: withdrew,
+                withdraw_immediately: withdrew,
+            };
         }
         self.last_echo_at = Some(now);
         let previous = self.echoed_ip;
@@ -1321,6 +1438,7 @@ where
             timeout(PROBE_WINDOW, receiver),
         );
         self.probe_watch.disarm(&nonce);
+        let probe_failed = diagnostic.is_err();
         match diagnostic {
             Ok(diagnostic) => tracing::debug!(target: "wan-mapping",
                 "WAN reachability worker diagnostic: connected={}, preface_written={:?}, reason={:?}",
@@ -1333,6 +1451,14 @@ where
             }
         }
         let knocked = matches!(knock, Ok(Ok(())));
+        if !knocked && probe_failed {
+            self.last_verdict = None;
+            return self.gate_echo(
+                now,
+                previous,
+                "reachability probe request unavailable".into(),
+            );
+        }
         let expires_unix_ms = unix_ms.saturating_add(
             NETWORK_VERDICT_TTL
                 .as_millis()
@@ -1392,7 +1518,7 @@ where
             expires_unix_ms: (!freshly_probed).then_some(cached_until),
         });
         let remaining_ms = cached_until.saturating_sub(self.unix_ms(now));
-        self.retry_at = now + Duration::from_millis(remaining_ms);
+        self.retry_at = now + Duration::from_millis(remaining_ms).min(MAPPING_RETRY_AFTER);
         self.state = MappingState::UnreachableFromProbeVantage { cached_until };
         MappingUpdate {
             candidate_changed: previous.is_some(),
@@ -1485,6 +1611,7 @@ mod tests {
         /// When set, `map_tcp` runs the production port-keeping logic against this
         /// scripted router instead of answering from `mappings`.
         router: Option<FakeRouter>,
+        mute_external_ip: bool,
     }
 
     /// A scripted router for `map_tcp_keeping_port`. Unscripted adds succeed.
@@ -1502,6 +1629,7 @@ mod tests {
         removed: Mutex<Vec<u16>>,
         any_port_calls: Mutex<u32>,
         listed: Mutex<Vec<ListedTcpEntry>>,
+        list_error: Option<String>,
     }
 
     impl FakeRouter {
@@ -1517,6 +1645,7 @@ mod tests {
                 removed: Mutex::new(Vec::new()),
                 any_port_calls: Mutex::new(0),
                 listed: Mutex::new(listed.into_iter().collect()),
+                list_error: None,
             }
         }
 
@@ -1603,6 +1732,9 @@ mod tests {
         }
 
         async fn list_tcp_entries(&self) -> Result<Vec<ListedTcpEntry>, String> {
+            if let Some(error) = &self.list_error {
+                return Err(error.clone());
+            }
             Ok(self.listed.lock().unwrap().clone())
         }
     }
@@ -1618,6 +1750,7 @@ mod tests {
                 deleted: Vec::new(),
                 discover_calls: 0,
                 router: None,
+                mute_external_ip: false,
             }
         }
     }
@@ -1664,6 +1797,9 @@ mod tests {
         }
 
         async fn external_ip(&mut self) -> Result<IpAddr, String> {
+            if self.mute_external_ip {
+                std::future::pending::<()>().await;
+            }
             self.external_ips
                 .pop_front()
                 .unwrap_or(Ok(ip([192, 168, 1, 1])))
@@ -1680,6 +1816,7 @@ mod tests {
         knocks: Mutex<VecDeque<bool>>,
         probes: Mutex<Vec<(BoundInterface, u16, [u8; PROBE_NONCE_BYTES])>>,
         watch: ProbeWatch,
+        probe_errors: Mutex<VecDeque<String>>,
     }
 
     impl FakeEcho {
@@ -1693,6 +1830,7 @@ mod tests {
                 knocks: Mutex::new(VecDeque::new()),
                 probes: Mutex::new(Vec::new()),
                 watch,
+                probe_errors: Mutex::new(VecDeque::new()),
             }
         }
 
@@ -1743,6 +1881,9 @@ mod tests {
                     "probe POST ran before its nonce was armed"
                 );
             }
+            if let Some(error) = self.probe_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
             Ok(ProbeDiagnostic {
                 connected: true,
                 preface_written: Some(knock),
@@ -1755,6 +1896,268 @@ mod tests {
     struct FakeMemory {
         rows: Mutex<HashMap<[u8; 32], WanReachabilityVerdictRow>>,
         lookups: Mutex<Vec<[u8; 32]>>,
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_request_error_without_knock_is_not_negative_cached() {
+        let now = Instant::now();
+        let mut mapping = controller(FakeIgd::default(), [], now);
+        mapping.echo.set_knocks([false, true]);
+        mapping
+            .echo
+            .probe_errors
+            .lock()
+            .unwrap()
+            .push_back("HTTP 503".into());
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+        assert!(
+            mapping.memory.rows.lock().unwrap().is_empty(),
+            "failed probe request must not persist a negative verdict"
+        );
+        assert!(mapping.held.is_some());
+        assert!(mapping.client.deleted.is_empty());
+        assert!(mapping.candidate().is_none());
+        mapping
+            .refresh(now + Duration::from_secs(60), &[ip([192, 168, 3, 4])])
+            .await;
+        assert!(
+            mapping.candidate().is_some(),
+            "transient probe failure must retry within sixty seconds"
+        );
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
+        let mut knocked = controller(FakeIgd::default(), [], now);
+        knocked
+            .echo
+            .probe_errors
+            .lock()
+            .unwrap()
+            .push_back("timeout after knock".into());
+        knocked.refresh(now, &[ip([192, 168, 3, 4])]).await;
+        assert!(
+            knocked.candidate().is_some(),
+            "matching knock remains authoritative despite request error"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mapping_uses_gateway_lan_ip_not_first_vpn_candidate() {
+        let now = Instant::now();
+        let mut mapping = controller(FakeIgd::default(), [], now);
+        mapping
+            .refresh(now, &[ip([100, 64, 3, 4]), ip([192, 168, 3, 4])])
+            .await;
+        assert_eq!(
+            mapping.client.requested[0].1.ip(),
+            ip([192, 168, 3, 4]),
+            "mapping must use the gateway subnet, not candidate ranking"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_change_bypasses_previous_network_negative_retry() {
+        let now = Instant::now();
+        let mut mapping = controller(FakeIgd::default(), [], now);
+        mapping.echo.set_knocks([false, true]);
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+        mapping.client.bound_interface = Ok(BoundInterface {
+            subnet: Ipv4Addr::new(192, 168, 4, 0),
+            gateway_ip: Ipv4Addr::new(192, 168, 4, 1),
+            ..interface()
+        });
+        mapping
+            .refresh(now + Duration::from_secs(61), &[ip([192, 168, 4, 4])])
+            .await;
+        assert_eq!(
+            mapping.client.discover_calls, 2,
+            "changed network must bypass previous negative retry"
+        );
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
+        assert!(mapping.candidate().is_some());
+        let mut stable = controller(
+            FakeIgd::default(),
+            [
+                Ok(ip([8, 8, 8, 8])),
+                Ok(ip([8, 8, 8, 8])),
+                Ok(ip([9, 9, 9, 9])),
+            ],
+            now,
+        );
+        stable.echo.set_knocks([false, true]);
+        stable.refresh(now, &[ip([192, 168, 3, 4])]).await;
+        stable
+            .refresh(now + MAPPING_RETRY_AFTER, &[ip([192, 168, 3, 4])])
+            .await;
+        assert_eq!(
+            stable.echo.probes.lock().unwrap().len(),
+            1,
+            "same-network negative cache must remain effective"
+        );
+        stable
+            .refresh(now + MAPPING_RETRY_AFTER * 2, &[ip([192, 168, 3, 4])])
+            .await;
+        assert!(
+            stable.candidate().is_some(),
+            "public address change must be reobserved before negative TTL"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttled_reacquire_retries_echo_after_sixty_seconds() {
+        let now = Instant::now();
+        let mut mapping = controller(FakeIgd::default(), [], now);
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+        let update = mapping
+            .refresh(now + Duration::from_secs(1), &[ip([192, 168, 3, 9])])
+            .await;
+        assert!(
+            update.withdraw_immediately,
+            "unverified new mapping must withdraw the prior candidate immediately"
+        );
+        assert!(mapping.candidate().is_none());
+        mapping
+            .refresh(now + Duration::from_secs(60), &[ip([192, 168, 3, 9])])
+            .await;
+        assert_eq!(
+            mapping.echo.probes.lock().unwrap().len(),
+            2,
+            "unverified reacquisition must retry echo at throttle deadline"
+        );
+        assert!(matches!(mapping.state(), MappingState::Mapped { .. }));
+        assert!(mapping.candidate().is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_assigned_port_verification_cleans_new_mapping() {
+        let mut router = FakeRouter::listing([]);
+        router.list_error = Some("SOAP transport failed".into());
+        let result = map_tcp_keeping_port(
+            &router,
+            7841,
+            "192.168.3.4:7841".parse().unwrap(),
+            MAPPING_LEASE,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            *router.removed.lock().unwrap(),
+            vec![7841],
+            "failed verification must release the just-added known mapping"
+        );
+        assert!(router.listed.lock().unwrap().is_empty());
+    }
+
+    fn loopback_gateway(addr: SocketAddr) -> igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
+        igd_next::aio::Gateway {
+            addr,
+            root_url: "/root.xml".into(),
+            control_url: "/control".into(),
+            control_schema_url: "/schema.xml".into(),
+            control_schema: [
+                "AddPortMapping",
+                "DeletePortMapping",
+                "GetGenericPortMappingEntry",
+            ]
+            .into_iter()
+            .map(|name| (name.to_string(), Vec::new()))
+            .collect(),
+            provider: igd_next::aio::tokio::Tokio,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_list_transport_error_is_not_end_of_list() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = loopback_gateway(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                use tokio::io::AsyncReadExt;
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+            }
+        });
+        assert!(
+            gateway.list_tcp_entries().await.is_err(),
+            "native list transport failure must be surfaced"
+        );
+        assert!(
+            gateway.tcp_entry_at(7841).await.is_err(),
+            "native lookup transport failure must be surfaced"
+        );
+        server.await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = loopback_gateway(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                let body = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>713</errorCode><errorDescription>SpecifiedArrayIndexInvalid</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+                socket.write_all(format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        assert!(
+            gateway.list_tcp_entries().await.unwrap().is_empty(),
+            "defined end-of-list response must terminate successfully"
+        );
+        assert!(gateway.tcp_entry_at(7841).await.unwrap().is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mute_router_does_not_block_refresh_or_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut native = NativeIgdPortMapper {
+            gateway: Some(loopback_gateway(listener.local_addr().unwrap())),
+        };
+        let (seen, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            use tokio::io::AsyncReadExt;
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            let _ = seen.send(());
+            std::future::pending::<()>().await;
+        });
+        let result = timeout(
+            Duration::from_secs(8),
+            native.map_tcp(7841, "192.168.3.4:7841".parse().unwrap(), MAPPING_LEASE),
+        )
+        .await;
+        received.await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert!(
+            result.is_ok(),
+            "mute SOAP router must hit the application deadline"
+        );
+        assert!(result.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whole_mapping_refresh_is_bounded_and_releases_known_lease() {
+        let now = Instant::now();
+        let mut mapping = controller(
+            FakeIgd {
+                mute_external_ip: true,
+                ..Default::default()
+            },
+            [],
+            now,
+        );
+        let result = timeout(
+            Duration::from_secs(35),
+            mapping.refresh(now, &[ip([192, 168, 3, 4])]),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "whole mapping refresh must have an application budget"
+        );
+        assert_eq!(mapping.client.deleted, [7841]);
+        assert!(mapping.candidate().is_none());
+        assert!(matches!(mapping.state(), MappingState::Lost { .. }));
     }
 
     impl ReachabilityMemory for FakeMemory {
@@ -1834,8 +2237,8 @@ mod tests {
         assert_eq!(mapping.candidate().unwrap().addr, "9.9.9.9:7841");
     }
 
-    #[tokio::test]
-    async fn missing_gateway_interface_holds_mapping_without_publication() {
+    #[tokio::test(start_paused = true)]
+    async fn missing_gateway_interface_refuses_mapping_and_recovers_without_restart() {
         let now = Instant::now();
         let fake = FakeIgd {
             bound_interface: Err("no interface contains IGD gateway 192.168.1.1".into()),
@@ -1843,9 +2246,16 @@ mod tests {
         };
         let mut mapping = controller(fake, [], now);
         mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
-        assert!(mapping.held.is_some());
+        assert!(mapping.held.is_none());
+        assert!(mapping.client.requested.is_empty());
         assert_eq!(mapping.candidate(), None);
         assert!(matches!(mapping.state(), MappingState::Gated { .. }));
+        mapping.client.bound_interface = Ok(interface());
+        mapping
+            .refresh(now + ECHO_MIN_INTERVAL, &[ip([192, 168, 3, 4])])
+            .await;
+        assert!(mapping.held.is_some());
+        assert!(mapping.candidate().is_some());
     }
 
     #[tokio::test]
@@ -2194,6 +2604,11 @@ mod tests {
         assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS * 2);
         mapping.refresh(retry_at, &[stable_ip, wifi_ip]).await;
         assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS * 3);
+        mapping.client.bound_interface = Ok(BoundInterface {
+            subnet: Ipv4Addr::new(192, 168, 4, 0),
+            gateway_ip: Ipv4Addr::new(192, 168, 4, 1),
+            ..interface()
+        });
         mapping
             .refresh(Instant::now(), &[stable_ip, ip([192, 168, 4, 4])])
             .await;
@@ -2561,7 +2976,12 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+            let lan = if component == "subnet" {
+                ip([192, 168, 4, 4])
+            } else {
+                ip([192, 168, 3, 4])
+            };
+            mapping.refresh(now, &[lan]).await;
             assert_eq!(
                 mapping.echo.probes.lock().unwrap().len(),
                 1,
