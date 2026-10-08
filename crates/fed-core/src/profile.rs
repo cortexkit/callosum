@@ -813,8 +813,10 @@ impl Profile {
     /// device key's public half.
     ///
     pub fn parse(raw: &str, own_public_key: PublicKey) -> Result<Self, ProfileError> {
+        let doc = crate::strict_json::parse(raw.as_bytes())
+            .map_err(|e| ProfileError::Parse(e.to_string()))?;
         let raw: RawProfile =
-            serde_json::from_str(raw).map_err(|e| ProfileError::Parse(e.to_string()))?;
+            serde_json::from_value(doc).map_err(|e| ProfileError::Parse(e.to_string()))?;
 
         let mut expose_profiles = BTreeMap::new();
         for (profile, value) in raw.expose_profiles {
@@ -2456,6 +2458,30 @@ mod tests {
         );
         let mut profile = Profile::parse(&json, own).unwrap();
         profile.peers.remove(0)
+    }
+
+    #[test]
+    fn profile_rejects_duplicate_exposure_profile_names_and_members() {
+        let base = minimal_profile_json(&peer_key_hex());
+        for definition in [
+            r#""phone":{"expose":[]},"phone":{"expose":[{"module":"stub","tool":"stub_echo"}]}"#,
+            r#""phone":{"expose":[],"expose":[{"module":"stub","tool":"stub_echo"}]}"#,
+            r#""phone":{"expose":[{"module":"claustrum","module":"stub","tool":"stub_echo"}]}"#,
+        ] {
+            let doc = base.replace(
+                r#""phone": { "expose": [ { "module": "stub", "tool": "stub_echo" } ] }"#,
+                definition,
+            );
+            assert!(
+                Profile::parse(&doc, own_key()).is_err(),
+                "duplicate exposure authority accepted: {definition}"
+            );
+        }
+        let additive = base.replace(
+            r#""device_key_path""#,
+            r#""future_setting":true,"device_key_path""#,
+        );
+        assert!(Profile::parse(&additive, own_key()).is_ok());
     }
 
     #[test]
