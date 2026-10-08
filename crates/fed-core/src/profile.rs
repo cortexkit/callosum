@@ -54,6 +54,10 @@ pub const DEFAULT_WAN_PORT_MAPPING: bool = true;
 /// Modules whose services callosum consumes must never be exposed to peers.
 pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 
+fn exposable_module(module: &str) -> bool {
+    !CONSUMED_SERVICES.contains(&module)
+}
+
 fn default_mdns_advertise() -> bool {
     DEFAULT_MDNS_ADVERTISE
 }
@@ -217,7 +221,7 @@ impl Peer {
         static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
-        verified
+        verified && exposable_module(module)
             && effective_expose(org_grant_exposure, static_expose).iter().any(|entry| {
                 matches!(entry, ExposeEntry::Tool { module: m, tool: t } if m == module && t == tool)
             })
@@ -234,6 +238,7 @@ impl Peer {
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
         verified
+            && exposable_module(module)
             && effective_expose(org_grant_exposure, static_expose)
                 .iter()
                 .any(|entry| {
@@ -258,9 +263,10 @@ impl Peer {
         static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
-        effective_expose(org_grant_exposure, static_expose)
-            .iter()
-            .any(|entry| entry.module() == module)
+        exposable_module(module)
+            && effective_expose(org_grant_exposure, static_expose)
+                .iter()
+                .any(|entry| entry.module() == module)
     }
 
     /// Modules with at least one active exposed entry on either axis, derived
@@ -278,6 +284,7 @@ impl Peer {
         effective_expose(org_grant_exposure, static_expose)
             .iter()
             .map(ExposeEntry::module)
+            .filter(|module| exposable_module(module))
             .collect()
     }
 }
@@ -506,6 +513,11 @@ fn parse_federation_exposure_entries(
     }
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
+        if !exposable_module(&entry.module) {
+            return Err(FederationExposureError::ConsumedService {
+                module: entry.module,
+            });
+        }
         match (entry.tool, entry.operation) {
             (Some(tool), Some(operation)) => {
                 return Err(FederationExposureError::EntryHasBothFields {
@@ -611,6 +623,9 @@ impl<'de> serde::Deserialize<'de> for RawFederationEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FederationExposureError {
     Parse(String),
+    ConsumedService {
+        module: String,
+    },
     EntryHasBothFields {
         module: String,
         tool: String,
@@ -642,6 +657,7 @@ impl fmt::Display for FederationExposureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parse(e) => write!(f, "federation_exposure parse: {e}"),
+            Self::ConsumedService { module } => write!(f, "consumed service '{module}' cannot be exposed"),
             Self::TooManyEntries { actual } => write!(
                 f,
                 "federation_exposure has {actual} entries, exceeding {MAX_EXPOSURE_ENTRIES}"
@@ -875,7 +891,7 @@ impl Profile {
                         }
                     }
                 };
-                if CONSUMED_SERVICES.contains(&parsed.module()) {
+                if !exposable_module(parsed.module()) {
                     return Err(fail(ExposeProfileErrorKind::ConsumedService {
                         module: parsed.module().to_owned(),
                     }));
@@ -2440,6 +2456,41 @@ mod tests {
         );
         let mut profile = Profile::parse(&json, own).unwrap();
         profile.peers.remove(0)
+    }
+
+    #[test]
+    fn organization_exposure_rejects_consumed_services_on_both_axes() {
+        for axis in ["tool", "operation"] {
+            let claim = serde_json::json!([{"module": "claustrum", axis: "read"}]);
+            assert!(
+                parse_federation_exposure(claim.to_string().as_bytes()).is_err(),
+                "consumed service accepted on {axis} axis"
+            );
+            let ordinary = serde_json::json!([{"module": "stub", axis: "read"}]);
+            assert!(parse_federation_exposure(ordinary.to_string().as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn persisted_consumed_exposure_cannot_authorize_or_enter_catalog() {
+        let profile = Profile::parse(&minimal_profile_json(&peer_key_hex()), own_key()).unwrap();
+        let peer = &profile.peers[0];
+        let exposure = vec![
+            ExposeEntry::Tool {
+                module: "claustrum".into(),
+                tool: "read".into(),
+            },
+            ExposeEntry::Operation {
+                module: "claustrum".into(),
+                operation: "read".into(),
+            },
+        ];
+        assert!(!peer.exposes_tool("claustrum", "read", true, &[], Some(&exposure)));
+        assert!(!peer.exposes_operation("claustrum", "read", true, &[], Some(&exposure)));
+        assert!(!peer.configured_module("claustrum", &[], Some(&exposure)));
+        assert!(!peer
+            .exposed_modules(true, &[], Some(&exposure))
+            .contains("claustrum"));
     }
 
     #[test]
