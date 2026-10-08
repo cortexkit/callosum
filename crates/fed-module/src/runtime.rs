@@ -728,8 +728,9 @@ async fn run_catalog_hub_loop(
     shared: Arc<Shared>,
     mut before_incompatible_cancel: Option<BeforeIncompatibleCancel>,
 ) {
-    let cadence = shared.catalog_poll_interval();
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+    let mut cadence = shared.catalog_poll_interval();
+    let mut next_poll = tokio::time::Instant::now() + cadence;
+    let mut tick = tokio::time::interval_at(next_poll, cadence);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Seeded from the live counters rather than from zero: the consumer has
     // already served the startup catalog reads by this point, so a zero seed
@@ -740,11 +741,16 @@ async fn run_catalog_hub_loop(
         tokio::select! {
             () = shared.shutdown.cancelled() => return,
             () = shared.catalog_hub_wake.notified() => {
-                let cadence = shared.catalog_poll_interval();
-                tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let updated = shared.catalog_poll_interval();
+                if updated != cadence {
+                    cadence = updated;
+                    next_poll = next_poll.min(tokio::time::Instant::now() + cadence);
+                    tick = tokio::time::interval_at(next_poll, cadence);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                }
             }
             _ = tick.tick() => {
+                next_poll = tokio::time::Instant::now() + cadence;
                 report_dropped_frames(&shared, &mut dropped_frames);
                 match shared.catalog.list().await {
                     Ok(local) => {
@@ -1331,6 +1337,8 @@ pub struct PeerHealthEntry {
     pub ledger_capacity: Option<LedgerCapacityHealth>,
     #[serde(skip)]
     catalog_sender_suppressed: bool,
+    #[serde(skip)]
+    authority_gate: Option<MutationGateState>,
 }
 
 impl HealthState {
@@ -1382,16 +1390,27 @@ impl HealthState {
             .get(peer_name)
             .map(|entry| entry.catalog_sender_suppressed)
             .unwrap_or(false);
-        let gate_closed = tunnel != "established";
+        let authority_gate = peers
+            .get(peer_name)
+            .and_then(|entry| entry.authority_gate.clone());
+        let (gate_closed, gate_closed_reason) = match &authority_gate {
+            Some(MutationGateState::Open) => (false, None),
+            Some(MutationGateState::Closed(reason)) => (true, Some(reason.clone())),
+            None => (
+                tunnel != "established",
+                (tunnel != "established").then(|| tunnel.clone()),
+            ),
+        };
         peers.insert(
             peer_name.to_string(),
             PeerHealthEntry {
-                gate_closed_reason: gate_closed.then(|| tunnel.clone()),
+                gate_closed_reason,
                 gate_closed,
                 poisoned_ledger_epoch,
                 catalog_refusal_reason,
                 ledger_capacity,
                 catalog_sender_suppressed,
+                authority_gate,
                 tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
@@ -1403,6 +1422,7 @@ impl HealthState {
     fn set_gate_closed(&self, peer_name: &str, reason: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(peer_name) {
+            entry.authority_gate = Some(MutationGateState::Closed(reason.to_string()));
             entry.gate_closed = true;
             entry.gate_closed_reason = Some(reason.to_string());
         }
@@ -1411,6 +1431,7 @@ impl HealthState {
     fn set_gate_open(&self, peer_name: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(peer_name) {
+            entry.authority_gate = Some(MutationGateState::Open);
             entry.gate_closed = false;
             entry.gate_closed_reason = None;
         }
@@ -1421,6 +1442,9 @@ impl HealthState {
         if let Some(entry) = peers.get_mut(peer_name) {
             entry.poisoned_ledger_epoch = epoch;
             if entry.poisoned_ledger_epoch.is_some() {
+                entry.authority_gate = Some(MutationGateState::Closed(
+                    "peer ledger epoch is poisoned".to_string(),
+                ));
                 entry.gate_closed = true;
                 entry.gate_closed_reason = Some("peer ledger epoch is poisoned".to_string());
             }
@@ -6295,12 +6319,28 @@ struct TestCompactionPause {
 }
 
 fn exposure_entries_equal(left: &[ExposeEntry], right: &[ExposeEntry]) -> bool {
-    left.len() == right.len() && left.iter().all(|entry| right.contains(entry))
+    exposure_distinct_set(left) == exposure_distinct_set(right)
+}
+
+fn exposure_entry_key(entry: &ExposeEntry) -> (&str, u8, &str) {
+    match entry {
+        ExposeEntry::Tool { module, tool } => (module, 0, tool),
+        ExposeEntry::Operation { module, operation } => (module, 1, operation),
+    }
+}
+
+fn exposure_distinct_set(entries: &[ExposeEntry]) -> std::collections::BTreeSet<(&str, u8, &str)> {
+    entries.iter().map(exposure_entry_key).collect()
 }
 
 fn exposure_intersection(left: &[ExposeEntry], right: &[ExposeEntry]) -> Vec<ExposeEntry> {
+    let right = exposure_distinct_set(right);
+    let mut seen = std::collections::BTreeSet::new();
     left.iter()
-        .filter(|entry| right.contains(entry))
+        .filter(|entry| {
+            let key = exposure_entry_key(entry);
+            right.contains(&key) && seen.insert(key)
+        })
         .cloned()
         .collect()
 }
@@ -16611,6 +16651,101 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    #[test]
+    fn health_established_update_preserves_authority_closure() {
+        let (health, authority) = open_health_authority();
+        authority.close("peer ledger epoch is poisoned");
+        health.set_poisoned_epoch("probe", Some("poisoned".into()));
+        health.set_established("probe", CarrierKind::Tcp);
+        let snapshot = health.snapshot();
+        assert_eq!(
+            snapshot["peers"]["probe"]["gate_closed"], true,
+            "transport update erased authority closure"
+        );
+        assert_eq!(
+            snapshot["peers"]["probe"]["gate_closed_reason"],
+            "peer ledger epoch is poisoned"
+        );
+        authority.mirror_gate(&MutationGateState::Open);
+        health.set_established("probe", CarrierKind::Tcp);
+        assert_eq!(health.snapshot()["peers"]["probe"]["gate_closed"], false);
+        let fresh = HealthState::default();
+        fresh.set("fresh", "awaiting_dial");
+        assert_eq!(fresh.snapshot()["peers"]["fresh"]["gate_closed"], true);
+        fresh.set_established("fresh", CarrierKind::Tcp);
+        assert_eq!(fresh.snapshot()["peers"]["fresh"]["gate_closed"], false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_hub_churn_does_not_postpone_poll() {
+        let (root, shared) = catalog_test_shared(
+            "catalog-churn",
+            vec![
+                ScriptedCatalogResult::Catalog(local_catalog(1)),
+                ScriptedCatalogResult::Catalog(local_catalog(2)),
+                ScriptedCatalogResult::Catalog(local_catalog(3)),
+            ],
+        );
+        seed_catalog_hub(&shared).await.unwrap();
+        let mut stable = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        stable.keepalive_interval_ms = 1_000;
+        let mut churn = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        churn.keepalive_interval_ms = 2_000;
+        shared.register_active_peer(&stable);
+        let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+        tokio::task::yield_now().await;
+        for step in 1..=4 {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            if step % 2 == 1 {
+                shared.register_active_peer(&churn);
+            } else {
+                shared.unregister_active_peer(&churn);
+            }
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                shared.catalog.poll_count(),
+                1 + step / 2,
+                "session churn postponed the scheduled catalog poll"
+            );
+        }
+        assert!(
+            matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 3)
+        );
+        shared.shutdown.cancel();
+        hub.await.unwrap();
+        drop(shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exposure_equality_distinguishes_different_distinct_sets() {
+        let a = exposure_entry("module", "a");
+        let b = exposure_entry("module", "b");
+        assert!(
+            !exposure_entries_equal(&[a.clone(), a.clone()], &[a.clone(), b.clone()]),
+            "duplicate entries hid a different distinct exposure set"
+        );
+        assert!(!exposure_entries_equal(
+            &[a.clone(), b.clone()],
+            &[a.clone(), a.clone()]
+        ));
+        assert!(exposure_entries_equal(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        assert_eq!(
+            exposure_intersection(&[a.clone(), a.clone(), b.clone()], &[a.clone()]),
+            vec![a]
+        );
+        let op = ExposeEntry::Operation {
+            module: "module".into(),
+            operation: "b".into(),
+        };
+        assert!(!exposure_entries_equal(&[b], &[op]));
+    }
 
     async fn start_guard_drain(authority: &Arc<PeerAdmission>) -> tokio::task::JoinHandle<bool> {
         let entered = Arc::clone(authority);
