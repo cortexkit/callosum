@@ -936,7 +936,10 @@ mod lifecycle_tests {
             cleanup: false,
             process_group,
         };
-        assert!(daemon.group_alive(), "a live process group must read as alive");
+        assert!(
+            daemon.group_alive(),
+            "a live process group must read as alive"
+        );
         daemon.child.start_kill().unwrap();
         daemon.child.wait().await.unwrap();
         assert!(
