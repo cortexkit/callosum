@@ -71,8 +71,11 @@ pub(crate) struct DaemonRig {
 impl DaemonRig {
     fn signal_group(&self, signal: &str) {
         if let Some(group) = self.process_group {
+            // `--` before the negative group id: Linux procps `kill` reports a
+            // reversed exit status for `kill <sig> -<pgid>` without it, though
+            // it signals the right group. BSD `kill` accepts both forms.
             let _ = std::process::Command::new("/bin/kill")
-                .args([signal, &format!("-{group}")])
+                .args([signal, "--", &format!("-{group}")])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -82,7 +85,7 @@ impl DaemonRig {
     fn group_alive(&self) -> bool {
         self.process_group.is_some_and(|group| {
             std::process::Command::new("/bin/kill")
-                .args(["-0", &format!("-{group}")])
+                .args(["-0", "--", &format!("-{group}")])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -912,6 +915,36 @@ pub(crate) async fn recreate_origin_store(
 mod lifecycle_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    /// The rig's shutdown trusts `group_alive`. On Linux, procps `kill` once
+    /// reported the opposite of the truth for `kill -0 -<pgid>`, so shutdown
+    /// returned while children still ran. Probe a real group in both states.
+    #[tokio::test]
+    async fn group_alive_tracks_a_real_process_group() {
+        let rig = unique_temp_dir("rig-group-alive");
+        let child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let process_group = child.id();
+        let mut daemon = DaemonRig {
+            child,
+            rig: rig.clone(),
+            connection_file: rig.join("connection"),
+            cleanup: false,
+            process_group,
+        };
+        assert!(daemon.group_alive(), "a live process group must read as alive");
+        daemon.child.start_kill().unwrap();
+        daemon.child.wait().await.unwrap();
+        assert!(
+            !daemon.group_alive(),
+            "a reaped, empty process group must read as gone"
+        );
+        daemon.process_group = None;
+    }
 
     #[tokio::test]
     async fn rig_cleanup_waits_for_supervised_child_exit() {
