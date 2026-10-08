@@ -22421,7 +22421,7 @@ mod tests {
             .ledger_admit_typed(
                 &harness.peer_fp,
                 &effect,
-                0,
+                4096,
                 fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
                 fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
                 0,
