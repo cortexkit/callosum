@@ -141,8 +141,10 @@ fn carriage_claim_names_match_ckcred_and_parse_as_federation_exposure() {
         "a consumed-service grant must be refused as a whole"
     );
     assert!(parse_a2_member_exposure_claims(original, true).is_err());
-    // Preserve the shared producer vector, including its live module identities.
-    // Test its carriage shape with an allowed test-local tool module separately.
+    // Keep test-vectors/room2-fed-exposure-carriage.json unchanged: its claustrum
+    // entry names a service callosum consumes and must never expose. Swap in an
+    // allowed module only in the test-local copy so the remaining assertions still
+    // check exposure decoding and distinguish populated, empty and absent org claims.
     let mut allowed = original.clone();
     allowed["federation_exposure"][0]["module"] = serde_json::json!("remote");
     let non_empty = parse_federation_exposure(&claim_bytes(&allowed))

@@ -32309,7 +32309,10 @@ mod tests {
     #[tokio::test]
     async fn mutating_size_admission_refusal_settles_not_sent_and_keeps_session_up() {
         let mut harness = Harness::new_with_peer_body_cap(&[FEATURE_EFFECTS_V1], false, 4096).await;
-        // Exercise the handle's admission backstop, not the earlier facts check.
+        // The request's size check uses negotiated session facts before sending.
+        // SessionHandle::send independently refuses oversized frames at admission.
+        // Give the handle a stricter cap than the facts so this test passes the
+        // first check and reaches SessionHandle::send's pre-enqueue size refusal.
         harness
             .admission
             .state
@@ -34801,8 +34804,10 @@ mod tests {
             .authority_snapshot()
             .org_grant_exposure
             .is_none());
-        // Keep the shared vector unchanged. A non-consumed module lets the
-        // remaining assertions test claim carriage independently of that refusal.
+        // test-vectors/room2-fed-exposure-carriage.json names claustrum, a service
+        // callosum consumes and must never expose. Keep that shared vector unchanged.
+        // Swap in an allowed module only in this test-local copy so the remaining
+        // assertions check that the org claim's exposure entries reach the authority.
         let mut populated = consumed.clone();
         populated["federation_exposure"][0]["module"] = serde_json::json!("remote");
         let empty = fixture["cases"]["present_empty_withdrawal"].clone();
@@ -34829,8 +34834,10 @@ mod tests {
             .org_grant_exposure
             .clone()
             .expect("present populated A2 claim is authoritative");
-        // The test-local tool grant and the unchanged operation entry are both
-        // authoritative; refusing one forbidden entry must not leave a partial grant.
+        // test-vectors/room2-fed-exposure-carriage.json grants a tool on claustrum,
+        // which callosum consumes and must never expose. Refusing only that entry
+        // would install a different authority set from the org claim, so reject
+        // the whole grant. The allowed copy checks both entries reach the authority.
         assert!(populated_set.contains(&ExposeEntry::Tool {
             module: "remote".into(),
             tool: "credential_get".into(),

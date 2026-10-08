@@ -149,8 +149,10 @@ fn a_duplicate_entry_blocks_rather_than_being_collapsed() {
         ),
         "the original vector's consumed-service grant must be refused first"
     );
-    // The producer's duplicate uses a locally consumed module. Keep that vector
-    // unchanged, then isolate duplication with a non-consumed test-local module.
+    // Keep test-vectors/room2-exposure-preflight.json unchanged: its duplicate
+    // entries name claustrum, which callosum consumes and must never expose.
+    // Swap in an allowed module in this test-local copy so the remaining assertions
+    // still check that duplicate entries are refused rather than silently collapsed.
     let mut allowed: Value = serde_json::from_slice(&bytes).unwrap();
     for entry in allowed.as_array_mut().unwrap() {
         entry["module"] = serde_json::json!("remote");

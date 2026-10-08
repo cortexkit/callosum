@@ -517,7 +517,8 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
 
         // <- e, ee, se   (no payload)
         let msg2 = read_handshake_record::<48>(stream).await?;
-        // §3 requires no handshake payload, so no plaintext scratch is needed.
+        // docs/fed-wire.md §3 (no handshake payload) requires empty payloads,
+        // so this handshake needs no plaintext scratch buffer.
         let mut payload = [];
         let n = hs
             .read_message(&msg2, &mut payload)
@@ -556,7 +557,8 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
 
         // -> e, es, s, ss
         let msg1 = read_handshake_record::<96>(stream).await?;
-        // §3 requires no handshake payload, so no plaintext scratch is needed.
+        // docs/fed-wire.md §3 (no handshake payload) requires empty payloads,
+        // so this handshake needs no plaintext scratch buffer.
         let mut payload = [];
         let n = hs
             .read_message(&msg1, &mut payload)
@@ -591,8 +593,8 @@ fn builder() -> Builder<'static> {
         .expect("static prologue accepted")
 }
 
-// fed-wire §3: no handshake payload. Every shipped iOS client sends a 96-byte
-// msg1 and requires a 48-byte msg2. Sizes exclude all outer record framing.
+// docs/fed-wire.md §3 (no handshake payload): every shipped iOS client sends
+// a 96-byte msg1 and requires a 48-byte msg2. Sizes exclude outer record framing.
 async fn read_handshake_record<const N: usize>(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<[u8; N], TransportError> {
