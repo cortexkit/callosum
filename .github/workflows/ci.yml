@@ -44,14 +44,9 @@ env:
   CK_MUTATE_REV: dfdb11293eba0e5f03bd5d8e73c7c4b64dae1f73
 
 jobs:
-  # Runners are Blacksmith, not GitHub-hosted: these repos are owned by a free-plan
-  # organization where GitHub bills private-repo Actions minutes and blocks jobs once
-  # the (zero) spending limit is hit. Blacksmith third-party runners do not consume
-  # GitHub's included minutes. Revert to GitHub-hosted `ubuntu-latest` if the repo
-  # becomes public (public-repo Actions minutes are free).
   test:
     name: Test (ubuntu)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: subc-federation
@@ -144,7 +139,7 @@ jobs:
   # mutations.yml, because a full replay takes hours.
   mutations-diff:
     name: Mutation proofs (diff, shard ${{ matrix.shard }}/4)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +201,7 @@ jobs:
 
   workers:
     name: Workers (ubuntu)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: subc-federation
