@@ -14107,6 +14107,15 @@ impl PeerSession {
         let mut prune_tick =
             tokio::time::interval(Duration::from_millis(peer.keepalive_interval_ms));
         prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Authority changes are published with `notify_waiters`, which wakes only
+        // a future that is already registered. This loop awaits snapshot builds
+        // and store work between selects, so a fresh `notified()` per iteration
+        // would miss a change published during that work until the next prune
+        // tick. Keep one enabled future across iterations and re-arm it before
+        // acting on each wake.
+        let authority_changed = self.link.admission.catalog_authority_changed.notified();
+        tokio::pin!(authority_changed);
+        authority_changed.as_mut().enable();
 
         loop {
             if state == PeerSessionState::Closing {
@@ -14185,7 +14194,9 @@ impl PeerSession {
                         break;
                     }
                 }
-                () = self.link.admission.catalog_authority_changed.notified() => {
+                () = &mut authority_changed => {
+                    authority_changed.set(self.link.admission.catalog_authority_changed.notified());
+                    authority_changed.as_mut().enable();
                     let catalog = { catalog_rx.borrow().clone() };
                     if let Some(Ok(catalog)) = catalog {
                         self.send_snapshot(&catalog, &mut last_sent_catalog).await;
