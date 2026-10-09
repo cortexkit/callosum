@@ -153,6 +153,40 @@ impl LedgerRetention {
         self.reachability.close();
     }
 
+    pub(crate) async fn close_reachable_time_async(self: &Arc<Self>) {
+        let retention = Arc::clone(self);
+        tokio::task::spawn_blocking(move || retention.close_reachable_time())
+            .await
+            .expect("reachable-time close task panicked");
+    }
+
+    pub(crate) async fn prune_due_async(self: &Arc<Self>) {
+        let retention = Arc::clone(self);
+        tokio::task::spawn_blocking(move || retention.prune_due())
+            .await
+            .expect("ledger retention task panicked");
+    }
+
+    pub(crate) async fn note_watermark_async(
+        self: &Arc<Self>,
+        watermark: fed_core::frame::EffectRef,
+    ) {
+        let retention = Arc::clone(self);
+        tokio::task::spawn_blocking(move || retention.note_watermark(&watermark))
+            .await
+            .expect("ledger watermark task panicked");
+    }
+
+    pub(crate) async fn note_watermark_if_unconfirmed_async(
+        self: &Arc<Self>,
+        watermark: fed_core::frame::EffectRef,
+    ) {
+        let retention = Arc::clone(self);
+        tokio::task::spawn_blocking(move || retention.note_watermark_if_unconfirmed(&watermark))
+            .await
+            .expect("ledger watermark fallback task panicked");
+    }
+
     pub fn note_watermark(&self, watermark: &fed_core::frame::EffectRef) {
         let has_queued_orphans = self.store.has_queued_orphan_releases(&self.peer_fp);
         let cached = self
@@ -435,6 +469,83 @@ fn recorded_kind(kind: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn retention_store_wait_keeps_async_peer_tasks_running() {
+        use crate::store::FaultPoint;
+        let (store, dir) = temp_store("retention-async-progress");
+        let peer = "peer-progress";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer, &effect);
+        store
+            .ledger_note_confirmed_watermark(peer, &effect)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer, 100);
+        let retention = Arc::new(make_retention(Arc::clone(&store), peer, 100, reachability));
+        let (park, progress) = crate::runtime::async_progress_probe::probe();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeLedgerCommit, park);
+        let (work_retention, final_retention) = (Arc::clone(&retention), retention);
+        let work = tokio::spawn(async move { work_retention.prune_due_async().await });
+        let progressed = progress.await.unwrap();
+        work.await.unwrap();
+        assert!(
+            progressed,
+            "retention blocked the async heartbeat until the store was released"
+        );
+        assert_eq!(
+            store.ledger_lookup(peer, &effect).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".into(),
+                body: b"ok".to_vec()
+            }
+        );
+        final_retention.prune_due_async().await;
+        assert_eq!(
+            store.ledger_lookup(peer, &effect).unwrap(),
+            LedgerAnswer::Expired
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn close_store_wait_keeps_async_peer_tasks_running() {
+        use crate::store::FaultPoint;
+        let (store, dir) = temp_store("close-async-progress");
+        let peer = "peer-progress";
+        seed_recorded(&store, peer, &effect(INCARNATION, 1));
+        let reachability = frozen_reachability(Arc::clone(&store), peer, 100);
+        let retention = Arc::new(make_retention(
+            Arc::clone(&store),
+            peer,
+            100,
+            Arc::clone(&reachability),
+        ));
+        let (park, progress) = crate::runtime::async_progress_probe::probe();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeLedgerCommit, park);
+        let work_retention = Arc::clone(&retention);
+        let work = tokio::spawn(async move { work_retention.close_reachable_time_async().await });
+        let progressed = progress.await.unwrap();
+        work.await.unwrap();
+        assert!(
+            progressed,
+            "close blocked the async heartbeat until the store was released"
+        );
+        {
+            let state = reachability.state.lock().unwrap();
+            assert!(!state.active);
+            assert_eq!(
+                state.pending_ms, 100,
+                "failed commit must retain the sampled reachable time"
+            );
+        }
+        retention.close_reachable_time_async().await;
+        assert_eq!(reachability.state.lock().unwrap().pending_ms, 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
     use crate::forwarder::{
         CallSurfaceKind, DispatchOutcome, Forwarder, InboundCall, LocalDispatch,
     };

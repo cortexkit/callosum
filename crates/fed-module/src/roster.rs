@@ -247,8 +247,14 @@ impl LocalMembershipAuthority {
         })
     }
 
-    /// Hold the short synchronous barrier used by admission boundaries. No I/O
-    /// or await may occur while this guard is held.
+    /// Serialize membership changes with decisions that admit sessions or calls.
+    /// Never await or perform I/O on an async worker while holding this guard.
+    /// The sole I/O exception is the complete accepted-connection routing
+    /// decision on the blocking pool: its durable tombstone and roster reads and
+    /// accept-queue publication must stay under the same barrier. An async
+    /// admission snapshot can still wait for those rare connection-setup reads.
+    /// Moving the reads outside would require checking the membership generation
+    /// again, so a concurrent revocation cannot overtake queue publication.
     pub(crate) fn admission_barrier(&self) -> std::sync::MutexGuard<'_, ()> {
         self.admission_barrier
             .lock()
