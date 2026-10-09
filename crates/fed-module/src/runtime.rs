@@ -5735,7 +5735,7 @@ fn rendezvous_direct_candidates(
     let plan = DialPlan::new(
         &fresh,
         peer_verified,
-        None,
+        &crate::rdv_control::own_private_subnets().borrow(),
         DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
     );
     plan.attempts()
@@ -5991,6 +5991,17 @@ impl From<SessionSendError> for PeerLinkSendError {
     fn from(error: SessionSendError) -> Self {
         match error {
             SessionSendError::Closed => Self::Closed,
+            SessionSendError::WireLength(fed_core::frame::FrameEncodeError::BodyTooLarge {
+                actual,
+                limit,
+            }) => Self::BodyTooLarge {
+                actual,
+                limit: u64::from(limit),
+            },
+            SessionSendError::WireLength(fed_core::frame::FrameEncodeError::HeaderTooLarge {
+                actual,
+                limit,
+            }) => Self::HeaderTooLarge { actual, limit },
             SessionSendError::BodyTooLarge { actual, limit } => {
                 Self::BodyTooLarge { actual, limit }
             }
@@ -19447,7 +19458,7 @@ mod tests {
                 false,
             );
             self.noise
-                .send_all(&mut self.stream, &encode_frame(&header, body))
+                .send_all(&mut self.stream, &encode_frame(&header, body).unwrap())
                 .await
                 .unwrap();
         }
@@ -19459,7 +19470,7 @@ mod tests {
             }))
             .unwrap();
             self.noise
-                .send_all(&mut self.stream, &encode_frame(&header, &[]))
+                .send_all(&mut self.stream, &encode_frame(&header, &[]).unwrap())
                 .await
                 .unwrap();
         }
@@ -20035,7 +20046,7 @@ mod tests {
                 "code": code,
             }))
             .unwrap();
-            let frame = encode_frame(&header, &[]);
+            let frame = encode_frame(&header, &[]).unwrap();
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await
@@ -20069,7 +20080,7 @@ mod tests {
                 None,
                 30_000,
             );
-            let frame = encode_frame(&header, &body);
+            let frame = encode_frame(&header, &body).unwrap();
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await
@@ -20090,7 +20101,7 @@ mod tests {
                 None,
                 deadline_ms,
             );
-            let frame = encode_frame(&header, &call_body("mutate"));
+            let frame = encode_frame(&header, &call_body("mutate")).unwrap();
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await
@@ -20098,7 +20109,7 @@ mod tests {
         }
 
         async fn send_catalog(&mut self, generation: u64, body: Vec<u8>) {
-            let frame = encode_frame(&catalog_header(generation), &body);
+            let frame = encode_frame(&catalog_header(generation), &body).unwrap();
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await
@@ -20108,7 +20119,7 @@ mod tests {
         async fn send_confirmed_watermark(&mut self, watermark: &EffectRef) {
             let header = fed_core::session::keepalive_header(Some(watermark));
             self.peer_noise
-                .send_all(&mut self.peer_stream, &encode_frame(&header, &[]))
+                .send_all(&mut self.peer_stream, &encode_frame(&header, &[]).unwrap())
                 .await
                 .unwrap();
         }
@@ -20116,7 +20127,7 @@ mod tests {
         async fn send_terminal(&mut self, effect: &EffectRef, kind: &str, body: Vec<u8>) {
             let header =
                 call_frame_header(&effect.incarnation, effect.seq, kind, false, true, false);
-            let frame = encode_frame(&header, &body);
+            let frame = encode_frame(&header, &body).unwrap();
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await
@@ -21563,7 +21574,10 @@ mod tests {
     async fn send_peer_wire_frame(harness: &mut Harness, header: Vec<u8>, body: &[u8]) {
         harness
             .peer_noise
-            .send_all(&mut harness.peer_stream, &encode_frame(&header, body))
+            .send_all(
+                &mut harness.peer_stream,
+                &encode_frame(&header, body).unwrap(),
+            )
             .await
             .unwrap();
     }
@@ -24852,6 +24866,46 @@ mod tests {
     }
 
     #[test]
+    fn rendezvous_candidates_accept_verified_same_lan_and_reject_other_lans() {
+        let subnets = crate::rdv_control::own_private_subnets();
+        let previous = subnets.send_replace(vec![fed_core::rdv::PrivateSubnet::new(
+            "192.168.1.0".parse().unwrap(),
+            24,
+        )
+        .unwrap()]);
+        let candidates = ["192.168.1.20:7841", "192.168.2.20:7841"].map(|addr| Candidate {
+            kind: CandidateKind::Lan,
+            provenance: CandidateProvenance::SelfReported,
+            addr: Some(addr.into()),
+            generation: 1.into(),
+            observed_at_ms: 1000.into(),
+            expires_at_ms: 2000.into(),
+        });
+        for source in [
+            CandidateSource::LiveOffer,
+            CandidateSource::PersistedDiscovery,
+        ] {
+            let planned = rendezvous_direct_candidates(&candidates, true, source, 10, 20);
+            assert_eq!(
+                planned
+                    .iter()
+                    .filter_map(|candidate| candidate.addr.as_deref())
+                    .collect::<Vec<_>>(),
+                ["192.168.1.20:7841"],
+                "runtime must feed its observed private subnets into the dial plan"
+            );
+            assert!(rendezvous_direct_candidates(&candidates, false, source, 10, 20).is_empty());
+        }
+        subnets.send_replace(Vec::new());
+        assert!(
+            rendezvous_direct_candidates(&candidates, true, CandidateSource::LiveOffer, 10, 20)
+                .is_empty(),
+            "withdrawn interface must no longer be dialable"
+        );
+        subnets.send_replace(previous);
+    }
+
+    #[test]
     fn expired_rendezvous_candidate_is_excluded_from_dial_plan() {
         let now = unix_now_ms();
         let candidate = Candidate {
@@ -25266,7 +25320,7 @@ mod tests {
             false,
             ledger_complete,
         );
-        let frame = encode_frame(&header, &[]);
+        let frame = encode_frame(&header, &[]).unwrap();
         harness
             .peer_noise
             .send_all(&mut harness.peer_stream, &frame)
@@ -28004,7 +28058,7 @@ mod tests {
             false,
             true,
         );
-        let frame = encode_frame(&header, &body);
+        let frame = encode_frame(&header, &body).unwrap();
         recovery_session
             .peer_noise
             .send_all(&mut recovery_session.peer_stream, &frame)
@@ -31589,8 +31643,8 @@ mod tests {
             None,
             30_000,
         );
-        let mut frames = encode_frame(&violating_header, &call_body("mutate"));
-        frames.extend_from_slice(&encode_frame(&queued_header, &call_body("mutate")));
+        let mut frames = encode_frame(&violating_header, &call_body("mutate")).unwrap();
+        frames.extend_from_slice(&encode_frame(&queued_header, &call_body("mutate")).unwrap());
         harness
             .peer_noise
             .send_all(&mut harness.peer_stream, &frames)
@@ -31648,19 +31702,23 @@ mod tests {
                 30_000,
             ),
             &call_body("mutate"),
+        )
+        .unwrap();
+        frames.extend_from_slice(
+            &encode_frame(
+                &call_header(
+                    &second.incarnation,
+                    second.seq,
+                    "remote",
+                    Some(&CallSurface::Tool),
+                    Some(true),
+                    None,
+                    30_000,
+                ),
+                &call_body("mutate"),
+            )
+            .unwrap(),
         );
-        frames.extend_from_slice(&encode_frame(
-            &call_header(
-                &second.incarnation,
-                second.seq,
-                "remote",
-                Some(&CallSurface::Tool),
-                Some(true),
-                None,
-                30_000,
-            ),
-            &call_body("mutate"),
-        ));
         harness
             .peer_noise
             .send_all(&mut harness.peer_stream, &frames)
@@ -40271,7 +40329,7 @@ mod n1_identity_tests {
                 ),
                 RemoteHello::Raw(header) => {
                     remote_noise
-                        .send_all(&mut b, &encode_frame(&header, &[]))
+                        .send_all(&mut b, &encode_frame(&header, &[]).unwrap())
                         .await
                         .unwrap();
                     // Hold the pipe open until the local side has decided.
@@ -40457,7 +40515,7 @@ mod n1_identity_tests {
         let (raw, mut b, mut remote_noise) = connect(local, remote, 1 << 20).await;
         let remote_side = async move {
             remote_noise
-                .send_all(&mut b, &encode_frame(&first_frame_header, &[]))
+                .send_all(&mut b, &encode_frame(&first_frame_header, &[]).unwrap())
                 .await
                 .unwrap();
             tokio::time::timeout(
@@ -40591,7 +40649,7 @@ mod n1_identity_tests {
                 }
             }
             remote_noise
-                .send_all(&mut b, &encode_frame(&over_bound_hello(), &[]))
+                .send_all(&mut b, &encode_frame(&over_bound_hello(), &[]).unwrap())
                 .await
                 .unwrap();
             // Hand the open, unread pipe back so it outlives the refusal.

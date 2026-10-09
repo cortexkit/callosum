@@ -32,9 +32,9 @@ use tokio::{
 
 use crate::{
     frame::{
-        encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef, EffectStatusKind,
-        EffectStatusListItem, FedFrame, FedHeader, FrameAssembler, FrameError, HelloAnnouncement,
-        MAX_CATALOG_BODY_BYTES,
+        checked_frame_lengths, encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef,
+        EffectStatusKind, EffectStatusListItem, FedFrame, FedHeader, FrameAssembler,
+        FrameEncodeError, FrameError, HelloAnnouncement, MAX_CATALOG_BODY_BYTES,
     },
     transport::{
         read_outer_record, write_outer_record, NoiseSession, OuterRecordReadState, TransportError,
@@ -410,6 +410,8 @@ impl SessionHandle {
                 limit: crate::frame::MAX_HEADER_LEN,
             });
         }
+        checked_frame_lengths(frame.header_json.len(), frame.body.len())
+            .map_err(SessionSendError::WireLength)?;
         self.enqueue(SessionCommand::Send(frame))
             .await
             .map_err(|_| SessionSendError::Closed)
@@ -454,6 +456,7 @@ impl std::error::Error for SessionClosed {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionSendError {
     Closed,
+    WireLength(FrameEncodeError),
     BodyTooLarge { actual: usize, limit: u64 },
     HeaderTooLarge { actual: usize, limit: usize },
 }
@@ -462,6 +465,7 @@ impl std::fmt::Display for SessionSendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => SessionClosed.fmt(f),
+            Self::WireLength(e) => e.fmt(f),
             Self::BodyTooLarge { actual, limit } => {
                 write!(f, "outbound body has {actual} bytes (peer cap {limit})")
             }
@@ -503,7 +507,8 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     noise.hello_deadline = Some(deadline);
 
     // Send our hello as one fed-frame.
-    let hello_frame = encode_frame(&encode_hello(ours, announce), &[]);
+    let hello_frame =
+        encode_frame(&encode_hello(ours, announce), &[]).map_err(HelloError::Encode)?;
     match tokio::time::timeout_at(deadline, send_plaintext(stream, noise, &hello_frame)).await {
         Ok(sent) => sent?,
         Err(_) => return Err(HelloError::Timeout),
@@ -577,6 +582,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
 /// and `VersionUnsupported` warrant a typed bye first (post-auth, no oracle).
 #[derive(Debug)]
 pub enum HelloError {
+    Encode(FrameEncodeError),
     Transport(TransportError),
     Timeout,
     Protocol(String),
@@ -591,7 +597,7 @@ impl HelloError {
             Self::LimitsUnsupported(_) => Some("fed_limits_unsupported"),
             Self::VersionUnsupported => Some("fed_version_unsupported"),
             Self::Protocol(_) => Some("fed_protocol_violation"),
-            Self::Transport(_) | Self::Timeout => None,
+            Self::Encode(_) | Self::Transport(_) | Self::Timeout => None,
         }
     }
 }
@@ -605,6 +611,7 @@ impl From<TransportError> for HelloError {
 impl std::fmt::Display for HelloError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Encode(e) => write!(f, "outbound hello: {e}"),
             Self::Transport(e) => write!(f, "transport during hello: {e}"),
             Self::Timeout => f.write_str("hello negotiation timed out"),
             Self::Protocol(what) => write!(f, "hello protocol violation: {what}"),
@@ -629,6 +636,7 @@ const BYE_MESSAGE_MAX_BYTES: usize = 256;
 /// Why a bounded `bye` was not delivered.
 #[derive(Debug)]
 pub enum ByeSendError {
+    Encode(FrameEncodeError),
     Transport(TransportError),
     /// The write did not finish within [`BYE_WRITE_TIMEOUT`].
     Timeout,
@@ -637,6 +645,7 @@ pub enum ByeSendError {
 impl std::fmt::Display for ByeSendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Encode(e) => write!(f, "outbound bye: {e}"),
             Self::Transport(e) => write!(f, "transport while sending the bye: {e}"),
             Self::Timeout => f.write_str("the bye was not written in time"),
         }
@@ -664,7 +673,7 @@ pub async fn send_bye_bounded<S: AsyncRead + AsyncWrite + Unpin>(
     let header = bye_header(code, &message[..end]);
     #[cfg(debug_assertions)]
     debug_assert_header_valid(&header);
-    let frame = encode_frame(&header, &[]);
+    let frame = encode_frame(&header, &[]).map_err(ByeSendError::Encode)?;
     match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(ByeSendError::Transport(e)),
@@ -1103,8 +1112,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             if outbound.is_some() && self.outbound_record_scratch.is_empty() {
                 let frame = outbound.as_mut().unwrap();
                 if let Some(chunk) = frame.plan.next() {
-                    let header_len = (frame.header.len() as u32).to_le_bytes();
-                    let body_len = (frame.body.len() as u32).to_le_bytes();
+                    let (header_len, body_len) =
+                        match checked_frame_lengths(frame.header.len(), frame.body.len()) {
+                            Ok(lengths) => lengths,
+                            Err(error) => {
+                                close!(CloseReason::Violation {
+                                    what: error.to_string()
+                                });
+                                continue;
+                            }
+                        };
+                    let header_len = header_len.to_le_bytes();
+                    let body_len = body_len.to_le_bytes();
                     let segments: [&[u8]; 4] = [&header_len, &frame.header, &body_len, &frame.body];
                     let encrypted = if let Some(piece) = chunk.single_piece() {
                         self.noise.encrypt_outer_record_into(
@@ -1242,7 +1261,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     PumpTurn::Command(cmd) => {
                     match cmd {
                         Some(SessionCommand::Send(frame)) => {
-                            if frame.body.len() as u64 <= self.negotiated.peer_max_body_bytes && frame.header_json.len() <= crate::frame::MAX_HEADER_LEN {
+                            if frame.body.len() as u64 <= self.negotiated.peer_max_body_bytes && checked_frame_lengths(frame.header_json.len(), frame.body.len()).is_ok() {
                                 let frame = PendingOutboundFrame::from_parts(frame.header_json, frame.body);
                                 if outbound.is_none() { outbound = Some(frame); } else { queued_frame = Some(frame); }
                             } else {
@@ -2450,7 +2469,7 @@ mod tests {
             script_record(
                 &script,
                 &mut noise,
-                &encode_frame(&keepalive_header(None), &[]),
+                &encode_frame(&keepalive_header(None), &[]).unwrap(),
             );
             assert!(futures_util::poll!(run.as_mut()).is_pending());
             assert!(
@@ -2489,7 +2508,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&keepalive_header(None), &[]),
+            &encode_frame(&keepalive_header(None), &[]).unwrap(),
         );
         tokio::time::advance(Duration::from_secs(3)).await;
         assert!(futures_util::poll!(run.as_mut()).is_ready());
@@ -2525,7 +2544,7 @@ mod tests {
             script_record(
                 &script,
                 &mut noise,
-                &encode_frame(&keepalive_header(None), &[]),
+                &encode_frame(&keepalive_header(None), &[]).unwrap(),
             );
             let result = futures_util::poll!(run.as_mut());
             if release_ms < 50 {
@@ -2561,7 +2580,7 @@ mod tests {
                 script_record(
                     &script,
                     &mut noise,
-                    &encode_frame(&keepalive_header(None), &[]),
+                    &encode_frame(&keepalive_header(None), &[]).unwrap(),
                 );
             }
             {
@@ -2618,7 +2637,8 @@ mod tests {
             let plaintext = encode_frame(
                 &call_header(INC_B, 1, "stub", None, None, None, 300_000),
                 &[b'x'; 100],
-            );
+            )
+            .unwrap();
             script_record(&script, &mut noise, &plaintext);
             {
                 let mut data = script.lock().unwrap();
@@ -2651,7 +2671,7 @@ mod tests {
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         assert_eq!(
-            script_record(&script, &mut noise, &encode_frame(&header, &body)),
+            script_record(&script, &mut noise, &encode_frame(&header, &body).unwrap()),
             65_539
         );
         tokio::time::advance(Duration::from_secs(3)).await;
@@ -2665,7 +2685,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn overdue_uses_partial_reader_at_every_cut() {
-        let plaintext = encode_frame(&keepalive_header(None), &[]);
+        let plaintext = encode_frame(&keepalive_header(None), &[]).unwrap();
         for cut in 1..plaintext.len() + 20 {
             let (driver, handle, _events, _peer, mut noise, script) = scripted_driver().await;
             let mut run = Box::pin(driver.run());
@@ -2695,8 +2715,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn two_catalogs_deliver_before_credit_wait_and_restore_saved_clock() {
         let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
-        let mut plaintext = encode_frame(&catalog_header(1), b"first");
-        plaintext.extend(encode_frame(&catalog_header(2), b"second"));
+        let mut plaintext = encode_frame(&catalog_header(1), b"first").unwrap();
+        plaintext.extend(encode_frame(&catalog_header(2), b"second").unwrap());
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         script_record(&script, &mut noise, &plaintext);
@@ -2759,7 +2779,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&catalog_header(1), b"held"),
+            &encode_frame(&catalog_header(1), b"held").unwrap(),
         );
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         tokio::time::advance(Duration::from_secs(120)).await;
@@ -2880,7 +2900,7 @@ mod tests {
                 seq,
             }));
             let ciphertext = peer_noise
-                .encrypt_message(&encode_frame(&header, &[]))
+                .encrypt_message(&encode_frame(&header, &[]).unwrap())
                 .unwrap();
             write_outer_record(&mut peer_write, &ciphertext)
                 .await
@@ -2924,7 +2944,7 @@ mod tests {
         let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
         script.lock().unwrap().write_allowance = Some(1);
         let header = call_header(INC_B, 1, "stub", None, None, None, 300_000);
-        let mut partial = encode_frame(&header, &[b'x'; 100]);
+        let mut partial = encode_frame(&header, &[b'x'; 100]).unwrap();
         partial.truncate(partial.len() - 99);
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
@@ -2971,7 +2991,7 @@ mod tests {
             script_record(
                 &script,
                 &mut noise,
-                &encode_frame(&keepalive_header(None), &[]),
+                &encode_frame(&keepalive_header(None), &[]).unwrap(),
             );
             assert!(futures_util::poll!(run.as_mut()).is_pending());
         }
@@ -2983,7 +3003,7 @@ mod tests {
         };
         assert_eq!(
             noise.decrypt_message(&ciphertext).unwrap(),
-            encode_frame(&keepalive_header(None), &[])
+            encode_frame(&keepalive_header(None), &[]).unwrap()
         );
     }
 
@@ -2995,7 +3015,7 @@ mod tests {
             .acquire(&driver.peer_catalog_slot, 1)
             .await;
         let header = catalog_header(1);
-        let mut partial = encode_frame(&header, &[b'x'; 100]);
+        let mut partial = encode_frame(&header, &[b'x'; 100]).unwrap();
         partial.truncate(partial.len() - 99);
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
@@ -3039,7 +3059,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&keepalive_header(None), &[]),
+            &encode_frame(&keepalive_header(None), &[]).unwrap(),
         );
         handle
             .send(OutboundFrame {
@@ -3079,13 +3099,14 @@ mod tests {
             &encode_frame(
                 &call_header(INC_B, 1, "stub", None, None, None, 300_000),
                 b"{}",
-            ),
+            )
+            .unwrap(),
         );
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&keepalive_header(None), &[]),
+            &encode_frame(&keepalive_header(None), &[]).unwrap(),
         );
         tokio::time::advance(Duration::from_secs(4)).await;
         assert!(futures_util::poll!(run.as_mut()).is_pending());
@@ -3113,8 +3134,8 @@ mod tests {
                 })
                 .unwrap();
         }
-        let mut plaintext = encode_frame(&catalog_header(1), b"first");
-        plaintext.extend(encode_frame(&catalog_header(2), b"second"));
+        let mut plaintext = encode_frame(&catalog_header(1), b"first").unwrap();
+        plaintext.extend(encode_frame(&catalog_header(2), b"second").unwrap());
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         script_record(&script, &mut noise, &plaintext);
@@ -3167,7 +3188,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&catalog_header(1), b"held"),
+            &encode_frame(&catalog_header(1), b"held").unwrap(),
         );
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         for _ in 0..2 {
@@ -3233,7 +3254,7 @@ mod tests {
                 seq,
             }));
             let ciphertext = peer_noise
-                .encrypt_message(&encode_frame(&header, &[]))
+                .encrypt_message(&encode_frame(&header, &[]).unwrap())
                 .unwrap();
             write_outer_record(&mut peer_write, &ciphertext)
                 .await
@@ -3295,7 +3316,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&keepalive_header(None), &[]),
+            &encode_frame(&keepalive_header(None), &[]).unwrap(),
         );
         handle.fence();
         assert!(futures_util::poll!(run.as_mut()).is_ready());
@@ -3337,7 +3358,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&catalog_header(1), b"held"),
+            &encode_frame(&catalog_header(1), b"held").unwrap(),
         );
         for seq in 1..=2 {
             handle
@@ -3376,6 +3397,7 @@ mod tests {
                     })),
                     &[]
                 )
+                .unwrap()
             );
         }
         if full_events {
@@ -3441,7 +3463,7 @@ mod tests {
             script_record(
                 &script,
                 &mut noise,
-                &encode_frame(&catalog_header(1), b"held"),
+                &encode_frame(&catalog_header(1), b"held").unwrap(),
             );
             for _ in 0..2 {
                 handle
@@ -3483,7 +3505,7 @@ mod tests {
             script_record(
                 &script,
                 &mut noise,
-                &encode_frame(&keepalive_header(None), &[]),
+                &encode_frame(&keepalive_header(None), &[]).unwrap(),
             );
             script.lock().unwrap().advance_on_drain = Some(Duration::from_millis(crossed_ms));
             let outcome = futures_util::poll!(run.as_mut());
@@ -3509,11 +3531,13 @@ mod tests {
         let frame_a = encode_frame(
             &call_header(INC_B, 1, "stub", None, None, None, 300_000),
             &[b'a'; 100],
-        );
+        )
+        .unwrap();
         let frame_b = encode_frame(
             &call_header(INC_B, 2, "stub", None, None, None, 300_000),
             &[b'b'; 100],
-        );
+        )
+        .unwrap();
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         script_record(&script, &mut noise, &frame_a[..frame_a.len() - 30]);
@@ -3563,8 +3587,9 @@ mod tests {
         let mut plaintext = encode_frame(
             &call_frame_header(INC_B, 1, "error", false, true, true),
             &[],
-        );
-        plaintext.extend(encode_frame(&bye_header("fed_shutdown", ""), &[]));
+        )
+        .unwrap();
+        plaintext.extend(encode_frame(&bye_header("fed_shutdown", ""), &[]).unwrap());
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         script_record(&script, &mut noise, &plaintext);
@@ -3599,7 +3624,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&catalog_header(1), b"held"),
+            &encode_frame(&catalog_header(1), b"held").unwrap(),
         );
         for _ in 0..2 {
             handle
@@ -3635,7 +3660,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&catalog_header(1), b"held"),
+            &encode_frame(&catalog_header(1), b"held").unwrap(),
         );
         handle
             .send(OutboundFrame {
@@ -3795,7 +3820,9 @@ mod tests {
         header: &[u8],
         body: &[u8],
     ) -> Result<(), TransportError> {
-        noise.send_all(stream, &encode_frame(header, body)).await
+        noise
+            .send_all(stream, &encode_frame(header, body).unwrap())
+            .await
     }
 
     #[tokio::test(start_paused = true)]
@@ -4017,10 +4044,8 @@ mod tests {
             respond(&mut b, &bob, &pinned),
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
-        let malformed = encode_frame(
-            br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":1000,"incarnation":"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e"}"#,
-            &[],
-        );
+        let malformed = encode_frame(br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":1000,"incarnation":"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e"}"#,
+        &[],).unwrap();
 
         let ours = params("alice", INC_A);
         let (result, sent) = tokio::join!(
@@ -4211,7 +4236,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let chunks = planned_frame_chunks(&header, &body);
             let streamed = chunks.concat();
-            let contiguous = encode_frame(&header, &body);
+            let contiguous = encode_frame(&header, &body).unwrap();
 
             assert_eq!(streamed, contiguous, "header={header_len}, body={body_len}");
             assert!(chunks.iter().all(|chunk| chunk.len() <= MAX_PLAINTEXT));
@@ -4386,7 +4411,8 @@ mod tests {
         let frame = encode_frame(
             &call_header(INC_B, 23, "stub", None, None, None, 300_000),
             &body,
-        );
+        )
+        .unwrap();
         let ciphertext = bob_noise.encrypt_message(&frame).unwrap();
         let split = ciphertext.len() / 2;
         let consumed_target = 4 + split;
@@ -4409,7 +4435,10 @@ mod tests {
         noise_recv(&mut bob_stream, &mut bob_noise, &mut keepalive)
             .await
             .unwrap();
-        assert_eq!(keepalive, encode_frame(br#"{"type":"keepalive"}"#, &[]));
+        assert_eq!(
+            keepalive,
+            encode_frame(br#"{"type":"keepalive"}"#, &[]).unwrap()
+        );
 
         bob_stream.write_all(&ciphertext[split..]).await.unwrap();
         bob_stream.shutdown().await.unwrap();
@@ -4650,7 +4679,10 @@ mod tests {
             .await
             .expect("keepalive should arrive")
             .unwrap();
-            assert_eq!(plaintext, encode_frame(br#"{"type":"keepalive"}"#, &[]));
+            assert_eq!(
+                plaintext,
+                encode_frame(br#"{"type":"keepalive"}"#, &[]).unwrap()
+            );
         }
     }
 
@@ -4956,7 +4988,7 @@ mod tests {
             script_record(
                 &script,
                 &mut noise,
-                &encode_frame(&keepalive_header(None), &[]),
+                &encode_frame(&keepalive_header(None), &[]).unwrap(),
             );
             assert!(
                 futures_util::poll!(run.as_mut()).is_pending(),
@@ -4967,7 +4999,7 @@ mod tests {
         script_record(
             &script,
             &mut noise,
-            &encode_frame(&keepalive_header(None), &[]),
+            &encode_frame(&keepalive_header(None), &[]).unwrap(),
         );
         assert!(
             futures_util::poll!(run.as_mut()).is_ready(),
@@ -5083,7 +5115,7 @@ mod tests {
                 .unwrap();
             runtime.block_on(async move {
                 let mut peer = tokio::net::TcpStream::from_std(peer).unwrap();
-                let keepalive = encode_frame(&keepalive_header(None), &[]);
+                let keepalive = encode_frame(&keepalive_header(None), &[]).unwrap();
                 let mut ticks = tokio::time::interval_at(Instant::now() + INTERVAL, INTERVAL);
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ready_tx.send(()).unwrap();
@@ -5174,7 +5206,7 @@ mod tests {
         let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
         let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
         let driver_task = tokio::spawn(driver.run());
-        let keepalive = encode_frame(&keepalive_header(None), &[]);
+        let keepalive = encode_frame(&keepalive_header(None), &[]).unwrap();
         let keepalive_sender = tokio::spawn(async move {
             for _ in 0..4 {
                 nb.send_chunk(&mut sb, &keepalive).await.unwrap();
@@ -5197,7 +5229,7 @@ mod tests {
         let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
         let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
         let driver_task = tokio::spawn(driver.run());
-        let partial_frame = encode_frame(&keepalive_header(None), &[]);
+        let partial_frame = encode_frame(&keepalive_header(None), &[]).unwrap();
         let progress_sender = tokio::spawn(async move {
             for byte in partial_frame.into_iter().take(4) {
                 nb.send_chunk(&mut sb, &[byte]).await.unwrap();
@@ -5368,7 +5400,8 @@ mod tests {
             let hello_again = encode_frame(
                 &encode_hello(&params("alice", INC_A), &HelloAnnouncement::default()),
                 &[],
-            );
+            )
+            .unwrap();
             send_plaintext(&mut sa, &mut na, &hello_again)
                 .await
                 .unwrap();
@@ -5406,7 +5439,8 @@ mod tests {
                 }))
                 .unwrap(),
                 &[],
-            );
+            )
+            .unwrap();
             send_plaintext(&mut sa, &mut na, &malformed).await.unwrap();
             assert!(matches!(
                 eb.recv().await.unwrap(),
@@ -5526,7 +5560,7 @@ mod tests {
         // fills and the driver must stage rather than block on delivery.
         for seq in 1..=count {
             let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
-            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}").unwrap())
                 .await
                 .unwrap();
         }
@@ -5588,7 +5622,7 @@ mod tests {
         // The session must still be responsive: a fresh call is delivered.
         let fresh_seq = count + 1;
         let h = call_header(INC_B, fresh_seq, "unconfigured", None, None, None, 300_000);
-        nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+        nb.send_all(&mut sb, &encode_frame(&h, b"{}").unwrap())
             .await
             .unwrap();
         let evt = tokio::time::timeout(Duration::from_secs(5), events.recv())
@@ -5631,7 +5665,7 @@ mod tests {
         let count = (CHANNEL_DEPTH + 1) as u64;
         for seq in 1..=count {
             let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
-            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}").unwrap())
                 .await
                 .unwrap();
         }
@@ -5690,7 +5724,7 @@ mod tests {
         let count = (CHANNEL_DEPTH + 1) as u64;
         for seq in 1..=count {
             let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
-            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}").unwrap())
                 .await
                 .unwrap();
         }
@@ -5748,7 +5782,7 @@ mod tests {
         let count = (CHANNEL_DEPTH * 3 + 17) as u64;
         for seq in 1..=count {
             let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
-            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}").unwrap())
                 .await
                 .unwrap();
         }
@@ -5803,7 +5837,7 @@ mod tests {
     /// Run the real `exchange_hello` on one side against a peer that sends
     /// `header` as its hello, and return what the local side concluded.
     async fn receive_hello(header: Vec<u8>) -> Result<NegotiatedSession, HelloError> {
-        receive_hello_record(encode_frame(&header, &[])).await
+        receive_hello_record(encode_frame(&header, &[]).unwrap()).await
     }
 
     async fn receive_hello_record(record: Vec<u8>) -> Result<NegotiatedSession, HelloError> {
@@ -5825,8 +5859,9 @@ mod tests {
         let mut record = encode_frame(
             &encode_hello(&params("bob", INC_B), &HelloAnnouncement::default()),
             &[],
-        );
-        record.extend_from_slice(&encode_frame(&keepalive_header(None), &[])[..3]);
+        )
+        .unwrap();
+        record.extend_from_slice(&encode_frame(&keepalive_header(None), &[]).unwrap()[..3]);
         assert!(
             matches!(
                 receive_hello_record(record).await,
@@ -5930,7 +5965,7 @@ mod tests {
             send_plaintext(
                 &mut b,
                 &mut nb,
-                &encode_frame(&serde_json::to_vec(&header).unwrap(), &[]),
+                &encode_frame(&serde_json::to_vec(&header).unwrap(), &[]).unwrap(),
             )
             .await
             .unwrap();

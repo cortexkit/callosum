@@ -33,6 +33,17 @@ impl PrivateSubnet {
     pub fn contains(&self, ip: IpAddr) -> bool {
         contains_ip(self.network, self.prefix_len, ip)
     }
+
+    fn is_network_or_broadcast(&self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            // RFC 3021 point-to-point links and host routes have no broadcast.
+            (IpAddr::V4(network), IpAddr::V4(ip)) if self.prefix_len <= 30 => {
+                let host_mask = u32::MAX >> self.prefix_len;
+                ip == network || u32::from(ip) == u32::from(network) | host_mask
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +60,7 @@ pub enum CandidateRejectReason {
     InvalidAddress,
     UnverifiedPeerLanBlocked,
     NotOwnPrivateSubnet,
+    NetworkOrBroadcast,
     NotPrivateLan,
     NotGlobalUnicast,
 }
@@ -62,7 +74,7 @@ pub enum CandidateDisposition {
 pub fn classify_candidate(
     candidate: &Candidate,
     peer_verified: bool,
-    own_private_subnet: Option<&PrivateSubnet>,
+    own_private_subnets: &[PrivateSubnet],
 ) -> CandidateDisposition {
     match candidate.kind {
         CandidateKind::Relay => {
@@ -94,11 +106,19 @@ pub fn classify_candidate(
             if !is_private_lan_ip(socket.ip()) {
                 return CandidateDisposition::Rejected(CandidateRejectReason::NotPrivateLan);
             }
-            let Some(subnet) = own_private_subnet else {
+            let matching = own_private_subnets
+                .iter()
+                .filter(|subnet| subnet.contains(socket.ip()));
+            if !matching.clone().any(|_| true) {
                 return CandidateDisposition::Rejected(CandidateRejectReason::NotOwnPrivateSubnet);
-            };
-            if !subnet.contains(socket.ip()) {
-                return CandidateDisposition::Rejected(CandidateRejectReason::NotOwnPrivateSubnet);
+            }
+            // Reject endpoints reserved by any matching interface, so a wider
+            // overlapping prefix cannot make a network/broadcast address dialable.
+            if matching
+                .clone()
+                .any(|subnet| subnet.is_network_or_broadcast(socket.ip()))
+            {
+                return CandidateDisposition::Rejected(CandidateRejectReason::NetworkOrBroadcast);
             }
             CandidateDisposition::Accepted(AcceptedCandidate {
                 kind: CandidateKind::Lan,
@@ -143,7 +163,7 @@ pub struct DialPlan {
 }
 
 impl DialPlan {
-    pub fn new_with_private_subnets(
+    pub fn new(
         candidates: &[Candidate],
         peer_verified: bool,
         own_private_subnets: &[PrivateSubnet],
@@ -153,17 +173,8 @@ impl DialPlan {
         let mut public = Vec::new();
         let mut relay = Vec::new();
         for candidate in candidates {
-            let own_private_subnet = candidate
-                .addr
-                .as_deref()
-                .and_then(|addr| addr.parse::<SocketAddr>().ok())
-                .and_then(|addr| {
-                    own_private_subnets
-                        .iter()
-                        .find(|subnet| subnet.contains(addr.ip()))
-                });
             if let CandidateDisposition::Accepted(accepted) =
-                classify_candidate(candidate, peer_verified, own_private_subnet)
+                classify_candidate(candidate, peer_verified, own_private_subnets)
             {
                 let attempt = DialAttempt {
                     kind: accepted.kind,
@@ -194,16 +205,16 @@ impl DialPlan {
         Self { attempts, index: 0 }
     }
 
-    pub fn new(
+    pub fn new_with_private_subnets(
         candidates: &[Candidate],
         peer_verified: bool,
-        own_private_subnet: Option<&PrivateSubnet>,
+        own_private_subnets: &[PrivateSubnet],
         per_candidate_budget_ms: u64,
     ) -> Self {
-        Self::new_with_private_subnets(
+        Self::new(
             candidates,
             peer_verified,
-            own_private_subnet.map_or(&[], std::slice::from_ref),
+            own_private_subnets,
             per_candidate_budget_ms,
         )
     }
@@ -334,7 +345,7 @@ fn is_private_lan_ip(ip: IpAddr) -> bool {
                 || ipv4_in(ip, Ipv4Addr::new(172, 16, 0, 0), 12)
                 || ipv4_in(ip, Ipv4Addr::new(192, 168, 0, 0), 16)
         }
-        IpAddr::V6(ip) => ipv6_in(ip, Ipv6Addr::from(0xfc00u128), 7),
+        IpAddr::V6(ip) => ipv6_in(ip, Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
     }
 }
 
@@ -477,7 +488,7 @@ mod tests {
             IpAddr::V6(ip) => format!("[{ip}]:7841"),
         };
         assert_eq!(
-            classify_candidate(&public_candidate(addr), true, None),
+            classify_candidate(&public_candidate(addr), true, &[]),
             CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast),
             "special-use address {ip} was accepted as public"
         );
@@ -509,7 +520,7 @@ mod tests {
     #[test]
     fn public_candidate_rejects_port_zero() {
         assert_eq!(
-            classify_candidate(&public_candidate("203.1.1.1:0".to_string()), true, None),
+            classify_candidate(&public_candidate("203.1.1.1:0".to_string()), true, &[]),
             CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress)
         );
     }
@@ -518,6 +529,100 @@ mod tests {
 #[cfg(test)]
 mod multi_lan_tests {
     use super::*;
+
+    fn lan_candidate(addr: &str) -> Candidate {
+        Candidate {
+            kind: CandidateKind::Lan,
+            provenance: CandidateProvenance::SelfReported,
+            addr: Some(addr.into()),
+            generation: 1.into(),
+            observed_at_ms: 1.into(),
+            expires_at_ms: 1000.into(),
+        }
+    }
+
+    #[test]
+    fn lan_policy_accepts_any_observed_private_interface_and_refuses_unverified() {
+        let subnets = [
+            PrivateSubnet::new("192.168.1.0".parse().unwrap(), 24).unwrap(),
+            PrivateSubnet::new("10.20.0.0".parse().unwrap(), 16).unwrap(),
+            PrivateSubnet::new("fd12:3456:789a::".parse().unwrap(), 64).unwrap(),
+        ];
+        for addr in [
+            "192.168.1.20:7841",
+            "10.20.4.8:7841",
+            "[fd12:3456:789a::20]:7841",
+        ] {
+            let candidate = lan_candidate(addr);
+            assert_eq!(
+                DialPlan::new_with_private_subnets(
+                    std::slice::from_ref(&candidate),
+                    true,
+                    &subnets,
+                    500
+                )
+                .attempts()
+                .len(),
+                1,
+                "verified candidate on an observed private interface must be dialable: {addr}"
+            );
+            assert!(
+                DialPlan::new_with_private_subnets(&[candidate], false, &subnets, 500)
+                    .attempts()
+                    .is_empty(),
+                "unverified LAN candidate must be refused"
+            );
+        }
+        for addr in [
+            "192.168.2.20:7841",
+            "10.21.4.8:7841",
+            "[fd12:3456:789b::20]:7841",
+            "127.0.0.1:7841",
+            "169.254.1.1:7841",
+            "224.0.0.1:7841",
+            "[fe80::1]:7841",
+            "[ff02::1]:7841",
+            "8.8.8.8:7841",
+        ] {
+            assert!(
+                DialPlan::new_with_private_subnets(&[lan_candidate(addr)], true, &subnets, 500)
+                    .attempts()
+                    .is_empty(),
+                "off-subnet or non-private LAN candidate must be refused: {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn lan_policy_refuses_network_and_broadcast_but_keeps_point_to_point_hosts() {
+        let subnet = PrivateSubnet::new("192.168.1.0".parse().unwrap(), 24).unwrap();
+        for addr in ["192.168.1.0:7841", "192.168.1.255:7841"] {
+            assert!(
+                DialPlan::new_with_private_subnets(
+                    &[lan_candidate(addr)],
+                    true,
+                    std::slice::from_ref(&subnet),
+                    500
+                )
+                .attempts()
+                .is_empty(),
+                "network and broadcast addresses are not dialable: {addr}"
+            );
+        }
+        for (network, prefix, addr) in [
+            ("10.0.0.0", 31, "10.0.0.0:7841"),
+            ("10.0.0.1", 31, "10.0.0.1:7841"),
+            ("10.0.0.2", 32, "10.0.0.2:7841"),
+        ] {
+            let subnet = PrivateSubnet::new(network.parse().unwrap(), prefix).unwrap();
+            assert_eq!(
+                DialPlan::new_with_private_subnets(&[lan_candidate(addr)], true, &[subnet], 500)
+                    .attempts()
+                    .len(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn dial_plan_deduplicates_equivalent_candidates() {
@@ -536,7 +641,7 @@ mod multi_lan_tests {
                 make(CandidateProvenance::Observed),
             ],
             true,
-            None,
+            &[],
             500,
         );
         assert_eq!(

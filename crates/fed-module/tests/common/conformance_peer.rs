@@ -128,7 +128,8 @@ impl ConformancePeer {
     }
 
     pub(crate) async fn send_frame(&mut self, header: &[u8], body: &[u8]) {
-        self.send_plaintext(&encode_frame(header, body)).await;
+        self.send_plaintext(&encode_frame(header, body).unwrap())
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)] // Keep each controllable call-header field explicit.
@@ -198,7 +199,7 @@ impl ConformancePeer {
         assert!(!first.is_empty() && !rest.is_empty());
         // fed-core owns the framing. Only the transport-record boundary is
         // chosen here, so the receiver sees a declaration before the full body.
-        let frame = encode_frame(header, &[first, rest].concat());
+        let frame = encode_frame(header, &[first, rest].concat()).unwrap();
         let cut = 4 + header.len() + 4 + first.len();
         self.send_plaintext(&frame[..cut]).await;
         match self.read(timeout).await {
@@ -624,7 +625,7 @@ async fn transmit(
     header: &[u8],
     body: &[u8],
 ) -> bool {
-    let bytes = encode_frame(header, body);
+    let bytes = encode_frame(header, body).unwrap();
     if noise.send_all(stream, &bytes).await.is_err() {
         return false;
     }

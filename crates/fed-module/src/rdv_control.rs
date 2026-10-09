@@ -9,7 +9,7 @@ use std::{
     fmt, fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -23,8 +23,8 @@ use fed_core::{
         verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
         ClientMessage, ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
         EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord,
-        MessageError, PublicCandidate, RawSignedEnvelope, Refusal, RegistryRow, RelayOpen,
-        ServerMessage, SignedPayload, TombstoneAck,
+        MessageError, PrivateSubnet, PublicCandidate, RawSignedEnvelope, Refusal, RegistryRow,
+        RelayOpen, ServerMessage, SignedPayload, TombstoneAck,
     },
 };
 use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
@@ -56,6 +56,14 @@ use crate::{
 };
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The advertiser and dialers share one observed interface view. An empty
+/// snapshot keeps LAN dialing closed until an enumeration succeeds.
+pub(crate) fn own_private_subnets() -> &'static watch::Sender<Vec<PrivateSubnet>> {
+    static SUBNETS: LazyLock<watch::Sender<Vec<PrivateSubnet>>> =
+        LazyLock::new(|| watch::channel(Vec::new()).0);
+    &SUBNETS
+}
 // Established writes get substantially more time than the connect handshake: even the
 // largest candidate advertisement is small, while 30 seconds tolerates a very slow uplink.
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2230,6 +2238,7 @@ struct InterfaceRecord {
     index: u32,
     addresses: Vec<IpAddr>,
     ipv4_subnets: Vec<Ipv4Subnet>,
+    ipv6_subnets: Vec<PrivateSubnet>,
     deprecated_addresses: HashSet<IpAddr>,
     temporary_addresses: HashSet<IpAddr>,
 }
@@ -2819,10 +2828,51 @@ fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
 fn local_candidate_advertisement(
     shared: &Shared,
 ) -> Result<CandidateSet, CandidateEnumerationError> {
-    candidate_advertisement_from_listen_addr(
-        shared.profile.listen_addr.as_deref(),
-        enumerate_interface_table,
-    )
+    // Outbound LAN policy needs every interface even when the listener is
+    // concrete or disabled. Publishing prefixes never advertises extra endpoints.
+    let table = match enumerate_interface_table() {
+        Ok(table) => table,
+        Err(error) => {
+            own_private_subnets().send_replace(Vec::new());
+            return Err(error);
+        }
+    };
+    publish_private_subnets(own_private_subnets(), &table);
+    candidate_advertisement_from_listen_addr(shared.profile.listen_addr.as_deref(), || Ok(table))
+}
+
+fn publish_private_subnets(updates: &watch::Sender<Vec<PrivateSubnet>>, table: &InterfaceTable) {
+    updates.send_replace(private_subnets_from_interface_table(table));
+}
+
+fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSubnet> {
+    let mut subnets = Vec::new();
+    for interface in &table.interfaces {
+        for subnet in &interface.ipv4_subnets {
+            if subnet.address.is_private() {
+                let prefix = subnet.prefix_len();
+                // A non-contiguous mask cannot describe a CIDR subnet.
+                if u32::from(subnet.netmask)
+                    != u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0)
+                {
+                    continue;
+                }
+                if let Ok(subnet) = PrivateSubnet::new(IpAddr::V4(subnet.address), prefix) {
+                    if !subnets.contains(&subnet) {
+                        subnets.push(subnet);
+                    }
+                }
+            }
+        }
+        for subnet in &interface.ipv6_subnets {
+            if matches!(subnet.network, IpAddr::V6(ip) if ip.segments()[0] & 0xfe00 == 0xfc00)
+                && !subnets.contains(subnet)
+            {
+                subnets.push(subnet.clone());
+            }
+        }
+    }
+    subnets
 }
 
 fn candidate_advertisement_from_listen_addr<F>(
@@ -2923,6 +2973,13 @@ fn interface_records(
                 .iter()
                 .map(|network| IpAddr::V6(network.addr))
                 .collect();
+            let ipv6_subnets = interface
+                .ipv6
+                .iter()
+                .filter_map(|network| {
+                    PrivateSubnet::new(IpAddr::V6(network.addr), network.prefix_len).ok()
+                })
+                .collect();
             let addresses = interface
                 .ipv4
                 .into_iter()
@@ -2949,6 +3006,7 @@ fn interface_records(
                 index,
                 addresses,
                 ipv4_subnets,
+                ipv6_subnets,
             }
         })
         .collect()
@@ -8893,6 +8951,7 @@ mod tests {
                         .map(|address| address.parse().unwrap())
                         .collect(),
                     ipv4_subnets: Vec::new(),
+                    ipv6_subnets: Vec::new(),
                     deprecated_addresses: HashSet::new(),
                     temporary_addresses: HashSet::new(),
                 })
@@ -8905,6 +8964,60 @@ mod tests {
             .iter()
             .map(|candidate| candidate.addr.as_str())
             .collect()
+    }
+
+    #[test]
+    fn observed_private_subnets_publish_all_interfaces_and_ula_prefixes() {
+        let make_interface = |index, name: &str, ipv4: &str, ipv6: &str| default_net::Interface {
+            index,
+            name: name.into(),
+            friendly_name: None,
+            description: None,
+            if_type: default_net::interface::InterfaceType::Ethernet,
+            mac_addr: None,
+            ipv4: vec![default_net::ip::Ipv4Net::new(ipv4.parse().unwrap(), 24)],
+            ipv6: vec![default_net::ip::Ipv6Net::new(ipv6.parse().unwrap(), 64)],
+            flags: 0,
+            transmit_speed: None,
+            receive_speed: None,
+            gateway: None,
+        };
+        let table = InterfaceTable {
+            default_interface: "en0".into(),
+            interfaces: interface_records(
+                vec![
+                    make_interface(1, "en0", "192.168.1.44", "fd12:3456:789a::44"),
+                    make_interface(2, "bridge0", "10.20.3.8", "fd12:3456:789b::8"),
+                    make_interface(3, "en1", "8.8.8.8", "2606:4700::8"),
+                    make_interface(4, "en2", "127.0.0.1", "fe80::8"),
+                ],
+                Ok(Ipv6AddressFlagsByInterface::default()),
+            ),
+        };
+        let expected = vec![
+            PrivateSubnet::new("192.168.1.0".parse().unwrap(), 24).unwrap(),
+            PrivateSubnet::new("fd12:3456:789a::".parse().unwrap(), 64).unwrap(),
+            PrivateSubnet::new("10.20.3.0".parse().unwrap(), 24).unwrap(),
+            PrivateSubnet::new("fd12:3456:789b::".parse().unwrap(), 64).unwrap(),
+        ];
+        let (updates, receiver) = watch::channel(Vec::new());
+        publish_private_subnets(&updates, &table);
+        assert_eq!(
+            *receiver.borrow(),
+            expected,
+            "dialer must observe every private interface prefix from the advertiser's table"
+        );
+        publish_private_subnets(
+            &updates,
+            &InterfaceTable {
+                default_interface: String::new(),
+                interfaces: Vec::new(),
+            },
+        );
+        assert!(
+            receiver.borrow().is_empty(),
+            "old private subnets must be withdrawn when interfaces disappear"
+        );
     }
 
     fn public_addresses(candidates: &[PublicCandidate]) -> Vec<&str> {

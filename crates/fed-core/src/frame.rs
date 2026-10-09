@@ -1008,7 +1008,7 @@ mod audit_status_tests {
         }
         let recorded = br#"{"type":"effect_status_result","effect":{"incarnation":"00000000-0000-0000-0000-000000000001","seq":1},"status":"recorded","k":"response","body_omitted":true,"ledger_complete":true,"ledger_epoch":"epoch"}"#;
         assert!(FrameAssembler::new(4096)
-            .feed(&encode_frame(recorded, &[]))
+            .feed(&encode_frame(recorded, &[]).unwrap())
             .is_ok());
     }
 }
@@ -1176,15 +1176,59 @@ fn optional_effect(obj: &Obj, field: &'static str) -> Result<Option<EffectRef>, 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameEncodeError {
+    HeaderTooLarge { actual: usize, limit: usize },
+    BodyTooLarge { actual: usize, limit: u32 },
+}
+
+impl fmt::Display for FrameEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeaderTooLarge { actual, limit } => {
+                write!(f, "outbound header has {actual} bytes (cap {limit})")
+            }
+            Self::BodyTooLarge { actual, limit } => {
+                write!(f, "outbound body has {actual} bytes (wire cap {limit})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FrameEncodeError {}
+
+/// Validate lengths without allocating a frame, including on a 64-bit host
+/// whose body length can exceed the wire's four-byte field.
+pub fn checked_frame_lengths(
+    header_len: usize,
+    body_len: usize,
+) -> Result<(u32, u32), FrameEncodeError> {
+    if header_len > MAX_HEADER_LEN {
+        return Err(FrameEncodeError::HeaderTooLarge {
+            actual: header_len,
+            limit: MAX_HEADER_LEN,
+        });
+    }
+    let header = u32::try_from(header_len).map_err(|_| FrameEncodeError::HeaderTooLarge {
+        actual: header_len,
+        limit: MAX_HEADER_LEN,
+    })?;
+    let body = u32::try_from(body_len).map_err(|_| FrameEncodeError::BodyTooLarge {
+        actual: body_len,
+        limit: u32::MAX,
+    })?;
+    Ok((header, body))
+}
+
 /// Encode a fed-frame from an already-serialized header and raw body.
-pub fn encode_frame(header_json: &[u8], body: &[u8]) -> Vec<u8> {
-    debug_assert!(header_json.len() <= MAX_HEADER_LEN);
+pub fn encode_frame(header_json: &[u8], body: &[u8]) -> Result<Vec<u8>, FrameEncodeError> {
+    let (header_len, body_len) = checked_frame_lengths(header_json.len(), body.len())?;
     let mut out = Vec::with_capacity(8 + header_json.len() + body.len());
-    out.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(header_json);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
 /// Push-parser for the per-direction logical byte stream.
@@ -1528,6 +1572,35 @@ impl Error for FrameError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversize_outbound_header_is_rejected_in_release() {
+        let header = vec![b' '; MAX_HEADER_LEN + 1];
+        assert!(
+            matches!(
+            encode_frame(&header, b"x"),
+            Err(FrameEncodeError::HeaderTooLarge { actual, limit }) if actual == MAX_HEADER_LEN + 1 && limit == MAX_HEADER_LEN),
+            "oversize outbound header must be refused before allocation or sending"
+        );
+        assert!(encode_frame(&header[..MAX_HEADER_LEN], b"x").is_ok());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn checked_wire_lengths_refuse_u32_overflow_without_allocation() {
+        assert_eq!(
+            checked_frame_lengths(MAX_HEADER_LEN, u32::MAX as usize),
+            Ok((MAX_HEADER_LEN as u32, u32::MAX))
+        );
+        assert_eq!(
+            checked_frame_lengths(1, u32::MAX as usize + 1),
+            Err(FrameEncodeError::BodyTooLarge {
+                actual: u32::MAX as usize + 1,
+                limit: u32::MAX
+            }),
+            "body length above u32::MAX must not truncate"
+        );
+    }
     use crate::transport::MAX_PLAINTEXT;
 
     fn feed_all(assembler: &mut FrameAssembler, bytes: &[u8]) -> Vec<FedFrame> {
@@ -1574,7 +1647,7 @@ mod tests {
         let mut assembler = FrameAssembler::new(1024);
         let frames = feed_all(
             &mut assembler,
-            &encode_frame(br#"{"type":"keepalive"}"#, &[]),
+            &encode_frame(br#"{"type":"keepalive"}"#, &[]).unwrap(),
         );
         assert_eq!(frames.len(), 1);
     }
@@ -1582,7 +1655,7 @@ mod tests {
     /// fed-wire §15 byte-exact keepalive example.
     #[test]
     fn keepalive_wire_example_is_byte_exact() {
-        let frame = encode_frame(br#"{"type":"keepalive"}"#, &[]);
+        let frame = encode_frame(br#"{"type":"keepalive"}"#, &[]).unwrap();
         let expected: Vec<u8> = [
             &[0x14, 0x00, 0x00, 0x00][..],
             br#"{"type":"keepalive"}"#,
@@ -1624,7 +1697,7 @@ mod tests {
 
         for (header, header_len) in vectors {
             let expected: Vec<u8> = [&header_len[..], header, &[0x00, 0x00, 0x00, 0x00]].concat();
-            assert_eq!(encode_frame(header, &[]), expected);
+            assert_eq!(encode_frame(header, &[]).unwrap(), expected);
         }
     }
 
@@ -1632,7 +1705,7 @@ mod tests {
     fn call_frame_round_trips_with_body() {
         let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
         let body = br#"{"name":"stub_echo","arguments":{"text":"hi"}}"#;
-        let wire = encode_frame(header, body);
+        let wire = encode_frame(header, body).unwrap();
 
         let mut assembler = FrameAssembler::new(1 << 20);
         let frames = feed_all(&mut assembler, &wire);
@@ -1665,11 +1738,12 @@ mod tests {
     fn frames_reassemble_across_arbitrary_chunk_boundaries() {
         // Two frames, delivered one byte at a time: message boundaries carry
         // no meaning (fed-wire §5).
-        let f1 = encode_frame(br#"{"type":"keepalive"}"#, &[]);
+        let f1 = encode_frame(br#"{"type":"keepalive"}"#, &[]).unwrap();
         let f2 = encode_frame(
             br#"{"type":"catalog","generation":7}"#,
             br#"{"modules":[]}"#,
-        );
+        )
+        .unwrap();
         let wire: Vec<u8> = [f1, f2].concat();
 
         let mut assembler = FrameAssembler::new(1024);
@@ -1695,7 +1769,7 @@ mod tests {
         let body: Vec<u8> = (0..MAX_PLAINTEXT * 3 + 123)
             .map(|index| (index % 251) as u8)
             .collect();
-        let wire = encode_frame(header, &body);
+        let wire = encode_frame(header, &body).unwrap();
         let header_end = 4 + header.len();
         let body_start = header_end + 4;
         let cuts = [
@@ -1720,14 +1794,14 @@ mod tests {
         let frame = frames.pop().unwrap();
         assert!(matches!(frame.header, FedHeader::Call { .. }));
         assert_eq!(frame.body, body);
-        assert_eq!(encode_frame(header, &frame.body), wire);
+        assert_eq!(encode_frame(header, &frame.body).unwrap(), wire);
     }
 
     #[test]
     fn body_capacity_grows_from_received_bytes() {
         let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
         let body = vec![b'x'; 1024 * 1024];
-        let wire = encode_frame(header, &body);
+        let wire = encode_frame(header, &body).unwrap();
         let body_start = 4 + header.len() + 4;
         let mut assembler = FrameAssembler::new(body.len());
 
@@ -1757,7 +1831,7 @@ mod tests {
         // capacity per session with a single dripped byte.
         let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
         let body = vec![b'x'; 1024 * 1024];
-        let wire = encode_frame(header, &body);
+        let wire = encode_frame(header, &body).unwrap();
         let body_start = 4 + header.len() + 4;
         let mut assembler = FrameAssembler::new(body.len());
 
@@ -1776,12 +1850,12 @@ mod tests {
         let second_header = br#"{"type":"keepalive"}"#;
         let mut assembler = FrameAssembler::new(1024);
 
-        let frames = feed_all(&mut assembler, &encode_frame(first_header, &[]));
+        let frames = feed_all(&mut assembler, &encode_frame(first_header, &[]).unwrap());
         assert_eq!(frames.len(), 1);
         let retained_capacity = assembler.header_buf.capacity();
         assert!(retained_capacity >= first_header.len());
 
-        let frames = feed_all(&mut assembler, &encode_frame(second_header, &[]));
+        let frames = feed_all(&mut assembler, &encode_frame(second_header, &[]).unwrap());
         assert_eq!(frames.len(), 1);
         assert_eq!(assembler.header_buf.capacity(), retained_capacity);
     }
@@ -1817,7 +1891,7 @@ mod tests {
     fn catalog_body_at_type_dependent_cap_is_accepted() {
         let header = br#"{"type":"catalog","generation":1}"#;
         let body = vec![b'x'; MAX_CATALOG_BODY_BYTES as usize];
-        let wire = encode_frame(header, &body);
+        let wire = encode_frame(header, &body).unwrap();
         let mut assembler = FrameAssembler::new(body.len() + 1);
 
         let frames = feed_all(&mut assembler, &wire[..wire.len() - 1]);
@@ -1861,7 +1935,7 @@ mod tests {
         let body = vec![b'x'; MAX_CATALOG_BODY_BYTES as usize + 1];
         let mut assembler = FrameAssembler::new(body.len() + 1);
 
-        let frames = feed_all(&mut assembler, &encode_frame(header, &body));
+        let frames = feed_all(&mut assembler, &encode_frame(header, &body).unwrap());
         assert_eq!(frames.len(), 1);
         assert!(matches!(frames[0].header, FedHeader::Call { .. }));
         assert_eq!(frames[0].body, body);
@@ -1904,7 +1978,7 @@ mod tests {
     #[test]
     fn keepalive_with_confirmed_watermark_round_trips() {
         let header = br#"{"type":"keepalive","confirmed_watermark":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":9}}"#;
-        let wire = encode_frame(header, &[]);
+        let wire = encode_frame(header, &[]).unwrap();
 
         let mut assembler = FrameAssembler::new(1024);
         let frames = feed_all(&mut assembler, &wire);
@@ -1923,10 +1997,8 @@ mod tests {
 
     #[test]
     fn effect_status_result_body_rules_are_enforced_by_assembler() {
-        let recorded = encode_frame(
-            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"response","ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
-            b"recorded-body",
-        );
+        let recorded = encode_frame(br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"response","ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
+        b"recorded-body",).unwrap();
         let mut assembler = FrameAssembler::new(1024);
         let frames = feed_all(&mut assembler, &recorded);
         assert_eq!(frames.len(), 1);
@@ -1942,10 +2014,8 @@ mod tests {
             }
         ));
 
-        let not_found = encode_frame(
-            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":2},"status":"not_found","ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
-            b"x",
-        );
+        let not_found = encode_frame(br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":2},"status":"not_found","ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
+        b"x",).unwrap();
         let mut assembler = FrameAssembler::new(1024);
         assert_eq!(
             assembler.feed(&not_found),
@@ -1954,10 +2024,8 @@ mod tests {
             })
         );
 
-        let omitted = encode_frame(
-            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":3},"status":"recorded","k":"error","body_omitted":true,"ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
-            b"x",
-        );
+        let omitted = encode_frame(br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":3},"status":"recorded","k":"error","body_omitted":true,"ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
+        b"x",).unwrap();
         let mut assembler = FrameAssembler::new(1024);
         assert_eq!(
             assembler.feed(&omitted),
@@ -1971,7 +2039,7 @@ mod tests {
     fn call_frame_body_omitted_round_trips_and_forbids_a_body() {
         let header = br#"{"type":"call_frame","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":4},"k":"response","binary":false,"last":true,"body_omitted":true}"#;
         let mut assembler = FrameAssembler::new(1024);
-        let frames = feed_all(&mut assembler, &encode_frame(header, &[]));
+        let frames = feed_all(&mut assembler, &encode_frame(header, &[]).unwrap());
         assert_eq!(frames.len(), 1);
         assert!(matches!(
             frames[0].header,
@@ -1984,7 +2052,7 @@ mod tests {
 
         let mut assembler = FrameAssembler::new(1024);
         assert_eq!(
-            assembler.feed(&encode_frame(header, b"not-allowed")),
+            assembler.feed(&encode_frame(header, b"not-allowed").unwrap()),
             Err(FrameError::UnexpectedBody {
                 type_name: "call_frame".to_string(),
             })
@@ -2042,7 +2110,8 @@ mod tests {
 
     #[test]
     fn unknown_types_pass_through_for_the_caller_to_ignore() {
-        let wire = encode_frame(br#"{"type":"ledger.query","x":1}"#, br#"{"whatever":true}"#);
+        let wire =
+            encode_frame(br#"{"type":"ledger.query","x":1}"#, br#"{"whatever":true}"#).unwrap();
         let mut assembler = FrameAssembler::new(1024);
         let frames = feed_all(&mut assembler, &wire);
         assert_eq!(
@@ -2366,7 +2435,7 @@ mod tests {
     fn in_progress_tracks_partial_frames() {
         let mut assembler = FrameAssembler::new(1024);
         assert!(!assembler.in_progress());
-        let wire = encode_frame(br#"{"type":"keepalive"}"#, &[]);
+        let wire = encode_frame(br#"{"type":"keepalive"}"#, &[]).unwrap();
         // Feed all but the last byte.
         let frames = feed_all(&mut assembler, &wire[..wire.len() - 1]);
         assert!(frames.is_empty());

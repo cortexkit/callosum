@@ -583,7 +583,7 @@ fn candidate_record_vectors_pin_provenance_and_public_dial_order() {
             vector.name
         );
 
-        let plan = DialPlan::new(&reparsed.candidates, true, None, 2_000);
+        let plan = DialPlan::new(&reparsed.candidates, true, &[], 2_000);
         let public_attempts = plan
             .attempts()
             .iter()
@@ -1228,35 +1228,35 @@ fn candidate_hygiene_table_and_dial_order_follow_the_spec() {
     let relay = relay_candidate();
 
     assert!(matches!(
-        classify_candidate(&lan_ok, true, Some(&subnet)),
+        classify_candidate(&lan_ok, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Accepted(_)
     ));
     assert!(matches!(
-        classify_candidate(&lan_ok, false, Some(&subnet)),
+        classify_candidate(&lan_ok, false, std::slice::from_ref(&subnet)),
         CandidateDisposition::Rejected(CandidateRejectReason::UnverifiedPeerLanBlocked)
     ));
     assert!(matches!(
-        classify_candidate(&lan_wrong_subnet, true, Some(&subnet)),
+        classify_candidate(&lan_wrong_subnet, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Rejected(CandidateRejectReason::NotOwnPrivateSubnet)
     ));
     assert!(matches!(
-        classify_candidate(&lan_public, true, Some(&subnet)),
+        classify_candidate(&lan_public, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Rejected(CandidateRejectReason::NotPrivateLan)
     ));
     assert!(matches!(
-        classify_candidate(&public_ok, true, Some(&subnet)),
+        classify_candidate(&public_ok, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Accepted(_)
     ));
     assert!(matches!(
-        classify_candidate(&public_metadata, true, Some(&subnet)),
+        classify_candidate(&public_metadata, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast)
     ));
     assert!(matches!(
-        classify_candidate(&public_link_local, true, Some(&subnet)),
+        classify_candidate(&public_link_local, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast)
     ));
     assert!(matches!(
-        classify_candidate(&relay, false, None),
+        classify_candidate(&relay, false, &[]),
         CandidateDisposition::Accepted(_)
     ));
 
@@ -1268,7 +1268,7 @@ fn candidate_hygiene_table_and_dial_order_follow_the_spec() {
             lan_wrong_subnet.clone(),
         ],
         true,
-        Some(&subnet),
+        std::slice::from_ref(&subnet),
         2_000,
     );
     assert_eq!(
@@ -1285,7 +1285,12 @@ fn candidate_hygiene_table_and_dial_order_follow_the_spec() {
     );
     assert_eq!(verified_plan.attempts()[0].budget_ms, 2_000);
 
-    let unverified_plan = DialPlan::new(&[lan_ok, public_ok, relay], false, Some(&subnet), 2_000);
+    let unverified_plan = DialPlan::new(
+        &[lan_ok, public_ok, relay],
+        false,
+        std::slice::from_ref(&subnet),
+        2_000,
+    );
     assert_eq!(
         unverified_plan
             .attempts()
@@ -2370,7 +2375,7 @@ fn effects_v2_packed_reply_and_bodyless_headers_are_framed_by_assembler() {
         .sum();
     assert_eq!(included_len, reply.body.len() as u64);
     let frames = FrameAssembler::new(1024)
-        .feed(&encode_frame(&reply.header_json, &reply.body))
+        .feed(&encode_frame(&reply.header_json, &reply.body).unwrap())
         .unwrap();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].body, b"onetwo");
@@ -2381,7 +2386,7 @@ fn effects_v2_packed_reply_and_bodyless_headers_are_framed_by_assembler() {
     let busy = effect_status_list_result_frame(EFFECTS_V2_QUERY_ID, "ep-1", None, 1024);
     let query = effect_status_list_header(EFFECTS_V2_QUERY_ID, &[entries[0].0.effect.clone()]);
     for header in [&busy.header_json, &query] {
-        let result = FrameAssembler::new(1024).feed(&encode_frame(header, b"x"));
+        let result = FrameAssembler::new(1024).feed(&encode_frame(header, b"x").unwrap());
         assert!(
             matches!(result, Err(FrameError::UnexpectedBody { .. })),
             "bodyless list header must not yield a list result: {result:?}"

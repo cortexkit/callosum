@@ -170,13 +170,13 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
     );
     first
         .1
-        .send_all(&mut first.0, &encode_frame(&header, b"{}"))
+        .send_all(&mut first.0, &encode_frame(&header, b"{}").unwrap())
         .await
         .unwrap();
     let query = fed_core::session::effect_status_header(&params.incarnation, 1);
     first
         .1
-        .send_all(&mut first.0, &encode_frame(&query, &[]))
+        .send_all(&mut first.0, &encode_frame(&query, &[]).unwrap())
         .await
         .unwrap();
     let held = peer
@@ -262,7 +262,8 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
                     1000,
                 ),
                 b"{}",
-            ),
+            )
+            .unwrap(),
         )
         .await
         .unwrap();

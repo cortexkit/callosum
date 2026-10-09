@@ -868,8 +868,12 @@ never by an ad-hoc vendor denylist:
   2001:db8::/32, fc00::/7, fe80::/10, ff00::/8`.
 - **`lan`** — accept only RFC1918/ULA (`10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, fc00::/7`) that is ALSO within the dialer's own
-  observed private subnet; loopback/link-local/multicast are rejected
-  even here.
+  observed private subnets (any private IPv4 subnet or ULA prefix on its
+  current interface table); loopback/link-local/multicast are rejected
+  even here. IPv4 network and broadcast addresses in those subnets are
+  not dialable; /31 point-to-point and /32 host routes have neither.
+  The Mac uses only this observed-subnet rule, not the optional
+  routed-private extension below.
 - **Unverified peer:** the `lan` class is not dialed at all — public +
   relay only. This is the SSRF/port-scan closure (design [#9]): a
   malicious sibling cannot make the dialer probe internal addresses.

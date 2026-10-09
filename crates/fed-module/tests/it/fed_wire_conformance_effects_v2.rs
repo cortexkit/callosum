@@ -531,8 +531,8 @@ async fn effects_v2_list_busy_and_violations() {
         .map(|seq| effect(INCARNATION_A, seq))
         .collect();
     let both = [
-        encode_frame(&effect_status_list_header(100, &first), &[]),
-        encode_frame(&effect_status_list_header(101, &second), &[]),
+        encode_frame(&effect_status_list_header(100, &first), &[]).unwrap(),
+        encode_frame(&effect_status_list_header(101, &second), &[]).unwrap(),
     ]
     .concat();
     peer.send_plaintext(&both).await;

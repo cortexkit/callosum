@@ -208,14 +208,27 @@ mod tests {
     #[test]
     fn strict_entry_points_refuse_deep_descent_on_small_stack() {
         if let Ok(entry) = std::env::var("FED_JSON_DEPTH_CHILD") {
-            // 2 MiB: room for the legal 128 levels plus a large caller frame
-            // (Profile::parse) in an unoptimized x86_64 build, where 256 KiB
-            // overflowed. A missing guard would still overflow: 100,000 levels
-            // need far more than 2 MiB.
+            // Use the default 2 MiB Tokio worker stack, including the larger
+            // Profile::parse caller frame in debug builds. A subprocess turns
+            // stack overflow into a named failure instead of aborting the suite.
             std::thread::Builder::new()
                 .stack_size(2 * 1024 * 1024)
                 .spawn(move || {
                     for (open, close) in [("[", "]"), (r#"{"a":"#, "}")] {
+                        let legal = format!("{}null{}", open.repeat(127), close.repeat(127));
+                        let legal_bytes = format!(r#"{{"type":"relay_ready","value":{legal}}}"#).into_bytes();
+                        match entry.as_str() {
+                            "call" => assert!(parse(&legal_bytes).is_ok()),
+                            "header" => assert!(crate::frame::parse_header(format!(r#"{{"type":"keepalive","value":{legal}}}"#).as_bytes()).is_ok()),
+                            "catalog" => assert!(crate::catalog::translate_snapshot(format!(r#"{{"modules":[],"value":{legal}}}"#).as_bytes()).is_ok()),
+                            "profile" => assert!(crate::profile::Profile::parse(&format!(r#"{{"device_key_path":"/tmp/fed.key","peers":[],"value":{legal}}}"#), crate::identity::PublicKey([0; 32])).is_ok()),
+                            "rdv" => assert!(crate::rdv::json::parse(&legal_bytes).is_ok()),
+                            "rdv_message" => assert!(crate::rdv::message::parse_server_message(&legal_bytes).is_ok()),
+                            // Rendezvous enrollment and client-message envelopes
+                            // have different required fields. Their schema errors
+                            // must follow acceptance of legal-depth rendezvous JSON.
+                            _ => assert!(!matches!(rdv_entry(&entry, &legal_bytes), Err(crate::rdv::message::MessageError::Json(_)))),
+                        }
                         let nested =
                             format!("{}null{}", open.repeat(100_000), close.repeat(100_000));
                         let bytes = format!(r#"{{"value":{nested}}}"#).into_bytes();
@@ -246,8 +259,24 @@ mod tests {
                                     crate::rdv::json::JsonError::NestingDepthExceeded { max: 128 }
                                 ))
                             )),
-                            _ => panic!("unknown entry point"),
+                            _ => assert!(matches!(rdv_entry(&entry, &bytes), Err(crate::rdv::message::MessageError::Json(crate::rdv::json::JsonError::NestingDepthExceeded { max: 128 })))),
                         }
+                    }
+                    if entry == "rdv_message" {
+                        // Signed epoch-push claim payloads use serde_json, not
+                        // either strict parser. Replay all shared claim-shape
+                        // fixtures on the same stack without changing the files.
+                        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                        let mut count = 0;
+                        for line in include_str!("../../../test-vectors/rdv-wire/epoch-push-claims.jsonl").lines().filter(|line| !line.is_empty()) {
+                            let vector: Value = serde_json::from_str(line).unwrap();
+                            let payload = serde_json::to_vec(&vector["jws_payload"]).unwrap();
+                            let jws = format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(payload));
+                            let result = crate::rdv::parse_epoch_push_jws(&jws);
+                            assert_eq!(result.is_ok(), vector["expected"] == "ok");
+                            count += 1;
+                        }
+                        assert_eq!(count, 15);
                     }
                 })
                 .unwrap()
@@ -257,7 +286,19 @@ mod tests {
         }
         // A missing guard aborts the small-stack thread's process. Isolate it
         // so the parent reports a named regression instead of losing the suite.
-        for entry in ["call", "header", "catalog", "profile", "rdv", "rdv_message"] {
+        for entry in [
+            "call",
+            "header",
+            "catalog",
+            "profile",
+            "rdv",
+            "rdv_message",
+            "rdv_client",
+            "rdv_challenge_request",
+            "rdv_challenge",
+            "rdv_enroll",
+            "rdv_enrollment",
+        ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -272,6 +313,18 @@ mod tests {
                 "depth guard failed on a 2 MiB stack for {entry}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+    }
+
+    fn rdv_entry(entry: &str, bytes: &[u8]) -> Result<(), crate::rdv::message::MessageError> {
+        use crate::rdv::message::*;
+        match entry {
+            "rdv_client" => parse_client_message(bytes).map(|_| ()),
+            "rdv_challenge_request" => parse_enroll_challenge_request(bytes).map(|_| ()),
+            "rdv_challenge" => parse_challenge_body(bytes).map(|_| ()),
+            "rdv_enroll" => parse_enroll_request(bytes).map(|_| ()),
+            "rdv_enrollment" => parse_enrollment_response(bytes).map(|_| ()),
+            _ => panic!("unknown entry point: {entry}"),
         }
     }
 

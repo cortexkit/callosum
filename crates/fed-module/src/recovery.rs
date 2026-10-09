@@ -949,7 +949,7 @@ mod tests {
                 body_omitted,
                 ledger_complete,
             );
-            let frame = encode_frame(&header, &body);
+            let frame = encode_frame(&header, &body).unwrap();
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await

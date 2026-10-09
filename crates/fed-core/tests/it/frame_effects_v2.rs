@@ -165,7 +165,8 @@ fn confirmation_rejections_name_fields() {
 }
 
 fn assemble(header: &Value, body: &[u8]) -> Result<Vec<fed_core::frame::FedFrame>, FrameError> {
-    FrameAssembler::new(1024).feed(&encode_frame(&serde_json::to_vec(header).unwrap(), body))
+    FrameAssembler::new(1024)
+        .feed(&encode_frame(&serde_json::to_vec(header).unwrap(), body).unwrap())
 }
 #[test]
 fn packed_reply_body_is_admitted_and_sum_is_exact() {
