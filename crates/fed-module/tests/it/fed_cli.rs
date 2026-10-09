@@ -26,6 +26,65 @@ fn fed_cli() -> PathBuf {
     crate::common::ckdev_callosum()
 }
 
+#[test]
+fn login_unused_operator_secret_is_not_accepted() {
+    let dir = TempDir::new("login-unused-secret");
+    let secret = dir.path.join("operator-secret");
+    std::fs::write(&secret, "dummy-secret").unwrap();
+    let credential = dir.path.join("credential.json");
+    let output = run(&[
+        "login",
+        credential.to_str().unwrap(),
+        "--token",
+        "dummy-token",
+        "--account-key-id",
+        "test-key",
+        "--account-key-pubkey",
+        &"00".repeat(32),
+        "--dev-operator-secret",
+        secret.to_str().unwrap(),
+    ]);
+    assert!(
+        !output.status.success(),
+        "login must reject unused operator secret"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("--dev-operator-secret is not supported by login"));
+    assert!(!credential.exists());
+}
+
+#[test]
+fn devices_legacy_credential_path_is_rejected_instead_of_silently_ignored() {
+    let dir = TempDir::new("devices-legacy-path");
+    let store = dir.path.join("store.db");
+    initialize_store(&store);
+    let credential = dir.path.join("credential.json");
+    for args in [
+        vec![
+            "devices",
+            credential.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+        ],
+        vec![
+            "devices",
+            "ack",
+            credential.to_str().unwrap(),
+            "fingerprint",
+            "--store",
+            store.to_str().unwrap(),
+        ],
+    ] {
+        let output = run(&args);
+        assert!(
+            !output.status.success(),
+            "devices must reject legacy credential path"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("devices no longer accepts a credential path; use --store"));
+    }
+}
+
 /// A CLI invocation whose data home is a directory that does not exist, so the
 /// child never reads the real `~/.local/share` (where the daemon's machine-id
 /// file lives on a developer machine). Tests that need a machine id override

@@ -825,6 +825,7 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
             expires_at_ms: challenge.expires_at_ms.clone(),
         }),
         ServerMessage::RelayGrant(RelayGrant {
+            of_seq: None,
             server_seq: DecimalString::from(7),
             pipe_id: "01J4K9Q1T4M6N8P0R2S4V6X8YZ".into(),
             relay_url: "wss://relay.example.test/v1/pipe/01J4K9Q1T4M6N8P0R2S4V6X8YZ".into(),

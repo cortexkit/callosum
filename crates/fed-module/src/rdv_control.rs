@@ -1531,23 +1531,24 @@ where
                 CursorAction::Drop => return Ok(()),
                 CursorAction::Close => return Err(ControlError::SequenceViolation),
             }
-            let of_seq = serde_json::from_slice::<Value>(bytes)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("of_seq")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
+            let of_seq = grant.of_seq.clone();
             let ticket = RelayGrantTicket::received_now(
                 context.claims.account_id.clone(),
                 context.config.relay_base_url.clone(),
                 context.config.allow_insecure_relay,
                 grant,
             );
-            if let Some(ticket) = pending_relay.grant(ticket, of_seq.as_deref(), |ticket| {
-                crate::runtime::capture_relay_attempt_receipt(&context.shared.store, ticket);
-            }) {
+            let store = Arc::clone(&context.shared.store);
+            let mut pending = std::mem::replace(pending_relay, PendingRelayGrants::new());
+            let (restored_pending, ticket) = blocking_control_unit(move || {
+                let ticket = pending.grant(ticket, of_seq.as_deref(), |ticket| {
+                    crate::runtime::capture_relay_attempt_receipt(&store, ticket);
+                });
+                (pending, ticket)
+            })
+            .await?;
+            *pending_relay = restored_pending;
+            if let Some(ticket) = ticket {
                 context.runtime.apply_relay_grant(ticket).await;
             }
         }
@@ -1613,14 +1614,42 @@ where
     Ok(())
 }
 
-fn handle_join_receipt(
+async fn blocking_control_unit<T, F>(operation: F) -> Result<T, ControlError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    // Await each operation before the continuing handler processes its next
+    // message. Cancellation can detach a started worker, so any store write and
+    // publication that must be atomic belong together inside the closure.
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| ControlError::Protocol(format!("blocking control work failed: {error}")))
+}
+
+async fn handle_join_receipt(
     shared: &Arc<Shared>,
     receipt: &DeviceJoinedReceipt,
 ) -> Result<(), ControlError> {
-    shared
-        .store
-        .rdv_mark_join_receipt(&receipt.join_event_id, unix_now_ms())
-        .map_err(|e| ControlError::Protocol(format!("persist device_joined receipt: {e}")))?;
+    handle_join_receipt_with(shared, receipt, || {}).await
+}
+
+async fn handle_join_receipt_with<F>(
+    shared: &Arc<Shared>,
+    receipt: &DeviceJoinedReceipt,
+    before_store: F,
+) -> Result<(), ControlError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let store = Arc::clone(&shared.store);
+    let join_event_id = receipt.join_event_id.clone();
+    blocking_control_unit(move || {
+        before_store();
+        store.rdv_mark_join_receipt(&join_event_id, unix_now_ms())
+    })
+    .await?
+    .map_err(|e| ControlError::Protocol(format!("persist device_joined receipt: {e}")))?;
     Ok(())
 }
 
@@ -1633,9 +1662,9 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    let rows = shared
-        .store
-        .rdv_ack_outbox()
+    let store = Arc::clone(&shared.store);
+    let rows = blocking_control_unit(move || store.rdv_ack_outbox())
+        .await?
         .map_err(|e| ControlError::Protocol(format!("read rendezvous ack outbox: {e}")))?;
     for row in rows {
         let message = serde_json::json!({
@@ -1674,12 +1703,22 @@ async fn candidate_exchange_allowed(
     peer: PublicKey,
 ) -> bool {
     runtime.refresh_roster_entry_from_store(peer).await;
-    runtime.effective_verified(peer) == Some(true)
-        || shared.store.rdv_pairing_window_open(&peer.to_hex(), unix_now_ms())
-            .unwrap_or_else(|error| {
-                tracing::warn!(target: "rdv-control", "pairing-window lookup failed for peer {}: {error}", peer.fingerprint());
-                false
-            })
+    runtime.effective_verified(peer) == Some(true) || pairing_window_open(shared, peer).await
+}
+
+async fn pairing_window_open(shared: &Shared, peer: PublicKey) -> bool {
+    let store = Arc::clone(&shared.store);
+    match blocking_control_unit(move || {
+        store.rdv_pairing_window_open(&peer.to_hex(), unix_now_ms())
+    })
+    .await
+    {
+        Ok(Ok(open)) => open,
+        error => {
+            tracing::warn!(target: "rdv-control", "pairing-window lookup failed for peer {}: {error:?}", peer.fingerprint());
+            false
+        }
+    }
 }
 
 fn queue_pending_candidates(
@@ -1839,7 +1878,8 @@ where
             )
             .await?;
             if removed && peer != shared.keypair.public() {
-                shared.store.rdv_withdraw_registry_peer(peer)
+                let store = Arc::clone(&shared.store);
+                blocking_control_unit(move || store.rdv_withdraw_registry_peer(peer)).await?
                     .map_err(|error| {
                         tracing::warn!(target: "rdv-control", "could not persist registry withdrawal: {error}");
                         ControlError::RegistryDeltaNotDurable
@@ -1852,23 +1892,7 @@ where
             })?;
             runtime.refresh_roster_entry_from_store(pubkey).await;
             let verified = runtime.effective_verified(pubkey) == Some(true);
-            let window_open = if verified {
-                true
-            } else {
-                match shared
-                    .store
-                    .rdv_pairing_window_open(&pubkey.to_hex(), unix_now_ms())
-                {
-                    Ok(open) => open,
-                    Err(error) => {
-                        tracing::warn!(target: "rdv-control",
-                            "pairing-window lookup failed for peer {}; dropping offer: {error}",
-                            pubkey.fingerprint()
-                        );
-                        false
-                    }
-                }
-            };
+            let window_open = verified || pairing_window_open(shared, pubkey).await;
             if !window_open {
                 // An unverified peer may exchange candidates only during its
                 // durable pairing window. A closed window drops the offer before
@@ -1900,20 +1924,23 @@ where
                     PublicKey::from_hex(&joined.device.x25519_pubkey_hex).map_err(|e| {
                         ControlError::Protocol(format!("device_joined has invalid public key: {e}"))
                     })?;
-                shared
-                    .store
-                    .rdv_insert_join_notice(
-                        join_event_id,
+                let store = Arc::clone(&shared.store);
+                let join_event_id = join_event_id.to_owned();
+                blocking_control_unit(move || {
+                    store.rdv_insert_join_notice(
+                        &join_event_id,
                         pubkey,
                         &joined.device.name,
                         &joined.device.platform,
                         joined.issued_at_ms.as_str(),
                     )
-                    .map_err(|e| ControlError::Protocol(format!("persist device_joined: {e}")))?;
+                })
+                .await?
+                .map_err(|e| ControlError::Protocol(format!("persist device_joined: {e}")))?;
             }
         }
         SignedPayload::DeviceJoinedReceipt(receipt) => {
-            handle_join_receipt(shared, &receipt)?;
+            handle_join_receipt(shared, &receipt).await?;
         }
         SignedPayload::Tombstone(tombstone) => {
             let record = LocalTombstoneRecord {
@@ -2681,7 +2708,11 @@ async fn refresh_local_candidates_with_mapping<M>(
 ) where
     M: MdnsPublisher,
 {
-    let base = local_candidate_advertisement(shared);
+    let listen_addr = shared.profile.listen_addr.clone();
+    let base = enumerate_local_candidates_with(move || {
+        candidate_advertisement_from_listen_addr(listen_addr.as_deref(), enumerate_interface_table)
+    })
+    .await;
     let mut mode = CandidatePublicationMode::Settle;
     let candidates = match base {
         Ok(mut candidates) => {
@@ -2816,13 +2847,15 @@ fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
     addrs
 }
 
-fn local_candidate_advertisement(
-    shared: &Shared,
-) -> Result<CandidateSet, CandidateEnumerationError> {
-    candidate_advertisement_from_listen_addr(
-        shared.profile.listen_addr.as_deref(),
-        enumerate_interface_table,
-    )
+async fn enumerate_local_candidates_with<F>(
+    enumerate: F,
+) -> Result<CandidateSet, CandidateEnumerationError>
+where
+    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError> + Send + 'static,
+{
+    blocking_control_unit(enumerate)
+        .await
+        .map_err(|error| CandidateEnumerationError::Other(error.to_string()))?
 }
 
 fn candidate_advertisement_from_listen_addr<F>(
@@ -3046,26 +3079,32 @@ fn ipv6_address_flags_by_interface() -> Result<Ipv6AddressFlagsByInterface, Stri
     Ok(Ipv6AddressFlagsByInterface::default())
 }
 
-pub(crate) fn bound_interface_for_gateway(gateway: Ipv4Addr) -> Result<BoundInterface, String> {
-    let table = enumerate_interface_table().map_err(|error| error.to_string())?;
-    table
-        .interfaces
-        .iter()
-        .find_map(|interface| {
-            interface
-                .ipv4_subnets
-                .iter()
-                .copied()
-                .find(|subnet| subnet.contains(gateway))
-                .map(|subnet| BoundInterface {
-                    name: interface.name.clone(),
-                    index: interface.index,
-                    gateway_ip: gateway,
-                    subnet: subnet.network(),
-                    prefix_len: subnet.prefix_len(),
-                })
-        })
-        .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
+pub(crate) async fn bound_interface_for_gateway(
+    gateway: Ipv4Addr,
+) -> Result<BoundInterface, String> {
+    blocking_control_unit(move || {
+        let table = enumerate_interface_table().map_err(|error| error.to_string())?;
+        table
+            .interfaces
+            .iter()
+            .find_map(|interface| {
+                interface
+                    .ipv4_subnets
+                    .iter()
+                    .copied()
+                    .find(|subnet| subnet.contains(gateway))
+                    .map(|subnet| BoundInterface {
+                        name: interface.name.clone(),
+                        index: interface.index,
+                        gateway_ip: gateway,
+                        subnet: subnet.network(),
+                        prefix_len: subnet.prefix_len(),
+                    })
+            })
+            .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn candidates_from_interface_table(
@@ -3426,6 +3465,164 @@ where
 
 #[cfg(test)]
 mod tests {
+    async fn assert_blocking_unit_keeps_heartbeat_running<F, Fut>(run: F)
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let async_thread = std::thread::current().id();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let task = tokio::spawn(run(Box::new(move || {
+            assert_ne!(
+                std::thread::current().id(),
+                async_thread,
+                "blocking control work must not occupy the async heartbeat thread"
+            );
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+        })));
+        let progress = tokio::time::timeout(Duration::from_secs(30), async {
+            waiting.await.unwrap();
+            tokio::spawn(async { 1 }).await.unwrap()
+        })
+        .await;
+        // Release even after a failed heartbeat so a failed test cannot strand a worker.
+        let _ = release.send(());
+        assert_eq!(progress.unwrap(), 1);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn candidate_enumeration_wait_does_not_block_control_heartbeat() {
+        assert_blocking_unit_keeps_heartbeat_running(|gate| async move {
+            enumerate_local_candidates_with(move || {
+                gate();
+                Ok(CandidateSet::empty())
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn receipt_store_wait_does_not_block_control_heartbeat() {
+        let (root, shared, runtime) = test_runtime("receipt-heartbeat");
+        let receipt_shared = Arc::clone(&shared);
+        assert_blocking_unit_keeps_heartbeat_running(move |gate| async move {
+            handle_join_receipt_with(
+                &receipt_shared,
+                &DeviceJoinedReceipt {
+                    server_seq: DecimalString::from(1),
+                    join_event_id: "receipt-heartbeat".into(),
+                },
+                gate,
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn relay_grant_of_seq_is_extracted_by_single_decode() {
+        let wire = serde_json::json!({
+            "type": "relay_grant", "server_seq": "8", "of_seq": "7",
+            "pipe_id": "pipe", "relay_url": "wss://relay.example/v1/pipe/pipe",
+            "pipe_token": "dummy-token", "side": "a", "peer": "00".repeat(32),
+            "issued_at_ms": "1000", "expires_at_ms": "61000"
+        });
+        let ServerMessage::RelayGrant(grant) =
+            parse_server_message(&serde_json::to_vec(&wire).unwrap()).unwrap()
+        else {
+            panic!("expected typed grant");
+        };
+        assert_eq!(
+            serde_json::to_value(&grant).unwrap().get("of_seq"),
+            Some(&Value::String("7".into())),
+            "typed grant must retain of_seq from the message decode"
+        );
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) = test_runtime("typed-grant-sequence");
+        let credential = RendezvousCredential {
+            device_token: "unused-test-token".into(),
+            account_signing_key: AccountSigningKeyPair::from_seed("key", [1; 32]).pin(),
+            device_joined: Vec::new(),
+            acked_device_fingerprints: Vec::new(),
+            tombstones: Vec::new(),
+        };
+        let claims = DeviceTokenClaims {
+            account_id: "account".into(),
+            x25519_pubkey_hex: shared.keypair.public().to_hex(),
+            token_id: "token".into(),
+            token_version: "1".into(),
+            expires_at_ms: DecimalString::from(4_102_444_800_000_u64),
+        };
+        let config = fed_core::profile::RendezvousConfig {
+            account: true,
+            control_url: "wss://control.example/v1/ws".into(),
+            relay_base_url: "wss://relay.example".into(),
+            allow_insecure_relay: false,
+            device_token_path: PathBuf::from("/tmp/unused-typed-grant"),
+        };
+        let (response, mut receive) = tokio::sync::oneshot::channel();
+        let mut pending = PendingRelayGrants::new();
+        assert!(pending
+            .insert(DecimalString::from(7), RelayOpenRequest { peer, response })
+            .is_ok());
+        let mut state = SessionState::new();
+        assert_eq!(
+            state.observe_server_frame(Some(1), true, b"snapshot"),
+            CursorAction::Process
+        );
+        let mut sink = RecordingSink::default();
+        for (server_seq, typed_seq, raw_seq) in [(2, "6", "7"), (3, "7", "6")] {
+            let mut grant = grant.clone();
+            grant.server_seq = DecimalString::from(server_seq as u64);
+            grant.peer = peer.to_hex();
+            grant.of_seq = Some(typed_seq.into());
+            // Raw bytes remain available for replay detection, not another grant decode.
+            let raw = serde_json::to_vec(&serde_json::json!({"of_seq": raw_seq})).unwrap();
+            handle_server_message(
+                &mut sink,
+                ControlSessionContext {
+                    shared: &shared,
+                    runtime: &runtime,
+                    config: &config,
+                    credential: &credential,
+                    claims: &claims,
+                },
+                &mut state,
+                &mut pending,
+                ServerMessage::RelayGrant(grant),
+                &raw,
+            )
+            .await
+            .unwrap();
+            if typed_seq == "6" {
+                assert!(
+                    pending.by_seq.contains_key("7"),
+                    "stale typed of_seq must not complete a different waiter"
+                );
+                assert!(matches!(
+                    receive.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+            }
+        }
+        let ticket = receive.await.unwrap().unwrap();
+        assert_eq!(ticket.grant.of_seq.as_deref(), Some("7"));
+        assert!(ticket.receipt.relay_attempt_row_id().is_some());
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
     use super::*;
 
     #[tokio::test]
@@ -6635,6 +6832,7 @@ mod tests {
                 join_event_id: "join-test".to_string(),
             },
         )
+        .await
         .unwrap();
         assert!(shared.store.rdv_ack_outbox().unwrap().is_empty());
         // Find the notice by its join_event_id rather than by position. The
@@ -7890,6 +8088,7 @@ mod tests {
             "wss://relay.example".to_string(),
             false,
             RelayGrant {
+                of_seq: None,
                 server_seq: DecimalString::new("8").unwrap(),
                 pipe_id: "pipe".to_string(),
                 relay_url: "wss://relay.example/v1/pipe/pipe".to_string(),
@@ -8156,6 +8355,7 @@ mod tests {
             "wss://relay.example".to_string(),
             false,
             RelayGrant {
+                of_seq: None,
                 server_seq: DecimalString::new("8").unwrap(),
                 pipe_id: "pipe".to_string(),
                 relay_url: "wss://relay.example/v1/pipe/pipe".to_string(),

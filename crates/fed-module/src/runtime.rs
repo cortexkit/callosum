@@ -26270,6 +26270,7 @@ mod tests {
             "ws://127.0.0.1:1".to_string(),
             true,
             fed_core::rdv::RelayGrant {
+                of_seq: None,
                 server_seq: DecimalString::from(1),
                 pipe_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
                 relay_url: "ws://127.0.0.1:1/v1/pipe/01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
@@ -26295,6 +26296,7 @@ mod tests {
             format!("ws://{address}"),
             true,
             fed_core::rdv::RelayGrant {
+                of_seq: None,
                 server_seq: DecimalString::from(1),
                 pipe_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
                 relay_url: format!("ws://{address}/v1/pipe/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
