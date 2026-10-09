@@ -138,6 +138,14 @@ impl EffectStatusQueryPacer {
 
 pub(crate) struct RecoveryPermit {
     _guard: OwnedMutexGuard<()>,
+    #[cfg(test)]
+    probe: Option<Arc<TestRecoveryProbe>>,
+}
+
+#[cfg(test)]
+struct TestRecoveryProbe {
+    progress: tokio::sync::watch::Sender<(usize, usize)>,
+    watermarks: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct RecoveryContext {
@@ -149,6 +157,8 @@ impl RecoveryPermit {
     pub(crate) async fn acquire(lock: Arc<Mutex<()>>) -> Self {
         Self {
             _guard: lock.lock_owned().await,
+            #[cfg(test)]
+            probe: None,
         }
     }
 }
@@ -283,30 +293,28 @@ pub(crate) async fn reconcile_peer(
         ));
         next_query += 1;
     }
-    let mut answers = HashMap::with_capacity(effects.len());
+    let mut answers = HashMap::with_capacity(query_concurrent_limit);
+    #[cfg(test)]
+    let mut completions = 0;
+    let mut settled_rows = 0;
+    let mut failure = None;
 
-    // Query completions may arrive in any order, but only the current row's answer
-    // can enter the settlement, delivery, and watermark sequence.
-    for (row, effect) in rows.iter().zip(&effects) {
-        let mut current_query_freed_slot = false;
+    // Active queries and buffered answers share one window. Replenish it only
+    // after ordered settlement so a slow first row cannot retain every body.
+    // Query completions may arrive in any order, but settlement and delivery cannot.
+    'settlements: for (row, effect) in rows.iter().zip(&effects) {
         while !answers.contains_key(effect) {
             let Some((completed_effect, answer)) = queries.next().await else {
                 drop(queries);
                 cancel_pending_status_queries(&pending, &effects).await;
-                return ReconcileResult::Incomplete;
+                failure = Some(ReconcileResult::Incomplete);
+                break 'settlements;
             };
-            current_query_freed_slot = completed_effect == *effect;
             answers.insert(completed_effect, answer);
-
-            if !current_query_freed_slot && next_query < effects.len() {
-                queries.push(query_recovery_effect(
-                    &handle,
-                    &pending,
-                    &query_pacer,
-                    effects[next_query].clone(),
-                    &peer_ledger_epoch,
-                ));
-                next_query += 1;
+            #[cfg(test)]
+            if let Some(probe) = _permit.probe.as_ref() {
+                completions += 1;
+                probe.progress.send_replace((completions, next_query));
             }
         }
 
@@ -328,11 +336,12 @@ pub(crate) async fn reconcile_peer(
             Err(result) => {
                 drop(queries);
                 cancel_pending_status_queries(&pending, &effects).await;
-                return result;
+                failure = Some(result);
+                break 'settlements;
             }
         };
 
-        if current_query_freed_slot && next_query < effects.len() {
+        if next_query < effects.len() {
             queries.push(query_recovery_effect(
                 &handle,
                 &pending,
@@ -345,15 +354,26 @@ pub(crate) async fn reconcile_peer(
         if let Some(owner) = context.owner.as_ref() {
             owner.deliver(effect, settlement).await;
         }
-        if !poisoned {
-            advance_watermark(&store, &peer_fp, &handle).await;
-        }
+        settled_rows += 1;
     }
 
-    match store.send_log_unsettled_for_peer(&peer_fp) {
-        Ok(rows)
+    // The permit still serializes recovery. Publish the durable settled prefix
+    // once, then use one existence probe instead of materializing the rows again.
+    if !poisoned && settled_rows != 0 {
+        #[cfg(test)]
+        if let Some(probe) = _permit.probe.as_ref() {
+            probe
+                .watermarks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        advance_watermark(&store, &peer_fp, &handle).await;
+    }
+    if let Some(result) = failure {
+        return result;
+    }
+    match store.send_log_has_unsettled_for_peer(&peer_fp) {
+        Ok(false)
             if !poisoned
-                && rows.is_empty()
                 && context
                     .owner
                     .as_ref()
@@ -795,6 +815,13 @@ mod tests {
         }
 
         fn spawn_recovery(&self) -> tokio::task::JoinHandle<ReconcileResult> {
+            self.spawn_recovery_with_probe(None)
+        }
+
+        fn spawn_recovery_with_probe(
+            &self,
+            probe: Option<Arc<TestRecoveryProbe>>,
+        ) -> tokio::task::JoinHandle<ReconcileResult> {
             let store = Arc::clone(&self.store);
             let peer_fp = self.peer_fp.clone();
             let handle = self.handle.clone();
@@ -802,7 +829,8 @@ mod tests {
             let lock = Arc::clone(&self.recovery_lock);
             let admission = Arc::clone(&self.admission);
             tokio::spawn(async move {
-                let permit = RecoveryPermit::acquire(lock).await;
+                let mut permit = RecoveryPermit::acquire(lock).await;
+                permit.probe = probe;
                 reconcile_peer(
                     store,
                     peer_fp,
@@ -1281,6 +1309,167 @@ mod tests {
         let recorded = harness.store.send_log_get(&effects[2]).unwrap().unwrap();
         assert_eq!(recorded.state, "recorded");
         assert_eq!(recorded.outcome_body.as_deref(), Some(&b"third"[..]));
+        harness.cleanup();
+    }
+
+    fn recovery_probe() -> (
+        Arc<TestRecoveryProbe>,
+        tokio::sync::watch::Receiver<(usize, usize)>,
+    ) {
+        let (progress, receiver) = tokio::sync::watch::channel((0, 0));
+        (
+            Arc::new(TestRecoveryProbe {
+                progress,
+                watermarks: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            receiver,
+        )
+    }
+
+    #[tokio::test]
+    async fn slow_first_recovery_answer_keeps_completed_answer_window_bounded() {
+        let mut harness = Harness::new().await;
+        let limit = EFFECT_STATUS_CONCURRENT_LIMIT;
+        let effects = (1..=(2 * limit) as u64)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let (probe, mut progress) = recovery_probe();
+        let recovery = harness.spawn_recovery_with_probe(Some(probe));
+        for effect in effects.iter().take(limit) {
+            assert_eq!(harness.next_status_query().await, *effect);
+        }
+        for effect in effects.iter().take(limit).skip(1) {
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+        }
+        timeout(Duration::from_secs(30), async {
+            while progress.borrow().0 < limit - 1 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("recovery answers must be consumed");
+        assert_eq!(
+            progress.borrow().1,
+            limit,
+            "a blocked first answer must stop issuance at the answer-window bound"
+        );
+        for effect in &effects {
+            assert_eq!(
+                harness.store.send_log_get(effect).unwrap().unwrap().state,
+                "intent",
+                "out-of-order answers must not settle past the first row"
+            );
+        }
+        harness
+            .send_status(&effects[0], EffectStatusKind::NotFound, None, true, vec![])
+            .await;
+        for effect in effects.iter().skip(limit) {
+            assert_eq!(harness.next_status_query().await, *effect);
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(30), recovery)
+                .await
+                .unwrap()
+                .unwrap(),
+            ReconcileResult::Complete
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn recovery_publishes_one_final_watermark() {
+        let mut harness = Harness::new().await;
+        let effects = (1..=3)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let (probe, _) = recovery_probe();
+        let recovery = harness.spawn_recovery_with_probe(Some(Arc::clone(&probe)));
+        for effect in &effects {
+            assert_eq!(harness.next_status_query().await, *effect);
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(30), recovery)
+                .await
+                .unwrap()
+                .unwrap(),
+            ReconcileResult::Complete
+        );
+        assert_eq!(
+            probe.watermarks.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "recovery must publish one watermark for the settled batch"
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_settled_watermark(&harness.peer_fp)
+                .unwrap(),
+            Some(effects[2].clone())
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn incomplete_recovery_batch_publishes_only_the_settled_prefix() {
+        let mut harness = Harness::new().await;
+        let effects = (1..=3)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let (probe, _) = recovery_probe();
+        let recovery = harness.spawn_recovery_with_probe(Some(Arc::clone(&probe)));
+        for effect in &effects {
+            assert_eq!(harness.next_status_query().await, *effect);
+        }
+        for effect in &effects[..2] {
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+        }
+        harness
+            .send_status_with_body_omitted(
+                &effects[2],
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                true,
+                true,
+                vec![],
+            )
+            .await;
+        assert_eq!(
+            timeout(Duration::from_secs(30), recovery)
+                .await
+                .unwrap()
+                .unwrap(),
+            ReconcileResult::Incomplete
+        );
+        assert_eq!(
+            probe.watermarks.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_settled_watermark(&harness.peer_fp)
+                .unwrap(),
+            Some(effects[1].clone())
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&effects[2])
+                .unwrap()
+                .unwrap()
+                .state,
+            "intent"
+        );
         harness.cleanup();
     }
 

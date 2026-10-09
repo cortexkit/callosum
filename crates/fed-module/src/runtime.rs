@@ -79,7 +79,7 @@ use fed_core::{
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
-use futures_util::future::join_all;
+use futures_util::{future::join_all, StreamExt};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use subc_client_rs::{serve_with_handle, ModuleHandle};
 use tokio::{
@@ -115,8 +115,8 @@ use crate::{
         RecoveryContext, RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
     },
     reexport::{
-        reexport_manifest, reexportable_for_peer, translated_manifest_bytes, validate_class_a,
-        CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
+        preflight_manifests, reexportable_for_peer, validate_class_a, CatalogCapViolation,
+        CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
     roster::{
         org_session_admission_fresh, DomainGenerationSet, LocalMembershipAuthority, LocalTrust,
@@ -2919,14 +2919,7 @@ impl ExposureApplier for RendezvousRuntime {
         let mut locks = Vec::new();
         for (name, target, admission) in &peers {
             if let Some(admission) = admission {
-                if exposure_entries_equal(
-                    &admission
-                        .state
-                        .lock()
-                        .expect("peer admission lock poisoned")
-                        .static_expose,
-                    target,
-                ) {
+                if exposure_entries_equal(&admission.lock_state().static_expose, target) {
                     continue;
                 }
                 match admission.reconcile_lock.try_lock() {
@@ -2942,14 +2935,7 @@ impl ExposureApplier for RendezvousRuntime {
         }
         let mut states = peers
             .iter()
-            .map(|(_, _, admission)| {
-                admission
-                    .as_ref()
-                    .unwrap()
-                    .state
-                    .lock()
-                    .expect("peer admission lock poisoned")
-            })
+            .map(|(_, _, admission)| admission.as_ref().unwrap().lock_state())
             .collect::<Vec<_>>();
         let mut fatal = false;
         let mut exhausted = Vec::new();
@@ -2973,12 +2959,7 @@ impl ExposureApplier for RendezvousRuntime {
             for (name, _, admission) in &peers {
                 if exhausted.contains(name) {
                     let admission = admission.as_ref().unwrap();
-                    let gate = admission
-                        .state
-                        .lock()
-                        .expect("peer admission lock poisoned")
-                        .gate
-                        .clone();
+                    let gate = admission.lock_state().gate.clone();
                     admission.mirror_gate(&gate);
                     admission.changed.notify_waiters();
                 }
@@ -3001,7 +2982,7 @@ impl ExposureApplier for RendezvousRuntime {
         }
         drop(states);
         for admission in notify {
-            admission.changed.notify_waiters();
+            admission.publish_authority_change();
         }
         Ok(())
     }
@@ -3141,11 +3122,7 @@ impl RendezvousRuntime {
             Arc::clone(&self.shared.local_membership),
             Arc::clone(&self.shared.authority_domains),
         );
-        admission
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .static_expose = peer.expose.clone().into();
+        admission.lock_state().static_expose = peer.expose.clone().into();
         let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
             Ok(Some(entry)) => Some(entry),
             Ok(None) => self.shared.roster.entry(peer.public_key),
@@ -5933,6 +5910,8 @@ struct PeerLinkHandle {
     after_snapshot: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
     install_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    header_decodes: Arc<AtomicU64>,
 }
 
 enum PeerLinkState {
@@ -5987,6 +5966,12 @@ enum PeerLinkSendError {
     HeaderTooLarge { actual: usize, limit: usize },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkFrameKind {
+    Call,
+    Other,
+}
+
 impl From<SessionSendError> for PeerLinkSendError {
     fn from(error: SessionSendError) -> Self {
         match error {
@@ -6021,6 +6006,8 @@ impl PeerLinkHandle {
             after_snapshot: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             install_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            header_decodes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -6149,7 +6136,8 @@ impl PeerLinkHandle {
         frame: OutboundFrame,
         wait_budget: Duration,
     ) -> Result<(), PeerLinkSendError> {
-        self.send_stamped(frame, wait_budget, None).await
+        self.send_frame(frame, wait_budget, None, LinkFrameKind::Other)
+            .await
     }
 
     async fn send_stamped(
@@ -6158,16 +6146,20 @@ impl PeerLinkHandle {
         wait_budget: Duration,
         written_on: Option<&std::sync::OnceLock<u64>>,
     ) -> Result<(), PeerLinkSendError> {
-        let origin_call = serde_json::from_slice::<serde_json::Value>(&frame.header_json)
-            .ok()
-            .and_then(|header| {
-                header
-                    .get("type")
-                    .and_then(|kind| kind.as_str())
-                    .map(str::to_owned)
-            })
-            .as_deref()
-            == Some("call");
+        // Only origin calls use the enqueue stamp. Control frames may still use
+        // a draining session, while calls must wait for its replacement.
+        self.send_frame(frame, wait_budget, written_on, LinkFrameKind::Call)
+            .await
+    }
+
+    async fn send_frame(
+        &self,
+        frame: OutboundFrame,
+        wait_budget: Duration,
+        written_on: Option<&std::sync::OnceLock<u64>>,
+        kind: LinkFrameKind,
+    ) -> Result<(), PeerLinkSendError> {
+        let origin_call = kind == LinkFrameKind::Call;
         let wait_deadline = Instant::now() + wait_budget;
         let mut parked_permit = None;
         loop {
@@ -6469,10 +6461,15 @@ struct PeerAdmissionState {
     compaction_active: HashSet<String>,
     /// Epochs observed by live guards or compaction passes. This lets a NULL
     /// guard's resolution recheck every epoch it could have blocked.
+    /// Keep these keys conservatively: the durable discovery query includes only
+    /// age-eligible bodies, so absence cannot prove that no younger durable work
+    /// still refers to an epoch. Retirement needs a complete durable-reference view.
     compaction_epochs: HashSet<String>,
     /// In-memory mirror used by the pre-admission check; never query SQLite
     /// while this authority lock is held.
     origin_send_log: OriginSendLogCapacity,
+    #[cfg(test)]
+    origin_usage_scans: AtomicU64,
     inbound_dispatches: usize,
     /// Test-only: force `mint_guard_locked` to return Busy independently of an
     /// active compaction fence.
@@ -6496,11 +6493,18 @@ pub(crate) struct PeerAdmission {
     exposure_retry_dependency: StdMutex<Option<OneShotTestHook>>,
     #[cfg(test)]
     exposure_retry_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(test)]
+    exposure_cas_attempts: AtomicU64,
     reconnect_authority: Option<(PublicKey, Arc<RosterAuthority>)>,
     local_membership: Arc<LocalMembershipAuthority>,
     authority_domains: Arc<AuthorityDomains>,
     peer_static: Option<String>,
     changed: Notify,
+    /// Catalog subscribers need exposure and verification changes, not the
+    /// guard/provider bookkeeping wakes used by bounded drain waiters.
+    catalog_authority_changed: Notify,
+    #[cfg(test)]
+    authority_snapshot_attempts: AtomicU64,
     #[cfg(test)]
     drain_wait_entered: Notify,
     /// Coalesced wakeups for the per-peer origin body compactor.
@@ -6568,11 +6572,7 @@ struct ExposureRetryOwner {
 
 impl Drop for ExposureRetryOwner {
     fn drop(&mut self) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut state = self.authority.lock_state();
         if state
             .exposure_retry_owner
             .as_ref()
@@ -6681,6 +6681,8 @@ impl PeerAdmission {
                 guards: BTreeMap::new(),
                 compaction_active: HashSet::new(),
                 compaction_epochs: HashSet::new(),
+                #[cfg(test)]
+                origin_usage_scans: AtomicU64::new(0),
                 origin_send_log: OriginSendLogCapacity::new(DEFAULT_MAX_BODY_BYTES, true),
                 inbound_dispatches: 0,
                 #[cfg(test)]
@@ -6696,11 +6698,16 @@ impl PeerAdmission {
             exposure_retry_dependency: StdMutex::new(None),
             #[cfg(test)]
             exposure_retry_task: StdMutex::new(None),
+            #[cfg(test)]
+            exposure_cas_attempts: AtomicU64::new(0),
             reconnect_authority: None,
             local_membership: LocalMembershipAuthority::new(),
             authority_domains: Arc::new(AuthorityDomains::default()),
             peer_static: None,
             changed: Notify::new(),
+            #[cfg(test)]
+            authority_snapshot_attempts: AtomicU64::new(0),
+            catalog_authority_changed: Notify::new(),
             #[cfg(test)]
             drain_wait_entered: Notify::new(),
             compaction_quiescent: Notify::new(),
@@ -6852,7 +6859,7 @@ impl PeerAdmission {
         ) {
             return false;
         }
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if state.exposure_indeterminate {
             return false;
         }
@@ -6866,18 +6873,12 @@ impl PeerAdmission {
             Self::checked_generation_increment(state.authority_generation, "authority_generation")
         else {
             Self::close_locked(&mut state, "authority generation exhausted");
-            let gate = state.gate.clone();
-            drop(state);
-            self.mirror_gate(&gate);
-            self.changed.notify_waiters();
+            self.publish_gate_state(state);
             return false;
         };
         let Some(next_exposure) = state.exposure_generation.checked_add(1) else {
             Self::close_locked(&mut state, "exposure generation exhausted");
-            let gate = state.gate.clone();
-            drop(state);
-            self.mirror_gate(&gate);
-            self.changed.notify_waiters();
+            self.publish_gate_state(state);
             return false;
         };
         let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
@@ -6900,7 +6901,7 @@ impl PeerAdmission {
         state.latch_owner = Some(token);
         state.pending_exposure_retry = Some(request);
         drop(state);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
         true
     }
 
@@ -6913,28 +6914,28 @@ impl PeerAdmission {
     }
 
     fn exposure_indeterminate(&self) -> bool {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .exposure_indeterminate
+        self.lock_state().exposure_indeterminate
     }
 
     #[cfg(test)]
     pub(crate) fn mark_exposure_indeterminate(&self) -> bool {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let changed = !state.exposure_indeterminate;
         let advanced = mark_exposure_indeterminate_locked(&mut state);
         drop(state);
         if changed {
-            self.changed.notify_waiters();
+            self.publish_authority_change();
         }
         advanced
     }
 
     pub(crate) fn authority_snapshot(&self) -> DispatchAuthoritySnapshot {
+        #[cfg(test)]
+        self.authority_snapshot_attempts
+            .fetch_add(1, Ordering::Relaxed);
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             org_grant_exposure: state.org_grant_exposure.clone(),
@@ -6980,7 +6981,7 @@ impl PeerAdmission {
         provenance: ExposureProvenance,
     ) -> bool {
         let exposure = exposure.map(Arc::from);
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let changed =
             state.org_grant_exposure != exposure || state.exposure_provenance != provenance;
         if !changed {
@@ -6990,17 +6991,14 @@ impl PeerAdmission {
             Self::checked_generation_increment(state.authority_generation, "authority_generation")
         else {
             Self::close_locked(&mut state, "authority generation exhausted");
-            let gate = state.gate.clone();
-            drop(state);
-            self.mirror_gate(&gate);
-            self.changed.notify_waiters();
+            self.publish_gate_state(state);
             return false;
         };
         state.org_grant_exposure = exposure;
         state.exposure_provenance = provenance;
         state.authority_generation = next_generation;
         drop(state);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
         true
     }
 
@@ -7020,7 +7018,7 @@ impl PeerAdmission {
                 exposure_generation: 0,
                 authority_generation: 0,
             });
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if !state.exposure_indeterminate {
             return Ok(false);
         }
@@ -7030,7 +7028,7 @@ impl PeerAdmission {
             ));
         }
         drop(state);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
         Ok(true)
     }
 
@@ -7056,7 +7054,7 @@ impl PeerAdmission {
 
     fn enqueue_exposure_retry(self: &Arc<Self>, request: ExposureRetryRequest) {
         let spawn = {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             if state.latch_owner != Some(request.token)
                 || state.authority_generation != request.phase2_authority
             {
@@ -7097,7 +7095,7 @@ impl PeerAdmission {
 
     fn ensure_exposure_retry_worker(self: &Arc<Self>) {
         let spawn = {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             if state.pending_exposure_retry.is_none() || state.exposure_retry_worker_active {
                 None
             } else {
@@ -7131,15 +7129,12 @@ impl PeerAdmission {
     }
 
     fn finish_exposure_retry_worker(&self) {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .exposure_retry_worker_active = false;
+        self.lock_state().exposure_retry_worker_active = false;
     }
 
     fn mark_exposure_retry_indeterminate(&self, request: &ExposureRetryRequest) -> bool {
         let changed = {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             if !Self::exposure_retry_is_current_locked(&state, request) {
                 false
             } else {
@@ -7149,7 +7144,7 @@ impl PeerAdmission {
             }
         };
         if changed {
-            self.changed.notify_waiters();
+            self.publish_authority_change();
         }
         changed
     }
@@ -7178,7 +7173,7 @@ impl PeerAdmission {
             }
         };
         let (installed, gate) = {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             let installed = if !Self::exposure_retry_is_current_locked(&state, request) {
                 false
             } else {
@@ -7194,7 +7189,7 @@ impl PeerAdmission {
         };
         self.mirror_gate(&gate);
         if installed || matches!(gate, MutationGateState::Closed(_)) {
-            self.changed.notify_waiters();
+            self.publish_authority_change();
         }
         installed
     }
@@ -7205,7 +7200,7 @@ impl PeerAdmission {
         committed: DurableExposureRecord,
     ) -> bool {
         let published = {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             let committed_target = committed.org_grant_exposure
                 == request.record.org_grant_exposure
                 && committed.exposure_provenance == request.record.exposure_provenance
@@ -7241,7 +7236,7 @@ impl PeerAdmission {
             }
         };
         if published {
-            self.changed.notify_waiters();
+            self.publish_authority_change();
         }
         published
     }
@@ -7268,7 +7263,7 @@ impl PeerAdmission {
                 guard = self.reconcile_lock.lock() => guard,
             };
             let request = {
-                let mut state = self.state.lock().expect("peer admission lock poisoned");
+                let mut state = self.lock_state();
                 let request = state.pending_exposure_retry.clone();
                 match request {
                     Some(request) if Self::exposure_retry_is_current_locked(&state, &request) => {
@@ -7289,6 +7284,8 @@ impl PeerAdmission {
                     hook();
                 }
             }
+            #[cfg(test)]
+            self.exposure_cas_attempts.fetch_add(1, Ordering::Relaxed);
             match store.exposure_compare_and_swap(peer, request.cas_base, &request.record) {
                 Ok(true) => match store.exposure_record(peer) {
                     Ok(Some(committed)) => {
@@ -7323,7 +7320,7 @@ impl PeerAdmission {
                 }
             }
 
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             if state
                 .pending_exposure_retry
                 .as_ref()
@@ -7341,7 +7338,7 @@ impl PeerAdmission {
 
     #[cfg(test)]
     fn exposure_retry_state(&self) -> (bool, Option<u64>, u64) {
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         (
             state.exposure_retry_worker_active,
             state
@@ -7435,7 +7432,7 @@ impl PeerAdmission {
         // the synchronous authority lock is held. A missing row uses the static
         // profile expose set as its initial durable baseline.
         let (durable_exposure, cas_base, durable_authority, current_provenance, live_latch) = {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             let static_expose = Arc::clone(&state.static_expose);
             let live_latch = state
                 .pending_exposure_retry
@@ -7461,13 +7458,11 @@ impl PeerAdmission {
                 // A durable row may predate this process, but it must never
                 // overwrite a retained same-generation D∩T retry latch.
                 if !install_exposure_record_locked(&mut state, record.clone()) {
-                    let gate = state.gate.clone();
-                    drop(state);
-                    self.mirror_gate(&gate);
-                    self.changed.notify_waiters();
+                    self.publish_gate_state(state);
                     return false;
                 }
                 state.latch_owner = None;
+                self.catalog_authority_changed.notify_waiters();
             }
             let durable_authority = if durable_present {
                 record.authority_generation
@@ -7503,7 +7498,7 @@ impl PeerAdmission {
         }
         let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
         let (phase2_authority, provisional) = {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             let durable_effective = durable_exposure.as_deref().unwrap_or(&state.static_expose);
             let target_effective = target.0.as_deref().unwrap_or(&state.static_expose);
             let intersection = exposure_intersection(durable_effective, target_effective);
@@ -7515,10 +7510,7 @@ impl PeerAdmission {
                     Self::checked_generation_increment(authority_base, "authority_generation")
                 else {
                     Self::close_locked(&mut state, "authority generation exhausted");
-                    let gate = state.gate.clone();
-                    drop(state);
-                    self.mirror_gate(&gate);
-                    self.changed.notify_waiters();
+                    self.publish_gate_state(state);
                     return false;
                 };
                 state.authority_generation = state.authority_generation.max(next);
@@ -7537,7 +7529,7 @@ impl PeerAdmission {
             state.latch_owner = Some(token);
             (next_authority, provisional)
         };
-        self.changed.notify_waiters();
+        self.publish_authority_change();
         // Test-only observation point after the fail-closed intersection is installed and before durable storage is touched.
         #[cfg(any(test, feature = "fault-hooks"))]
         store.fault_hooks().check(FaultPoint::ExposureAfterLatch);
@@ -7581,39 +7573,28 @@ impl PeerAdmission {
             record,
         };
         {
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let mut state = self.lock_state();
             if state.latch_owner != Some(token) || state.authority_generation != phase2_authority {
                 return false;
             }
             state.pending_exposure_retry = Some(request.clone());
         }
 
-        // Retry transient durable errors without releasing per-peer
-        // serialization. A failed accepted narrowing remains latched, so it
-        // cannot re-enable a withdrawn capability.
-        let mut cas_outcome = ExposureCasOutcome::Exhausted;
-        for attempt in 0..3 {
-            match store.exposure_compare_and_swap(peer, cas_base, &request.record) {
-                Ok(true) => {
-                    cas_outcome = ExposureCasOutcome::Won;
-                    break;
-                }
-                Ok(false) => {
-                    cas_outcome = ExposureCasOutcome::Lost;
-                    break;
-                }
-                Err(error) => {
-                    tracing::warn!(target: "runtime",
-                        "exposure CAS attempt {} failed for {}: {error}",
-                        attempt + 1,
-                        peer.fingerprint()
-                    );
-                    if attempt < 2 {
-                        tokio::task::yield_now().await;
-                    }
-                }
+        // The timed retry owner handles durable errors after this attempt.
+        // Keeping the accepted intersection latched prevents failed writes
+        // from re-enabling a withdrawn capability.
+        #[cfg(test)]
+        self.exposure_cas_attempts.fetch_add(1, Ordering::Relaxed);
+        let cas_outcome = match store.exposure_compare_and_swap(peer, cas_base, &request.record) {
+            Ok(true) => ExposureCasOutcome::Won,
+            Ok(false) => ExposureCasOutcome::Lost,
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "exposure CAS failed for {}: {error}", peer.fingerprint()
+                );
+                ExposureCasOutcome::Exhausted
             }
-        }
+        };
         match cas_outcome {
             ExposureCasOutcome::Exhausted => {
                 // Keep D∩T and hand the same generation/target to one serialized
@@ -7667,6 +7648,20 @@ impl PeerAdmission {
         }
     }
 
+    fn publish_authority_change(&self) {
+        self.catalog_authority_changed.notify_waiters();
+        self.changed.notify_waiters();
+    }
+
+    fn publish_gate_state(&self, state: std::sync::MutexGuard<'_, PeerAdmissionState>) {
+        let gate = state.gate.clone();
+        drop(state);
+        // Publish health and the wake together so a closed gate cannot leave
+        // drain waiters asleep or health advertising admission as open.
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
     fn bind_session(
         &self,
         handle: SessionHandle,
@@ -7675,7 +7670,7 @@ impl PeerAdmission {
     ) -> Option<(u64, u64, CancellationToken)> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if state.tombstoned
             || !local.allows_new
             || !self.new_session_allowed_locked(&state, unix_now_ms())
@@ -7686,10 +7681,7 @@ impl PeerAdmission {
             Self::checked_generation_increment(state.session_generation, "session_generation")
         else {
             Self::close_locked(&mut state, "session generation exhausted");
-            let gate = state.gate.clone();
-            drop(state);
-            self.mirror_gate(&gate);
-            self.changed.notify_waiters();
+            self.publish_gate_state(state);
             return None;
         };
         if let Some(previous) = state.session.take() {
@@ -7752,7 +7744,7 @@ impl PeerAdmission {
     ) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let valid = local.allows_new
             && !state.tombstoned
             && self.new_session_allowed_locked(&state, unix_now_ms())
@@ -7793,10 +7785,7 @@ impl PeerAdmission {
             .serving_admission_open = true;
         state.generations.entry(generation).or_default().minting = true;
         slot.install_with_generation(exact_handle, generation);
-        let gate = state.gate.clone();
-        drop(state);
-        self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_gate_state(state);
         true
     }
 
@@ -7807,53 +7796,40 @@ impl PeerAdmission {
         generation: u64,
         result: Result<OrgTransportAdmission, OrgBindingRefusal>,
     ) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         state.org_transport_gate.hold(generation, result);
         drop(state);
         self.changed.notify_waiters();
     }
 
     fn transport_gate_ready(&self) -> bool {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .org_transport_gate
-            .ready_for_session()
+        self.lock_state().org_transport_gate.ready_for_session()
     }
 
     fn down(&self, reason: &str) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         Self::close_locked(&mut state, reason);
         state.session = None;
-        let gate = state.gate.clone();
-        drop(state);
-        self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_gate_state(state);
     }
 
     fn close(&self, reason: &str) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         Self::close_locked(&mut state, reason);
-        let gate = state.gate.clone();
-        drop(state);
-        self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_gate_state(state);
     }
 
     /// Close new origin mutations and serving dispatches without fencing the
     /// session handle. Already-started dispatches keep their guards and settle;
     /// the caller can still enqueue a terminal BYE on the writable transport.
     fn close_session_admission(&self, reason: &str) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         Self::close_session_admission_locked(&mut state, reason);
-        let gate = state.gate.clone();
-        drop(state);
-        self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_gate_state(state);
     }
 
     fn publish_roster_entry(&self, entry: RosterEntry) -> bool {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if state.roster_entry.as_ref() != Some(&entry) {
             let Some(next_generation) = Self::checked_generation_increment(
                 state.authority_generation,
@@ -7877,7 +7853,7 @@ impl PeerAdmission {
             state.membership_token = CancellationToken::new();
         }
         drop(state);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
         true
     }
 
@@ -7885,7 +7861,7 @@ impl PeerAdmission {
     /// authority, and close signal all move together so no reader can admit a
     /// mutation after the downgrade becomes observable.
     fn publish_roster_downgrade(&self, entry: RosterEntry) -> bool {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if state.roster_entry.as_ref() != Some(&entry) {
             let Some(next_generation) = Self::checked_generation_increment(
                 state.authority_generation,
@@ -7924,7 +7900,7 @@ impl PeerAdmission {
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
         true
     }
 
@@ -7933,7 +7909,7 @@ impl PeerAdmission {
     /// the mutation/provider gates and drives the existing drain machinery.
     fn publish_local_membership_downgrade(&self, hard_fence: bool) {
         let _local_barrier = self.local_membership.admission_barrier();
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         for provider in state.providers.values_mut() {
             provider.lifecycle = ProviderLifecycle::Draining;
         }
@@ -7942,14 +7918,11 @@ impl PeerAdmission {
         } else {
             Self::close_gate_locked(&mut state, FED_SUSPENDED_BYE);
         }
-        let gate = state.gate.clone();
-        drop(state);
-        self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_gate_state(state);
     }
 
     fn effective_verified(&self) -> bool {
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         Self::effective_verified_locked(&state)
     }
 
@@ -7967,7 +7940,7 @@ impl PeerAdmission {
     ) -> Option<InboundDispatchGuard> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let session_valid = state.session.as_ref().is_some_and(|session| {
             session.generation == snapshot.session_generation
                 && session.serving_admission_open
@@ -8017,17 +7990,11 @@ impl PeerAdmission {
     }
 
     fn roster_entry(&self) -> Option<RosterEntry> {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .roster_entry
-            .clone()
+        self.lock_state().roster_entry.clone()
     }
 
     fn roster_version(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
+        self.lock_state()
             .roster_entry
             .as_ref()
             .map_or(0, |entry| entry.roster_version)
@@ -8036,25 +8003,18 @@ impl PeerAdmission {
     fn membership_refused(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local_refused = !self.local_membership.gate().allows_new;
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .membership_latched
-            || local_refused
+        self.lock_state().membership_latched || local_refused
     }
 
     fn soft_membership_refused(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         (state.membership_latched || !local.allows_new) && !state.tombstoned && !local.hard_fenced
     }
 
     fn inbound_dispatches(&self) -> usize {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .inbound_dispatches
+        self.lock_state().inbound_dispatches
     }
 
     fn membership_refused_with_store(
@@ -8085,7 +8045,7 @@ impl PeerAdmission {
     fn serves_learned_facts(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         local.allows_new
             && self.new_session_allowed_locked(&state, unix_now_ms())
             && Self::effective_verified_locked(&state)
@@ -8095,7 +8055,7 @@ impl PeerAdmission {
     fn new_session_allowed(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         local.allows_new && self.new_session_allowed_locked(&state, unix_now_ms())
     }
 
@@ -8113,40 +8073,36 @@ impl PeerAdmission {
     }
 
     fn membership_token(&self) -> CancellationToken {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .membership_token
-            .clone()
+        self.lock_state().membership_token.clone()
     }
 
     /// Refuse new work immediately while leaving the established transport able
     /// to carry its terminal. The full tombstone is published after that write.
     fn close_tombstone_admission(&self) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         state.tombstoned = true;
         Self::close_session_admission_locked(&mut state, RECIPIENT_TOMBSTONED_BYE);
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
     }
 
     fn publish_tombstone(&self) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         state.tombstoned = true;
         state.tombstone_token.cancel();
         Self::close_locked(&mut state, RECIPIENT_TOMBSTONED_BYE);
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
     }
 
     /// Clear only the tombstone axis. The roster latch remains authoritative,
     /// so a superseded peer cannot become admissible without a fresh pairing.
     fn clear_tombstone(&self) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if !state.tombstoned {
             return;
         }
@@ -8155,11 +8111,11 @@ impl PeerAdmission {
         // cancellation observed when the tombstone was published.
         state.tombstone_token = CancellationToken::new();
         drop(state);
-        self.changed.notify_waiters();
+        self.publish_authority_change();
     }
 
     fn poison_epoch(&self, epoch: &str) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if state
             .session
             .as_ref()
@@ -8177,18 +8133,11 @@ impl PeerAdmission {
     }
 
     fn is_tombstoned(&self) -> bool {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .tombstoned
+        self.lock_state().tombstoned
     }
 
     fn tombstone_token(&self) -> CancellationToken {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .tombstone_token
-            .clone()
+        self.lock_state().tombstone_token.clone()
     }
 
     fn try_register_provider_locked(
@@ -8215,7 +8164,7 @@ impl PeerAdmission {
     fn try_register_provider(&self) -> Option<u64> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         Self::try_register_provider_locked(&mut state, local.allows_new)
     }
 
@@ -8270,7 +8219,7 @@ impl PeerAdmission {
     fn activate_provider(&self, generation: u64) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let activated = Self::activate_provider_locked(&mut state, local.allows_new, generation);
         drop(state);
         if activated {
@@ -8280,7 +8229,7 @@ impl PeerAdmission {
     }
 
     fn abandon_provider(&self, generation: u64) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if state
             .providers
             .get(&generation)
@@ -8293,7 +8242,7 @@ impl PeerAdmission {
     }
 
     fn freeze_provider(&self, generation: u64) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if let Some(provider) = state.providers.get_mut(&generation) {
             provider.lifecycle = ProviderLifecycle::Draining;
         }
@@ -8302,7 +8251,7 @@ impl PeerAdmission {
     }
 
     fn provider_task_terminated(&self, generation: u64) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if let Some(provider) = state.providers.get_mut(&generation) {
             provider.serve_terminated = true;
         }
@@ -8312,9 +8261,7 @@ impl PeerAdmission {
 
     #[cfg(test)]
     fn provider_lifecycle_count(&self, lifecycle: ProviderLifecycle) -> usize {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
+        self.lock_state()
             .providers
             .values()
             .filter(|provider| provider.lifecycle == lifecycle)
@@ -8323,37 +8270,22 @@ impl PeerAdmission {
 
     #[cfg(test)]
     fn provider_count(&self) -> usize {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .providers
-            .len()
+        self.lock_state().providers.len()
     }
 
     #[cfg(test)]
     fn next_provider_generation(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .next_provider_generation
+        self.lock_state().next_provider_generation
     }
 
     #[cfg(test)]
     fn latest_provider_generation(&self) -> Option<u64> {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .providers
-            .keys()
-            .next_back()
-            .copied()
+        self.lock_state().providers.keys().next_back().copied()
     }
 
     fn force_cancel_provider(&self, generation: u64) {
         let token = self
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
+            .lock_state()
             .providers
             .get(&generation)
             .map(|provider| provider.force_cancel.clone());
@@ -8375,12 +8307,12 @@ impl PeerAdmission {
     }
 
     fn provider_has_no_ledgered_work(&self, generation: u64) -> bool {
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         Self::provider_quiescent_locked(&state, generation)
     }
 
     fn provider_fully_quiescent(&self, generation: u64) -> bool {
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         state
             .providers
             .get(&generation)
@@ -8399,7 +8331,7 @@ impl PeerAdmission {
     }
 
     fn retire_provider(&self, generation: u64) -> bool {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let fully_quiescent = state
             .providers
             .get(&generation)
@@ -8415,7 +8347,7 @@ impl PeerAdmission {
     fn handler_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if !local.allows_new || state.tombstoned || state.membership_latched {
             return None;
         }
@@ -8442,6 +8374,8 @@ impl PeerAdmission {
     }
 
     fn origin_send_log_usage_locked(state: &PeerAdmissionState) -> u64 {
+        #[cfg(test)]
+        state.origin_usage_scans.fetch_add(1, Ordering::Relaxed);
         let restarted = state
             .origin_send_log
             .restarted_reservations
@@ -8464,13 +8398,13 @@ impl PeerAdmission {
             .unwrap_or(u64::MAX)
     }
 
-    fn origin_send_log_near_hard_cap_locked(state: &PeerAdmissionState) -> bool {
+    fn origin_send_log_near_hard_cap_locked(state: &PeerAdmissionState, usage: u64) -> bool {
         let trigger = if state.origin_send_log.hard_cap_bytes == ORIGIN_SEND_LOG_HARD_CAP_BYTES {
             ORIGIN_SEND_LOG_COMPACTION_TRIGGER_BYTES
         } else {
             state.origin_send_log.hard_cap_bytes.saturating_mul(7) / 8
         };
-        Self::origin_send_log_usage_locked(state) >= trigger
+        usage >= trigger
     }
 
     fn release_origin_reservation_locked(state: &mut PeerAdmissionState, effect: &EffectRef) {
@@ -8491,19 +8425,13 @@ impl PeerAdmission {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 tracing::error!(target: "runtime", "send-log capacity reconstruction failed for {peer_fp}: {error}");
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut state = self.lock_state();
                 state.origin_send_log.ready = false;
                 state.origin_send_log.drained = true;
                 return false;
             }
         };
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         state.origin_send_log.recorded_body_bytes = snapshot.recorded_body_bytes;
         state.origin_send_log.restarted_reservations = snapshot
             .unsettled_effects
@@ -8513,7 +8441,7 @@ impl PeerAdmission {
         state.origin_send_log.ready = true;
         let usage = Self::origin_send_log_usage_locked(&state);
         state.origin_send_log.drained = usage >= state.origin_send_log.hard_cap_bytes;
-        let near_hard_cap = Self::origin_send_log_near_hard_cap_locked(&state);
+        let near_hard_cap = Self::origin_send_log_near_hard_cap_locked(&state, usage);
         drop(state);
         near_hard_cap
     }
@@ -8521,17 +8449,15 @@ impl PeerAdmission {
     /// Convert a live or reconstructed reservation into the body that a newly
     /// recorded terminal durably retained.
     pub(crate) fn record_origin_terminal(&self, effect: &EffectRef, body_bytes: u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         Self::release_origin_reservation_locked(&mut state, effect);
         state.origin_send_log.recorded_body_bytes = state
             .origin_send_log
             .recorded_body_bytes
             .saturating_add(body_bytes);
-        let near_hard_cap = Self::origin_send_log_near_hard_cap_locked(&state);
-        if Self::origin_send_log_usage_locked(&state) >= state.origin_send_log.hard_cap_bytes {
+        let usage = Self::origin_send_log_usage_locked(&state);
+        let near_hard_cap = Self::origin_send_log_near_hard_cap_locked(&state, usage);
+        if usage >= state.origin_send_log.hard_cap_bytes {
             state.origin_send_log.drained = true;
         }
         drop(state);
@@ -8543,19 +8469,13 @@ impl PeerAdmission {
     /// A terminal already existed, or was recorded without a body; remove only
     /// the reservation because its durable bytes were already mirrored.
     pub(crate) fn release_origin_reservation(&self, effect: &EffectRef) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         Self::release_origin_reservation_locked(&mut state, effect);
     }
 
     /// Apply the logical release from a successful body-compaction transaction.
     fn release_compacted_origin_bodies(&self, released_body_bytes: u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         let Some(remaining) = state
             .origin_send_log
             .recorded_body_bytes
@@ -8573,10 +8493,7 @@ impl PeerAdmission {
     /// A completed capacity pass, including a zero-row pass, may clear the
     /// hysteresis latch once its in-memory usage is below the lower bound.
     fn finish_origin_capacity_compaction_pass(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         if state.origin_send_log.drained
             && Self::origin_send_log_usage_locked(&state) < state.origin_send_log.recovery_bytes
         {
@@ -8594,7 +8511,7 @@ impl PeerAdmission {
         reservation_bytes: u64,
     ) {
         assert!(recovery_bytes < hard_cap_bytes);
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         state.origin_send_log = OriginSendLogCapacity {
             recorded_body_bytes: 0,
             restarted_reservations: HashMap::new(),
@@ -8668,7 +8585,7 @@ impl PeerAdmission {
     /// call this path rely on that behavior.
     #[cfg(test)]
     fn mint_guard(self: &Arc<Self>, generation: u64) -> MutationGuard {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let id = Self::mint_guard_locked(&mut state, generation, None, None)
             .expect("test mint_guard must not hit compaction busy");
         MutationGuard {
@@ -8696,10 +8613,7 @@ impl PeerAdmission {
     /// Record an epoch seen in durable work so NULL-stamped test/recovery guards
     /// can trigger a recheck of every epoch they might have blocked.
     fn observe_compaction_epoch(&self, epoch: &str) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         state.compaction_epochs.insert(epoch.to_string());
     }
 
@@ -8735,10 +8649,7 @@ impl PeerAdmission {
     /// Atomically prove an epoch quiescent and prevent a matching new guard from
     /// being minted until the returned RAII fence is dropped.
     fn try_begin_compaction(self: &Arc<Self>, epoch: &str) -> Option<CompactionFence> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         state.compaction_epochs.insert(epoch.to_string());
         if state.compaction_active.contains(epoch)
             || !Self::epoch_fully_quiescent_locked(&state, epoch)
@@ -8778,7 +8689,7 @@ impl PeerAdmission {
             let (demand_generation, capacity) = {
                 let _local_barrier = self.local_membership.admission_barrier();
                 let local = self.local_membership.gate();
-                let state = self.state.lock().expect("peer admission lock poisoned");
+                let state = self.lock_state();
                 if !local.allows_new {
                     return Err(MutationAdmissionError::Suspended);
                 }
@@ -8798,7 +8709,7 @@ impl PeerAdmission {
                 let ready = {
                     let _local_barrier = self.local_membership.admission_barrier();
                     let local = self.local_membership.gate();
-                    let state = self.state.lock().expect("peer admission lock poisoned");
+                    let state = self.lock_state();
                     if !local.allows_new {
                         return Err(MutationAdmissionError::Suspended);
                     }
@@ -8844,7 +8755,7 @@ impl PeerAdmission {
                         .map_err(|_| MutationAdmissionError::Busy)?;
                         let _local_barrier = self.local_membership.admission_barrier();
                         let local = self.local_membership.gate();
-                        let mut state = self.state.lock().expect("peer admission lock poisoned");
+                        let mut state = self.lock_state();
                         let Some(session) = state.session.as_ref() else {
                             drop(state);
                             drop(lane_guard);
@@ -8879,7 +8790,9 @@ impl PeerAdmission {
                                 return Err(error);
                             }
                         };
-                        let trigger_capacity = Self::origin_send_log_near_hard_cap_locked(&state);
+                        let usage = Self::origin_send_log_usage_locked(&state);
+                        let trigger_capacity =
+                            Self::origin_send_log_near_hard_cap_locked(&state, usage);
                         let guard = MutationGuard {
                             authority: Arc::clone(self),
                             id: guard_id,
@@ -8902,17 +8815,14 @@ impl PeerAdmission {
     }
 
     fn fence_generation(&self, generation: u64, reason: &str) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if state
             .session
             .as_ref()
             .is_some_and(|session| session.generation == generation)
         {
             Self::close_locked(&mut state, reason);
-            let gate = state.gate.clone();
-            drop(state);
-            self.mirror_gate(&gate);
-            self.changed.notify_waiters();
+            self.publish_gate_state(state);
         }
     }
 
@@ -8937,7 +8847,7 @@ impl PeerAdmission {
     ) -> Option<InboundAdmissionPermit> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         let session = state.session.as_ref()?;
         let snapshot = DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
@@ -8974,15 +8884,13 @@ impl PeerAdmission {
     }
 
     fn catalog_session_current(&self, generation: u64) -> bool {
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         Self::catalog_session_current_locked(&state, generation)
     }
 
     #[cfg(test)]
     fn session_generation(&self) -> Option<u64> {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
+        self.lock_state()
             .session
             .as_ref()
             .map(|session| session.generation)
@@ -8991,7 +8899,7 @@ impl PeerAdmission {
     fn current_exact_session(&self, generation: u64) -> Option<ExactSession> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         let session = state.session.as_ref()?;
         (local.allows_new
             && !state.tombstoned
@@ -9008,7 +8916,7 @@ impl PeerAdmission {
     fn pure_facts(&self) -> Option<SessionFacts> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         let session = state.session.as_ref()?;
         (local.allows_new
             && !state.tombstoned
@@ -9018,21 +8926,13 @@ impl PeerAdmission {
     }
 
     fn owns_recovery(&self, effect: &EffectRef) -> bool {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .guards
-            .values()
-            .any(|entry| {
-                entry.state == MutationGuardState::HandedOff
-                    && entry.effect.as_ref() == Some(effect)
-            })
+        self.lock_state().guards.values().any(|entry| {
+            entry.state == MutationGuardState::HandedOff && entry.effect.as_ref() == Some(effect)
+        })
     }
 
     fn recovery_effects(&self) -> Vec<EffectRef> {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
+        self.lock_state()
             .guards
             .values()
             .filter(|entry| entry.state == MutationGuardState::HandedOff)
@@ -9041,7 +8941,7 @@ impl PeerAdmission {
     }
 
     fn resolve_recovery(&self, effect: &EffectRef) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         let Some(id) = state.guards.iter().find_map(|(id, entry)| {
             (entry.state == MutationGuardState::HandedOff && entry.effect.as_ref() == Some(effect))
                 .then_some(*id)
@@ -9074,39 +8974,29 @@ impl PeerAdmission {
 
     #[allow(dead_code)]
     fn obligations_clear(&self) -> bool {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .generations
-            .values()
-            .all(|generation| {
-                generation.committing == 0
-                    && generation.armed == 0
-                    && generation.recovery_owned == 0
-            })
+        self.lock_state().generations.values().all(|generation| {
+            generation.committing == 0 && generation.armed == 0 && generation.recovery_owned == 0
+        })
     }
 
     fn set_rotating(&self, link: &PeerLinkHandle, capacity: usize) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         link.enter_draining(capacity);
         state.rotating = true;
     }
 
     fn clear_rotating(&self) {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         state.rotating = false;
         self.changed.notify_waiters();
     }
 
     fn is_rotating(&self) -> bool {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .rotating
+        self.lock_state().rotating
     }
 
     fn hold_rotating_inbound_dispatch(self: &Arc<Self>) -> Option<InboundDispatchGuard> {
-        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let mut state = self.lock_state();
         if !state.rotating {
             return None;
         }
@@ -9120,7 +9010,7 @@ impl PeerAdmission {
     }
 
     fn drain_quiescent(&self) -> bool {
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         let origin_clear = state.generations.values().all(|generation| {
             generation.committing == 0 && generation.armed == 0 && generation.recovery_owned == 0
         });
@@ -9137,6 +9027,12 @@ impl PeerAdmission {
                 let mut state = poisoned.into_inner();
                 // Poison means counters cannot be trusted. Fence admission directly
                 // without walking obligation transitions that assume intact counters.
+                state.tombstoned = true;
+                state.membership_latched = true;
+                state.exposure_indeterminate = true;
+                state.origin_send_log.ready = false;
+                state.tombstone_token.cancel();
+                state.membership_token.cancel();
                 state.gate = MutationGateState::Closed("peer admission state poisoned".to_string());
                 for generation in state.generations.values_mut() {
                     generation.minting = false;
@@ -9148,6 +9044,22 @@ impl PeerAdmission {
                 (state, true)
             }
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PeerAdmissionState> {
+        let (state, poisoned) = self.lock_for_drop();
+        if !poisoned {
+            return state;
+        }
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.publish_authority_change();
+        // Never clear poison: every later acquisition must repeat the fence,
+        // even if a reversible roster or tombstone publisher tries to reopen it.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     async fn wait_for_drain(&self, deadline: tokio::time::Instant) -> bool {
@@ -9169,24 +9081,18 @@ impl PeerAdmission {
     }
 
     fn hard_fenced(&self) -> bool {
-        self.state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .tombstoned
+        self.lock_state().tombstoned
     }
 
     /// Fence the current session only after the bounded drain wait. This is the
     /// deadline path's final authority action; it never force-cancels a ledger.
     fn fence_session(&self, reason: &str) {
-        let state = self.state.lock().expect("peer admission lock poisoned");
+        let state = self.lock_state();
         if let Some(session) = state.session.as_ref() {
             session.handle.fence();
             session.fence.cancel();
         }
-        let gate = state.gate.clone();
-        drop(state);
-        self.mirror_gate(&gate);
-        self.changed.notify_waiters();
+        self.publish_gate_state(state);
         tracing::debug!(target: "runtime", "peer admission session fenced: {reason}");
     }
 
@@ -9250,11 +9156,7 @@ struct CompactionFence {
 
 impl Drop for CompactionFence {
     fn drop(&mut self) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.authority.lock_state();
         state.compaction_active.remove(&self.epoch);
         drop(state);
         self.authority.changed.notify_waiters();
@@ -9345,10 +9247,7 @@ impl InboundAdmissionPermit {
         let authority = self.authority.upgrade()?;
         let _local_barrier = authority.local_membership.admission_barrier();
         let local = authority.local_membership.gate();
-        let mut state = authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let mut state = authority.lock_state();
         let admitted = state.authority_generation == self.snapshot.authority_generation
             && local.allows_new
             && local.generation == self.snapshot.local_membership_generation
@@ -9465,11 +9364,7 @@ impl MutationGuard {
     fn transmit_token(&self) -> Result<TransmitToken, TransmitTokenError> {
         let _local_barrier = self.authority.local_membership.admission_barrier();
         let local = self.authority.local_membership.gate();
-        let state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let state = self.authority.lock_state();
         let entry = state
             .guards
             .get(&self.id)
@@ -9506,9 +9401,7 @@ impl MutationGuard {
 
     fn generation(&self) -> u64 {
         self.authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
+            .lock_state()
             .guards
             .get(&self.id)
             .expect("guard entry must remain authority-owned")
@@ -9516,11 +9409,7 @@ impl MutationGuard {
     }
 
     fn set_effect(&mut self, effect: EffectRef) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let mut state = self.authority.lock_state();
         let entry = state
             .guards
             .get_mut(&self.id)
@@ -9531,11 +9420,7 @@ impl MutationGuard {
     }
 
     fn commit_succeeded(&mut self) -> bool {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let mut state = self.authority.lock_state();
         let (generation, effect, guard_state) = {
             let entry = state
                 .guards
@@ -9564,20 +9449,13 @@ impl MutationGuard {
             obligations.recovery_owned += 1;
             state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
             PeerAdmission::close_locked(&mut state, "intent committed on a stale session");
-            let gate = state.gate.clone();
-            drop(state);
-            self.authority.mirror_gate(&gate);
-            self.authority.changed.notify_waiters();
+            self.authority.publish_gate_state(state);
             false
         }
     }
 
     fn commit_failed(&mut self) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let mut state = self.authority.lock_state();
         let (generation, guard_state, guard_epoch) = {
             let entry = state
                 .guards
@@ -9611,11 +9489,7 @@ impl MutationGuard {
     }
 
     fn handoff(&mut self, reason: &str) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let mut state = self.authority.lock_state();
         let (generation, effect, guard_state, guard_epoch) = {
             let entry = state
                 .guards
@@ -9670,18 +9544,11 @@ impl MutationGuard {
         }
         state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
         PeerAdmission::close_locked(&mut state, reason);
-        let gate = state.gate.clone();
-        drop(state);
-        self.authority.mirror_gate(&gate);
-        self.authority.changed.notify_waiters();
+        self.authority.publish_gate_state(state);
     }
 
     fn accept_recovery_settlement(&mut self) {
-        let state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let state = self.authority.lock_state();
         debug_assert_eq!(
             state
                 .guards
@@ -9694,11 +9561,7 @@ impl MutationGuard {
     }
 
     fn disarm(&mut self) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let mut state = self.authority.lock_state();
         let (generation, guard_state, guard_epoch) = {
             let entry = state
                 .guards
@@ -10513,11 +10376,7 @@ impl PeerLink {
 
         let _local_barrier = self.admission.local_membership.admission_barrier();
         let local = self.admission.local_membership.gate();
-        let mut state = self
-            .admission
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let mut state = self.admission.lock_state();
         #[cfg(test)]
         self.provider_reconcile_commit_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12618,13 +12477,7 @@ impl ConnectionManager {
             }
             SessionCloseClass::Dormant => {}
             SessionCloseClass::Rotation => {
-                let capacity = self
-                    .link
-                    .admission
-                    .state
-                    .lock()
-                    .expect("peer admission lock poisoned")
-                    .demand_limit;
+                let capacity = self.link.admission.lock_state().demand_limit;
                 self.link
                     .admission
                     .set_rotating(&self.link.session, capacity);
@@ -13844,7 +13697,7 @@ impl PeerSession {
                         break;
                     }
                 }
-                () = self.link.admission.changed.notified() => {
+                () = self.link.admission.catalog_authority_changed.notified() => {
                     let catalog = { catalog_rx.borrow().clone() };
                     if let Some(Ok(catalog)) = catalog {
                         self.send_snapshot(&catalog, &mut last_sent_catalog).await;
@@ -15089,6 +14942,8 @@ fn terminal_kind_from_store(kind: &str) -> Option<CallFrameKind> {
     }
 }
 
+const PROVIDER_REGISTRATION_CONCURRENCY: usize = 4;
+
 /// The re-export provider set: one loopback provider connection per
 /// (peer, remote module), reconciled against catalog snapshots (§7.3).
 struct ProviderSet {
@@ -15113,6 +14968,14 @@ struct ProviderSet {
     registration_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     reconcile_generations: StdMutex<Vec<u64>>,
+    #[cfg(test)]
+    registration_probe: Option<Arc<TestRegistrationProbe>>,
+}
+
+#[cfg(test)]
+struct TestRegistrationProbe {
+    entered: AtomicU64,
+    release: Semaphore,
 }
 
 struct RemovedProviderGuard {
@@ -15348,6 +15211,8 @@ impl ProviderSet {
             registration_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             reconcile_generations: StdMutex::new(Vec::new()),
+            #[cfg(test)]
+            registration_probe: None,
         }
     }
 
@@ -15474,15 +15339,15 @@ impl ProviderSet {
             .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
-        let manifest_bytes =
-            match translated_manifest_bytes(&self.fingerprint, incoming.values().copied()) {
-                Ok(bytes) => bytes,
+        let (manifest_bytes, mut manifests) =
+            match preflight_manifests(&self.fingerprint, incoming.values().copied()) {
+                Ok(preflight) => preflight,
                 Err(error) => {
                     tracing::error!(target: "runtime",
                         "translated manifest serialization failed for peer {}: {error}",
                         self.fingerprint
                     );
-                    usize::MAX
+                    (usize::MAX, HashMap::new())
                 }
             };
         if manifest_bytes > CLASS_B_MANIFEST_BYTES_PER_PEER {
@@ -15554,7 +15419,7 @@ impl ProviderSet {
                     // update to carry a version would defeat the guarantee that a
                     // registered manifest describes one build.
                     // Captured mutability must likewise stay unchanged here.
-                    let provides = reexport_manifest(&self.fingerprint, module).provides;
+                    let provides = manifests[id].provides.clone();
                     let update = match entry.handle.as_ref() {
                         Some(handle) => handle
                             .catalog_update(provides)
@@ -15679,12 +15544,33 @@ impl ProviderSet {
             }
         }
 
+        // Providers can connect and register independently. Keep each new
+        // connection's cleanup guard until the caller checks the session and
+        // membership generations again and activates the whole staged set.
+        let registrations = incoming
+            .into_iter()
+            .filter_map(|(id, module)| {
+                spawn_ids.contains(&id).then(|| {
+                    let manifest = manifests
+                        .remove(&id)
+                        .expect("preflight manifest must exist");
+                    (id, module, manifest)
+                })
+            })
+            .collect::<Vec<_>>();
+        let providers = &*self;
+        let registrations = registrations
+            .into_iter()
+            .map(|(id, module, manifest)| async move {
+                let result = providers.spawn_provider(&id, module, manifest).await;
+                (id, result)
+            })
+            .collect::<Vec<_>>();
+        let mut registrations = futures_util::stream::iter(registrations)
+            .buffer_unordered(PROVIDER_REGISTRATION_CONCURRENCY);
         let mut spawned = Vec::new();
-        for (id, module) in incoming {
-            if !spawn_ids.contains(&id) {
-                continue;
-            }
-            match self.spawn_provider(&id, module).await {
+        while let Some((id, result)) = registrations.next().await {
+            match result {
                 Ok(provider) => spawned.push((id, provider)),
                 Err(e) => {
                     registration_failed = true;
@@ -15735,8 +15621,8 @@ impl ProviderSet {
         &self,
         remote_id: &str,
         module: &RemoteModule,
+        manifest: subc_protocol::manifest::ModuleManifest,
     ) -> Result<SpawnedProvider, String> {
-        let manifest = reexport_manifest(&self.fingerprint, module);
         let registered_module_version = manifest.module_version.clone();
         let (tool_modes, ops_modes) = provider_modes(module);
         let local_membership_generation = self
@@ -15752,6 +15638,11 @@ impl ProviderSet {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut registration =
             ProviderRegistrationGuard::new(Arc::clone(&self.admission), authority_generation);
+        #[cfg(test)]
+        if let Some(probe) = self.registration_probe.as_ref() {
+            probe.entered.fetch_add(1, Ordering::Relaxed);
+            probe.release.acquire().await.unwrap().forget();
+        }
         #[cfg(test)]
         if self
             .fake_provider_spawn
@@ -17132,6 +17023,226 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    #[test]
+    fn terminal_usage_is_computed_once() {
+        let admission = PeerAdmission::new();
+        let guard = admission.mint_guard(0);
+        let effect = EffectRef {
+            incarnation: "origin".into(),
+            seq: 1,
+        };
+        {
+            let mut state = admission.state.lock().unwrap();
+            state.guards.get_mut(&guard.id).unwrap().effect = Some(effect.clone());
+            state.origin_usage_scans.store(0, Ordering::Relaxed);
+        }
+        admission.record_origin_terminal(&effect, 8);
+        let state = admission.state.lock().unwrap();
+        assert_eq!(
+            state.origin_usage_scans.load(Ordering::Relaxed),
+            1,
+            "terminal accounting must compute usage once"
+        );
+        assert_eq!(state.origin_send_log.recorded_body_bytes, 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guard_only_notifications_do_not_take_catalog_authority_snapshot() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, link) = harness.peer_session(None, None);
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(local_catalog(1)))));
+        let (poll_tx, mut poll_rx) = mpsc::channel::<oneshot::Sender<u64>>(1);
+        let admission = Arc::clone(&link.admission);
+        let task = tokio::spawn(async move {
+            let run = session.run(events);
+            tokio::pin!(run);
+            while let Some(done) = poll_rx.recv().await {
+                assert!(futures_util::poll!(run.as_mut()).is_pending());
+                let _ = done.send(
+                    admission
+                        .authority_snapshot_attempts
+                        .load(Ordering::Relaxed),
+                );
+            }
+        });
+        async fn poll_loop(tx: &mpsc::Sender<oneshot::Sender<u64>>) -> u64 {
+            let (done, wait) = oneshot::channel();
+            tx.send(done).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), wait)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        poll_loop(&poll_tx).await;
+        // Consume the interval's immediate startup tick before measuring guard
+        // wakes; the paused clock prevents later maintenance ticks intervening.
+        tokio::time::advance(Duration::ZERO).await;
+        let before = poll_loop(&poll_tx).await;
+        for _ in 0..8 {
+            drop(link.admission.mint_guard(0));
+            assert_eq!(
+                poll_loop(&poll_tx).await,
+                before,
+                "guard-only wakes must not take the catalog authority snapshot"
+            );
+        }
+        link.admission
+            .set_org_grant_exposure(Some(vec![]), ExposureProvenance::OrgGrant);
+        assert!(
+            poll_loop(&poll_tx).await > before,
+            "exposure authority must still wake catalog publication"
+        );
+        drop(poll_tx);
+        task.await.unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mutation_guard_drop_after_poison_permanently_fences_admission() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let guard = harness.admission.mint_guard(0);
+        let admission = Arc::clone(&harness.admission);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = admission.state.lock().unwrap();
+            panic!("poison admission state");
+        }))
+        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard))).is_ok(),
+            "poisoned mutation guard drop must not panic"
+        );
+        admission.clear_tombstone();
+        let rebound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            admission.bind_session(harness.handle.clone(), &harness.negotiated, false)
+        }));
+        assert!(
+            matches!(rebound, Ok(None)),
+            "poison must permanently refuse session admission without panicking"
+        );
+        assert!(!admission.authority_snapshot().effective_verified);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn noncall_link_send_needs_no_header_deserialization() {
+        let link = PeerLinkHandle::new();
+        for _ in 0..8 {
+            let _ = link.send(outbound_catalog(1)).await;
+        }
+        assert_eq!(
+            link.header_decodes.load(Ordering::Relaxed),
+            0,
+            "non-call link sends must not deserialize headers"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exposure_persistent_error_schedules_retry_without_three_immediate_writes() {
+        let (root, store, admission, _peer) = exposure_test_authority();
+        admission.state.lock().unwrap().static_expose = vec![exposure_entry("mod", "read")].into();
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 100);
+        assert!(
+            !admission
+                .reconcile_exposure(MemberExposureClaims::from_claim(Some(vec![]), true))
+                .await
+        );
+        assert_eq!(
+            admission.exposure_cas_attempts.load(Ordering::Relaxed),
+            1,
+            "persistent CAS error must make one immediate attempt"
+        );
+        assert_eq!(
+            admission.authority_snapshot().org_grant_exposure.as_deref(),
+            Some(&[][..])
+        );
+        assert!(admission.exposure_retry_state().0);
+        tokio::task::yield_now().await;
+        tokio::time::advance(EXPOSURE_RECOVERY_RETRY_INITIAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            admission.exposure_cas_attempts.load(Ordering::Relaxed),
+            2,
+            "the backoff owner must perform the later retry"
+        );
+        admission.cancel_exposure_retry_for_test();
+        let retry = admission
+            .exposure_retry_task
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        retry.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_preflight_and_registration_build_one_manifest_per_module() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let before = crate::reexport::manifest_builds_for_test();
+        let generation = link.admission.session_generation().unwrap();
+        assert_eq!(
+            link.reconcile_providers_serialized(generation, 1, &[provider_reconcile_test_module()])
+                .await,
+            ProviderReconcileResult::Applied
+        );
+        assert_eq!(
+            crate::reexport::manifest_builds_for_test() - before,
+            1,
+            "preflight and registration must build one manifest per module"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn independent_provider_registrations_overlap_with_bounded_parallelism() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let mut providers = link.providers.lock().unwrap().take().unwrap();
+        providers.fake_provider_spawn.store(true, Ordering::Relaxed);
+        let probe = Arc::new(TestRegistrationProbe {
+            entered: AtomicU64::new(0),
+            release: Semaphore::new(0),
+        });
+        providers.registration_probe = Some(Arc::clone(&probe));
+        let modules = (0..9)
+            .map(|id| {
+                let mut module = provider_reconcile_test_module();
+                module.module_id = format!("module-{id}");
+                module
+            })
+            .collect::<Vec<_>>();
+        {
+            let stage = providers.stage_reconcile(1, &modules);
+            tokio::pin!(stage);
+            assert!(futures_util::poll!(stage.as_mut()).is_pending());
+            assert_eq!(
+                probe.entered.load(Ordering::Relaxed),
+                4,
+                "independent registrations must overlap up to the four-provider bound"
+            );
+            probe.release.add_permits(4);
+            assert!(futures_util::poll!(stage.as_mut()).is_pending());
+            assert_eq!(probe.entered.load(Ordering::Relaxed), 8);
+            probe.release.add_permits(5);
+            let ProviderReconcileStage::Prepared(staged) = stage.await else {
+                panic!("expected prepared providers")
+            };
+            assert_eq!(staged.spawned.len(), 9);
+            assert_eq!(probe.entered.load(Ordering::Relaxed), 9);
+        }
+        assert!(
+            providers.providers.is_empty(),
+            "staging must not publish providers"
+        );
+        *link.providers.lock().unwrap() = Some(providers);
+        harness.cleanup();
+    }
 
     #[test]
     fn retry_worker_owner_drop_preserves_replacement() {
@@ -27283,7 +27394,7 @@ mod tests {
         wait_for_parked(&gate, 1).await;
         assert_eq!(stamp.get(), None, "parked call must remain unstamped");
         assert_eq!(
-            link.send_with_deadline(call(), Duration::from_millis(10))
+            link.send_stamped(call(), Duration::from_millis(10), None)
                 .await,
             Err(PeerLinkSendError::Busy)
         );
@@ -37217,7 +37328,7 @@ mod tests {
         let provisional_for_hook = Arc::clone(&provisional);
         store
             .fault_hooks()
-            .arm_callback(FaultPoint::ExposureCas, move || {
+            .arm_callback(FaultPoint::ExposureAfterLatch, move || {
                 *provisional_for_hook.lock().unwrap() =
                     Some(admission_for_hook.authority_snapshot());
             });
@@ -37359,7 +37470,7 @@ mod tests {
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
         let static_expose = [read];
-        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 1);
 
         assert!(
             !{
@@ -37393,7 +37504,7 @@ mod tests {
             }
             .await
         );
-        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 1);
 
         assert!(
             !{
@@ -37439,7 +37550,7 @@ mod tests {
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
         let delete = exposure_entry("mod", "delete");
-        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 1);
         assert!(
             !{
                 admission.state.lock().unwrap().static_expose =
@@ -37451,7 +37562,7 @@ mod tests {
         );
         let first_authority = admission.authority_snapshot().authority_generation;
 
-        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 1);
         assert!(
             !{
                 admission.state.lock().unwrap().static_expose = [read].to_vec().into();
@@ -37490,7 +37601,7 @@ mod tests {
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
         let delete = exposure_entry("mod", "delete");
-        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 1);
         assert!(
             !{
                 admission.state.lock().unwrap().static_expose =
@@ -37555,7 +37666,7 @@ mod tests {
             DEFAULT_MAX_BODY_BYTES,
         );
         admission.publish_roster_entry(local.clone());
-        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 1);
         assert!(
             !{
                 admission.state.lock().unwrap().static_expose =
@@ -37645,7 +37756,7 @@ mod tests {
         let store_for_hook = Arc::clone(&store);
         store
             .fault_hooks()
-            .arm_callback(FaultPoint::ExposureCas, move || {
+            .arm_callback(FaultPoint::ExposureAfterLatch, move || {
                 assert!(store_for_hook
                     .exposure_compare_and_swap(peer, 0, &winning)
                     .expect("winning CAS"));
@@ -37682,7 +37793,7 @@ mod tests {
         let winning_for_hook = winning.clone();
         store
             .fault_hooks()
-            .arm_callback(FaultPoint::ExposureCas, move || {
+            .arm_callback(FaultPoint::ExposureAfterLatch, move || {
                 assert!(store_for_hook
                     .exposure_compare_and_swap(peer, 0, &winning_for_hook)
                     .expect("winning CAS"));
@@ -37716,7 +37827,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         store
             .fault_hooks()
-            .arm_callback(FaultPoint::ExposureCas, move || {
+            .arm_callback(FaultPoint::ExposureAfterLatch, move || {
                 entered_tx.send(()).expect("first reconcile entered CAS");
                 release_rx.recv().expect("first reconcile released");
             });
@@ -38278,7 +38389,7 @@ mod tests {
         harness
             .store
             .fault_hooks()
-            .arm_times(FaultPoint::ExposureCas, 3);
+            .arm_times(FaultPoint::ExposureCas, 1);
         assert!(
             !{
                 admission.state.lock().unwrap().static_expose = [read].to_vec().into();
@@ -38658,7 +38769,7 @@ mod tests {
         let store_for_hook = Arc::clone(&store);
         store
             .fault_hooks()
-            .arm_callback(FaultPoint::ExposureCas, move || {
+            .arm_callback(FaultPoint::ExposureAfterLatch, move || {
                 assert!(store_for_hook
                     .exposure_compare_and_swap(peer_key, 0, &winning)
                     .unwrap());
