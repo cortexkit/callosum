@@ -37,8 +37,8 @@ use crate::{
         FrameEncodeError, FrameError, HelloAnnouncement, MAX_CATALOG_BODY_BYTES,
     },
     transport::{
-        read_outer_record, write_outer_record, NoiseSession, OuterRecordReadState, TransportError,
-        MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
+        read_outer_record, write_preframed_outer_record, NoiseSession, OuterRecordReadState,
+        TransportError, MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
     },
 };
 // Only the debug-assert header check and the tests parse headers; gating the
@@ -46,6 +46,8 @@ use crate::{
 // not compiled) from warning on an otherwise-unused import.
 #[cfg(any(debug_assertions, test))]
 use crate::frame::parse_header;
+#[cfg(test)]
+use crate::transport::write_outer_record;
 
 /// Inner protocol versions this build speaks (fed-wire §6).
 pub const SUPPORTED_VERSIONS: &[u64] = &[1];
@@ -1571,14 +1573,15 @@ fn frame_error_label(e: &FrameError) -> &'static str {
     }
 }
 
-async fn send_plaintext<S: AsyncRead + AsyncWrite + Unpin>(
+async fn send_plaintext<S: AsyncWrite + Unpin>(
     stream: &mut S,
     noise: &mut NoiseSession,
     bytes: &[u8],
 ) -> Result<(), TransportError> {
+    let mut record = Vec::new();
     for chunk in bytes.chunks(crate::transport::MAX_PLAINTEXT) {
-        let ciphertext = noise.encrypt_message(chunk)?;
-        write_outer_record(stream, &ciphertext).await?;
+        noise.encrypt_outer_record_into(chunk, &mut record)?;
+        write_preframed_outer_record(stream, &record).await?;
     }
     Ok(())
 }
@@ -4339,6 +4342,43 @@ mod tests {
                 }
                 other => panic!("expected frame, got {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_and_bye_encrypt_directly_into_outer_record_buffer() {
+        let ((_, mut sender, _), (_, mut receiver, _)) = establish_pair(CarrierKind::Tcp).await;
+        let hello = encode_hello(&params("alice", INC_A), &HelloAnnouncement::default());
+        let bye = encode_frame(&bye_header("fed_shutdown", "shutting down"), &[]).unwrap();
+        for plaintext in [hello, bye] {
+            let mut legacy_wire = Vec::new();
+            let ciphertext = sender.encrypt_message(&plaintext).unwrap();
+            write_outer_record(&mut legacy_wire, &ciphertext)
+                .await
+                .unwrap();
+            let legacy_plaintext = receiver.decrypt_message(&legacy_wire[4..]).unwrap();
+
+            let mut direct_wire = Vec::new();
+            send_plaintext(&mut direct_wire, &mut sender, &plaintext)
+                .await
+                .unwrap();
+            assert_eq!(
+                direct_wire.len(),
+                legacy_wire.len(),
+                "outer record framing changed"
+            );
+            assert_eq!(
+                &direct_wire[..4],
+                &legacy_wire[..4],
+                "outer record length prefix changed"
+            );
+            assert_eq!(
+                u32::from_le_bytes(direct_wire[..4].try_into().unwrap()) as usize,
+                direct_wire.len() - 4
+            );
+            let direct_plaintext = receiver.decrypt_message(&direct_wire[4..]).unwrap();
+            assert_eq!(direct_plaintext, legacy_plaintext);
+            assert_eq!(direct_plaintext, plaintext);
         }
     }
 

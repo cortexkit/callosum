@@ -1360,6 +1360,9 @@ fn extract_device_key_path(profile_raw: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
+mod source_scan;
+
+#[cfg(test)]
 mod tests {
     #[tokio::test]
     async fn rotated_push_credential_is_loaded_on_the_next_request() {
@@ -1835,6 +1838,7 @@ mod tests {
     /// Whether `source` reconstructs authority before building the shared
     /// state, seeds the catalog after that, and builds runtimes last.
     fn authority_reconstructed_first(source: &str) -> bool {
+        let source = crate::source_scan::code(source);
         let reconstruct = ["AuthorityDomains::", "reconstruct(&store)"].concat();
         let reconstruct = source.find(&reconstruct).unwrap();
         let shared = source.find("let shared = Arc::new(Shared {").unwrap();
@@ -1859,6 +1863,17 @@ mod tests {
         ]
         .join("\n");
         assert!(!authority_reconstructed_first(&planted));
+        let comment = format!(
+            "/* {} */\n{planted}",
+            [
+                "AuthorityDomains::reconstruct(&store)",
+                "let shared = Arc::new(Shared {",
+                "seed_catalog_hub(&shared)",
+                "build_runtimes_with_control(Arc::clone(&shared))",
+            ]
+            .join("\n")
+        );
+        assert!(!authority_reconstructed_first(&comment));
 
         assert!(authority_reconstructed_first(include_str!("main.rs")));
     }

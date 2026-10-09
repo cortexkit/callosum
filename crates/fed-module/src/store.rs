@@ -14759,7 +14759,9 @@ mod tests {
     #[test]
     fn compatibility_admission_is_absent_from_the_production_api() {
         let matcher = |source: &str| {
-            let compact = source.split_whitespace().collect::<String>();
+            let compact = crate::source_scan::code(source)
+                .split_whitespace()
+                .collect::<String>();
             compact.contains("pubfnledger_admit(")
                 || compact.contains("pub(crate)fnledger_admit_reserved(")
         };
@@ -14772,10 +14774,11 @@ mod tests {
                 "compatibility API matcher must recognize both old signatures"
             );
         }
-        let production = include_str!("store.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap();
+        assert!(!matcher(
+            "/* pub fn ledger_admit( */ let x = \"pub(crate) fn ledger_admit_reserved(\";"
+        ));
+        let source = crate::source_scan::code(include_str!("store.rs"));
+        let production = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         assert!(
             !matcher(production),
             "compatibility admission must not be available in the production API"
@@ -21153,13 +21156,16 @@ mod tests {
     /// list, comments and functions gated by their own `#[cfg(test)]` are
     /// skipped.
     fn verified_trust_mint_sites(production: &str) -> Vec<String> {
+        let code = crate::source_scan::code(production);
+        let uncommented = crate::source_scan::without_comments(production);
+        let production = uncommented.as_str();
         // Both spellings of a forced mint: the SQL literal, and the typed
         // assignment that overwrites whatever the caller passed in.
         let typed_force = "provenance = Provenance::Local(LocalTrust::Verified)";
         let mut sites: Vec<String> = Vec::new();
         for (offset, _) in production
             .match_indices("'local_verified'")
-            .chain(production.match_indices(typed_force))
+            .chain(code.match_indices(typed_force))
         {
             let line_start = production[..offset].rfind('\n').map_or(0, |n| n + 1);
             let line = production[line_start..].lines().next().unwrap_or_default();
@@ -21168,18 +21174,10 @@ mod tests {
             if line.contains("'local_pending', 'local_verified'") {
                 continue;
             }
-            // A comment naming the literal mints nothing. Without this, writing
-            // prose about trust provenance anywhere in the production half adds
-            // a phantom entry, and the repair that first suggests itself is to
-            // extend the expected list -- which is precisely what this test's
-            // doc comment forbids. A real mint is always code.
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            let fn_offset = production[..offset]
+            let fn_offset = code[..offset]
                 .rfind("fn ")
                 .expect("every mint sits inside a named function");
-            let name: String = production[fn_offset + 3..]
+            let name: String = code[fn_offset + 3..]
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
@@ -21188,13 +21186,13 @@ mod tests {
             // convenience: it means REMOVING a `#[cfg(test)]` from a weak mint
             // makes it appear here and turns this test red, which is the alarm
             // worth having.
-            let fn_line_start = production[..fn_offset].rfind('\n').map_or(0, |n| n + 1);
-            let test_gated = production[..fn_line_start]
+            let fn_line_start = code[..fn_offset].rfind('\n').map_or(0, |n| n + 1);
+            let test_gated = code[..fn_line_start]
                 .lines()
                 .rev()
                 .take_while(|line| {
                     let line = line.trim();
-                    line.starts_with('#') || line.starts_with("///") || line.starts_with("//")
+                    line.starts_with('#') || line.is_empty()
                 })
                 .any(|line| line.trim() == "#[cfg(test)]");
             if test_gated {
@@ -21239,9 +21237,12 @@ mod tests {
             "the mint scanner must find planted production mints and skip test code, comments \
              and the CHECK list"
         );
+        let deceptive = "fn real_mint(tx: &Tx) {\n/* fn decoy() {} */\n// #[cfg(test)]\ntx.execute(\"UPDATE roster SET provenance = 'local_verified'\");\n}";
+        assert_eq!(verified_trust_mint_sites(deceptive), vec!["real_mint"]);
 
         let source = include_str!("store.rs");
-        let boundary = source
+        let code = crate::source_scan::code(source);
+        let boundary = code
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("test module boundary");
         let sites = verified_trust_mint_sites(&source[..boundary]);
@@ -21535,8 +21536,10 @@ mod tests {
 
     /// The aggregate SQL scans that appear in `ledger_admit_typed`'s source.
     fn aggregate_scans_in_typed_admission(source: &str) -> Vec<&'static str> {
-        let start = source.find("pub fn ledger_admit_typed").unwrap();
-        let end = source[start..]
+        let code = crate::source_scan::code(source);
+        let source = crate::source_scan::without_comments(source);
+        let start = code.find("pub fn ledger_admit_typed").unwrap();
+        let end = code[start..]
             .find("pub fn ledger_record(")
             .map(|offset| start + offset)
             .unwrap();
@@ -21554,6 +21557,8 @@ mod tests {
         // aggregate planted inside the function it extracts.
         let planted = "pub fn ledger_admit_typed() {\n    \"SELECT COUNT(*) FROM dedup_ledger\";\n}\npub fn ledger_record(";
         assert_eq!(aggregate_scans_in_typed_admission(planted), vec!["COUNT("]);
+        let deceptive = "/* pub fn ledger_admit_typed() {} pub fn ledger_record( */\npub fn ledger_admit_typed() {\n/* COUNT( */\n\"pub fn ledger_record(\";\n\"SELECT SUM(bytes) FROM dedup_ledger\";\n}\npub fn ledger_record(";
+        assert_eq!(aggregate_scans_in_typed_admission(deceptive), vec!["SUM("]);
 
         assert_eq!(
             aggregate_scans_in_typed_admission(include_str!("store.rs")),

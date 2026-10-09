@@ -1434,7 +1434,7 @@ impl HealthState {
             .and_then(|entry| entry.authority_gate.clone());
         let (gate_closed, gate_closed_reason) = match &authority_gate {
             Some(MutationGateState::Open) => (false, None),
-            Some(MutationGateState::Closed(reason)) => (true, Some(reason.clone())),
+            Some(MutationGateState::Closed(reason)) => (true, Some(reason.to_string())),
             None => (
                 tunnel != "established",
                 (tunnel != "established").then(|| tunnel.clone()),
@@ -1458,10 +1458,11 @@ impl HealthState {
         );
     }
 
-    fn set_gate_closed(&self, peer_name: &str, reason: &str) {
+    fn set_gate_closed(&self, peer_name: &str, reason: impl Into<GateCloseReason>) {
+        let reason = reason.into();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(peer_name) {
-            entry.authority_gate = Some(MutationGateState::Closed(reason.to_string()));
+            entry.authority_gate = Some(MutationGateState::Closed(reason.clone()));
             entry.gate_closed = true;
             entry.gate_closed_reason = Some(reason.to_string());
         }
@@ -1481,9 +1482,8 @@ impl HealthState {
         if let Some(entry) = peers.get_mut(peer_name) {
             entry.poisoned_ledger_epoch = epoch;
             if entry.poisoned_ledger_epoch.is_some() {
-                entry.authority_gate = Some(MutationGateState::Closed(
-                    "peer ledger epoch is poisoned".to_string(),
-                ));
+                entry.authority_gate =
+                    Some(MutationGateState::Closed(GateCloseReason::poisoned_epoch()));
                 entry.gate_closed = true;
                 entry.gate_closed_reason = Some("peer ledger epoch is poisoned".to_string());
             }
@@ -6575,7 +6575,41 @@ enum PeerLinkSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MutationGateState {
     Open,
-    Closed(String),
+    Closed(GateCloseReason),
+}
+
+// Poisoned epochs cannot reopen through recovery. Keep that authority decision
+// separate from the wording exposed in health diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GateCloseReason {
+    PoisonedEpoch(String),
+    Other(String),
+}
+
+impl GateCloseReason {
+    fn poisoned_epoch() -> Self {
+        Self::PoisonedEpoch("peer ledger epoch is poisoned".into())
+    }
+}
+
+impl From<String> for GateCloseReason {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
+impl From<&str> for GateCloseReason {
+    fn from(reason: &str) -> Self {
+        Self::Other(reason.into())
+    }
+}
+
+impl std::fmt::Display for GateCloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PoisonedEpoch(text) | Self::Other(text) => f.write_str(text),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -6933,7 +6967,7 @@ impl PeerAdmission {
                 membership_token: CancellationToken::new(),
                 roster_entry: None,
                 org_transport_gate: OrgTransportGate::new(),
-                gate: MutationGateState::Closed("no active session".to_string()),
+                gate: MutationGateState::Closed("no active session".into()),
                 gate_generation: 0,
                 session: None,
                 rotating: false,
@@ -7944,7 +7978,7 @@ impl PeerAdmission {
         };
         match gate {
             MutationGateState::Open => health.set_gate_open(peer_name),
-            MutationGateState::Closed(reason) => health.set_gate_closed(peer_name, reason),
+            MutationGateState::Closed(reason) => health.set_gate_closed(peer_name, reason.clone()),
         }
     }
 
@@ -8023,9 +8057,9 @@ impl PeerAdmission {
                     .all(|(org, snapshot)| org == &snapshot.org)
         }));
         state.gate = MutationGateState::Closed(if poisoned {
-            "peer ledger epoch is poisoned".to_string()
+            GateCloseReason::poisoned_epoch()
         } else {
-            "session recovery has not completed".to_string()
+            "session recovery has not completed".into()
         });
         let gate = state.gate.clone();
         let authority_generation = state.authority_generation;
@@ -8059,7 +8093,7 @@ impl PeerAdmission {
             })
             && !matches!(
                 state.gate,
-                MutationGateState::Closed(ref reason) if reason == "peer ledger epoch is poisoned"
+                MutationGateState::Closed(GateCloseReason::PoisonedEpoch(_))
             );
         if !valid {
             return false;
@@ -8438,7 +8472,7 @@ impl PeerAdmission {
             .as_ref()
             .is_some_and(|session| session.facts.peer_ledger_epoch == epoch)
         {
-            Self::close_locked(&mut state, "peer ledger epoch is poisoned");
+            Self::close_locked(&mut state, GateCloseReason::poisoned_epoch());
         }
         let gate = state.gate.clone();
         drop(state);
@@ -9350,7 +9384,7 @@ impl PeerAdmission {
                 state.origin_send_log.ready = false;
                 state.tombstone_token.cancel();
                 state.membership_token.cancel();
-                state.gate = MutationGateState::Closed("peer admission state poisoned".to_string());
+                state.gate = MutationGateState::Closed("peer admission state poisoned".into());
                 for generation in state.generations.values_mut() {
                     generation.minting = false;
                 }
@@ -9422,8 +9456,8 @@ impl PeerAdmission {
 
     /// Close only the mutation gate. The session remains alive so admitted
     /// serving dispatches can settle to terminals during the bounded drain.
-    fn close_gate_locked(state: &mut PeerAdmissionState, reason: &str) {
-        state.gate = MutationGateState::Closed(reason.to_string());
+    fn close_gate_locked(state: &mut PeerAdmissionState, reason: impl Into<GateCloseReason>) {
+        state.gate = MutationGateState::Closed(reason.into());
         let armed: Vec<(u64, u64)> = state
             .guards
             .iter()
@@ -9442,7 +9476,7 @@ impl PeerAdmission {
         state.demand_generation = state.demand_generation.wrapping_add(1);
     }
 
-    fn close_locked(state: &mut PeerAdmissionState, reason: &str) {
+    fn close_locked(state: &mut PeerAdmissionState, reason: impl Into<GateCloseReason>) {
         Self::close_gate_locked(state, reason);
         if let Some(session) = state.session.as_ref() {
             session.handle.fence();
@@ -18789,6 +18823,65 @@ mod tests {
         assert_eq!(fresh.snapshot()["peers"]["fresh"]["gate_closed"], true);
         fresh.set_established("fresh", CarrierKind::Tcp);
         assert_eq!(fresh.snapshot()["peers"]["fresh"]["gate_closed"], false);
+    }
+
+    #[tokio::test]
+    async fn poisoned_gate_reopen_is_independent_of_display_text() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let admission = PeerAdmission::new_for_peer(
+            Arc::clone(&harness.health),
+            "peer".into(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let (generation, _, fence) = admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, true)
+            .unwrap();
+        let slot = PeerLinkHandle::new();
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        for display in [
+            "peer ledger epoch is poisoned",
+            "ledger requires operator repair",
+        ] {
+            {
+                let mut state = admission.state.lock().unwrap();
+                let MutationGateState::Closed(GateCloseReason::PoisonedEpoch(text)) =
+                    &mut state.gate
+                else {
+                    panic!("binding a poisoned epoch must retain a typed poison reason");
+                };
+                *text = display.into();
+                admission.mirror_gate(&state.gate);
+            }
+            assert!(
+                !fence.is_cancelled(),
+                "the poison reason, not an unrelated session fence, must refuse reopening"
+            );
+            assert!(
+                !admission.final_install(
+                    generation,
+                    &slot,
+                    &budget,
+                    DEFAULT_MAX_IN_FLIGHT as usize
+                ),
+                "poisoned gate reopened after changing only display text"
+            );
+            assert!(!admission.state.lock().unwrap().generations[&generation].minting);
+            assert_eq!(
+                harness.health.snapshot()["peers"]["peer"]["gate_closed_reason"],
+                display
+            );
+        }
+        // Identical diagnostic text on an ordinary recovery closure is not poison.
+        admission.state.lock().unwrap().gate = MutationGateState::Closed(GateCloseReason::Other(
+            "peer ledger epoch is poisoned".into(),
+        ));
+        assert!(admission.final_install(
+            generation,
+            &slot,
+            &budget,
+            DEFAULT_MAX_IN_FLIGHT as usize
+        ));
+        harness.cleanup();
     }
 
     #[tokio::test(start_paused = true)]
@@ -32068,6 +32161,7 @@ mod tests {
     /// Whether `on_frame_inner` in `source` releases the execution permit,
     /// then attaches the wire handoff, then enters the bounded enqueue.
     fn refusal_permit_released_before_enqueue(source: &str) -> bool {
+        let source = crate::source_scan::code(source);
         let (_, on_frame_and_after) = source
             .split_once("async fn on_frame_inner")
             .expect("on_frame_inner source");
@@ -32082,6 +32176,23 @@ mod tests {
             .find("self.enqueue_inline_forwarder_output")
             .expect("bounded inline enqueue");
         permit_drop < handoff && handoff < enqueue
+    }
+
+    #[test]
+    fn refusal_structure_guard_does_not_accept_comment_only_drop() {
+        for decoy in [
+            "// drop(permit);",
+            "/* outer /* nested */ drop(permit); */",
+            "let decoy = r#\"drop(permit);\"#;",
+        ] {
+            let late = format!("async fn on_frame_inner() {{\n{decoy}\noutput.with_wire_handoff(Some(dispatch_guard));\nself.enqueue_inline_forwarder_output();\ndrop(permit);\n}}\nasync fn on_effect_status() {{}}");
+            assert!(
+                !refusal_permit_released_before_enqueue(&late),
+                "comment or literal cannot stand in for a permit release"
+            );
+        }
+        let correct = "async fn on_frame_inner() {\ndrop(permit);\noutput.with_wire_handoff(Some(dispatch_guard));\nself.enqueue_inline_forwarder_output();\n}\nasync fn on_effect_status() {}";
+        assert!(refusal_permit_released_before_enqueue(correct));
     }
 
     #[test]

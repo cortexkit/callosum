@@ -27,64 +27,55 @@ pub fn parse(bytes: &[u8]) -> Result<Value, StrictJsonError> {
     // The visitor's inclusive container bound must be authoritative: serde's
     // stock recursion limit rejects otherwise legal depth-128 documents.
     deserializer.disable_recursion_limit();
-    let value = StrictValue { depth: 0 }
-        .deserialize(&mut deserializer)
-        .map_err(|e| classify(&e))?;
-    deserializer.end().map_err(|e| classify(&e))?;
+    let mut failure = None;
+    let value = StrictValue {
+        depth: 0,
+        failure: &mut failure,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|e| classify(e, failure))?;
+    deserializer.end().map_err(|e| classify(e, None))?;
     if !value.is_object() {
         return Err(StrictJsonError::TopLevelNotObject);
     }
     Ok(value)
 }
 
-/// Map serde_json errors back to our typed reasons. The duplicate-key and
-/// depth errors originate from our own visitor (custom messages); everything
-/// else is a plain syntax/structure failure.
-fn classify(e: &serde_json::Error) -> StrictJsonError {
-    let msg = e.to_string();
-    if msg.contains(DUPLICATE_KEY_MARKER) {
-        // The marker line embeds the offending key name after the marker.
-        let key = msg
-            .split(DUPLICATE_KEY_MARKER)
-            .nth(1)
-            .unwrap_or("")
-            .split(" at line")
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        StrictJsonError::DuplicateKey { key }
-    } else if msg.contains(DEPTH_MARKER) {
-        StrictJsonError::TooDeep
-    } else {
-        StrictJsonError::Syntax(msg)
-    }
+// Preserve visitor failures separately because serde's custom error erases
+// their type, and diagnostic text (including user-supplied keys) is not a tag.
+fn classify(e: serde_json::Error, failure: Option<StrictJsonError>) -> StrictJsonError {
+    failure.unwrap_or_else(|| StrictJsonError::Syntax(e.to_string()))
 }
 
 const DUPLICATE_KEY_MARKER: &str = "strict-json duplicate key:";
 const DEPTH_MARKER: &str = "strict-json depth cap exceeded";
 
 /// Recursive `Value` builder that fails on duplicate keys and depth overrun.
-struct StrictValue {
+struct StrictValue<'a> {
     depth: usize,
+    failure: &'a mut Option<StrictJsonError>,
 }
 
-impl<'de> DeserializeSeed<'de> for StrictValue {
+impl<'de> DeserializeSeed<'de> for StrictValue<'_> {
     type Value = Value;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(StrictVisitor { depth: self.depth })
+        deserializer.deserialize_any(StrictVisitor {
+            depth: self.depth,
+            failure: self.failure,
+        })
     }
 }
 
-struct StrictVisitor {
+struct StrictVisitor<'a> {
     depth: usize,
+    failure: &'a mut Option<StrictJsonError>,
 }
 
-impl<'de> Visitor<'de> for StrictVisitor {
+impl<'de> Visitor<'de> for StrictVisitor<'_> {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -132,11 +123,13 @@ impl<'de> Visitor<'de> for StrictVisitor {
         A: SeqAccess<'de>,
     {
         if self.depth >= MAX_DEPTH {
+            *self.failure = Some(StrictJsonError::TooDeep);
             return Err(de::Error::custom(DEPTH_MARKER));
         }
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(StrictValue {
             depth: self.depth + 1,
+            failure: &mut *self.failure,
         })? {
             items.push(item);
         }
@@ -148,15 +141,18 @@ impl<'de> Visitor<'de> for StrictVisitor {
         A: MapAccess<'de>,
     {
         if self.depth >= MAX_DEPTH {
+            *self.failure = Some(StrictJsonError::TooDeep);
             return Err(de::Error::custom(DEPTH_MARKER));
         }
         let mut map = serde_json::Map::new();
         while let Some(key) = access.next_key::<String>()? {
             if map.contains_key(&key) {
+                *self.failure = Some(StrictJsonError::DuplicateKey { key: key.clone() });
                 return Err(de::Error::custom(format!("{DUPLICATE_KEY_MARKER} {key}")));
             }
             let value = access.next_value_seed(StrictValue {
                 depth: self.depth + 1,
+                failure: &mut *self.failure,
             })?;
             map.insert(key, value);
         }
@@ -188,6 +184,23 @@ impl Error for StrictJsonError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_json_failure_classification_is_structural() {
+        let key = " strict-json depth cap exceeded at line 99 ";
+        let bytes = format!("{{{0}:1,{0}:2}}", serde_json::to_string(key).unwrap());
+        assert_eq!(
+            parse(bytes.as_bytes()),
+            Err(StrictJsonError::DuplicateKey { key: key.into() })
+        );
+        let error = <serde_json::Error as de::Error>::custom(DUPLICATE_KEY_MARKER);
+        assert!(matches!(classify(error, None), StrictJsonError::Syntax(_)));
+        let error = <serde_json::Error as de::Error>::custom("changed depth diagnostic");
+        assert_eq!(
+            classify(error, Some(StrictJsonError::TooDeep)),
+            StrictJsonError::TooDeep
+        );
+    }
 
     #[test]
     fn strict_json_accepts_128_containers_and_rejects_129() {
