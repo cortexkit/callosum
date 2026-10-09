@@ -91,6 +91,15 @@ const TRUST_STORE_NAMESPACE: &str = "default";
 const TRUST_IMPORT_SIDECAR: &str = "trust-import.json";
 const ROSTER_RETIREMENTS_JOURNAL: &str = "roster-retirements.jsonl";
 
+// Count statement issuance at the SQL boundary even when a prepared statement
+// is reused. SQLite's authorizer only observes preparation, not each execution.
+#[inline]
+fn counted_sql(sql: &str) -> &str {
+    #[cfg(test)]
+    tests::ISSUED_SQL.with(|trace| trace.borrow_mut().push(sql.to_owned()));
+    sql
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 enum TrustSqlValue {
@@ -1246,6 +1255,12 @@ const MIGRATIONS: &[Migration] = &[
                 CHECK (local_pipe_open_at_ms IS NULL OR local_pipe_open_at_ms >= 0);
             ALTER TABLE rdv_relay_attempts ADD COLUMN local_relay_ready_at_ms INTEGER NULL
                 CHECK (local_relay_ready_at_ms IS NULL OR local_relay_ready_at_ms >= 0);
+        ",
+    },
+    Migration {
+        version: 41,
+        statements: "
+            CREATE INDEX account_standing_exposure_id ON account_standing (exposure_id);
         ",
     },
 ];
@@ -4433,8 +4448,9 @@ pub struct FedStore {
     poisoned_epochs: Mutex<BTreeSet<(String, String)>>,
     orphan_releases: Mutex<BTreeSet<LedgerKey>>,
     /// Optional best-effort callback used to wake the process-global audit
-    /// retention worker after a committed append.
+    /// retention worker after a committed audit append or relay retention change.
     audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    relay_retention: Mutex<RelayRetentionSchedule>,
     #[cfg(any(test, feature = "fault-hooks"))]
     fault_hooks: FaultHooks,
     #[cfg(test)]
@@ -4464,6 +4480,14 @@ pub struct FedStore {
 struct CounterState {
     next: u64,
     reserved: u64,
+}
+
+#[derive(Default)]
+struct RelayRetentionSchedule {
+    row_count: Option<i64>,
+    oldest_terminal_ms: Option<i64>,
+    policy: Option<(i64, i64)>,
+    dirty: bool,
 }
 
 impl FedStore {
@@ -4575,6 +4599,7 @@ impl FedStore {
             poisoned_epochs: Mutex::new(poisoned_epochs),
             orphan_releases: Mutex::new(orphan_releases),
             audit_prune_wake: Mutex::new(None),
+            relay_retention: Mutex::new(RelayRetentionSchedule::default()),
             #[cfg(any(test, feature = "fault-hooks"))]
             fault_hooks: FaultHooks::default(),
             #[cfg(test)]
@@ -4693,7 +4718,20 @@ impl FedStore {
         &self,
         now_ms: u64,
     ) -> Result<AuthorityRetentionResult, StoreError> {
-        with_authority_write_transaction(self, |tx| authority_retention_sweep_tx(tx, now_ms))
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let result = authority_retention_sweep_tx(&tx, now_ms)?;
+            // Validate the uncommitted pages even for a no-op; an empty sweep
+            // must not make unavailable budget measurements fail open.
+            enforce_authority_bounds(self, &tx)?;
+            if result != AuthorityRetentionResult::default() {
+                tx.commit()?;
+                #[cfg(test)]
+                self.durable_transaction_commits
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(result)
+        })
     }
 
     #[cfg(test)]
@@ -5308,14 +5346,21 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let transaction =
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-            let Some(entry) = roster_entry_conn(&transaction, &peer_hex)? else {
+            let Some((entry, bound_machine_id)) = transaction
+                .query_row(
+                    counted_sql(
+                        "SELECT provenance, roster_version, device_epoch, org, account,
+                        membership_epoch, grant_ref, session_assertion_anchor_ms,
+                        reenrollment_enrollment_id, resync_required, device_class, peer_machine_id
+                 FROM roster WHERE peer_pubkey_hex = ?1",
+                    ),
+                    [&peer_hex],
+                    |row| Ok((row_to_roster_entry(row)?, row.get::<_, Option<String>>(11)?)),
+                )
+                .optional()?
+            else {
                 return Ok(None);
             };
-            let bound_machine_id: Option<String> = transaction.query_row(
-                "SELECT peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer_hex],
-                |row| row.get(0),
-            )?;
             let name_withheld = transaction
                 .query_row(
                     "SELECT name_withheld FROM peer_facts WHERE peer_pubkey_hex = ?1",
@@ -5992,23 +6037,23 @@ impl FedStore {
     ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
         with_maybe_write_transaction(self, |tx| {
             let mut statement = tx.prepare(
-                "SELECT peer_pubkey_hex FROM roster
+                counted_sql("SELECT provenance, roster_version, device_epoch, org, account,
+                        membership_epoch, grant_ref, session_assertion_anchor_ms,
+                        reenrollment_enrollment_id, resync_required, device_class, peer_pubkey_hex
+                 FROM roster
                  WHERE provenance IN ('org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned')
-                 ORDER BY peer_pubkey_hex ASC",
+                 ORDER BY peer_pubkey_hex ASC"),
             )?;
-            let peer_hexes = statement
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
+            let projections = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(statement);
 
             let mut changed = false;
-            let mut entries = Vec::with_capacity(peer_hexes.len());
-            for peer_hex in peer_hexes {
-                let mut entry = roster_entry_conn(tx, &peer_hex)?.ok_or_else(|| {
-                    counter_error(
-                        "bundle-freshness roster candidate disappeared inside transaction",
-                    )
-                })?;
+            let mut entries = Vec::with_capacity(projections.len());
+            for (peer_hex, mut entry) in projections {
                 if entry.resync_required {
                     entry.roster_version = entry
                         .roster_version
@@ -6037,41 +6082,41 @@ impl FedStore {
     ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
         let changed = with_conditional_write_transaction(self, |tx| {
             let mut statement = tx.prepare(
-                "SELECT peer_pubkey_hex FROM roster
+                counted_sql("SELECT provenance, roster_version, device_epoch, org, account,
+                        membership_epoch, grant_ref, session_assertion_anchor_ms,
+                        reenrollment_enrollment_id, resync_required, device_class, peer_pubkey_hex
+                 FROM roster
                  WHERE provenance IN ('org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned')
                    AND resync_required != ?1
-                 ORDER BY peer_pubkey_hex ASC",
+                 ORDER BY peer_pubkey_hex ASC"),
             )?;
-            let peer_hexes = statement
-                .query_map(rusqlite::params![i64::from(required)], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
+            let projections = statement
+                .query_map(rusqlite::params![i64::from(required)], |row| {
+                    Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(statement);
-            if peer_hexes.is_empty() {
+            if projections.is_empty() {
                 return Ok(None);
             }
 
-            let mut entries = Vec::with_capacity(peer_hexes.len());
-            for peer_hex in peer_hexes {
-                let mut entry = roster_entry_conn(tx, &peer_hex)?.ok_or_else(|| {
-                    counter_error("bulk roster resync candidate disappeared inside transaction")
-                })?;
+            let mut entries = Vec::with_capacity(projections.len());
+            let mut update = tx.prepare(
+                "UPDATE roster SET roster_version = ?2, resync_required = ?3
+                 WHERE peer_pubkey_hex = ?1 AND resync_required != ?3",
+            )?;
+            for (peer_hex, mut entry) in projections {
                 entry.roster_version = entry
                     .roster_version
                     .checked_add(1)
                     .ok_or_else(|| counter_error("roster_version overflow"))?;
                 entry.resync_required = required;
-                let changed = tx.execute(
-                    "UPDATE roster
-                        SET roster_version = ?2, resync_required = ?3
-                      WHERE peer_pubkey_hex = ?1 AND resync_required != ?3",
-                    rusqlite::params![
-                        peer_hex,
-                        i64::try_from(entry.roster_version).map_err(|_| {
-                            counter_error("roster_version exceeds SQLite INTEGER")
-                        })?,
-                        i64::from(required),
-                    ],
-                )?;
+                let changed = update.execute(rusqlite::params![
+                    peer_hex,
+                    i64::try_from(entry.roster_version)
+                        .map_err(|_| { counter_error("roster_version exceeds SQLite INTEGER") })?,
+                    i64::from(required),
+                ])?;
                 if changed != 1 {
                     return Err(counter_error(
                         "bulk roster resync update did not change exactly one row",
@@ -6603,7 +6648,7 @@ impl FedStore {
                 "fault injected at relay-attempt stamp write".to_string(),
             ));
         }
-        with_write_transaction(self, |tx| {
+        let row_id = with_write_transaction(self, |tx| {
             tx.execute(
                 "INSERT INTO rdv_relay_attempts
                     (pipe_id, service_issued_at_ms, local_grant_received_at_ms)
@@ -6615,7 +6660,19 @@ impl FedStore {
                 ],
             )?;
             Ok(tx.last_insert_rowid())
-        })
+        })?;
+        {
+            let mut schedule = self
+                .relay_retention
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // Invalidate after commit; pruning may have counted the insertion
+            // between commit and this lock, so incrementing could double-count.
+            schedule.row_count = None;
+            schedule.dirty = true;
+        }
+        self.notify_audit_prune_wake();
+        Ok(row_id)
     }
 
     /// Record the locally started dial and its monotonic delay from receipt.
@@ -6747,7 +6804,13 @@ impl FedStore {
             } else {
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
-        })
+        })?;
+        self.relay_retention
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .dirty = true;
+        self.notify_audit_prune_wake();
+        Ok(())
     }
 
     /// Return every relay-attempt row in oldest local-receipt order.
@@ -6806,11 +6869,12 @@ impl FedStore {
         })
     }
 
-    /// Remove at most `batch_rows` terminal diagnostic rows, oldest first.
-    ///
-    /// The same age/cap policy as the operational audit table is supplied by
-    /// its worker. In-flight attempts have no outcome, so they are deliberately
-    /// absent from every candidate set even under cap pressure.
+    /// Remove at most `batch_rows` terminal diagnostics, oldest first.
+    /// Live attempts remain protected even under cap pressure. Audit-worker
+    /// wakeups issue no relay SQL while the cached count is within the cap and
+    /// the oldest terminal receipt is within the age window. Inserting or
+    /// completing an attempt invalidates that schedule; an advancing age cutoff
+    /// or changed cap policy also makes maintenance due.
     pub fn rdv_relay_attempt_prune_batch(
         &self,
         cutoff_unix_ms: i64,
@@ -6826,49 +6890,85 @@ impl FedStore {
         let max_rows = decimal_sql_value(max_rows, "relay-attempt max_rows")?;
         let low_water = decimal_sql_value(low_water, "relay-attempt low_water")?;
         let batch_rows = decimal_sql_value(batch_rows, "relay-attempt batch_rows")?;
-        with_maybe_write_transaction(self, |tx| {
-            let count: i64 =
-                tx.query_row("SELECT COUNT(*) FROM rdv_relay_attempts", [], |row| {
-                    row.get(0)
-                })?;
-            let cap_delete_limit = if count > max_rows && count > low_water {
-                count - low_water
+        self.store.with_conn(|conn| {
+            let mut schedule = self
+                .relay_retention
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let cap_due = schedule
+                .row_count
+                .is_some_and(|count| count > max_rows && count > low_water)
+                && schedule.oldest_terminal_ms.is_some();
+            let age_due = schedule
+                .oldest_terminal_ms
+                .is_some_and(|stamp| stamp < cutoff_unix_ms);
+            if schedule.policy == Some((max_rows, low_water))
+                && !schedule.dirty
+                && schedule.row_count.is_some()
+                && !cap_due
+                && !age_due
+            {
+                return Ok(0);
+            }
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let count = match schedule.row_count {
+                Some(count) => count,
+                None => tx.query_row(
+                    counted_sql("SELECT COUNT(*) FROM rdv_relay_attempts"),
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+            };
+            let cap_limit = if count > max_rows && count > low_water {
+                (count - low_water).min(batch_rows)
             } else {
                 0
             };
+            // Both age and cap sets are prefixes of the same receipt ordering.
+            // Limiting each prefix before their union bounds work by the batch,
+            // not by the number of retained terminal diagnostics.
             let deleted = tx.execute(
-                "WITH terminal AS MATERIALIZED (
-                     SELECT row_id, local_grant_received_at_ms
-                       FROM rdv_relay_attempts
-                      WHERE outcome IS NOT NULL
-                 ),
-                 age_candidates AS MATERIALIZED (
-                     SELECT row_id FROM terminal
-                      WHERE local_grant_received_at_ms < ?1
-                 ),
-                 cap_candidates AS MATERIALIZED (
-                     SELECT row_id FROM terminal
-                      WHERE ?2 > 0
-                      ORDER BY local_grant_received_at_ms ASC, row_id ASC
-                      LIMIT ?2
-                 ),
-                 eligible AS MATERIALIZED (
-                     SELECT row_id FROM age_candidates
-                     UNION
-                     SELECT row_id FROM cap_candidates
-                 ),
-                 batch AS (
-                     SELECT terminal.row_id
-                       FROM terminal
-                       JOIN eligible ON eligible.row_id = terminal.row_id
-                      ORDER BY terminal.local_grant_received_at_ms ASC, terminal.row_id ASC
-                      LIMIT ?3
+                counted_sql(
+                    "WITH age_candidates AS (
+                    SELECT row_id, local_grant_received_at_ms FROM rdv_relay_attempts
+                     WHERE outcome IS NOT NULL AND local_grant_received_at_ms < ?1
+                     ORDER BY local_grant_received_at_ms, row_id LIMIT ?3
+                 ), cap_candidates AS (
+                    SELECT row_id, local_grant_received_at_ms FROM rdv_relay_attempts
+                     WHERE outcome IS NOT NULL
+                     ORDER BY local_grant_received_at_ms, row_id LIMIT ?2
+                 ), batch AS (
+                    SELECT row_id, local_grant_received_at_ms FROM age_candidates
+                    UNION SELECT row_id, local_grant_received_at_ms FROM cap_candidates
+                    ORDER BY local_grant_received_at_ms, row_id LIMIT ?3
                  )
-                 DELETE FROM rdv_relay_attempts
-                  WHERE row_id IN (SELECT row_id FROM batch)",
-                rusqlite::params![cutoff_unix_ms, cap_delete_limit, batch_rows],
+                 DELETE FROM rdv_relay_attempts WHERE row_id IN (SELECT row_id FROM batch)",
+                ),
+                rusqlite::params![cutoff_unix_ms, cap_limit, batch_rows],
             )?;
-            Ok((deleted as u64, deleted > 0))
+            let oldest_terminal_ms = tx
+                .query_row(
+                    counted_sql(
+                        "SELECT local_grant_received_at_ms FROM rdv_relay_attempts
+                 WHERE outcome IS NOT NULL ORDER BY local_grant_received_at_ms, row_id LIMIT 1",
+                    ),
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if deleted > 0 {
+                tx.commit()?;
+                #[cfg(test)]
+                self.durable_transaction_commits
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            *schedule = RelayRetentionSchedule {
+                row_count: Some(count - deleted as i64),
+                oldest_terminal_ms,
+                policy: Some((max_rows, low_water)),
+                dirty: false,
+            };
+            Ok(deleted as u64)
         })
     }
 
@@ -7390,9 +7490,9 @@ impl FedStore {
     }
 
     /// Register the optional process-global wake callback. The callback is
-    /// deliberately separate from the append transaction: a lost signal is
+    /// deliberately separate from audit and relay transactions: a lost signal is
     /// recovered by the worker's periodic poll, and signaling must never make
-    /// a successful append fail.
+    /// a successful write fail.
     pub fn register_audit_prune_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
         *self
             .audit_prune_wake
@@ -7456,29 +7556,29 @@ impl FedStore {
         }
         let result = with_write_transaction(self, |transaction| {
             let mut prev_hash = audit_predecessor_hash(transaction)?;
+            let mut insert = transaction.prepare(
+                "INSERT INTO fed_audit
+                 (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                  decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
             for event in events {
                 let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
-                transaction.execute(
-                    "INSERT INTO fed_audit
-                     (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                      decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    rusqlite::params![
-                        event.ts_unix_ms as i64,
-                        event.peer_fingerprint,
-                        event.incarnation,
-                        event.seq as i64,
-                        event.module,
-                        event.tool,
-                        event.decision,
-                        event.outcome,
-                        event.duration_ms.map(|duration| duration as i64),
-                        event.detail,
-                        prev_hash,
-                        row_hash,
-                        AUDIT_HASH_VERSION,
-                    ],
-                )?;
+                insert.execute(rusqlite::params![
+                    event.ts_unix_ms as i64,
+                    event.peer_fingerprint,
+                    event.incarnation,
+                    event.seq as i64,
+                    event.module,
+                    event.tool,
+                    event.decision,
+                    event.outcome,
+                    event.duration_ms.map(|duration| duration as i64),
+                    event.detail,
+                    prev_hash,
+                    row_hash,
+                    AUDIT_HASH_VERSION,
+                ])?;
                 prev_hash = row_hash;
             }
             #[cfg(any(test, feature = "fault-hooks"))]
@@ -7921,6 +8021,10 @@ impl FedStore {
     ///
     /// The peer identity facts come from the live negotiated session and share
     /// the same commit as the intent, making later miss classification durable.
+    /// Only mutations are written to this log; recovery reads explicitly use
+    /// `mutating = 1` so SQLite can select the mutation-only partial index.
+    /// The recovery queries select that index explicitly because the legacy
+    /// state index can otherwise win even with a mostly settled log.
     pub fn send_log_intent(
         &self,
         peer_fp: &str,
@@ -8089,14 +8193,14 @@ impl FedStore {
     /// Non-terminal rows (`intent` or `sent`) consumed by the recovery slice.
     pub fn send_log_unsettled(&self) -> Result<Vec<SendLogRow>, StoreError> {
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(counted_sql(
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
                          created_ms, settled_ms, body_compacted, body_digest
-                  FROM send_log
-                 WHERE state IN ('intent', 'sent')
+                  FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
+                 WHERE mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY peer_fp ASC, incarnation ASC, seq ASC",
-            )?;
+            ))?;
             let rows = stmt
                 .query_map([], row_to_send_log)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -8110,14 +8214,14 @@ impl FedStore {
         peer_fp: &str,
     ) -> Result<Vec<SendLogRow>, StoreError> {
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(counted_sql(
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
                          created_ms, settled_ms, body_compacted, body_digest
-                  FROM send_log
-                 WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
+                  FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
+                 WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY seq ASC",
-            )?;
+            ))?;
             let rows = stmt
                 .query_map(rusqlite::params![peer_fp], row_to_send_log)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -8270,6 +8374,14 @@ impl FedStore {
                 candidates.push(candidate);
             }
 
+            let mut legacy_body = transaction.prepare_cached(
+                "SELECT outcome_body FROM send_log
+                 WHERE incarnation = ?1 AND seq = ?2 AND outcome_body IS NOT NULL",
+            )?;
+            let mut compact = transaction.prepare(
+                "UPDATE send_log SET outcome_body = NULL, body_compacted = 1, body_digest = ?3
+                 WHERE incarnation = ?1 AND seq = ?2",
+            )?;
             for (incarnation, seq, body_len, stored_digest) in &candidates {
                 let digest = match stored_digest {
                     Some(digest) if digest.len() == 32 => digest.clone(),
@@ -8283,13 +8395,10 @@ impl FedStore {
                         // send_log_settle. Materialize one such body at a time.
                         #[cfg(test)]
                         self.compaction_body_reads.fetch_add(1, Ordering::SeqCst);
-                        let body = transaction.query_row(
-                            "SELECT outcome_body FROM send_log
-                             WHERE incarnation = ?1 AND seq = ?2
-                               AND outcome_body IS NOT NULL",
-                            rusqlite::params![incarnation, seq],
-                            |row| row.get::<_, Vec<u8>>(0),
-                        )?;
+                        let body = legacy_body
+                            .query_row(rusqlite::params![incarnation, seq], |row| {
+                                row.get::<_, Vec<u8>>(0)
+                            })?;
                         let materialized_len = u64::try_from(body.len()).map_err(|_| {
                             counter_error("send-log materialized body length does not fit u64")
                         })?;
@@ -8301,12 +8410,7 @@ impl FedStore {
                         send_log_body_digest(&body).to_vec()
                     }
                 };
-                transaction.execute(
-                    "UPDATE send_log
-                     SET outcome_body = NULL, body_compacted = 1, body_digest = ?3
-                     WHERE incarnation = ?1 AND seq = ?2",
-                    rusqlite::params![incarnation, seq, digest],
-                )?;
+                compact.execute(rusqlite::params![incarnation, seq, digest])?;
             }
             let released_body_bytes =
                 candidates
@@ -8340,10 +8444,12 @@ impl FedStore {
     pub fn send_log_has_unsettled_for_peer(&self, peer_fp: &str) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM send_log
-                     WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
+                counted_sql(
+                    "SELECT EXISTS(
+                     SELECT 1 FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
+                     WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                  )",
+                ),
                 rusqlite::params![peer_fp],
                 |r| r.get::<_, i64>(0).map(|v| v != 0),
             )
@@ -9273,9 +9379,9 @@ impl FedStore {
                 let Some(high) = meta.high_water_seq else {
                     continue;
                 };
-                let start = meta.expired_floor_seq.map_or(range.from, |floor| {
-                    range.from.max(floor.saturating_add(1))
-                });
+                let start = meta
+                    .expired_floor_seq
+                    .map_or(range.from, |floor| range.from.max(floor.saturating_add(1)));
                 let end = range.to.min(high);
                 if start > end {
                     continue;
@@ -9312,17 +9418,22 @@ impl FedStore {
             if updates.values().any(|ranges| ranges.len() > 64) {
                 return Ok(());
             }
+            let mut delete = conn.prepare(
+                "DELETE FROM ledger_confirmed_ranges WHERE peer_fp = ?1 AND incarnation = ?2",
+            )?;
+            let mut insert = conn.prepare(
+                "INSERT INTO ledger_confirmed_ranges (peer_fp, incarnation, from_seq, to_seq)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
             for (incarnation, merged) in updates {
-                conn.execute(
-                    "DELETE FROM ledger_confirmed_ranges WHERE peer_fp = ?1 AND incarnation = ?2",
-                    rusqlite::params![peer_fp, incarnation],
-                )?;
+                delete.execute(rusqlite::params![peer_fp, incarnation])?;
                 for (from, to) in merged {
-                    conn.execute(
-                        "INSERT INTO ledger_confirmed_ranges (peer_fp, incarnation, from_seq, to_seq)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![peer_fp, incarnation, from as i64, to as i64],
-                    )?;
+                    insert.execute(rusqlite::params![
+                        peer_fp,
+                        incarnation,
+                        from as i64,
+                        to as i64
+                    ])?;
                 }
             }
             Ok(())
@@ -9407,15 +9518,18 @@ impl FedStore {
             }
             match maintenance {
                 RetentionMaintenance::Flush => Ok(pending_ms > 0),
-                RetentionMaintenance::Prune { retention_grace_ms } => Ok(
-                    !eligible_retention_candidates(conn, peer_fp, pending_ms, retention_grace_ms)?
-                        .is_empty(),
-                ),
+                RetentionMaintenance::Prune { retention_grace_ms } => {
+                    has_eligible_retention_rows(conn, peer_fp, pending_ms, retention_grace_ms)
+                }
             }
         })?;
         if !should_write {
             return Ok(LedgerRetentionResult::Noop);
         }
+
+        #[cfg(test)]
+        self.fault_hooks
+            .check(FaultPoint::BeforeLedgerRetentionTransaction);
 
         let result = self.store.with_conn(|conn| {
             let transaction = rusqlite::Transaction::new_unchecked(
@@ -9425,35 +9539,36 @@ impl FedStore {
             drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
 
             let has_rows = ledger_has_rows(&transaction, peer_fp)?;
+            let accrued_incarnations =
+                accrue_ledger_reachable_time(&transaction, peer_fp, pending_ms)?;
+            // Enumerate once, after accrual, under the write lock. The earlier
+            // existence probe only decided whether to start a transaction; a
+            // concurrent writer may have removed its eligible rows. If no rows
+            // remain eligible, dropping the transaction rolls back accrual
+            // rather than publishing a spurious commit.
+            let candidates = match maintenance {
+                RetentionMaintenance::Prune { retention_grace_ms } => {
+                    eligible_retention_candidates(&transaction, peer_fp, 0, retention_grace_ms)?
+                }
+                RetentionMaintenance::Flush => Vec::new(),
+            };
             let has_work = if !release_keys.is_empty() {
                 true
             } else {
                 match maintenance {
                     RetentionMaintenance::Flush => pending_ms > 0 && has_rows,
-                    RetentionMaintenance::Prune { retention_grace_ms } => {
-                        has_rows
-                            && !eligible_retention_candidates(
-                                &transaction,
-                                peer_fp,
-                                pending_ms,
-                                retention_grace_ms,
-                            )?
-                            .is_empty()
-                    }
+                    RetentionMaintenance::Prune { .. } => !candidates.is_empty(),
                 }
             };
             if !has_work {
                 return Ok(LedgerRetentionResult::Noop);
             }
 
-            let accrued_incarnations =
-                accrue_ledger_reachable_time(&transaction, peer_fp, pending_ms)?;
             let mut totals = PrunedLedgerRows::default();
-            if let RetentionMaintenance::Prune { retention_grace_ms } = maintenance {
-                let candidates =
-                    eligible_retention_candidates(&transaction, peer_fp, 0, retention_grace_ms)?;
+            let usage = query_usage_row(&transaction, peer_fp)?;
+            if let RetentionMaintenance::Prune { .. } = maintenance {
                 for candidate in candidates {
-                    let quota_exempt = match query_usage_row(&transaction, peer_fp)? {
+                    let quota_exempt = match usage {
                         Some(usage) => incarnation_is_quota_exempt(
                             &transaction,
                             peer_fp,
@@ -9513,7 +9628,7 @@ impl FedStore {
                 return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
             }
             if totals.charged_row_count > 0 {
-                let usage = query_usage_row(&transaction, peer_fp)?.ok_or_else(|| {
+                let usage = usage.ok_or_else(|| {
                     counter_error("pruned charged rows lack ledger_peer_usage row")
                 })?;
                 update_usage_row(
@@ -9830,6 +9945,54 @@ fn evict_confirmed_ranges(
     Ok(())
 }
 
+fn has_eligible_retention_rows(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    pending_ms: u64,
+    retention_grace_ms: u64,
+) -> rusqlite::Result<bool> {
+    let (Ok(pending), Ok(grace)) = (i64::try_from(pending_ms), i64::try_from(retention_grace_ms))
+    else {
+        // SQLite cannot express these durations as integers. Preserve the
+        // checked Rust arithmetic for callers outside the clock-sized range.
+        return Ok(
+            !eligible_retention_candidates(conn, peer_fp, pending_ms, retention_grace_ms)?
+                .is_empty(),
+        );
+    };
+    conn.query_row(
+        counted_sql(
+            "SELECT EXISTS(
+            SELECT 1 FROM ledger_meta AS m WHERE m.peer_fp = ?1
+              AND (m.confirmed_watermark_seq != -1 OR EXISTS (
+                  SELECT 1 FROM ledger_confirmed_ranges AS r
+                   WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation))
+              AND (m.reachable_time_ms < 0 OR m.high_water_seq < -1
+                   OR m.expired_floor_seq < -1 OR m.confirmed_watermark_seq < -1
+                   OR m.reachable_time_ms > 9223372036854775807 - ?2
+                   OR (m.reachable_time_ms + ?2 >= ?3 AND (EXISTS (
+                  SELECT 1 FROM dedup_ledger AS d
+                   WHERE d.peer_fp = m.peer_fp AND d.incarnation = m.incarnation
+                     AND d.seq <= m.confirmed_watermark_seq
+                     AND COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms)
+                         <= m.reachable_time_ms + ?2 - ?3
+              ) OR EXISTS (
+                  SELECT 1 FROM ledger_confirmed_ranges AS r
+                  JOIN dedup_ledger AS d
+                    ON d.peer_fp = r.peer_fp AND d.incarnation = r.incarnation
+                   AND d.seq BETWEEN r.from_seq AND r.to_seq
+                   WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation
+                     AND d.state = 'recorded' AND d.seq > m.confirmed_watermark_seq
+                     AND COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms)
+                         <= m.reachable_time_ms + ?2 - ?3
+              ))))
+        )",
+        ),
+        rusqlite::params![peer_fp, pending, grace],
+        |row| row.get(0),
+    )
+}
+
 fn eligible_retention_candidates(
     conn: &rusqlite::Connection,
     peer_fp: &str,
@@ -9837,7 +10000,7 @@ fn eligible_retention_candidates(
     retention_grace_ms: u64,
 ) -> rusqlite::Result<Vec<RetentionCandidate>> {
     let metas = {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare_cached(counted_sql(
             "SELECT incarnation, high_water_seq, expired_floor_seq,
                     confirmed_watermark_seq, reachable_time_ms
              FROM ledger_meta
@@ -9846,7 +10009,7 @@ fn eligible_retention_candidates(
                            WHERE r.peer_fp = ledger_meta.peer_fp
                              AND r.incarnation = ledger_meta.incarnation))
              ORDER BY incarnation ASC",
-        )?;
+        ))?;
         let metas = statement
             .query_map(rusqlite::params![peer_fp, NONE_SEQ], |row| {
                 Ok((
@@ -10074,8 +10237,10 @@ fn query_usage_row(
     peer_fp: &str,
 ) -> rusqlite::Result<Option<LedgerUsageRow>> {
     conn.query_row(
-        "SELECT row_count, reserved_bytes, settled_bytes, superseded_through_generation
+        counted_sql(
+            "SELECT row_count, reserved_bytes, settled_bytes, superseded_through_generation
          FROM ledger_peer_usage WHERE peer_fp = ?1",
+        ),
         rusqlite::params![peer_fp],
         |row| {
             let generation = row.get::<_, String>(3)?;
@@ -10200,13 +10365,23 @@ fn drain_orphan_releases(
     peer_fp: &str,
     keys: &[LedgerKey],
 ) -> rusqlite::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
     let usage = query_usage_row(conn, peer_fp)?;
     let mut released_bytes = 0_u64;
+    let mut select = conn.prepare_cached(
+        "SELECT state, reservation_bytes FROM dedup_ledger
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+    )?;
+    let mut release = conn.prepare(
+        "UPDATE dedup_ledger SET reservation_bytes = 0
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3
+           AND state = 'admitted' AND reservation_bytes = ?4",
+    )?;
     for key in keys.iter().filter(|key| key.peer_fp == peer_fp) {
-        let row: Option<(String, i64)> = conn
+        let row: Option<(String, i64)> = select
             .query_row(
-                "SELECT state, reservation_bytes FROM dedup_ledger
-                 WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
                 rusqlite::params![key.peer_fp, key.incarnation, key.seq as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -10229,18 +10404,13 @@ fn drain_orphan_releases(
         if reservation == 0 {
             continue;
         }
-        let changed = conn.execute(
-            "UPDATE dedup_ledger SET reservation_bytes = 0
-             WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3
-               AND state = 'admitted' AND reservation_bytes = ?4",
-            rusqlite::params![
-                key.peer_fp,
-                key.incarnation,
-                key.seq as i64,
-                i64::try_from(reservation)
-                    .map_err(|_| counter_error("reservation_bytes does not fit i64"))?
-            ],
-        )?;
+        let changed = release.execute(rusqlite::params![
+            key.peer_fp,
+            key.incarnation,
+            key.seq as i64,
+            i64::try_from(reservation)
+                .map_err(|_| counter_error("reservation_bytes does not fit i64"))?
+        ])?;
         if changed != 1 {
             return Err(counter_error(
                 "admitted row changed while draining orphan release",
@@ -11514,37 +11684,41 @@ fn roster_entry_conn(
     peer_hex: &str,
 ) -> rusqlite::Result<Option<RosterEntry>> {
     conn.query_row(
-        "SELECT provenance, roster_version, device_epoch, org, account,
+        counted_sql(
+            "SELECT provenance, roster_version, device_epoch, org, account,
                 membership_epoch, grant_ref, session_assertion_anchor_ms,
                 reenrollment_enrollment_id, resync_required, device_class
          FROM roster WHERE peer_pubkey_hex = ?1",
+        ),
         rusqlite::params![peer_hex],
-        |row| {
-            let membership_epoch = row
-                .get::<_, Option<i64>>(5)?
-                .map(|value| nonnegative_i64(value, "membership_epoch"))
-                .transpose()?;
-            let session_assertion_anchor_ms = row
-                .get::<_, Option<i64>>(7)?
-                .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
-                .transpose()?;
-            decode_roster_entry(
-                &row.get::<_, String>(0)?,
-                nonnegative_i64(row.get(1)?, "roster_version")?,
-                nonnegative_i64(row.get(2)?, "device_epoch")?,
-                row.get(3)?,
-                row.get(4)?,
-                membership_epoch,
-                row.get(6)?,
-                session_assertion_anchor_ms,
-                row.get(8)?,
-                row.get::<_, i64>(9)? != 0,
-                row.get(10)?,
-            )
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-        },
+        row_to_roster_entry,
     )
     .optional()
+}
+
+fn row_to_roster_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RosterEntry> {
+    let membership_epoch = row
+        .get::<_, Option<i64>>(5)?
+        .map(|value| nonnegative_i64(value, "membership_epoch"))
+        .transpose()?;
+    let session_assertion_anchor_ms = row
+        .get::<_, Option<i64>>(7)?
+        .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
+        .transpose()?;
+    decode_roster_entry(
+        &row.get::<_, String>(0)?,
+        nonnegative_i64(row.get(1)?, "roster_version")?,
+        nonnegative_i64(row.get(2)?, "device_epoch")?,
+        row.get(3)?,
+        row.get(4)?,
+        membership_epoch,
+        row.get(6)?,
+        session_assertion_anchor_ms,
+        row.get(8)?,
+        row.get::<_, i64>(9)? != 0,
+        row.get(10)?,
+    )
+    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
 fn write_roster_entry_conn(
@@ -11552,7 +11726,7 @@ fn write_roster_entry_conn(
     peer_hex: &str,
     entry: &RosterEntry,
 ) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO roster
             (peer_pubkey_hex, provenance, roster_version, device_epoch,
              org, account, membership_epoch, grant_ref,
@@ -11569,33 +11743,31 @@ fn write_roster_entry_conn(
             grant_ref = excluded.grant_ref,
             session_assertion_anchor_ms = excluded.session_assertion_anchor_ms,
             reenrollment_enrollment_id = excluded.reenrollment_enrollment_id,
-            resync_required = excluded.resync_required",
-        rusqlite::params![
-            peer_hex,
-            encode_provenance(entry.provenance),
-            i64::try_from(entry.roster_version)
-                .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
-            i64::try_from(entry.device_epoch)
-                .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
-            entry.org,
-            entry.account,
-            entry
-                .membership_epoch
-                .map(i64::try_from)
-                .transpose()
-                .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
-            entry.grant_ref,
-            entry
-                .session_assertion_anchor_ms
-                .map(i64::try_from)
-                .transpose()
-                .map_err(|_| {
-                    counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
-                })?,
-            entry.reenrollment_enrollment_id,
-            i64::from(entry.resync_required),
-        ],
-    )?;
+             resync_required = excluded.resync_required",
+    )?
+    .execute(rusqlite::params![
+        peer_hex,
+        encode_provenance(entry.provenance),
+        i64::try_from(entry.roster_version)
+            .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
+        i64::try_from(entry.device_epoch)
+            .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
+        entry.org,
+        entry.account,
+        entry
+            .membership_epoch
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
+        entry.grant_ref,
+        entry
+            .session_assertion_anchor_ms
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| { counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER") })?,
+        entry.reenrollment_enrollment_id,
+        i64::from(entry.resync_required),
+    ])?;
     Ok(())
 }
 
@@ -12106,11 +12278,13 @@ where
 
 fn collect_unreferenced_exposure_sets_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute(
-        "DELETE FROM exposure_set
+        counted_sql(
+            "DELETE FROM exposure_set
           WHERE NOT EXISTS (
               SELECT 1 FROM account_standing
                WHERE account_standing.exposure_id = exposure_set.id
           )",
+        ),
         [],
     )?;
     Ok(())
@@ -12220,33 +12394,33 @@ fn authority_retention_sweep_tx(
     };
 
     let mut result = AuthorityRetentionResult::default();
+    let mut delete_device =
+        tx.prepare("DELETE FROM device_binding WHERE peer_static = ?1 AND account = ?2")?;
+    let mut device_reference =
+        tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM device_binding WHERE account = ?1)")?;
+    let mut delete_account = tx.prepare(
+        "DELETE FROM account_standing WHERE org = ?1 AND account = ?2 AND severity = ?3",
+    )?;
     for (peer_static, account) in device_candidates {
-        result.device_bindings_reclaimed += u64::try_from(tx.execute(
-            "DELETE FROM device_binding WHERE peer_static = ?1 AND account = ?2",
-            rusqlite::params![peer_static, account],
-        )?)
-        .map_err(|_| authority_corruption("device retention count overflow"))?;
+        result.device_bindings_reclaimed +=
+            u64::try_from(delete_device.execute(rusqlite::params![peer_static, account])?)
+                .map_err(|_| authority_corruption("device retention count overflow"))?;
     }
 
     for (org, account, severity) in account_candidates {
         // The v26 schema has no durable session-reference relation, so this
         // predicate evaluates the stored device bindings only.
-        let has_device: bool = tx.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM device_binding WHERE account = ?1
-             )",
-            [&account],
-            |row| row.get(0),
-        )?;
+        let has_device: bool = device_reference.query_row([&account], |row| row.get(0))?;
         if has_device {
             continue;
         }
-        result.account_standings_reclaimed += u64::try_from(tx.execute(
-            "DELETE FROM account_standing
-              WHERE org = ?1 AND account = ?2 AND severity = ?3",
-            rusqlite::params![org, account, severity.as_sql()],
-        )?)
-        .map_err(|_| authority_corruption("account retention count overflow"))?;
+        result.account_standings_reclaimed +=
+            u64::try_from(delete_account.execute(rusqlite::params![
+                org,
+                account,
+                severity.as_sql()
+            ])?)
+            .map_err(|_| authority_corruption("account retention count overflow"))?;
     }
     result.exposure_sets_collected = u64::try_from({
         let before: i64 =
@@ -13331,8 +13505,8 @@ fn replace_candidate_row(
         tracing::debug!(target: "store", peer = %row.peer_hex, "empty registry set carries no candidate information");
         return Ok(());
     };
-    let mut stmt =
-        conn.prepare("SELECT candidate_json FROM rdv_candidates WHERE peer_pubkey_hex = ?1")?;
+    let mut stmt = conn
+        .prepare_cached("SELECT candidate_json FROM rdv_candidates WHERE peer_pubkey_hex = ?1")?;
     let mut current_generation = None;
     for candidate in stmt.query_map([&row.peer_hex], |row| row.get::<_, String>(0))? {
         let candidate: Candidate = serde_json::from_str(&candidate?)
@@ -13348,13 +13522,10 @@ fn replace_candidate_row(
         return Ok(());
     }
     drop(stmt);
-    conn.execute(
-        "DELETE FROM rdv_candidates WHERE peer_pubkey_hex = ?1",
-        rusqlite::params![row.peer_hex],
-    )?;
-    for (candidate_key, candidate_json) in &row.candidates {
-        conn.execute(
-            "INSERT INTO rdv_candidates
+    conn.prepare_cached("DELETE FROM rdv_candidates WHERE peer_pubkey_hex = ?1")?
+        .execute(rusqlite::params![row.peer_hex])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO rdv_candidates
              (peer_pubkey_hex, candidate_key, candidate_json, updated_ms, received_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(peer_pubkey_hex, candidate_key) DO UPDATE SET
@@ -13366,15 +13537,16 @@ fn replace_candidate_row(
                 OR (length(json_extract(excluded.candidate_json, '$.generation'))
                        = length(json_extract(rdv_candidates.candidate_json, '$.generation'))
                     AND json_extract(excluded.candidate_json, '$.generation')
-                       >= json_extract(rdv_candidates.candidate_json, '$.generation'))",
-            rusqlite::params![
-                row.peer_hex,
-                candidate_key,
-                candidate_json,
-                row.received_at_ms,
-                row.received_at_ms
-            ],
-        )?;
+                        >= json_extract(rdv_candidates.candidate_json, '$.generation'))",
+    )?;
+    for (candidate_key, candidate_json) in &row.candidates {
+        insert.execute(rusqlite::params![
+            row.peer_hex,
+            candidate_key,
+            candidate_json,
+            row.received_at_ms,
+            row.received_at_ms
+        ])?;
     }
     Ok(())
 }
@@ -13630,6 +13802,8 @@ pub enum FaultPoint {
     AfterLedgerPruneRowsBeforeCounter,
     AfterLedgerAbandonRowsBeforeCounter,
     BeforeLedgerCommit,
+    #[cfg(test)]
+    BeforeLedgerRetentionTransaction,
     BeforeAuditBatchCommit,
     BeforeAuditPruneCheckpointUpsert,
     RdvAppendTombstone,
@@ -13760,6 +13934,827 @@ impl FaultHooks {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        pub(super) static ISSUED_SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn capture_sql(_store: &FedStore, operation: impl FnOnce()) -> Vec<String> {
+        ISSUED_SQL.with(|trace| trace.borrow_mut().clear());
+        operation();
+        ISSUED_SQL.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
+    }
+
+    fn issued_query_plan(conn: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let mut rows = statement.raw_query();
+        let mut plans = Vec::new();
+        while let Some(row) = rows.next()? {
+            plans.push(row.get(3)?);
+        }
+        Ok(plans)
+    }
+
+    fn roster_selects(sql: &[String]) -> usize {
+        sql.iter()
+            .filter(|sql| sql.contains("FROM roster") && sql.trim_start().starts_with("SELECT"))
+            .count()
+    }
+
+    fn prepared_actions(
+        store: &FedStore,
+        predicate: fn(rusqlite::hooks::AuthAction<'_>) -> bool,
+        operation: impl FnOnce(),
+    ) -> usize {
+        use rusqlite::hooks::{AuthContext, Authorization};
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&prepares);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.flush_prepared_statement_cache();
+                conn.authorizer(Some(move |context: AuthContext<'_>| {
+                    if predicate(context.action) {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Authorization::Allow
+                }));
+                Ok(())
+            })
+            .unwrap();
+        operation();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                Ok(())
+            })
+            .unwrap();
+        prepares.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn maintenance_batches_prepare_repeated_statements_once() {
+        use rusqlite::hooks::AuthAction;
+        let dir = temp_dir("maintenance-prepare-counts");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for seq in 1..=3 {
+            let effect = intent_effect(&store, seq);
+            store.send_log_settle(&effect, "response", b"abc").unwrap();
+            store
+                .age_send_log_settlement_for_test(&effect, BODY_RETENTION_FLOOR_MS + 1000)
+                .unwrap();
+        }
+        let count = prepared_actions(
+            &store,
+            |action| {
+                matches!(
+                    action,
+                    AuthAction::Update {
+                        table_name: "send_log",
+                        column_name: "outcome_body"
+                    }
+                )
+            },
+            || {
+                assert_eq!(
+                    store
+                        .send_log_compact("peer-digest", "peer-epoch", 10)
+                        .unwrap()
+                        .rows,
+                    3
+                );
+            },
+        );
+        assert_eq!(count, 1, "compaction batch must prepare update once");
+        for seq in 1..=5 {
+            let effect = EffectRef {
+                incarnation: "range-incarnation".into(),
+                seq,
+            };
+            store
+                .ledger_admit_typed("peer", &effect, 10, 100, 1000, 0, None, &mut || true)
+                .unwrap();
+            store
+                .ledger_record("peer", &effect, "response", b"abc", 0)
+                .unwrap();
+        }
+        let ranges = [1, 3, 5].map(|seq| fed_core::frame::ConfirmedRange {
+            incarnation: "range-incarnation".into(),
+            from: seq,
+            to: seq,
+        });
+        let count = prepared_actions(
+            &store,
+            |action| {
+                matches!(
+                    action,
+                    AuthAction::Insert {
+                        table_name: "ledger_confirmed_ranges"
+                    }
+                )
+            },
+            || {
+                store
+                    .ledger_apply_confirmed_ranges("peer", &ranges)
+                    .unwrap();
+            },
+        );
+        assert_eq!(count, 1, "confirmation batch must prepare insert once");
+        for seq in 1..=3 {
+            let effect = EffectRef {
+                incarnation: "orphan-incarnation".into(),
+                seq,
+            };
+            store
+                .ledger_admit_typed("peer", &effect, 10, 100, 1000, 0, None, &mut || true)
+                .unwrap();
+        }
+        for seq in 1..=3 {
+            let effect = EffectRef {
+                incarnation: "orphan-incarnation".into(),
+                seq,
+            };
+            store.abandon_admitted("peer", &effect);
+        }
+        let count = prepared_actions(
+            &store,
+            |action| {
+                matches!(
+                    action,
+                    AuthAction::Read {
+                        table_name: "dedup_ledger",
+                        column_name: "state"
+                    }
+                )
+            },
+            || {
+                store.ledger_flush_reachable_time("peer", 0).unwrap();
+            },
+        );
+        assert_eq!(count, 2, "orphan batch must prepare read and release once");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let candidates = [
+            rdv_candidate("one", 1, 1),
+            rdv_candidate("two", 1, 1),
+            rdv_candidate("three", 1, 1),
+        ];
+        let count = prepared_actions(
+            &store,
+            |action| {
+                matches!(
+                    action,
+                    AuthAction::Insert {
+                        table_name: "rdv_candidates"
+                    }
+                )
+            },
+            || {
+                store
+                    .rdv_apply_registry_snapshot(&[(peer, &candidates)], &[peer])
+                    .unwrap();
+            },
+        );
+        assert_eq!(count, 1, "candidate batch must prepare insert once");
+        assert_eq!(store.rdv_candidates(peer).unwrap().len(), 3);
+        for index in 1..=3 {
+            let account = format!("account-{index}");
+            store
+                .authority_write_account_standing(&authority_member_write(
+                    "org",
+                    &account,
+                    1,
+                    1,
+                    1,
+                    authority_policy("owner"),
+                ))
+                .unwrap();
+            store
+                .authority_write_device_binding(&AuthorityDeviceBinding {
+                    peer_static: DeviceKeypair::generate().unwrap().public().to_hex(),
+                    account,
+                    device_epoch: 1,
+                    generation: 1,
+                    last_seen_ms: 100,
+                    retain_until_ms: 520,
+                })
+                .unwrap();
+        }
+        let count = prepared_actions(
+            &store,
+            |action| {
+                matches!(
+                    action,
+                    AuthAction::Delete {
+                        table_name: "device_binding"
+                    }
+                )
+            },
+            || {
+                let result = store.authority_retention_sweep(1000).unwrap();
+                assert_eq!(result.device_bindings_reclaimed, 3);
+                assert_eq!(result.account_standings_reclaimed, 3);
+            },
+        );
+        assert_eq!(count, 1, "authority batch must prepare delete once");
+    }
+
+    #[test]
+    fn bulk_bundle_freshness_uses_one_roster_select_for_all_subjects() {
+        let dir = temp_dir("bulk-projection-selects");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let mut expected = Vec::new();
+        for membership in [
+            OrgMembership::Member,
+            OrgMembership::Suspended,
+            OrgMembership::Dissolved,
+        ] {
+            let peer = DeviceKeypair::generate().unwrap().public();
+            let mut entry = migratable_legacy_org_grant();
+            entry.provenance = Provenance::OrgGrant(membership);
+            expected.push((peer, store.roster_commit(peer, entry).unwrap()));
+        }
+        expected.sort_by_key(|(peer, _)| peer.to_hex());
+        let sql = capture_sql(&store, || {
+            let marked = store.roster_mark_resync_required().unwrap();
+            for ((peer, before), (actual_peer, after)) in expected.iter_mut().zip(&marked) {
+                assert_eq!(peer, actual_peer);
+                before.roster_version += 1;
+                before.resync_required = true;
+                assert_eq!(before, after);
+            }
+            assert_eq!(marked.len(), expected.len());
+        });
+        assert_eq!(
+            roster_selects(&sql),
+            1,
+            "bulk resync must select roster once"
+        );
+        let sql = capture_sql(&store, || {
+            for (_, entry) in &mut expected {
+                entry.roster_version += 1;
+                entry.resync_required = false;
+            }
+            assert_eq!(store.roster_confirm_bundle_freshness().unwrap(), expected);
+        });
+        assert_eq!(
+            roster_selects(&sql),
+            1,
+            "bulk freshness must select roster once"
+        );
+        let sql = capture_sql(&store, || {
+            assert_eq!(store.roster_confirm_bundle_freshness().unwrap(), expected)
+        });
+        assert_eq!(
+            roster_selects(&sql),
+            1,
+            "idempotent freshness must select roster once"
+        );
+    }
+
+    #[test]
+    fn learned_facts_projects_machine_id_in_one_roster_select() {
+        let dir = temp_dir("facts-projection-selects");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        store.store.with_conn(|conn| {
+            conn.execute("UPDATE roster SET peer_machine_id = '0123456789abcdef0123456789abcdef' WHERE peer_pubkey_hex = ?1", [peer.to_hex()])?;
+            Ok(())
+        }).unwrap();
+        let sql = capture_sql(&store, || {
+            let facts = store.learned_facts_read(peer).unwrap().unwrap();
+            assert_eq!(
+                facts.bound_machine_id.as_deref(),
+                Some("0123456789abcdef0123456789abcdef")
+            );
+            assert!(facts.row_verified);
+            assert!(!facts.row_tombstoned);
+        });
+        assert_eq!(
+            roster_selects(&sql),
+            1,
+            "facts must project machine id with the roster entry"
+        );
+    }
+
+    #[test]
+    fn audit_only_wakes_do_not_scan_unchanged_relay_attempts() {
+        let dir = temp_dir("relay-independent-schedule");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let live = store.rdv_begin_relay_attempt("live", "1", 1).unwrap();
+        let terminal = store
+            .rdv_begin_relay_attempt("terminal", "100", 100)
+            .unwrap();
+        store
+            .rdv_finish_relay_attempt(terminal, RelayAttemptOutcome::Success)
+            .unwrap();
+        assert_eq!(
+            store.rdv_relay_attempt_prune_batch(50, 100, 90, 2).unwrap(),
+            0
+        );
+        let sql = capture_sql(&store, || {
+            for seq in 1..=3 {
+                store.append_audit(&audit_event(seq, 50)).unwrap();
+                assert_eq!(
+                    store.rdv_relay_attempt_prune_batch(50, 100, 90, 2).unwrap(),
+                    0
+                );
+            }
+        });
+        assert_eq!(
+            sql.iter()
+                .filter(|sql| sql.contains("rdv_relay_attempts"))
+                .count(),
+            0,
+            "audit-only wakes must execute no relay SQL"
+        );
+        assert_eq!(
+            store
+                .rdv_relay_attempt_prune_batch(101, 100, 90, 2)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.rdv_relay_attempts().unwrap()[0].row_id, live);
+        let dirty = store.rdv_begin_relay_attempt("dirty", "1", 1).unwrap();
+        assert_eq!(
+            store
+                .rdv_relay_attempt_prune_batch(101, 100, 90, 2)
+                .unwrap(),
+            0
+        );
+        store
+            .rdv_finish_relay_attempt(dirty, RelayAttemptOutcome::Success)
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_relay_attempt_prune_batch(101, 100, 90, 2)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.rdv_relay_attempts().unwrap()[0].row_id, live);
+    }
+
+    #[test]
+    fn relay_retention_candidates_use_limited_receipt_index() {
+        let dir = temp_dir("relay-indexed-candidates");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for stamp in 1..=8 {
+            let row = store
+                .rdv_begin_relay_attempt("terminal", "1", stamp)
+                .unwrap();
+            store
+                .rdv_finish_relay_attempt(row, RelayAttemptOutcome::Success)
+                .unwrap();
+        }
+        let sql = capture_sql(&store, || {
+            assert_eq!(
+                store.rdv_relay_attempt_prune_batch(9, 100, 90, 2).unwrap(),
+                2
+            )
+        });
+        let delete = sql
+            .iter()
+            .find(|sql| sql.contains("DELETE FROM rdv_relay_attempts"))
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                let plans = issued_query_plan(conn, delete)?;
+                eprintln!("relay retention production plan: {plans:?}");
+                assert!(
+                    !plans
+                        .iter()
+                        .any(|plan| plan.contains("MATERIALIZE terminal")),
+                    "relay retention must not materialize all terminal rows: {plans:?}"
+                );
+                assert!(
+                    plans.iter().any(|plan| plan
+                        .starts_with("SEARCH rdv_relay_attempts USING INTEGER PRIMARY KEY")),
+                    "relay delete must seek selected row ids: {plans:?}"
+                );
+                assert!(
+                    plans
+                        .iter()
+                        .any(|plan| plan.contains("rdv_relay_attempts_terminal_by_receipt")),
+                    "relay retention must use receipt index: {plans:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_relay_attempts()
+                .unwrap()
+                .iter()
+                .map(|row| row.local_grant_received_at_ms)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn retention_commit_enumerates_candidates_once_and_reads_usage_constant_times() {
+        let dir = temp_dir("retention-select-counts");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for index in 1..=3 {
+            let effect = EffectRef {
+                incarnation: format!("incarnation-{index}"),
+                seq: 1,
+            };
+            store
+                .ledger_admit_typed("peer", &effect, 10, 100, 1000, 0, None, &mut || true)
+                .unwrap();
+            store
+                .ledger_record("peer", &effect, "response", b"abc", 0)
+                .unwrap();
+            store
+                .ledger_note_confirmed_watermark("peer", &effect)
+                .unwrap();
+        }
+        let before = store.durable_transaction_commit_count();
+        assert_eq!(
+            store.ledger_prune_due("peer", 0, 10).unwrap(),
+            LedgerRetentionResult::Noop
+        );
+        assert_eq!(store.durable_transaction_commit_count(), before);
+        let sql = capture_sql(&store, || {
+            assert_eq!(
+                store.ledger_prune_due("peer", 10, 10).unwrap(),
+                LedgerRetentionResult::Committed {
+                    accrued_ms: 10,
+                    pruned_rows: 3
+                }
+            );
+        });
+        assert_eq!(
+            sql.iter()
+                .filter(|sql| sql.contains("SELECT incarnation, high_water_seq, expired_floor_seq"))
+                .count(),
+            1,
+            "retention must enumerate candidates once"
+        );
+        assert_eq!(
+            sql.iter()
+                .filter(|sql| sql.contains("FROM ledger_peer_usage")
+                    && sql.trim_start().starts_with("SELECT"))
+                .count(),
+            1,
+            "retention usage reads must be constant"
+        );
+        assert_eq!(store.ledger_usage("peer").unwrap(), LedgerUsage::default());
+        assert_eq!(store.durable_transaction_commit_count(), before + 1);
+        assert_eq!(
+            store.ledger_prune_due("peer", 10, 10).unwrap(),
+            LedgerRetentionResult::Noop
+        );
+    }
+
+    #[test]
+    fn retention_rechecks_a_concurrent_change_without_committing_accrual() {
+        let dir = temp_dir("retention-preflight-race");
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        let effect = EffectRef {
+            incarnation: "incarnation".into(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed("peer", &effect, 10, 100, 1000, 0, None, &mut || true)
+            .unwrap();
+        store
+            .ledger_record("peer", &effect, "response", b"abc", 0)
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer", &effect)
+            .unwrap();
+        let racing_store = Arc::clone(&store);
+        let racing_effect = effect.clone();
+        store
+            .fault_hooks
+            .arm_callback(FaultPoint::BeforeLedgerRetentionTransaction, move || {
+                assert_eq!(
+                    racing_store
+                        .ledger_prune("peer", &racing_effect.incarnation, 1, 0)
+                        .unwrap(),
+                    Some(1)
+                );
+            });
+        let before = store.durable_transaction_commit_count();
+        assert_eq!(
+            store.ledger_prune_due("peer", 10, 0).unwrap(),
+            LedgerRetentionResult::Noop
+        );
+        assert_eq!(store.durable_transaction_commit_count(), before + 1);
+        assert_eq!(
+            store
+                .ledger_meta_get("peer", &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            0
+        );
+        assert_usage_matches_rows(&store, "peer");
+    }
+
+    #[test]
+    fn retention_preflight_is_an_indexed_existence_probe() {
+        let dir = temp_dir("retention-preflight-plan");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: "incarnation".into(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed("peer", &effect, 10, 100, 1000, 0, None, &mut || true)
+            .unwrap();
+        store
+            .ledger_record("peer", &effect, "response", b"abc", 0)
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer", &effect)
+            .unwrap();
+        let sql = capture_sql(&store, || {
+            assert_eq!(
+                store.ledger_prune_due("peer", 0, 10).unwrap(),
+                LedgerRetentionResult::Noop
+            )
+        });
+        let probe = sql
+            .iter()
+            .find(|sql| sql.contains("FROM ledger_meta AS m"))
+            .unwrap();
+        assert!(probe.starts_with("SELECT EXISTS("));
+        store
+            .store
+            .with_conn(|conn| {
+                let plans = issued_query_plan(conn, probe)?;
+                assert!(
+                    plans
+                        .iter()
+                        .any(|plan| plan.contains("SEARCH m USING INDEX")),
+                    "preflight must seek peer metadata: {plans:?}"
+                );
+                assert!(
+                    !plans
+                        .iter()
+                        .any(|plan| plan.contains("SCAN dedup_ledger") || plan.contains("SCAN d")),
+                    "preflight must seek ledger rows: {plans:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn relay_cap_batches_count_once_and_preserve_live_rows() {
+        let dir = temp_dir("relay-cap-counts");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let live = store.rdv_begin_relay_attempt("live", "0", 0).unwrap();
+        for stamp in 1..=5 {
+            let row = store
+                .rdv_begin_relay_attempt("terminal", "1", stamp)
+                .unwrap();
+            store
+                .rdv_finish_relay_attempt(row, RelayAttemptOutcome::Success)
+                .unwrap();
+        }
+        let sql = capture_sql(&store, || {
+            assert_eq!(store.rdv_relay_attempt_prune_batch(0, 3, 2, 1).unwrap(), 1);
+            assert_eq!(store.rdv_relay_attempt_prune_batch(0, 3, 2, 1).unwrap(), 1);
+            assert_eq!(store.rdv_relay_attempt_prune_batch(0, 3, 2, 1).unwrap(), 1);
+            assert_eq!(store.rdv_relay_attempt_prune_batch(0, 3, 2, 1).unwrap(), 0);
+        });
+        assert_eq!(
+            sql.iter()
+                .filter(|sql| sql.contains("COUNT(*) FROM rdv_relay_attempts"))
+                .count(),
+            1,
+            "relay backlog must count only once"
+        );
+        let rows = store.rdv_relay_attempts().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].row_id, live);
+        assert_eq!(rows[1].local_grant_received_at_ms, 4);
+        drop(store);
+        let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(
+            reopened.rdv_relay_attempt_prune_batch(5, 3, 2, 1).unwrap(),
+            1
+        );
+        assert_eq!(reopened.rdv_relay_attempts().unwrap()[0].row_id, live);
+    }
+
+    #[test]
+    fn audit_batch_prepares_insert_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = temp_dir("audit-prepare-count");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&prepares);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.flush_prepared_statement_cache();
+                conn.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Insert {
+                            table_name: "fed_audit"
+                        }
+                    ) {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Authorization::Allow
+                }));
+                Ok(())
+            })
+            .unwrap();
+        let before = store.durable_transaction_commit_count();
+        let events = (1..=4).map(|seq| audit_event(seq, 10)).collect::<Vec<_>>();
+        store.append_audit_batch(&events).unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.durable_transaction_commit_count(), before + 1);
+        assert_eq!(store.audit_len().unwrap(), 4);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        assert_eq!(
+            prepares.load(Ordering::SeqCst),
+            1,
+            "audit batch must prepare insert once"
+        );
+    }
+
+    #[test]
+    fn production_unsettled_queries_use_unsettled_partial_index() {
+        let dir = temp_dir("unsettled-production-plans");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for seq in 1..=24 {
+            let effect = EffectRef {
+                incarnation: store.incarnation().to_string(),
+                seq,
+            };
+            store
+                .send_log_intent("peer", "remote", "epoch", &effect, "mod", "tool")
+                .unwrap();
+            if seq > 2 {
+                store.send_log_settle(&effect, "response", b"ok").unwrap();
+            }
+        }
+        store
+            .store
+            .with_conn(|conn| conn.execute_batch("ANALYZE"))
+            .unwrap();
+        let sql = capture_sql(&store, || {
+            assert_eq!(
+                store
+                    .send_log_unsettled()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.seq)
+                    .collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            assert_eq!(
+                store
+                    .send_log_unsettled_for_peer("peer")
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.seq)
+                    .collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            assert!(store.send_log_has_unsettled_for_peer("peer").unwrap());
+            assert!(!store.send_log_has_unsettled_for_peer("other").unwrap());
+        });
+        store
+            .store
+            .with_conn(|conn| {
+                for query in sql.iter().filter(|sql| {
+                    sql.trim_start().starts_with("SELECT") && sql.contains("FROM send_log")
+                }) {
+                    let plans = issued_query_plan(conn, query)?;
+                    assert!(
+                        plans
+                            .iter()
+                            .any(|plan| plan.contains("send_log_mutating_unsettled_peer_seq")),
+                        "unsettled query must use partial index: {query}; {plans:?}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn empty_authority_sweep_has_zero_commits() {
+        let dir = temp_dir("authority-empty-sweep");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let before = store.durable_transaction_commit_count();
+        assert_eq!(
+            store.authority_retention_sweep(100).unwrap(),
+            AuthorityRetentionResult::default()
+        );
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            before,
+            "empty authority sweep must not commit"
+        );
+        store
+            .store
+            .with_conn(|conn| insert_empty_exposure(conn, 1))
+            .unwrap();
+        assert_eq!(
+            store
+                .authority_retention_sweep(100)
+                .unwrap()
+                .exposure_sets_collected,
+            1
+        );
+        assert_eq!(store.durable_transaction_commit_count(), before + 1);
+    }
+
+    #[test]
+    fn exposure_reference_lookup_is_indexed() {
+        let dir = temp_dir("authority-reference-plan");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for index in 1..=3 {
+            store
+                .authority_write_account_standing(&authority_member_write(
+                    "org",
+                    &format!("account-{index}"),
+                    1,
+                    1,
+                    1,
+                    authority_policy("owner"),
+                ))
+                .unwrap();
+        }
+        store
+            .store
+            .with_conn(|conn| insert_empty_exposure(conn, 99))
+            .unwrap();
+        let sql = capture_sql(&store, || {
+            assert_eq!(
+                store
+                    .authority_retention_sweep(100)
+                    .unwrap()
+                    .exposure_sets_collected,
+                1
+            );
+        });
+        let gc = sql
+            .iter()
+            .find(|sql| sql.contains("DELETE FROM exposure_set"))
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                let plans = issued_query_plan(conn, gc)?;
+                assert!(
+                    plans
+                        .iter()
+                        .any(|plan| plan.contains("account_standing_exposure_id")),
+                    "exposure GC must use reference index: {plans:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(store
+            .authority_account_standing("org", "account-1")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn v41_adds_exposure_reference_index_without_changing_v40_rows() {
+        let dir = temp_dir("exposure-index-upgrade");
+        let old = open_sqlite(&descriptor(&dir)).unwrap();
+        old.migrate("fed", &MIGRATIONS[..40]).unwrap();
+        old.with_conn(|conn| insert_empty_exposure(conn, 7))
+            .unwrap();
+        drop(old);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(
+            store
+                .authority_exposure_set(7)
+                .unwrap()
+                .unwrap()
+                .entry_count,
+            0
+        );
+        store.store.with_conn(|conn| {
+            let installed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'account_standing_exposure_id')", [], |row| row.get(0))?;
+            assert!(installed);
+            Ok(())
+        }).unwrap();
+    }
+
     use super::*;
     #[test]
     fn compatibility_admission_is_absent_from_the_production_api() {
