@@ -442,9 +442,11 @@ pub struct RelayChallenge {
     pub expires_at_ms: DecimalString,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayGrant {
     pub server_seq: DecimalString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of_seq: Option<String>,
     pub pipe_id: String,
     pub relay_url: String,
     pub pipe_token: String,
@@ -452,6 +454,22 @@ pub struct RelayGrant {
     pub peer: String,
     pub issued_at_ms: DecimalString,
     pub expires_at_ms: DecimalString,
+}
+
+impl std::fmt::Debug for RelayGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayGrant")
+            .field("server_seq", &self.server_seq)
+            .field("of_seq", &self.of_seq)
+            .field("pipe_id", &self.pipe_id)
+            .field("relay_url", &self.relay_url)
+            .field("pipe_token", &"[REDACTED]")
+            .field("side", &self.side)
+            .field("peer", &self.peer)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

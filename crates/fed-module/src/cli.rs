@@ -209,7 +209,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
     let profile_path = Path::new(profile_path);
     if profile_path.exists() {
         let mut loaded = load_profile(profile_path)?;
-        normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+        validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
 
         if loaded.profile.peers.iter().any(|peer| peer.name == name) {
             return Err(CliError::new(
@@ -356,7 +356,7 @@ fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), C
     let module = require_flag(module, "--module")?;
     let axis = parse_axis(tool, operation)?;
     let mut loaded = load_profile(path)?;
-    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     if !loaded.profile.expose_profiles.contains_key(&profile_name) {
         return Err(CliError::new(
             EXIT_FAILURE,
@@ -419,7 +419,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     let peer_name = require_flag(peer_name, "--peer")?;
     let profile_name = require_flag(profile_name, "--profile")?;
     let mut loaded = load_profile(path)?;
-    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
     if !loaded.profile.expose_profiles.contains_key(&profile_name) {
         return Err(CliError::new(
@@ -522,7 +522,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     }
 
     let mut loaded = load_profile(profile_path)?;
-    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
     let mut code = verification_code(loaded.own_public_key, peer.public_key);
 
@@ -849,14 +849,13 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
     let Some(credential_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>]",
+            "usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex>",
         ));
     };
     let credential_path = Path::new(credential_path);
     let mut token = None;
     let mut key_id = None;
     let mut account_pubkey = None;
-    let mut dev_secret = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -868,21 +867,15 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
                 account_pubkey = Some(parse_string_flag(args, &mut i, "--account-key-pubkey")?)
             }
             "--dev-operator-secret" => {
-                dev_secret = Some(parse_path_flag(args, &mut i, "--dev-operator-secret")?)
+                return Err(CliError::usage(
+                    "--dev-operator-secret is not supported by login; use enroll for operator-authorized enrollment",
+                ));
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>])"
+                    "unexpected argument '{other}' (usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex>)"
                 )));
             }
-        }
-    }
-    if let Some(path) = dev_secret {
-        if !path.exists() {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                format!("dev operator secret '{}' does not exist", path.display()),
-            ));
         }
     }
     let credential = RendezvousCredential {
@@ -902,7 +895,7 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum devices [<credential-path>] [--store <store-path>] | ck callosum devices ack [<credential-path>] <fingerprint> [--store <store-path>]";
+    let usage = "usage: ck callosum devices [--store <store-path>] | ck callosum devices ack <fingerprint> [--store <store-path>]";
     let is_ack = args
         .first()
         .map(|arg| string_arg(arg, "devices subcommand"))
@@ -923,9 +916,14 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         }
         i += 1;
     }
+    if (!is_ack && !positional.is_empty()) || (is_ack && positional.len() > 1) {
+        return Err(CliError::usage(
+            "devices no longer accepts a credential path; use --store <store-path>",
+        ));
+    }
     let store_path = resolve_store_path(store_path);
     if is_ack {
-        if positional.len() != 1 && positional.len() != 2 {
+        if positional.len() != 1 {
             return Err(CliError::usage(usage));
         }
         let fingerprint = string_arg(
@@ -944,9 +942,6 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         return Ok(());
     }
 
-    if positional.len() > 1 {
-        return Err(CliError::usage(usage));
-    }
     let Some(path) = store_path else {
         return Err(CliError::new(
             EXIT_FAILURE,
@@ -1380,7 +1375,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         )
     })?;
     let mut loaded = load_profile(profile_path)?;
-    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
     let peer_pubkey_hex = peer.public_key.to_hex();
     let peer_name = peer.name.clone();
@@ -1666,7 +1661,7 @@ fn load_profile_public_key(path: &Path, document: &Value) -> Result<PublicKey, C
         .public())
 }
 
-fn normalize_verified_fields(document: &mut Value, profile: &Profile) -> Result<(), CliError> {
+fn validate_profile_peer_shape(document: &mut Value, profile: &Profile) -> Result<(), CliError> {
     let peers = peers_array_mut(document)?;
     if peers.len() != profile.peers.len() || peers.iter().any(|peer| !peer.is_object()) {
         return Err(CliError::new(

@@ -82,13 +82,26 @@ impl RelayGrantReceipt {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayGrantTicket {
     pub account_id: String,
     pub relay_base_url: String,
     pub allow_insecure_relay: bool,
     pub grant: RelayGrant,
     pub receipt: RelayGrantReceipt,
+}
+
+impl fmt::Debug for RelayGrantTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Use the grant's redacting formatter rather than exposing its bearer token.
+        f.debug_struct("RelayGrantTicket")
+            .field("account_id", &self.account_id)
+            .field("relay_base_url", &self.relay_base_url)
+            .field("allow_insecure_relay", &self.allow_insecure_relay)
+            .field("grant", &self.grant)
+            .field("receipt", &self.receipt)
+            .finish()
+    }
 }
 
 impl RelayGrantTicket {
@@ -604,6 +617,27 @@ fn map_noise_error(error: TransportError) -> RelayDialError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_ticket_debug_redacts_pipe_token() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let mut ticket = ticket_for(
+            &client,
+            &peer,
+            format!("wss://relay.example/v1/pipe/{PIPE_ID}"),
+        );
+        ticket.grant.pipe_token = "recognizable-dummy-bearer-secret".into();
+        for diagnostic in [format!("{:?}", ticket.grant), format!("{ticket:?}")] {
+            assert!(
+                !diagnostic.contains(&ticket.grant.pipe_token),
+                "relay Debug must redact pipe_token"
+            );
+            assert!(
+                diagnostic.contains(PIPE_ID),
+                "relay Debug must retain pipe id"
+            );
+        }
+    }
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::{
@@ -1242,6 +1276,7 @@ mod tests {
             relay_base_url,
             true,
             RelayGrant {
+                of_seq: None,
                 server_seq: DecimalString::new("1").unwrap(),
                 pipe_id: PIPE_ID.to_string(),
                 relay_url,
