@@ -3886,7 +3886,16 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LivenessEvent {
+        Ready,
+        Ping,
+        Pong,
+    }
+
     struct ScriptedControlSocket {
+        liveness_events: Option<tokio::sync::mpsc::UnboundedSender<LivenessEvent>>,
+        liveness_started: bool,
         sent: Vec<Message>,
         incoming: VecDeque<Message>,
         reads_released: bool,
@@ -3901,6 +3910,14 @@ mod tests {
     }
 
     impl ScriptedControlSocket {
+        fn observe_liveness(
+            mut self,
+            sender: tokio::sync::mpsc::UnboundedSender<LivenessEvent>,
+        ) -> Self {
+            self.liveness_events = Some(sender);
+            self
+        }
+
         fn blocked_after(
             completed_sends: usize,
             incoming: Vec<Message>,
@@ -3919,6 +3936,8 @@ mod tests {
                     close_after_pongs: None,
                     ping_flush_delay: None,
                     pending_flush: None,
+                    liveness_events: None,
+                    liveness_started: false,
                 },
                 receive_blocked,
             )
@@ -3937,6 +3956,8 @@ mod tests {
                 close_after_pongs: None,
                 ping_flush_delay: None,
                 pending_flush: None,
+                liveness_events: None,
+                liveness_started: false,
             }
         }
 
@@ -3953,6 +3974,8 @@ mod tests {
                 close_after_pongs: None,
                 ping_flush_delay: None,
                 pending_flush: None,
+                liveness_events: None,
+                liveness_started: false,
             }
         }
 
@@ -3969,6 +3992,8 @@ mod tests {
                 close_after_pongs: None,
                 ping_flush_delay: None,
                 pending_flush: None,
+                liveness_events: None,
+                liveness_started: false,
             }
         }
 
@@ -3985,6 +4010,8 @@ mod tests {
                 close_after_pongs: Some(close_after_pongs),
                 ping_flush_delay: None,
                 pending_flush: None,
+                liveness_events: None,
+                liveness_started: false,
             }
         }
     }
@@ -4011,6 +4038,9 @@ mod tests {
 
         fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
             if matches!(&item, Message::Ping(_)) {
+                if let Some(events) = &self.liveness_events {
+                    let _ = events.send(LivenessEvent::Ping);
+                }
                 if let Some(delay) = self.ping_flush_delay {
                     self.pending_flush = Some(Box::pin(sleep(delay)));
                 }
@@ -4047,6 +4077,14 @@ mod tests {
         type Item = Result<Message, Infallible>;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if !self.liveness_started {
+                self.liveness_started = true;
+                // The session finishes its reconnect roster update and starts
+                // the heartbeat timer before polling for socket input.
+                if let Some(events) = &self.liveness_events {
+                    let _ = events.send(LivenessEvent::Ready);
+                }
+            }
             if let Some(pending_pong) = self.pending_pong.as_mut() {
                 if pending_pong.as_mut().poll(cx).is_ready() {
                     self.pending_pong = None;
@@ -4055,6 +4093,9 @@ mod tests {
                         if *remaining == 0 {
                             self.close_when_drained = true;
                         }
+                    }
+                    if let Some(events) = &self.liveness_events {
+                        let _ = events.send(LivenessEvent::Pong);
                     }
                     return Poll::Ready(Some(Ok(Message::Pong(Vec::new().into()))));
                 }
@@ -6025,31 +6066,76 @@ mod tests {
         assert_control_frame_is_skipped("pong-control-frame", Message::Pong(vec![1].into())).await;
     }
 
+    async fn liveness_wait<T>(
+        future: impl std::future::Future<Output = T>,
+        message: &'static str,
+    ) -> T {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog =
+            tokio::task::spawn_blocking(move || stop_rx.recv_timeout(Duration::from_secs(30)));
+        tokio::pin!(future);
+        tokio::select! {
+            result = &mut future => { let _ = stop_tx.send(()); result },
+            _ = watchdog => panic!("{message}"),
+        }
+    }
+
+    async fn liveness_event(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<LivenessEvent>,
+        expected: LivenessEvent,
+        message: &'static str,
+    ) {
+        liveness_wait(
+            async {
+                loop {
+                    match events.recv().await {
+                        Some(event) if event == expected => return,
+                        Some(_) => {}
+                        None => panic!("{message}"),
+                    }
+                }
+            },
+            message,
+        )
+        .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn missing_pong_exits_authenticated_session_with_staleness_error() {
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [26; 32]);
         let (root, shared, runtime) = test_runtime("pong-stale");
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn({
             let shared = Arc::clone(&shared);
             let runtime = Arc::clone(&runtime);
             async move {
-                let mut socket = ScriptedControlSocket::silent();
+                let mut socket = ScriptedControlSocket::silent().observe_liveness(events_tx);
                 let result =
                     run_liveness_session(&mut socket, &shared, &runtime, &account_key).await;
                 (result, socket)
             }
         });
 
-        tokio::task::yield_now().await;
+        liveness_event(
+            &mut events_rx,
+            LivenessEvent::Ready,
+            "authenticated heartbeat loop never armed",
+        )
+        .await;
         tokio::time::advance(CONTROL_PING_INTERVAL).await;
-        tokio::task::yield_now().await;
+        liveness_event(
+            &mut events_rx,
+            LivenessEvent::Ping,
+            "authenticated session never sent its first Ping",
+        )
+        .await;
         tokio::time::advance(CONTROL_PONG_STALENESS).await;
-        tokio::task::yield_now().await;
-        assert!(
-            task.is_finished(),
-            "a missing Pong must end the authenticated session after its staleness window"
-        );
-        let (result, socket) = task.await.unwrap();
+        let (result, socket) = liveness_wait(
+            task,
+            "a missing Pong must end the authenticated session after its staleness window",
+        )
+        .await
+        .unwrap();
         assert!(matches!(result, Err(ControlError::ControlPongStale)));
         assert_eq!(
             socket
@@ -6093,31 +6179,34 @@ mod tests {
     async fn pongs_across_several_heartbeat_intervals_keep_session_alive() {
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [27; 32]);
         let (root, shared, runtime) = test_runtime("pong-healthy");
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn({
             let shared = Arc::clone(&shared);
             let runtime = Arc::clone(&runtime);
             async move {
-                let mut socket = ScriptedControlSocket::ponging(Duration::from_secs(5), 3);
+                let mut socket = ScriptedControlSocket::ponging(Duration::from_secs(5), 3)
+                    .observe_liveness(events_tx);
                 let result =
                     run_liveness_session(&mut socket, &shared, &runtime, &account_key).await;
                 (result, socket)
             }
         });
 
-        tokio::task::yield_now().await;
-        tokio::time::advance(CONTROL_PING_INTERVAL).await;
-        tokio::task::yield_now().await;
-        for _ in 0..3 {
+        const MESSAGE: &str =
+            "three promptly answered heartbeat intervals must not declare the socket stale";
+        liveness_event(&mut events_rx, LivenessEvent::Ready, MESSAGE).await;
+        for interval in 0..3 {
+            tokio::time::advance(if interval == 0 {
+                CONTROL_PING_INTERVAL
+            } else {
+                CONTROL_PING_INTERVAL - Duration::from_secs(5)
+            })
+            .await;
+            liveness_event(&mut events_rx, LivenessEvent::Ping, MESSAGE).await;
             tokio::time::advance(Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
-            tokio::time::advance(CONTROL_PING_INTERVAL - Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
+            liveness_event(&mut events_rx, LivenessEvent::Pong, MESSAGE).await;
         }
-        assert!(
-            task.is_finished(),
-            "three promptly answered heartbeat intervals must not declare the socket stale"
-        );
-        let (result, socket) = task.await.unwrap();
+        let (result, socket) = liveness_wait(task, MESSAGE).await.unwrap();
         assert!(result.is_ok());
         assert_eq!(
             socket
@@ -6138,6 +6227,7 @@ mod tests {
     async fn pong_within_staleness_window_keeps_session_alive() {
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [28; 32]);
         let (root, shared, runtime) = test_runtime("pong-late");
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn({
             let shared = Arc::clone(&shared);
             let runtime = Arc::clone(&runtime);
@@ -6145,33 +6235,31 @@ mod tests {
                 let mut socket = ScriptedControlSocket::ponging(
                     CONTROL_PONG_STALENESS - Duration::from_secs(1),
                     2,
-                );
+                )
+                .observe_liveness(events_tx);
                 let result =
                     run_liveness_session(&mut socket, &shared, &runtime, &account_key).await;
                 (result, socket)
             }
         });
 
-        tokio::task::yield_now().await;
+        const MESSAGE: &str =
+            "a second late-but-valid Pong must also avoid a false-positive staleness exit";
+        liveness_event(&mut events_rx, LivenessEvent::Ready, MESSAGE).await;
         tokio::time::advance(CONTROL_PING_INTERVAL).await;
-        tokio::task::yield_now().await;
+        liveness_event(&mut events_rx, LivenessEvent::Ping, MESSAGE).await;
         tokio::time::advance(CONTROL_PONG_STALENESS - Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
+        liveness_event(&mut events_rx, LivenessEvent::Pong, MESSAGE).await;
         tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
         assert!(
             !task.is_finished(),
             "a Pong just inside the staleness window must keep the session alive"
         );
         tokio::time::advance(CONTROL_PING_INTERVAL - CONTROL_PONG_STALENESS).await;
-        tokio::task::yield_now().await;
+        liveness_event(&mut events_rx, LivenessEvent::Ping, MESSAGE).await;
         tokio::time::advance(CONTROL_PONG_STALENESS - Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            task.is_finished(),
-            "a second late-but-valid Pong must also avoid a false-positive staleness exit"
-        );
-        let (result, _) = task.await.unwrap();
+        liveness_event(&mut events_rx, LivenessEvent::Pong, MESSAGE).await;
+        let (result, _) = liveness_wait(task, MESSAGE).await.unwrap();
         assert!(result.is_ok());
 
         shared.shutdown.cancel();

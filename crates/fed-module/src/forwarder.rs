@@ -2088,7 +2088,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     let settlement_module = module.clone();
                     let settlement_call_name = call_name.clone();
                     let settlement_call_meta = call_meta.clone();
-                    let settlement = tokio::task::spawn_blocking(move || {
+                    let settlement = ledger_completion_unit(move || {
                         append_allowed_audit(
                             &settlement_store,
                             &settlement_peer_fingerprint,
@@ -2242,14 +2242,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                     } {
                         Some(outcome) => {
                             drop(execution_permit.take());
-                            append_allowed_audit(
-                                &store,
-                                &peer_fingerprint,
-                                &effect,
-                                &module,
-                                &call_name,
-                            );
-                            match late_joined_dispatch_frame(&effect, &module, outcome, true) {
+                            // The peer already received a timeout, cancellation
+                            // or session-close notification, so this call is no
+                            // longer tracked as in flight. Its local dispatch
+                            // still runs: record the eventual result and its audit
+                            // together, even if the async waiter is dropped.
+                            if let Err(error) = ledger_completion_unit(move || { append_allowed_audit(&store,
+                            &peer_fingerprint,
+                            &effect,
+                            &module,
+                            &call_name,); match late_joined_dispatch_frame(&effect, &module, outcome, true) {
                                 Some(DispatchFrame::Terminal {
                                     frame,
                                     outcome_code,
@@ -2288,6 +2290,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 Some(DispatchFrame::Ambiguous) | None => {
                                     admission.abandon_admitted(&peer_fingerprint, &effect);
                                 }
+                            } }).await {
+                                tracing::error!(target: "forwarder", "late completion task failed: {error}");
                             }
                         }
                         None => {
@@ -2295,14 +2299,20 @@ impl<D: LocalDispatch> Forwarder<D> {
                             dispatch.cancel(&module).await;
                             let _ = (&mut dispatch_task).await;
                             drop(execution_permit.take());
-                            append_allowed_audit(
-                                &store,
-                                &peer_fingerprint,
-                                &effect,
-                                &module,
-                                &call_name,
-                            );
-                            admission.abandon_admitted(&peer_fingerprint, &effect);
+                            if let Err(error) = ledger_completion_unit(move || {
+                                append_allowed_audit(
+                                    &store,
+                                    &peer_fingerprint,
+                                    &effect,
+                                    &module,
+                                    &call_name,
+                                );
+                                admission.abandon_admitted(&peer_fingerprint, &effect);
+                            })
+                            .await
+                            {
+                                tracing::error!(target: "forwarder", "expired completion task failed: {error}");
+                            }
                         }
                     }
                 }
@@ -2311,12 +2321,24 @@ impl<D: LocalDispatch> Forwarder<D> {
                     dispatch.cancel(&module).await;
                     let _ = (&mut dispatch_task).await;
                     drop(execution_permit.take());
-                    append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
-                    state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove_owner(&effect, EffectClass::Ledgered);
-                    admission.abandon_admitted(&peer_fingerprint, &effect);
+                    if let Err(error) = ledger_completion_unit(move || {
+                        append_allowed_audit(
+                            &store,
+                            &peer_fingerprint,
+                            &effect,
+                            &module,
+                            &call_name,
+                        );
+                        state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove_owner(&effect, EffectClass::Ledgered);
+                        admission.abandon_admitted(&peer_fingerprint, &effect);
+                    })
+                    .await
+                    {
+                        tracing::error!(target: "forwarder", "expired completion task failed: {error}");
+                    }
                 }
             }
         });
@@ -2738,6 +2760,12 @@ pub(crate) fn target_unavailable_error_body(hint: Option<&HostRefusalHint>) -> V
         }),
     };
     serde_json::to_vec(&body).expect("target unavailable error serialization cannot fail")
+}
+
+async fn ledger_completion_unit<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
 }
 
 /// Human-readable text for the `fed_session_closed` terminal.
@@ -8688,5 +8716,44 @@ mod tests {
             }
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn late_completion_audit_does_not_block_async_heartbeat() {
+        let profile = test_peer();
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
+            b"late-truth".to_vec(),
+        )));
+        let (store, dir) = temp_store("late-completion-progress");
+        let (fwd, mut rx, drain) = drained_ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            Duration::from_secs(120),
+        );
+        let mut inbound = effects_call(1, "stub", "stub_echo", true);
+        inbound.deadline_ms = 120_000;
+        fwd.on_call(&profile.peers[0], inbound).await;
+        dispatch.wait_call_entered().await;
+        fwd.on_cancel(&effect(1)).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_cancelled");
+        let (park, progress) = crate::runtime::async_progress_probe::probe();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeLedgerCommit, park);
+        dispatch.release_call();
+        let progressed = progress.await.unwrap();
+        wait_for_gauge(&drain, 0).await;
+        assert!(
+            progressed,
+            "late completion blocked the async heartbeat until the store was released"
+        );
+        assert!(
+            !matches!(
+                store.ledger_lookup("fp", &effect(1)).unwrap(),
+                LedgerAnswer::Recorded { .. }
+            ),
+            "failed late commit must not claim a recorded outcome"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

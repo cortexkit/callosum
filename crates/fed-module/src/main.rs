@@ -563,7 +563,13 @@ async fn run_module() -> Result<Stop, String> {
 
     // The roster replay is the authority barrier: every durable row is
     // published into each in-memory admission before the WAN socket binds.
-    let (runtimes, router, rendezvous_runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let build_shared = Arc::clone(&shared);
+    let (runtimes, router, rendezvous_runtime) = tokio::task::spawn_blocking(move || {
+        let shared = build_shared;
+        build_runtimes_with_control(Arc::clone(&shared))
+    })
+    .await
+    .map_err(|error| format!("peer runtime construction failed: {error}"))?;
     health.install_exposure_applier(Arc::clone(&rendezvous_runtime));
     *handler_state
         .peer_keys
@@ -767,8 +773,8 @@ impl ModuleHandler for FedModuleHandler {
                 message: "federation store is not ready yet".to_string(),
             };
         };
-        let method = match local_management_method(&body) {
-            Ok(method) => method,
+        let request = match LocalManagementRequest::decode(&body) {
+            Ok(request) => request,
             Err(message) => {
                 return HandlerOutcome::Error {
                     code: "fed_bad_request".to_string(),
@@ -776,8 +782,12 @@ impl ModuleHandler for FedModuleHandler {
                 };
             }
         };
-        match method.as_str() {
-            "fed.effect_status" => handle_local_effect_status(&store, &body),
+        match request.method.as_str() {
+            "fed.effect_status" => tokio::task::spawn_blocking(move || {
+                handle_local_effect_status_value(&store, &request.value)
+            })
+            .await
+            .expect("effect status lookup task panicked"),
             IDENTITY_READ_OPERATION => {
                 let keypair = self
                     .state
@@ -794,7 +804,9 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                handle_local_peer_keys_read(runtime.as_deref())
+                tokio::task::spawn_blocking(move || handle_local_peer_keys_read(runtime.as_deref()))
+                    .await
+                    .expect("peer keys lookup task panicked")
             }
             PUSH_SUBMIT_OPERATION => {
                 let handle = ctx.route_handle();
@@ -811,7 +823,7 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                push_submit::handle(reader.as_ref(), caller.as_ref(), &body).await
+                push_submit::handle_value(reader.as_ref(), caller.as_ref(), &request.value).await
             }
             PUSH_DEVICE_READ_OPERATION => {
                 let reader = self
@@ -826,11 +838,11 @@ impl ModuleHandler for FedModuleHandler {
                         message: "rendezvous push device read is unavailable".to_string(),
                     };
                 };
-                handle_local_push_device_read(&reader, &body).await
+                handle_local_push_device_read_value(&reader, &request.value).await
             }
             _ => HandlerOutcome::Error {
                 code: "fed_bad_request".to_string(),
-                message: format!("unknown management method '{method}'"),
+                message: format!("unknown management method '{}'", request.method),
             },
         }
     }
@@ -899,7 +911,7 @@ impl ModuleHandler for FedModuleHandler {
                 subc_protocol::session::HealthStatus::Ok
             },
             detail: None,
-            metrics: Some(self.state.health.snapshot()),
+            metrics: Some(self.state.health.snapshot_async().await),
         }
     }
 
@@ -931,6 +943,21 @@ struct PushDeviceReader {
     client: Client,
     base_url: Url,
     credential_path: PathBuf,
+}
+
+async fn load_push_credential_with<T: Send + 'static>(
+    load: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    // Reload on every request so token rotation needs no cache invalidation.
+    tokio::task::spawn_blocking(load)
+        .await
+        .expect("credential load task panicked")
+}
+
+async fn load_push_credential(
+    path: PathBuf,
+) -> Result<fed_module::rdv_control::RendezvousCredential, String> {
+    load_push_credential_with(move || load_credential(&path)).await
 }
 
 impl PushDeviceReader {
@@ -965,7 +992,7 @@ impl PushDeviceReader {
 
     async fn read(&self, target_x25519_pubkey_hex: &str) -> Result<Vec<u8>, String> {
         validate_target_x25519_pubkey_hex(target_x25519_pubkey_hex)?;
-        let credential = load_credential(&self.credential_path)?;
+        let credential = load_push_credential(self.credential_path.clone()).await?;
         let url = self
             .base_url
             .join(target_x25519_pubkey_hex)
@@ -1058,8 +1085,22 @@ fn peer_keys_response(peers: &[PeerKeys]) -> Value {
     serde_json::json!({ "peers": peers })
 }
 
+#[cfg(test)]
 async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -> HandlerOutcome {
-    let target_x25519_pubkey_hex = match parse_local_push_device_read_request(body) {
+    match decode_management_body(body) {
+        Ok(value) => handle_local_push_device_read_value(reader, &value).await,
+        Err(message) => HandlerOutcome::Error {
+            code: "fed_bad_request".into(),
+            message,
+        },
+    }
+}
+
+async fn handle_local_push_device_read_value(
+    reader: &PushDeviceReader,
+    value: &Value,
+) -> HandlerOutcome {
+    let target_x25519_pubkey_hex = match parse_local_push_device_read_value(value) {
         Ok(target) => target,
         Err(message) => {
             return HandlerOutcome::Error {
@@ -1080,9 +1121,7 @@ async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -
     }
 }
 
-fn local_management_method(body: &[u8]) -> Result<String, String> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|error| format!("request body must be JSON: {error}"))?;
+fn local_management_method(value: &Value) -> Result<String, String> {
     value
         .as_object()
         .and_then(|object| object.get("method"))
@@ -1091,9 +1130,31 @@ fn local_management_method(body: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "request body must carry a string 'method'".to_string())
 }
 
-fn parse_local_push_device_read_request(body: &[u8]) -> Result<String, String> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|error| format!("request body must be JSON: {error}"))?;
+#[cfg(test)]
+thread_local! {
+    static MANAGEMENT_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn decode_management_body(body: &[u8]) -> Result<Value, String> {
+    #[cfg(test)]
+    MANAGEMENT_DECODES.with(|count| count.set(count.get() + 1));
+    serde_json::from_slice(body).map_err(|error| format!("request body must be JSON: {error}"))
+}
+
+struct LocalManagementRequest {
+    value: Value,
+    method: String,
+}
+
+impl LocalManagementRequest {
+    fn decode(body: &[u8]) -> Result<Self, String> {
+        let value = decode_management_body(body)?;
+        let method = local_management_method(&value)?;
+        Ok(Self { value, method })
+    }
+}
+
+fn parse_local_push_device_read_value(value: &Value) -> Result<String, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "request body must be an object".to_string())?;
@@ -1146,8 +1207,19 @@ fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
-    let effect = match parse_local_effect_status_request(body) {
+    match decode_management_body(body) {
+        Ok(value) => handle_local_effect_status_value(store, &value),
+        Err(message) => HandlerOutcome::Error {
+            code: "fed_bad_request".into(),
+            message,
+        },
+    }
+}
+
+fn handle_local_effect_status_value(store: &FedStore, value: &Value) -> HandlerOutcome {
+    let effect = match parse_local_effect_status_value(value) {
         Ok(effect) => effect,
         Err(message) => {
             return HandlerOutcome::Error {
@@ -1236,9 +1308,7 @@ fn local_effect_status_response(
     }
 }
 
-fn parse_local_effect_status_request(body: &[u8]) -> Result<EffectRef, String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("request body must be JSON: {e}"))?;
+fn parse_local_effect_status_value(value: &Value) -> Result<EffectRef, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "request body must be an object".to_string())?;
@@ -1291,6 +1361,102 @@ fn extract_device_key_path(profile_raw: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn rotated_push_credential_is_loaded_on_the_next_request() {
+        let root = temp_dir("push-token-rotation");
+        let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
+        let first = load_push_credential(reader.credential_path.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.device_token, "test-device-bearer");
+        let mut rotated = first;
+        rotated.device_token = "rotated-test-bearer".into();
+        fed_module::rdv_control::write_credential(&reader.credential_path, &rotated).unwrap();
+        let second = load_push_credential(reader.credential_path.clone())
+            .await
+            .unwrap();
+        assert_eq!(second.device_token, "rotated-test-bearer");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn push_management_requests_reuse_the_routing_decode() {
+        let target = "ab".repeat(32);
+        MANAGEMENT_DECODES.with(|count| count.set(0));
+        let parsed = LocalManagementRequest::decode(&push_device_read_request(&target)).unwrap();
+        assert_eq!(
+            parse_local_push_device_read_value(&parsed.value).unwrap(),
+            target
+        );
+        MANAGEMENT_DECODES.with(|count| assert_eq!(count.get(), 1));
+        MANAGEMENT_DECODES.with(|count| count.set(0));
+        let body = serde_json::to_vec(&serde_json::json!({"method": PUSH_SUBMIT_OPERATION, "params": {
+            "target_x25519_pubkey_hex": target, "environment": "sandbox", "sealed_payload_base64": "AQ==",
+            "kind": "delivery", "collapse_id": "thread:1", "interruption_level": "active"
+        }})).unwrap();
+        let parsed = LocalManagementRequest::decode(&body).unwrap();
+        assert!(
+            matches!(push_submit::handle_value(None, None, &parsed.value).await, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+        );
+        MANAGEMENT_DECODES.with(|count| assert_eq!(count.get(), 1));
+    }
+    #[test]
+    fn effect_status_management_request_decodes_once() {
+        MANAGEMENT_DECODES.with(|count| count.set(0));
+        let effect = EffectRef {
+            incarnation: "current".into(),
+            seq: 7,
+        };
+        let parsed = LocalManagementRequest::decode(&request(&effect)).unwrap();
+        assert_eq!(parsed.method, "fed.effect_status");
+        assert_eq!(
+            parse_local_effect_status_value(&parsed.value).unwrap(),
+            effect
+        );
+        MANAGEMENT_DECODES.with(|count| {
+            assert_eq!(
+                count.get(),
+                1,
+                "management request was decoded more than once"
+            )
+        });
+        assert!(LocalManagementRequest::decode(b"{").is_err());
+        assert!(LocalManagementRequest::decode(br#"{}"#).is_err());
+        assert!(LocalManagementRequest::decode(br#"{"method":1}"#).is_err());
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn credential_load_does_not_block_other_async_requests() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (heartbeat_tx, heartbeat_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            heartbeat_rx.await.unwrap();
+            let _ = ack_tx.send(());
+        });
+        std::thread::spawn(move || {
+            let bound = Duration::from_secs(30);
+            let progressed = entered_rx.recv_timeout(bound).is_ok()
+                && heartbeat_tx.send(()).is_ok()
+                && ack_rx.recv_timeout(bound).is_ok();
+            release_tx.send(()).unwrap();
+            result_tx.send(progressed).unwrap();
+        });
+        let work = tokio::spawn(async move {
+            load_push_credential_with(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .await;
+        });
+        let progressed = result_rx.await.unwrap();
+        work.await.unwrap();
+        assert!(
+            progressed,
+            "credential loading blocked the async heartbeat until the file was released"
+        );
+    }
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 

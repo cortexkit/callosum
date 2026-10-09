@@ -1122,6 +1122,8 @@ pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
     audit_chain_broken: std::sync::Mutex<Option<i64>>,
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
+    #[cfg(test)]
+    before_profile_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     /// The mapping state and the last reachability verdict, written together
@@ -1314,6 +1316,8 @@ impl Default for HealthState {
             serving_drain: crate::forwarder::ServingDrain::new(),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
+            #[cfg(test)]
+            before_profile_snapshot: StdMutex::new(None),
         }
     }
 }
@@ -1667,11 +1671,24 @@ impl HealthState {
     }
 
     fn profile_snapshot(&self) -> Option<crate::profile_health::ProfileHealthReport> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_profile_snapshot.lock().unwrap().take() {
+            hook();
+        }
         self.profile
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .map(|gauge| gauge.check())
+    }
+
+    pub async fn snapshot_async(self: &Arc<Self>) -> serde_json::Value {
+        // The reconciliation thread holds the profile cache while applying an
+        // edit. Even a cached health read can wait for that filesystem/store work.
+        let health = Arc::clone(self);
+        tokio::task::spawn_blocking(move || health.snapshot())
+            .await
+            .expect("health snapshot task panicked")
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
@@ -2396,13 +2413,27 @@ struct AcceptRouterInner {
     grace_retries: StdMutex<HashMap<PublicKey, GraceRetryState>>,
     #[cfg(test)]
     grace_retry_spawns: AtomicU64,
+    #[cfg(test)]
+    grace_retry_finished: Notify,
+    #[cfg(test)]
+    retry_passes: AtomicU64,
+    #[cfg(test)]
+    retry_pass_finished: Notify,
     store: Arc<FedStore>,
     roster: Arc<RosterAuthority>,
     local_membership: Option<Arc<LocalMembershipAuthority>>,
     inbound_subnets: InboundSubnetTable,
+    #[cfg(test)]
+    before_route_store: StdMutex<Option<OneShotTestHook>>,
 }
 
 impl AcceptRouter {
+    #[cfg(test)]
+    fn mark_retry_pass(&self) {
+        self.inner.retry_passes.fetch_add(1, Ordering::SeqCst);
+        self.inner.retry_pass_finished.notify_waiters();
+    }
+
     pub fn new(store: Arc<FedStore>) -> Self {
         Self::new_with_roster(store, RosterAuthority::new(), None)
     }
@@ -2423,10 +2454,18 @@ impl AcceptRouter {
                 grace_retries: StdMutex::new(HashMap::new()),
                 #[cfg(test)]
                 grace_retry_spawns: AtomicU64::new(0),
+                #[cfg(test)]
+                grace_retry_finished: Notify::new(),
+                #[cfg(test)]
+                retry_passes: AtomicU64::new(0),
+                #[cfg(test)]
+                retry_pass_finished: Notify::new(),
                 store,
                 roster,
                 local_membership,
                 inbound_subnets: InboundSubnetTable::default(),
+                #[cfg(test)]
+                before_route_store: StdMutex::new(None),
             }),
         }
     }
@@ -2695,6 +2734,11 @@ impl AcceptRouter {
         {
             retries.remove(&pubkey);
         }
+        #[cfg(test)]
+        {
+            self.inner.grace_retry_finished.notify_waiters();
+            self.mark_retry_pass();
+        }
         next
     }
 
@@ -2777,8 +2821,17 @@ impl AcceptRouter {
     }
 
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
+        self.route_task(stream, session);
+    }
+
+    fn route_task(&self, stream: TcpStream, session: NoiseSession) -> tokio::task::JoinHandle<()> {
         let local_addr = stream.local_addr().map_err(|error| error.to_string());
-        self.route_with_local_addr(stream, session, local_addr);
+        // Keep the fence, durable checks and queue publication together. Moving
+        // only the reads would let membership closure overtake a checked accept.
+        let router = self.clone();
+        tokio::task::spawn_blocking(move || {
+            router.route_with_local_addr(stream, session, local_addr)
+        })
     }
 
     fn route_with_local_addr(
@@ -2810,6 +2863,10 @@ impl AcceptRouter {
                 .contains(&peer_static)
         {
             return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.inner.before_route_store.lock().unwrap().take() {
+            hook();
         }
         match self.inner.store.rdv_is_tombstoned(peer_static) {
             Ok(true) => return,
@@ -3486,10 +3543,10 @@ impl RendezvousRuntime {
     /// rather than publishing the roster directly so every consumer and the
     /// peer control loop observe the downgrade before the commit returns.
     async fn reset_reenrolled_peer(&self, pubkey: PublicKey, enrollment_id: &str) -> bool {
-        let current = self
-            .shared
-            .store
-            .roster_entry(pubkey)
+        let store = Arc::clone(&self.shared.store);
+        let current = tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
+            .await
+            .expect("re-enrollment roster read task panicked")
             .ok()
             .flatten()
             .or_else(|| self.shared.roster.entry(pubkey));
@@ -3524,12 +3581,19 @@ impl RendezvousRuntime {
         let Some(generation) = supersession_generation else {
             return Ok(true);
         };
-        match self.shared.store.rdv_reenrollment_reset_requirement(
-            pubkey,
-            generation,
-            enrollment_id,
-            reenrolled_after_tombstone,
-        )? {
+        let store = Arc::clone(&self.shared.store);
+        let enrollment = enrollment_id.to_owned();
+        let requirement = tokio::task::spawn_blocking(move || {
+            store.rdv_reenrollment_reset_requirement(
+                pubkey,
+                generation,
+                &enrollment,
+                reenrolled_after_tombstone,
+            )
+        })
+        .await
+        .expect("re-enrollment preflight task panicked")?;
+        match requirement {
             RdvReenrollmentResetRequirement::NotRequired => Ok(true),
             RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
                 // The authoritative transaction retains this peer's refusal and
@@ -3600,23 +3664,31 @@ impl RendezvousRuntime {
                 pubkey.fingerprint()
             )));
         }
-        let reconciliation = self
-            .shared
-            .store
-            .rdv_apply_authoritative_registry_row_with_platform(
-                (
-                    pubkey,
-                    &row.candidates,
-                    supersession_generation,
-                    supersession_generation.map(|_| row.enrollment_id.as_str()),
-                    row.reenrolled_after_tombstone,
-                ),
-                authoritative_server_seq,
-                Some(&row.platform),
-            )?;
-        if let Some(reconciliation) = reconciliation {
-            self.apply_supersession_reconciliation(reconciliation);
-        }
+        let runtime = self.clone();
+        let persisted_row = row.clone();
+        tokio::task::spawn_blocking(move || {
+            let row = &persisted_row;
+            let reconciliation = runtime
+                .shared
+                .store
+                .rdv_apply_authoritative_registry_row_with_platform(
+                    (
+                        pubkey,
+                        &row.candidates,
+                        supersession_generation,
+                        supersession_generation.map(|_| row.enrollment_id.as_str()),
+                        row.reenrolled_after_tombstone,
+                    ),
+                    authoritative_server_seq,
+                    Some(&row.platform),
+                )?;
+            if let Some(reconciliation) = reconciliation {
+                runtime.apply_supersession_reconciliation(reconciliation);
+            }
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .expect("registry row publication task panicked")?;
         self.notify_registry_row_with_pubkey(row, pubkey).await;
         Ok(())
     }
@@ -3637,7 +3709,7 @@ impl RendezvousRuntime {
 
     async fn notify_registry_row_with_pubkey(&self, row: &RegistryRow, pubkey: PublicKey) {
         let _lifecycle = loop {
-            let lifecycle = self.peer_lifecycle.lock().await;
+            let lifecycle = Arc::clone(&self.peer_lifecycle).lock_owned().await;
             let retiring = self
                 .peers
                 .lock()
@@ -3667,6 +3739,17 @@ impl RendezvousRuntime {
             control.send(PeerControl::CandidatesRefreshed).await;
             return;
         }
+        let registry = self.clone();
+        let row = row.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lifecycle = _lifecycle;
+            registry.start_discovered_peer(pubkey, &row);
+        })
+        .await
+        .expect("peer creation publication task panicked");
+    }
+
+    fn start_discovered_peer(&self, pubkey: PublicKey, row: &RegistryRow) {
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
         let runtime = self.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
         let registry = self.clone();
@@ -3720,7 +3803,7 @@ impl RendezvousRuntime {
         rows: &[RegistryRow],
         authoritative_server_seq: u64,
     ) -> bool {
-        let _lifecycle = self.peer_lifecycle.lock().await;
+        let lifecycle = Arc::clone(&self.peer_lifecycle).lock_owned().await;
         let parsed = rows
             .iter()
             .filter_map(|row| {
@@ -3797,9 +3880,9 @@ impl RendezvousRuntime {
                                 };
                                 (
                                     *pubkey,
-                                    candidates,
+                                    candidates.to_vec(),
                                     *generation,
-                                    generation.map(|_| row.enrollment_id.as_str()),
+                                    generation.map(|_| row.enrollment_id.clone()),
                                     row.reenrolled_after_tombstone
                                         && *pubkey != self.shared.keypair.public(),
                                 )
@@ -3816,11 +3899,18 @@ impl RendezvousRuntime {
         let platforms = parsed
             .iter()
             .filter(|(pubkey, _)| *pubkey != self.shared.keypair.public())
-            .map(|(pubkey, row)| (*pubkey, row.platform.as_str()))
+            .map(|(pubkey, row)| (*pubkey, row.platform.clone()))
             .collect::<Vec<_>>();
+        let runtime = self.clone();
+        let (persisted, withdrawals, _lifecycle) = tokio::task::spawn_blocking(move || {
+        let _lifecycle = lifecycle;
         let persisted = match authoritative_rows {
             Some(authoritative_rows) => {
-                match self
+                let authoritative_rows = authoritative_rows.iter().map(|(key, candidates, generation, enrollment, sticky)| {
+                    (*key, candidates.as_slice(), *generation, enrollment.as_deref(), *sticky)
+                }).collect::<Vec<_>>();
+                let platforms = platforms.iter().map(|(key, platform)| (*key, platform.as_str())).collect::<Vec<_>>();
+                match runtime
                     .shared
                     .store
                     .rdv_apply_authoritative_registry_snapshot_with_platforms(
@@ -3830,8 +3920,8 @@ impl RendezvousRuntime {
                     ) {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {
-                            if reconciliation.pubkey != self.shared.keypair.public() {
-                                self.apply_supersession_reconciliation(reconciliation);
+                            if reconciliation.pubkey != runtime.shared.keypair.public() {
+                                runtime.apply_supersession_reconciliation(reconciliation);
                             }
                         }
                         true
@@ -3847,9 +3937,9 @@ impl RendezvousRuntime {
 
         let withdrawals = {
             if !persisted {
-                return false;
+                return (false, Vec::new(), _lifecycle);
             }
-            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            let mut peers = runtime.peers.lock().unwrap_or_else(|p| p.into_inner());
             peers
                 .iter_mut()
                 .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
@@ -3861,6 +3951,8 @@ impl RendezvousRuntime {
                 })
                 .collect::<Vec<_>>()
         };
+        (persisted, withdrawals, _lifecycle)
+        }).await.expect("registry snapshot publication task panicked");
         for (pubkey, control) in withdrawals {
             tracing::info!(target: "runtime",
                 "withdrawing rendezvous state for peer {} absent from authoritative snapshot",
@@ -3906,7 +3998,13 @@ impl RendezvousRuntime {
             .get(&pubkey)
             .map(|entry| entry.control.clone());
         if let Some(control) = control {
-            capture_relay_attempt_receipt(&self.shared.store, &mut ticket);
+            let store = Arc::clone(&self.shared.store);
+            ticket = tokio::task::spawn_blocking(move || {
+                capture_relay_attempt_receipt(&store, &mut ticket);
+                ticket
+            })
+            .await
+            .expect("relay receipt task panicked");
             control
                 .send(PeerControl::RelayGrant(Box::new(ticket)))
                 .await;
@@ -3925,9 +4023,39 @@ impl RendezvousRuntime {
     async fn apply_roster_change_with_freshness(
         &self,
         pubkey: PublicKey,
-        mut new_entry: RosterEntry,
+        new_entry: RosterEntry,
         freshness_generation: Option<u64>,
     ) -> bool {
+        let runtime = self.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            runtime.commit_roster_change_with_freshness(pubkey, new_entry, freshness_generation)
+        })
+        .await
+        .expect("roster publication task panicked");
+        let Some(entry) = committed else {
+            return false;
+        };
+        self.reconcile_exposure_for_roster(pubkey, &entry).await;
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || {
+            reconcile_tombstone_inner(
+                &runtime.shared.store,
+                &runtime.peers,
+                &runtime.router,
+                pubkey,
+            );
+        })
+        .await
+        .expect("roster tombstone reconciliation task panicked");
+        true
+    }
+
+    fn commit_roster_change_with_freshness(
+        &self,
+        pubkey: PublicKey,
+        mut new_entry: RosterEntry,
+        freshness_generation: Option<u64>,
+    ) -> Option<RosterEntry> {
         // A retry may write only if this exact durable predecessor is still
         // current. Keep the full row identity, not only membership_epoch, because
         // entries can share an epoch while differing in provenance, and a
@@ -3958,7 +4086,7 @@ impl RendezvousRuntime {
                         }
                     }
                     tracing::error!(target: "runtime", "roster_version exhausted for {}; refusing transition", pubkey.fingerprint());
-                    return false;
+                    return None;
                 };
                 new_entry.roster_version = next;
             }
@@ -3978,7 +4106,7 @@ impl RendezvousRuntime {
                     Provenance::OrgGrant(OrgMembership::Tombstoned)
                 );
                 if !self.latch_local_membership(new_entry.clone(), hard_fence) {
-                    return false;
+                    return None;
                 }
             } else {
                 self.shared.roster.publish(pubkey, new_entry.clone());
@@ -4037,10 +4165,8 @@ impl RendezvousRuntime {
             if let Some(generation) = freshness_generation {
                 self.shared.roster.mark_fresh(pubkey, generation);
             }
-            self.reconcile_exposure_for_roster(pubkey, &new_entry).await;
-            reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
         }
-        committed
+        committed.then_some(new_entry)
     }
 
     /// Deliver the authority-asserted exposure claim from the peer-join
@@ -4140,64 +4266,48 @@ impl RendezvousRuntime {
                             return;
                         }
                     }
-                    match runtime.shared.store.roster_commit_retry_with_exposure(
-                        pubkey,
-                        request.desired.clone(),
-                        request.expected_predecessor.as_ref(),
-                    ) {
+                    let publisher = runtime.clone();
+                    let pending = request.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let outcome = publisher.shared.store.roster_commit_retry_with_exposure(
+                            pubkey,
+                            pending.desired,
+                            pending.expected_predecessor.as_ref(),
+                        )?;
+                        let applied = match outcome {
+                            RosterRetryCommit::Applied { entry, .. } => {
+                                publisher
+                                    .publish_durable_roster_entry_blocking(pubkey, entry.clone());
+                                if let Some(generation) = pending.freshness_generation {
+                                    publisher.shared.roster.mark_fresh(pubkey, generation);
+                                }
+                                Some(entry)
+                            }
+                            RosterRetryCommit::Superseded => None,
+                        };
+                        Ok::<_, StoreError>(applied)
+                    })
+                    .await
+                    .expect("roster retry publication task panicked");
+                    match result {
                         Ok(outcome) => break outcome,
                         Err(error) => {
                             tracing::error!(target: "runtime",
                                 "roster retry for {} failed: {error}",
                                 pubkey.fingerprint()
                             );
+                            #[cfg(test)]
+                            runtime.router.mark_retry_pass();
                             backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
                         }
                     }
                 };
 
-                let applied = match outcome {
-                    RosterRetryCommit::Applied { entry, .. } => {
-                        let downgrade = !entry.effective_verified();
-                        let local = pubkey == runtime.shared.keypair.public();
-                        runtime.shared.roster.publish(pubkey, entry.clone());
-                        if local {
-                            let _ = runtime.shared.local_membership.publish_entry(entry.clone());
-                        }
-                        let target = runtime
-                            .peers
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&pubkey)
-                            .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
-                        if let Some((admission, control)) = target {
-                            if downgrade {
-                                runtime.router.publish_roster_refusal(pubkey);
-                                admission.publish_roster_downgrade(entry.clone());
-                            } else {
-                                admission.publish_roster_entry(entry.clone());
-                                runtime.router.confirm_roster_grant(pubkey);
-                            }
-                            control.try_send(PeerControl::RosterChanged(entry.clone()));
-                        } else if downgrade && !local {
-                            runtime.router.publish_roster_refusal(pubkey);
-                        } else if !downgrade && !local {
-                            runtime.router.confirm_roster_grant(pubkey);
-                        }
-                        if let Some(generation) = request.freshness_generation {
-                            runtime.shared.roster.mark_fresh(pubkey, generation);
-                        }
-                        runtime.reconcile_exposure_for_roster(pubkey, &entry).await;
-                        reconcile_tombstone_inner(
-                            &runtime.shared.store,
-                            &runtime.peers,
-                            &runtime.router,
-                            pubkey,
-                        );
-                        Some(entry)
-                    }
-                    RosterRetryCommit::Superseded => None,
-                };
+                let applied = outcome;
+                if let Some(entry) = applied.as_ref() {
+                    runtime.reconcile_exposure_for_roster(pubkey, entry).await;
+                    runtime.reconcile_tombstone_after_roster(pubkey).await;
+                }
 
                 if request_is_outage_chain {
                     // Retain an applied row as the next predecessor. A superseded
@@ -4206,7 +4316,10 @@ impl RendezvousRuntime {
                     chain_tip = applied;
                 }
 
-                let Some(mut next) = runtime.router.next_roster_retry(pubkey) else {
+                let next = runtime.router.next_roster_retry(pubkey);
+                #[cfg(test)]
+                runtime.router.mark_retry_pass();
+                let Some(mut next) = next else {
                     return;
                 };
                 // Every transition queued during one write outage observed the
@@ -4224,6 +4337,48 @@ impl RendezvousRuntime {
         });
     }
 
+    async fn current_roster_entry(&self, pubkey: PublicKey) -> Option<RosterEntry> {
+        if let Some(entry) = self.shared.roster.entry(pubkey) {
+            return Some(entry);
+        }
+        let store = Arc::clone(&self.shared.store);
+        tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
+            .await
+            .expect("roster fallback read task panicked")
+            .ok()
+            .flatten()
+    }
+
+    async fn clear_resync_and_publish(
+        &self,
+        pubkey: PublicKey,
+        epoch: u64,
+        freshness: u64,
+        fallback: Option<RosterEntry>,
+    ) -> bool {
+        let runtime = self.clone();
+        let published = tokio::task::spawn_blocking(move || {
+            let entry = match runtime.shared.store.roster_clear_resync_required(pubkey, epoch) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => fallback?,
+                Err(error) => {
+                    tracing::error!(target: "runtime", "could not durably clear roster resync mark for {}: {error}", pubkey.fingerprint());
+                    fallback?
+                }
+            };
+            let reconcile = runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
+            runtime.shared.roster.mark_fresh(pubkey, freshness);
+            Some((entry, reconcile))
+        }).await.expect("roster resync publication task panicked");
+        let Some((entry, reconcile)) = published else {
+            return false;
+        };
+        if reconcile {
+            self.reconcile_exposure_for_roster(pubkey, &entry).await;
+        }
+        true
+    }
+
     /// Apply the verified inner epoch-push payload for the device represented by
     /// this runtime. The rendezvous envelope has already authenticated the
     /// worker; this method deliberately does not verify the inner JWS again.
@@ -4233,11 +4388,7 @@ impl RendezvousRuntime {
         claims: EpochPushClaims,
     ) -> EpochPushDisposition {
         let freshness_generation = self.shared.roster.reconnect_generation();
-        let current = self
-            .shared
-            .roster
-            .entry(pubkey)
-            .or_else(|| self.shared.store.roster_entry(pubkey).ok().flatten());
+        let current = self.current_roster_entry(pubkey).await;
 
         // An epoch push revokes ORGANIZATION membership. A locally-trusted peer
         // has no org membership to revoke, so the push — and the severity maximum
@@ -4307,32 +4458,19 @@ impl RendezvousRuntime {
                             }
                         }
                         let local = pubkey == self.shared.keypair.public();
-                        let entry = match self
-                            .shared
-                            .store
-                            .roster_clear_resync_required(pubkey, claims.new_epoch)
+                        return if self
+                            .clear_resync_and_publish(
+                                pubkey,
+                                claims.new_epoch,
+                                freshness_generation,
+                                local.then(|| current.clone()),
+                            )
+                            .await
                         {
-                            Ok(Some(entry)) => entry,
-                            Ok(None) if local => (*current).clone(),
-                            Ok(None) => return EpochPushDisposition::Refused,
-                            Err(error) if local => {
-                                tracing::warn!(target: "runtime",
-                                    "could not durably clear local roster resync mark for {}; reconciling the equal-epoch authority from the retained row: {error}",
-                                    pubkey.fingerprint()
-                                );
-                                (*current).clone()
-                            }
-                            Err(error) => {
-                                tracing::error!(target: "runtime",
-                                    "could not durably clear roster resync mark for {}: {error}",
-                                    pubkey.fingerprint()
-                                );
-                                return EpochPushDisposition::Refused;
-                            }
+                            EpochPushDisposition::Idempotent
+                        } else {
+                            EpochPushDisposition::Refused
                         };
-                        self.reconcile_refreshed_roster_entry(pubkey, entry).await;
-                        self.shared.roster.mark_fresh(pubkey, freshness_generation);
-                        return EpochPushDisposition::Idempotent;
                     }
                     tracing::warn!(target: "runtime",
                         "equal-epoch push for {} upgrades the recorded remediation {recorded_downgrade:?} to the stronger {pushed_membership:?}; applying the stronger severity",
@@ -4452,11 +4590,7 @@ impl RendezvousRuntime {
         anchor_ms: u64,
     ) -> EpochPushDisposition {
         let freshness_generation = self.shared.roster.reconnect_generation();
-        let current = self
-            .shared
-            .roster
-            .entry(pubkey)
-            .or_else(|| self.shared.store.roster_entry(pubkey).ok().flatten());
+        let current = self.current_roster_entry(pubkey).await;
         if let Some(current) = &current {
             // An org grant may never overwrite LOCAL trust, at any epoch, present
             // or absent. The two provenances are different authorities rather than
@@ -4500,24 +4634,19 @@ impl RendezvousRuntime {
                     {
                         return EpochPushDisposition::Refused;
                     }
-                    let entry = match self
-                        .shared
-                        .store
-                        .roster_clear_resync_required(pubkey, membership_epoch)
+                    return if self
+                        .clear_resync_and_publish(
+                            pubkey,
+                            membership_epoch,
+                            freshness_generation,
+                            None,
+                        )
+                        .await
                     {
-                        Ok(Some(entry)) => entry,
-                        Ok(None) => return EpochPushDisposition::Refused,
-                        Err(error) => {
-                            tracing::error!(target: "runtime",
-                                "could not durably refresh org grant for {}: {error}",
-                                pubkey.fingerprint()
-                            );
-                            return EpochPushDisposition::Refused;
-                        }
+                        EpochPushDisposition::Idempotent
+                    } else {
+                        EpochPushDisposition::Refused
                     };
-                    self.reconcile_refreshed_roster_entry(pubkey, entry).await;
-                    self.shared.roster.mark_fresh(pubkey, freshness_generation);
-                    return EpochPushDisposition::Idempotent;
                 }
             }
         }
@@ -4548,6 +4677,15 @@ impl RendezvousRuntime {
 
     /// Store hook used by every fed-observed successful assertion refresh.
     pub async fn record_assertion_refresh(&self, pubkey: PublicKey, anchor_ms: u64) -> bool {
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime.record_assertion_refresh_blocking(pubkey, anchor_ms)
+        })
+        .await
+        .expect("assertion refresh publication task panicked")
+    }
+
+    fn record_assertion_refresh_blocking(&self, pubkey: PublicKey, anchor_ms: u64) -> bool {
         let freshness_generation = self.shared.roster.reconnect_generation();
         let Ok(Some(entry)) = self
             .shared
@@ -4584,14 +4722,31 @@ impl RendezvousRuntime {
                 "org resync mark belongs to a superseded reconnect".to_string(),
             ));
         }
-        let entries = self.shared.store.roster_mark_resync_required()?;
+        let runtime = self.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            let entries = runtime.shared.store.roster_mark_resync_required()?;
+            if runtime.shared.roster.reconnect_generation() != generation {
+                return Err(StoreError::Backend(
+                    "org resync mark completed for a superseded reconnect".into(),
+                ));
+            }
+            let mut reconciles = Vec::new();
+            for (pubkey, entry) in entries {
+                if runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone()) {
+                    reconciles.push((pubkey, entry));
+                }
+            }
+            Ok(reconciles)
+        })
+        .await
+        .expect("roster resync task panicked")?;
         if self.shared.roster.reconnect_generation() != generation {
             return Err(StoreError::Backend(
                 "org resync mark completed for a superseded reconnect".to_string(),
             ));
         }
         for (pubkey, entry) in entries {
-            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+            self.reconcile_exposure_for_roster(pubkey, &entry).await;
         }
         if self.shared.roster.reconnect_generation() != generation {
             return Err(StoreError::Backend(
@@ -4602,15 +4757,32 @@ impl RendezvousRuntime {
     }
 
     pub async fn confirm_bundle_freshness(&self, generation: u64) -> Result<(), StoreError> {
-        let entries = self.shared.store.roster_confirm_bundle_freshness()?;
+        let runtime = self.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            let entries = runtime.shared.store.roster_confirm_bundle_freshness()?;
+            if runtime.shared.roster.reconnect_generation() != generation {
+                return Err(StoreError::Backend(
+                    "bundle freshness belongs to a superseded reconnect".into(),
+                ));
+            }
+            let mut reconciles = Vec::new();
+            for (pubkey, entry) in entries {
+                if runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone()) {
+                    reconciles.push((pubkey, entry));
+                }
+                runtime.shared.roster.mark_fresh(pubkey, generation);
+            }
+            Ok(reconciles)
+        })
+        .await
+        .expect("bundle freshness task panicked")?;
         if self.shared.roster.reconnect_generation() != generation {
             return Err(StoreError::Backend(
                 "bundle freshness belongs to a superseded reconnect".to_string(),
             ));
         }
         for (pubkey, entry) in entries {
-            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
-            self.shared.roster.mark_fresh(pubkey, generation);
+            self.reconcile_exposure_for_roster(pubkey, &entry).await;
         }
         if self.shared.roster.reconnect_generation() != generation {
             return Err(StoreError::Backend(
@@ -4635,32 +4807,43 @@ impl RendezvousRuntime {
         }
     }
 
-    async fn reconcile_grace_cas_outcome(
+    async fn reconcile_tombstone_after_roster(&self, pubkey: PublicKey) {
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || {
+            reconcile_tombstone_inner(
+                &runtime.shared.store,
+                &runtime.peers,
+                &runtime.router,
+                pubkey,
+            )
+        })
+        .await
+        .expect("roster tombstone reconciliation task panicked");
+    }
+
+    fn reconcile_grace_cas_outcome_blocking(
         &self,
         pubkey: PublicKey,
         outcome: RosterCasCommit,
-    ) -> bool {
-        match outcome {
+    ) -> (bool, Option<(RosterEntry, bool)>) {
+        let (applied, entry, reconcile) = match outcome {
             RosterCasCommit::Applied { entry, .. } => {
-                self.publish_durable_roster_entry(pubkey, entry).await;
-                reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
-                true
+                let reconcile = self.publish_durable_roster_entry_blocking(pubkey, entry.clone());
+                (true, entry, reconcile)
             }
             RosterCasCommit::Superseded {
                 current: Some(winner),
             } => {
-                self.reconcile_refreshed_roster_entry(pubkey, winner).await;
-                reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
-                false
+                let reconcile =
+                    self.reconcile_refreshed_roster_entry_blocking(pubkey, winner.clone());
+                (false, winner, reconcile)
             }
             RosterCasCommit::Superseded { current: None } => {
-                tracing::error!(target: "runtime",
-                    "assertion grace CAS for {} lost to a deleted roster row; refusal remains latched",
-                    pubkey.fingerprint()
-                );
-                false
+                tracing::error!(target: "runtime", "assertion grace CAS for {} lost to a deleted roster row; refusal remains latched", pubkey.fingerprint());
+                return (false, None);
             }
-        }
+        };
+        (applied, Some((entry, reconcile)))
     }
 
     fn spawn_grace_cas_retry(
@@ -4694,11 +4877,24 @@ impl RendezvousRuntime {
                             return;
                         }
                     }
-                    match runtime.shared.store.roster_commit_if_current_with_exposure(
-                        pubkey,
-                        request.suspended.clone(),
-                        Some(&request.expected_predecessor),
-                    ) {
+                    let publisher = runtime.clone();
+                    let pending = request.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let outcome = publisher
+                            .shared
+                            .store
+                            .roster_commit_if_current_with_exposure(
+                                pubkey,
+                                pending.suspended,
+                                Some(&pending.expected_predecessor),
+                            )?;
+                        Ok::<_, StoreError>(
+                            publisher.reconcile_grace_cas_outcome_blocking(pubkey, outcome),
+                        )
+                    })
+                    .await
+                    .expect("grace retry publication task panicked");
+                    match result {
                         Ok(outcome) => break outcome,
                         Err(error) => {
                             tracing::error!(target: "runtime",
@@ -4709,7 +4905,12 @@ impl RendezvousRuntime {
                         }
                     }
                 };
-                runtime.reconcile_grace_cas_outcome(pubkey, outcome).await;
+                if let Some((entry, reconcile)) = outcome.1 {
+                    if reconcile {
+                        runtime.reconcile_exposure_for_roster(pubkey, &entry).await;
+                    }
+                    runtime.reconcile_tombstone_after_roster(pubkey).await;
+                }
                 let Some(next) = runtime.router.next_grace_retry(pubkey, &request) else {
                     return;
                 };
@@ -4719,6 +4920,26 @@ impl RendezvousRuntime {
     }
 
     async fn apply_grace_suspension(&self, pubkey: PublicKey, predecessor: RosterEntry) -> bool {
+        let runtime = self.clone();
+        let (applied, entry) = tokio::task::spawn_blocking(move || {
+            runtime.apply_grace_suspension_blocking(pubkey, predecessor)
+        })
+        .await
+        .expect("grace suspension publication task panicked");
+        if let Some((entry, reconcile)) = entry {
+            if reconcile {
+                self.reconcile_exposure_for_roster(pubkey, &entry).await;
+            }
+            self.reconcile_tombstone_after_roster(pubkey).await;
+        }
+        applied
+    }
+
+    fn apply_grace_suspension_blocking(
+        &self,
+        pubkey: PublicKey,
+        predecessor: RosterEntry,
+    ) -> (bool, Option<(RosterEntry, bool)>) {
         let mut suspended = predecessor.clone();
         suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
         let Some(next_version) = predecessor.roster_version.checked_add(1) else {
@@ -4727,7 +4948,7 @@ impl RendezvousRuntime {
                 "assertion grace suspension for {} exhausted roster_version; refusal remains latched",
                 pubkey.fingerprint()
             );
-            return false;
+            return (false, None);
         };
         suspended.roster_version = next_version;
 
@@ -4740,14 +4961,14 @@ impl RendezvousRuntime {
             suspended.clone(),
             Some(&predecessor),
         ) {
-            Ok(outcome) => self.reconcile_grace_cas_outcome(pubkey, outcome).await,
+            Ok(outcome) => self.reconcile_grace_cas_outcome_blocking(pubkey, outcome),
             Err(error) => {
                 tracing::error!(target: "runtime",
                     "assertion grace CAS for {} failed; refusal remains latched: {error}",
                     pubkey.fingerprint()
                 );
                 self.spawn_grace_cas_retry(pubkey, suspended, predecessor);
-                false
+                (false, None)
             }
         }
     }
@@ -4756,7 +4977,11 @@ impl RendezvousRuntime {
     /// first publishes a fail-closed in-memory latch, then commits only while the
     /// complete observed Member row is still the durable predecessor.
     pub async fn sweep_assertion_grace(&self, now_ms: u64) {
-        let Ok(expired) = self.shared.store.roster_grace_expired(now_ms) else {
+        let store = Arc::clone(&self.shared.store);
+        let expired = tokio::task::spawn_blocking(move || store.roster_grace_expired(now_ms))
+            .await
+            .expect("grace sweep read task panicked");
+        let Ok(expired) = expired else {
             tracing::error!(target: "runtime", "assertion grace sweep could not read roster");
             return;
         };
@@ -4851,7 +5076,7 @@ impl RendezvousRuntime {
         })
     }
 
-    async fn publish_durable_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
+    fn publish_durable_roster_entry_blocking(&self, pubkey: PublicKey, entry: RosterEntry) -> bool {
         self.shared.roster.publish(pubkey, entry.clone());
         if pubkey == self.shared.keypair.public() {
             let was_denied = !self.shared.local_membership.allows_new();
@@ -4861,7 +5086,7 @@ impl RendezvousRuntime {
                     self.shared.local_membership.gate().hard_fenced,
                 );
             }
-            return;
+            return false;
         }
         let target = self
             .peers
@@ -4882,33 +5107,49 @@ impl RendezvousRuntime {
                 control.try_send(PeerControl::RosterChanged(entry.clone()));
             }
         }
-        self.reconcile_exposure_for_roster(pubkey, &entry).await;
+        true
     }
 
     async fn reconcile_refreshed_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
+        let runtime = self.clone();
+        let published = entry.clone();
+        let reconcile = tokio::task::spawn_blocking(move || {
+            runtime.reconcile_refreshed_roster_entry_blocking(pubkey, published)
+        })
+        .await
+        .expect("roster refresh publication task panicked");
+        if reconcile {
+            self.reconcile_exposure_for_roster(pubkey, &entry).await;
+        }
+    }
+
+    fn reconcile_refreshed_roster_entry_blocking(
+        &self,
+        pubkey: PublicKey,
+        entry: RosterEntry,
+    ) -> bool {
         if pubkey == self.shared.keypair.public() {
             let current = self.shared.local_membership.snapshot().entry;
             if current
                 .as_ref()
                 .is_some_and(|current| current.roster_version > entry.roster_version)
             {
-                return;
+                return false;
             }
-            // Equal-version durable rows still reconcile the separate local
-            // authority; this is the idempotent epoch-push/startup path.
-            self.publish_durable_roster_entry(pubkey, entry).await;
-            return;
+            // The stored row may not yet be installed in LocalMembershipAuthority
+            // for this machine, even if the shared peer roster has that version.
+            return self.publish_durable_roster_entry_blocking(pubkey, entry);
         }
         let current = self.shared.roster.entry(pubkey);
         if current.as_ref().is_some_and(|current| {
             current.roster_version > entry.roster_version || current == &entry
         }) {
-            return;
+            return false;
         }
-        // Equal versions normally represent the same commit. A grace CAS can
-        // instead leave an equal-version speculative Suspended latch; the exact
-        // durable winner must replace it on every admission surface.
-        self.publish_durable_roster_entry(pubkey, entry).await;
+        // If the compare-and-swap that expires an assertion's grace period
+        // fails, an in-memory Suspended entry can remain. The committed roster
+        // row takes precedence even at the same version.
+        self.publish_durable_roster_entry_blocking(pubkey, entry)
     }
 
     async fn withdraw_missing_roster_entry(&self, pubkey: PublicKey, current: RosterEntry) {
@@ -4956,7 +5197,11 @@ impl RendezvousRuntime {
     /// Re-read one CLI-written roster row before deciding a sender's offer.
     pub(crate) async fn refresh_roster_entry_from_store(&self, pubkey: PublicKey) {
         let loaded = self.shared.roster.entry(pubkey);
-        match self.shared.store.roster_entry(pubkey) {
+        let store = Arc::clone(&self.shared.store);
+        let durable = tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
+            .await
+            .expect("roster point refresh task panicked");
+        match durable {
             Ok(Some(entry)) => self.reconcile_refreshed_roster_entry(pubkey, entry).await,
             Ok(None) => {
                 if let Some(current) = loaded {
@@ -4975,7 +5220,11 @@ impl RendezvousRuntime {
     /// Re-read all CLI-written roster rows for the periodic quiet-WAN fallback.
     pub async fn refresh_roster_from_store(&self) {
         let loaded = self.shared.roster.entries();
-        let Ok(entries) = self.shared.store.roster_entries() else {
+        let store = Arc::clone(&self.shared.store);
+        let durable = tokio::task::spawn_blocking(move || store.roster_entries())
+            .await
+            .expect("roster refresh task panicked");
+        let Ok(entries) = durable else {
             tracing::warn!(target: "runtime", "roster refresh failed; retaining current fail-closed authority");
             return;
         };
@@ -5008,6 +5257,14 @@ impl RendezvousRuntime {
             .await;
         }
 
+        let runtime = self.clone();
+        let record = record.clone();
+        tokio::task::spawn_blocking(move || runtime.apply_local_tombstone(pubkey, &record))
+            .await
+            .expect("local tombstone publication task panicked")
+    }
+
+    fn apply_local_tombstone(&self, pubkey: PublicKey, record: &LocalTombstoneRecord) -> bool {
         let entry = self
             .shared
             .local_membership
@@ -5157,6 +5414,25 @@ async fn apply_tombstone_inner(
     shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
 ) -> bool {
+    let store = Arc::clone(store);
+    let peers = Arc::clone(peers);
+    let router = router.clone();
+    let shutdown = shutdown.clone();
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || {
+        apply_tombstone_blocking(&store, &peers, &router, &shutdown, &record)
+    })
+    .await
+    .expect("peer tombstone publication task panicked")
+}
+
+fn apply_tombstone_blocking(
+    store: &Arc<FedStore>,
+    peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    router: &AcceptRouter,
+    shutdown: &CancellationToken,
+    record: &LocalTombstoneRecord,
+) -> bool {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
         tracing::warn!(target: "runtime",
             "rendezvous tombstone with invalid X25519 key ignored: {}",
@@ -5247,42 +5523,31 @@ fn spawn_tombstone_retry(
                     return;
                 }
             }
-            match store.rdv_append_tombstone(&current) {
-                Ok(()) => {
-                    let supersession_generation = current
-                        .supersession_generation
-                        .as_ref()
-                        .and_then(|generation| generation.parse_u64().ok());
-                    router.confirm_tombstone_durable(
-                        pubkey,
-                        supersession_generation,
-                        &current.enrollment_id,
-                    );
-                    reconcile_tombstone_inner(&store, &peers, &router, pubkey);
-                    if let Some(peer) = peers
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get(&pubkey)
-                    {
-                        peer.control.send_terminal(PeerControl::Tombstone);
-                    }
-                    tracing::info!(target: "runtime",
-                        "rendezvous tombstone retry persisted {} generation {}",
-                        pubkey.fingerprint(),
-                        current.generation.as_str()
-                    );
-                    let Some(next) = router.next_tombstone_retry(pubkey, &current) else {
-                        return;
-                    };
+            let store = Arc::clone(&store);
+            let peers = Arc::clone(&peers);
+            let publisher = router.clone();
+            let pending = current.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                store.rdv_append_tombstone(&pending)?;
+                let generation = pending.supersession_generation.as_ref().and_then(|generation| generation.parse_u64().ok());
+                publisher.confirm_tombstone_durable(pubkey, generation, &pending.enrollment_id);
+                reconcile_tombstone_inner(&store, &peers, &publisher, pubkey);
+                if let Some(peer) = peers.lock().unwrap_or_else(|p| p.into_inner()).get(&pubkey) {
+                    peer.control.send_terminal(PeerControl::Tombstone);
+                }
+                tracing::info!(target: "runtime", "rendezvous tombstone retry persisted {} generation {}", pubkey.fingerprint(), pending.generation.as_str());
+                Ok::<_, StoreError>(publisher.next_tombstone_retry(pubkey, &pending))
+            }).await.expect("tombstone retry publication task panicked");
+            #[cfg(test)]
+            router.mark_retry_pass();
+            match result {
+                Ok(Some(next)) => {
                     current = next;
                     backoff = TOMBSTONE_RETRY_INITIAL;
                 }
+                Ok(None) => return,
                 Err(error) => {
-                    tracing::error!(target: "runtime",
-                        "rendezvous tombstone retry for {} failed: {error}; retrying in {:?}",
-                        pubkey.fingerprint(),
-                        (backoff * 2).min(TOMBSTONE_RETRY_CAP)
-                    );
+                    tracing::error!(target: "runtime", "rendezvous tombstone retry for {} failed: {error}; retrying in {:?}", pubkey.fingerprint(), backoff);
                     backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
                 }
             }
@@ -5587,6 +5852,14 @@ struct CandidateSet {
 }
 
 impl CandidateSet {
+    async fn refresh_async(shared: &Arc<Shared>, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
+        let shared = Arc::clone(shared);
+        let peer = peer.clone();
+        let live_offers = live_offers.to_vec();
+        tokio::task::spawn_blocking(move || Self::refresh(&shared, &peer, &live_offers))
+            .await
+            .expect("candidate refresh task panicked")
+    }
     fn refresh(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
         Self::refresh_at(shared, peer, live_offers, unix_now_ms())
     }
@@ -6570,6 +6843,11 @@ impl Drop for ExposureRetryOwner {
             state.exposure_retry_worker_active = false;
             state.exposure_retry_owner = None;
         }
+        #[cfg(test)]
+        {
+            drop(state);
+            self.authority.changed.notify_waiters();
+        }
     }
 }
 
@@ -7023,12 +7301,18 @@ impl PeerAdmission {
         Ok(true)
     }
 
-    async fn recover_indeterminate_exposure(&self) -> Result<bool, StoreError> {
+    async fn recover_indeterminate_exposure(self: &Arc<Self>) -> Result<bool, StoreError> {
         let Some((peer, store)) = self.exposure_context.as_ref().cloned() else {
             return Ok(false);
         };
-        let _reconcile_guard = self.reconcile_lock.lock().await;
-        self.recover_indeterminate_exposure_locked(peer, &store)
+        let guard = Arc::clone(&self.reconcile_lock).lock_owned().await;
+        let admission = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            admission.recover_indeterminate_exposure_locked(peer, &store)
+        })
+        .await
+        .expect("exposure recovery task panicked")
     }
 
     fn exposure_retry_is_current_locked(
@@ -7249,83 +7533,85 @@ impl PeerAdmission {
                 }
                 () = sleep(backoff) => {}
             }
-            let _reconcile_guard = tokio::select! {
+            let guard = tokio::select! {
                 () = self.exposure_retry_shutdown.cancelled() => {
                     self.finish_exposure_retry_worker();
                     return;
                 }
-                guard = self.reconcile_lock.lock() => guard,
+                guard = Arc::clone(&self.reconcile_lock).lock_owned() => guard,
             };
-            let request = {
-                let mut state = self.state.lock().expect("peer admission lock poisoned");
-                let request = state.pending_exposure_retry.clone();
-                match request {
-                    Some(request) if Self::exposure_retry_is_current_locked(&state, &request) => {
-                        request
-                    }
-                    _ => {
-                        state.pending_exposure_retry = None;
-                        state.exposure_retry_worker_active = false;
-                        return;
-                    }
-                }
-            };
+            let admission = Arc::clone(&self);
+            let store = Arc::clone(&store);
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                admission.exposure_retry_step(peer, &store)
+            })
+            .await
+            .expect("exposure retry task panicked");
+            match result {
+                Ok(true) => return,
+                Ok(false) => backoff = EXPOSURE_RECOVERY_RETRY_INITIAL,
+                Err(()) => backoff = (backoff * 2).min(EXPOSURE_RECOVERY_RETRY_CAP),
+            }
+        }
+    }
 
-            #[cfg(test)]
-            {
-                let hook = self.exposure_retry_dependency.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
+    fn exposure_retry_step(&self, peer: PublicKey, store: &FedStore) -> Result<bool, ()> {
+        let request = {
+            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            match state.pending_exposure_retry.clone() {
+                Some(request) if Self::exposure_retry_is_current_locked(&state, &request) => {
+                    request
+                }
+                _ => {
+                    state.pending_exposure_retry = None;
+                    state.exposure_retry_worker_active = false;
+                    return Ok(true);
                 }
             }
-            match store.exposure_compare_and_swap(peer, request.cas_base, &request.record) {
-                Ok(true) => match store.exposure_record(peer) {
-                    Ok(Some(committed)) => {
-                        let _ = self.publish_exposure_retry_commit(&request, committed);
-                    }
-                    Ok(None) => {
-                        tracing::error!(target: "runtime",
-                            "exposure retry committed for {} but the durable row is absent; authority is indeterminate",
-                            peer.fingerprint()
-                        );
-                        let _ = self.mark_exposure_retry_indeterminate(&request);
-                    }
-                    Err(error) => {
-                        tracing::error!(target: "runtime",
-                            "exposure retry publish read failed for {}; authority is indeterminate: {error}",
-                            peer.fingerprint()
-                        );
-                        let _ = self.mark_exposure_retry_indeterminate(&request);
-                    }
-                },
-                Ok(false) => {
-                    let _ = self.install_exposure_cas_winner(peer, &store, &request);
+        };
+        #[cfg(test)]
+        {
+            let hook = self.exposure_retry_dependency.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        match store.exposure_compare_and_swap(peer, request.cas_base, &request.record) {
+            Ok(true) => match store.exposure_record(peer) {
+                Ok(Some(committed)) => {
+                    let _ = self.publish_exposure_retry_commit(&request, committed);
+                }
+                Ok(None) => {
+                    tracing::error!(target: "runtime", "exposure retry committed for {} but the durable row is absent; authority is indeterminate", peer.fingerprint());
+                    let _ = self.mark_exposure_retry_indeterminate(&request);
                 }
                 Err(error) => {
-                    tracing::warn!(target: "runtime",
-                        "exposure retry failed for {} at generation {}: {error}",
-                        peer.fingerprint(),
-                        request.cas_base
-                    );
-                    backoff = (backoff * 2).min(EXPOSURE_RECOVERY_RETRY_CAP);
-                    continue;
+                    tracing::error!(target: "runtime", "exposure retry publish read failed for {}; authority is indeterminate: {error}", peer.fingerprint());
+                    let _ = self.mark_exposure_retry_indeterminate(&request);
                 }
+            },
+            Ok(false) => {
+                let _ = self.install_exposure_cas_winner(peer, store, &request);
             }
-
-            let mut state = self.state.lock().expect("peer admission lock poisoned");
-            if state
-                .pending_exposure_retry
-                .as_ref()
-                .is_some_and(|pending| pending.token == request.token)
-            {
-                state.pending_exposure_retry = None;
+            Err(error) => {
+                tracing::warn!(target: "runtime", "exposure retry failed for {} at generation {}: {error}", peer.fingerprint(), request.cas_base);
+                return Err(());
             }
-            if state.pending_exposure_retry.is_none() {
-                state.exposure_retry_worker_active = false;
-                return;
-            }
-            backoff = EXPOSURE_RECOVERY_RETRY_INITIAL;
         }
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state
+            .pending_exposure_retry
+            .as_ref()
+            .is_some_and(|pending| pending.token == request.token)
+        {
+            state.pending_exposure_retry = None;
+        }
+        if state.pending_exposure_retry.is_none() {
+            state.exposure_retry_worker_active = false;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     #[cfg(test)]
@@ -7352,12 +7638,25 @@ impl PeerAdmission {
     /// distinct from `state` and spans the durable CAS without holding the
     /// authority lock over store I/O.
     pub(crate) async fn reconcile_exposure(self: &Arc<Self>, claims: MemberExposureClaims) -> bool {
+        let guard = Arc::clone(&self.reconcile_lock).lock_owned().await;
+        let admission = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            // Keep per-peer serialization through the durable compare-and-swap
+            // and publication of the committed exposure record in memory, even
+            // if the async caller is cancelled.
+            let _guard = guard;
+            admission.reconcile_exposure_blocking(claims)
+        })
+        .await
+        .expect("exposure reconciliation task panicked")
+    }
+
+    fn reconcile_exposure_blocking(self: &Arc<Self>, claims: MemberExposureClaims) -> bool {
         let Some((peer, store)) = self.exposure_context.as_ref().cloned() else {
             // Unit-only authorities have no durable peer identity and therefore
             // cannot accept an exposure authority transition.
             return false;
         };
-        let _reconcile_guard = self.reconcile_lock.lock().await;
         // AbsentMember remains a no-change claim. When the baseline is
         // indeterminate, however, the same delivery is an opportunity to reload
         // the existing durable authority without synthesizing any target.
@@ -7487,7 +7786,7 @@ impl PeerAdmission {
             let pause = self.after_exposure_phase1.lock().unwrap().take();
             if let Some((entered, release)) = pause {
                 let _ = entered.send(());
-                let _ = release.await;
+                let _ = release.blocking_recv();
             }
         }
         let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
@@ -7598,7 +7897,7 @@ impl PeerAdmission {
                         peer.fingerprint()
                     );
                     if attempt < 2 {
-                        tokio::task::yield_now().await;
+                        std::thread::yield_now();
                     }
                 }
             }
@@ -8044,6 +8343,21 @@ impl PeerAdmission {
             .lock()
             .expect("peer admission lock poisoned")
             .inbound_dispatches
+    }
+
+    async fn membership_refused_with_store_async(
+        store: &Arc<FedStore>,
+        peer: &Peer,
+        admission: &Arc<Self>,
+    ) -> bool {
+        let store = Arc::clone(store);
+        let peer = peer.clone();
+        let admission = Arc::clone(admission);
+        tokio::task::spawn_blocking(move || {
+            Self::membership_refused_with_store(&store, &peer, &admission)
+        })
+        .await
+        .expect("manager roster lookup task panicked")
     }
 
     fn membership_refused_with_store(
@@ -10846,7 +11160,9 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
-            if Self::is_tombstoned(&self.runtime.shared.store, peer, &self.runtime.admission) {
+            if Self::is_tombstoned_async(&self.runtime.shared.store, peer, &self.runtime.admission)
+                .await
+            {
                 self.close_active_for_tombstone(&mut active, &mut dormant)
                     .await;
                 self.runtime
@@ -10863,11 +11179,13 @@ impl ConnectionManager {
                 continue;
             }
 
-            if PeerAdmission::membership_refused_with_store(
+            if PeerAdmission::membership_refused_with_store_async(
                 &self.runtime.shared.store,
                 peer,
                 &self.runtime.admission,
-            ) {
+            )
+            .await
+            {
                 self.close_active_for_roster(&mut active, &mut dormant)
                     .await;
                 self.runtime
@@ -10918,7 +11236,8 @@ impl ConnectionManager {
                     );
                 }
                 let candidates =
-                    CandidateSet::refresh(&self.runtime.shared, peer, &self.live_offers);
+                    CandidateSet::refresh_async(&self.runtime.shared, peer, &self.live_offers)
+                        .await;
                 let raw = match self.next_connection(&candidates).await {
                     DialAttempt::Connected(raw) => *raw,
                     DialAttempt::Retry | DialAttempt::Shutdown => continue,
@@ -11055,6 +11374,31 @@ impl ConnectionManager {
         }
     }
 
+    async fn is_tombstoned_async(
+        store: &Arc<FedStore>,
+        peer: &Peer,
+        admission: &Arc<PeerAdmission>,
+    ) -> bool {
+        let store = Arc::clone(store);
+        let peer = peer.clone();
+        let admission = Arc::clone(admission);
+        tokio::task::spawn_blocking(move || Self::is_tombstoned(&store, &peer, &admission))
+            .await
+            .expect("manager tombstone lookup task panicked")
+    }
+
+    async fn dial_admitted_async(
+        store: &Arc<FedStore>,
+        peer: PublicKey,
+        admission: &Arc<PeerAdmission>,
+    ) -> bool {
+        let store = Arc::clone(store);
+        let admission = Arc::clone(admission);
+        tokio::task::spawn_blocking(move || Self::dial_admitted(&store, peer, &admission))
+            .await
+            .expect("dial admission lookup task panicked")
+    }
+
     fn dial_admitted(store: &FedStore, peer: PublicKey, admission: &PeerAdmission) -> bool {
         if !admission.new_session_allowed() || admission.is_tombstoned() {
             return false;
@@ -11133,7 +11477,7 @@ impl ConnectionManager {
         }
 
         let candidates =
-            CandidateSet::refresh(&self.runtime.shared, self.peer(), &self.live_offers);
+            CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
         let dialable = self.dialable_candidates(&candidates);
         if dialable.is_empty() {
             return self.wait_dormant_without_candidates(dormant).await;
@@ -11541,11 +11885,13 @@ impl ConnectionManager {
     async fn handle_dial_control(&mut self, command: PeerControl) -> DialAttempt {
         match classify_dial_control(command) {
             DialControlAction::ConnectRelay(ticket) => {
-                if !Self::dial_admitted(
+                if !Self::dial_admitted_async(
                     &self.runtime.shared.store,
                     self.peer().public_key,
                     &self.runtime.admission,
-                ) {
+                )
+                .await
+                {
                     return DialAttempt::Backoff;
                 }
                 let relay = self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer);
@@ -11597,7 +11943,7 @@ impl ConnectionManager {
         for candidate in candidates {
             // Re-read immediately before either relay-grant request or socket
             // creation; a wake from a parked select must not outrun a drain.
-            if !Self::dial_admitted(&store, peer_key, &admission) {
+            if !Self::dial_admitted_async(&store, peer_key, &admission).await {
                 return None;
             }
             let attempt_id = mint_connection_attempt_id();
@@ -11611,7 +11957,7 @@ impl ConnectionManager {
                     );
                     continue;
                 };
-                if !Self::dial_admitted(&store, peer_key, &admission) {
+                if !Self::dial_admitted_async(&store, peer_key, &admission).await {
                     return None;
                 }
                 let grant =
@@ -11627,7 +11973,7 @@ impl ConnectionManager {
                         return None;
                     }
                 };
-                if !Self::dial_admitted(&store, peer_key, &admission) {
+                if !Self::dial_admitted_async(&store, peer_key, &admission).await {
                     return None;
                 }
                 let pipe_id = ticket.grant.pipe_id.clone();
@@ -11651,7 +11997,7 @@ impl ConnectionManager {
             let Some(addr) = candidate.addr.as_deref() else {
                 continue;
             };
-            if !Self::dial_admitted(&store, peer_key, &admission) {
+            if !Self::dial_admitted_async(&store, peer_key, &admission).await {
                 return None;
             }
             let connect =
@@ -11738,7 +12084,7 @@ impl ConnectionManager {
 
     async fn relay_ticket_to_raw(
         keypair: &DeviceKeypair,
-        store: &FedStore,
+        store: &Arc<FedStore>,
         peer_key: PublicKey,
         ticket: RelayGrantTicket,
         local_attempt_id: Option<String>,
@@ -11746,13 +12092,16 @@ impl ConnectionManager {
     ) -> Option<RawConnection> {
         let dial_started_monotonic = Instant::now();
         if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
-            if let Err(error) = store.rdv_mark_relay_attempt_dial_started(
-                row_id,
-                unix_now_ms(),
-                ticket
-                    .receipt
-                    .receipt_to_dial_monotonic_ms(dial_started_monotonic.into()),
-            ) {
+            let durable_store = Arc::clone(store);
+            let receipt_ms = ticket
+                .receipt
+                .receipt_to_dial_monotonic_ms(dial_started_monotonic.into());
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                durable_store.rdv_mark_relay_attempt_dial_started(row_id, unix_now_ms(), receipt_ms)
+            })
+            .await
+            .expect("relay dial stamp task panicked")
+            {
                 // The dial remains authoritative; this row is diagnostic only.
                 tracing::warn!(target: "runtime",
                     "dropping relay-attempt dial-start stamp for pipe {}: {error}",
@@ -11765,8 +12114,12 @@ impl ConnectionManager {
         match connect_relay_noise_with_store(keypair, peer_key, &ticket, role, Some(store)).await {
             Ok((stream, noise)) => {
                 if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
-                    if let Err(error) =
-                        store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
+                    let durable_store = Arc::clone(store);
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        durable_store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
+                    })
+                    .await
+                    .expect("relay success stamp task panicked")
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt success stamp for pipe {}: {error}",
@@ -11784,8 +12137,13 @@ impl ConnectionManager {
             }
             Err(error) => {
                 if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
-                    if let Err(record_error) =
-                        store.rdv_finish_relay_attempt(row_id, relay_attempt_failure(&error))
+                    let durable_store = Arc::clone(store);
+                    let outcome = relay_attempt_failure(&error);
+                    if let Err(record_error) = tokio::task::spawn_blocking(move || {
+                        durable_store.rdv_finish_relay_attempt(row_id, outcome)
+                    })
+                    .await
+                    .expect("relay failure stamp task panicked")
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt failure stamp for pipe {}: {record_error}",
@@ -11808,9 +12166,22 @@ impl ConnectionManager {
     /// peer's kinds (read through the one accessor), and its own keys, less
     /// each kind this peer has echoed at a version above the one served (N1
     /// design §3.3).
-    fn local_announcement(&self) -> HelloAnnouncement {
-        let shared = &self.runtime.shared;
-        let peer = self.peer();
+    async fn local_announcement(&self) -> HelloAnnouncement {
+        let shared = Arc::clone(&self.runtime.shared);
+        let peer = self.peer().clone();
+        let admission = Arc::clone(&self.runtime.admission);
+        tokio::task::spawn_blocking(move || {
+            Self::build_local_announcement(&shared, &peer, &admission)
+        })
+        .await
+        .expect("hello identity read task panicked")
+    }
+
+    fn build_local_announcement(
+        shared: &Shared,
+        peer: &Peer,
+        admission: &PeerAdmission,
+    ) -> HelloAnnouncement {
         let machine_id = match shared.store.machine_id() {
             Ok(id) => id.map(|id| id.as_str().to_string()),
             Err(error) => {
@@ -11823,18 +12194,17 @@ impl ConnectionManager {
         };
         // The stored record is bounded exactly as a hello's is, so its kinds
         // and versions always fit a `key_record_seen`.
-        let key_record_seen =
-            serve_peer_keys(&shared.store, peer.public_key, &self.runtime.admission)
-                .and_then(|keys| keys.key_record)
-                .and_then(|record| {
-                    KeyRecordSeen::new(
-                        record
-                            .keys()
-                            .iter()
-                            .map(|(kind, key)| (kind.clone(), key.version)),
-                    )
-                    .ok()
-                });
+        let key_record_seen = serve_peer_keys(&shared.store, peer.public_key, admission)
+            .and_then(|keys| keys.key_record)
+            .and_then(|record| {
+                KeyRecordSeen::new(
+                    record
+                        .keys()
+                        .iter()
+                        .map(|(kind, key)| (kind.clone(), key.version)),
+                )
+                .ok()
+            });
         let fingerprint = peer.public_key.fingerprint();
         let key_record = shared.health.own_key_record().and_then(|record| {
             record.retain(|kind, key| {
@@ -11853,17 +12223,39 @@ impl ConnectionManager {
     /// Act on the peer's hello identity fields: its echo, then its machine id
     /// and keys through the session writer. Nothing here can refuse the
     /// session; a contradiction is reported on health and the session goes on.
-    fn record_peer_announcement(
+    async fn record_peer_announcement(
         &self,
         captured_ceremony_counter: Option<i64>,
         announced: &HelloAnnouncement,
     ) {
-        let shared = &self.runtime.shared;
-        let peer = self.peer();
+        let shared = Arc::clone(&self.runtime.shared);
+        let peer = self.peer().clone();
+        let admission = Arc::clone(&self.runtime.admission);
+        let announced = announced.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::record_peer_announcement_blocking(
+                &shared,
+                &peer,
+                &admission,
+                captured_ceremony_counter,
+                &announced,
+            )
+        })
+        .await
+        .expect("peer hello facts publication task panicked");
+    }
+
+    fn record_peer_announcement_blocking(
+        shared: &Shared,
+        peer: &Peer,
+        admission: &PeerAdmission,
+        captured_ceremony_counter: Option<i64>,
+        announced: &HelloAnnouncement,
+    ) {
         let fingerprint = peer.public_key.fingerprint();
         // Only a verified peer's echo counts: anything else could raise the
         // alarm without ever having been sent a record.
-        if self.runtime.admission.effective_verified() {
+        if admission.effective_verified() {
             let own = shared.health.own_key_record();
             if let Some(echoed) = &announced.key_record_seen {
                 for (kind, version) in echoed.versions() {
@@ -11951,7 +12343,9 @@ impl ConnectionManager {
         if !self.runtime.admission.new_session_allowed() {
             return None;
         }
-        if Self::is_tombstoned(&self.runtime.shared.store, peer, &self.runtime.admission) {
+        if Self::is_tombstoned_async(&self.runtime.shared.store, peer, &self.runtime.admission)
+            .await
+        {
             return None;
         }
         let ours = HelloParams {
@@ -11970,11 +12364,13 @@ impl ConnectionManager {
         // Captured BEFORE the peer's hello is read, so every fact this session
         // writes was announced after the capture. A pairing ceremony between
         // here and the write moves the counter, and the write is skipped.
-        let captured_ceremony_counter = match self
-            .runtime
-            .shared
-            .store
-            .roster_ceremony_counter(peer.public_key)
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer_key = peer.public_key;
+        let captured_ceremony_counter = match tokio::task::spawn_blocking(move || {
+            store.roster_ceremony_counter(peer_key)
+        })
+        .await
+        .expect("ceremony counter read task panicked")
         {
             Ok(counter) => counter,
             Err(error) => {
@@ -11985,7 +12381,7 @@ impl ConnectionManager {
                 None
             }
         };
-        let announce = self.local_announcement();
+        let announce = self.local_announcement().await;
 
         #[cfg(test)]
         self.wait_before_hello().await;
@@ -12067,12 +12463,7 @@ impl ConnectionManager {
             }
         }
         let peer_fp = peer.public_key.fingerprint();
-        match self
-            .runtime
-            .shared
-            .store
-            .send_log_has_unsettled_for_peer(&peer_fp)
-        {
+        match self.has_unsettled_for_peer(&peer_fp).await {
             Ok(true) if !negotiated.peer_supports_effects() => {
                 tracing::warn!(target: "runtime",
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
@@ -12096,7 +12487,8 @@ impl ConnectionManager {
                 return None;
             }
         }
-        self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement);
+        self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement)
+            .await;
 
         let local_is_initiator = raw.noise.is_initiator();
         let candidate = SessionCandidate {
@@ -12264,22 +12656,19 @@ impl ConnectionManager {
 
     async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
         let peer_fp = self.peer().public_key.fingerprint();
-        let durable_unsettled = match self
-            .runtime
-            .shared
-            .store
-            .send_log_has_unsettled_for_peer(&peer_fp)
-        {
+        let durable_unsettled = match self.has_unsettled_for_peer(&peer_fp).await {
             Ok(has_rows) => has_rows,
             Err(error) => {
                 tracing::error!(target: "runtime", "send-log activation scan failed for peer {peer_fp}: {error}");
                 true
             }
         };
-        let sentinel_present = self.recorded_sentinel_present_for_activation(
-            &peer_fp,
-            &prepared.negotiated.peer_ledger_epoch,
-        );
+        let sentinel_present = self
+            .recorded_sentinel_present_for_activation_async(
+                &peer_fp,
+                &prepared.negotiated.peer_ledger_epoch,
+            )
+            .await;
         let recovery = activation_recovery_for_state(
             self.has_connected_before,
             durable_unsettled,
@@ -12290,28 +12679,31 @@ impl ConnectionManager {
             .await
     }
 
-    fn recorded_sentinel_present_for_activation(
+    async fn has_unsettled_for_peer(&self, peer_fp: &str) -> Result<bool, StoreError> {
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer_fp = peer_fp.to_owned();
+        tokio::task::spawn_blocking(move || store.send_log_has_unsettled_for_peer(&peer_fp))
+            .await
+            .expect("unsettled send-log read task panicked")
+    }
+
+    async fn recorded_sentinel_present_for_activation_async(
         &self,
         peer_fp: &str,
         peer_ledger_epoch: &str,
     ) -> bool {
-        // Every session after the first is synchronously reconciled regardless of
-        // sentinel state, so a durable existence read cannot change its mode.
         if self.has_connected_before {
             return false;
         }
-        match self
-            .runtime
-            .shared
-            .store
-            .send_log_has_recorded_for_epoch(peer_fp, peer_ledger_epoch)
-        {
-            Ok(present) => present,
-            Err(error) => {
-                tracing::error!(target: "runtime", "send-log sentinel activation scan failed for peer {peer_fp}: {error}");
-                true
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer_fp = peer_fp.to_owned();
+        let epoch = peer_ledger_epoch.to_owned();
+        tokio::task::spawn_blocking(move || {
+            match store.send_log_has_recorded_for_epoch(&peer_fp, &epoch) {
+                Ok(present) => present,
+                Err(error) => { tracing::error!(target: "runtime", "send-log sentinel activation scan failed for peer {peer_fp}: {error}"); true }
             }
-        }
+        }).await.expect("sentinel send-log read task panicked")
     }
 
     async fn activate_prepared_with_recovery(
@@ -12360,11 +12752,11 @@ impl ConnectionManager {
             return None;
         };
         let local_membership_generation = self.runtime.shared.local_membership.generation();
-        match self
-            .runtime
-            .shared
-            .store
-            .send_log_settled_watermark(&peer_fp)
+        let store = Arc::clone(&self.runtime.shared.store);
+        let watermark_peer = peer_fp.clone();
+        match tokio::task::spawn_blocking(move || store.send_log_settled_watermark(&watermark_peer))
+            .await
+            .expect("session watermark read task panicked")
         {
             Ok(Some(watermark)) => {
                 let _ = handle.set_watermark(watermark).await;
@@ -12408,6 +12800,8 @@ impl ConnectionManager {
             startup_buffer_policy: StartupBufferPolicy::default(),
             #[cfg(test)]
             test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            before_confirmation_store: StdMutex::new(None),
             #[cfg(test)]
             startup_buffered: None,
             #[cfg(test)]
@@ -12485,11 +12879,16 @@ impl ConnectionManager {
             return None;
         }
         if negotiated.peer_supports_effects() {
-            if let Err(error) = self.runtime.shared.store.ledger_note_attested_incarnation(
-                &peer_fp,
-                peer.public_key,
-                &negotiated.peer_incarnation,
-            ) {
+            let store = Arc::clone(&self.runtime.shared.store);
+            let attested_peer = peer.public_key;
+            let attested_fp = peer_fp.clone();
+            let incarnation = negotiated.peer_incarnation.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                store.ledger_note_attested_incarnation(&attested_fp, attested_peer, &incarnation)
+            })
+            .await
+            .expect("serving attestation task panicked")
+            {
                 // A failed attestation read leaves this incarnation unmapped, so
                 // quota remains fail-closed while the otherwise healthy session runs.
                 tracing::error!(target: "runtime",
@@ -12582,17 +12981,20 @@ impl ConnectionManager {
         }
         // The final scan is protected by the recovery lock, so activation cannot
         // observe Complete while a durable row or generation obligation remains.
-        match self
-            .runtime
-            .shared
-            .store
-            .send_log_unsettled_for_peer(peer_fp)
-        {
-            Ok(rows) if rows.is_empty() && self.link.admission.obligations_clear() => {
-                ReconcileResult::Complete
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer_fp = peer_fp.to_owned();
+        let admission = Arc::clone(&self.link.admission);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match store.send_log_unsettled_for_peer(&peer_fp) {
+                Ok(rows) if rows.is_empty() && admission.obligations_clear() => {
+                    ReconcileResult::Complete
+                }
+                Ok(_) | Err(_) => ReconcileResult::Incomplete,
             }
-            Ok(_) | Err(_) => ReconcileResult::Incomplete,
-        }
+        })
+        .await
+        .expect("recovery activation scan task panicked")
     }
 
     async fn after_session_close(
@@ -12687,11 +13089,13 @@ impl ConnectionManager {
                 self.link.teardown_providers().await;
             }
             PeerControl::RelayGrant(ticket) => {
-                if !Self::dial_admitted(
+                if !Self::dial_admitted_async(
                     &self.runtime.shared.store,
                     self.peer().public_key,
                     &self.runtime.admission,
-                ) {
+                )
+                .await
+                {
                     return;
                 }
                 if dormant
@@ -12919,7 +13323,7 @@ impl ConnectionManager {
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 match command {
                     Some(PeerControl::RelayGrant(ticket)) => {
-                        if !Self::dial_admitted(&self.runtime.shared.store, self.peer().public_key, &self.runtime.admission) {
+                        if !Self::dial_admitted_async(&self.runtime.shared.store, self.peer().public_key, &self.runtime.admission).await {
                             return None;
                         }
                         let relay = self.relay_grant_to_raw(
@@ -13115,9 +13519,14 @@ impl PeerRuntime {
     pub async fn run(self) {
         self.admission.ensure_exposure_retry_worker();
         let peer_fp = self.peer.public_key.fingerprint();
-        let trigger_capacity = self
-            .admission
-            .reconstruct_origin_send_log_capacity(&self.shared.store, &peer_fp);
+        let admission = Arc::clone(&self.admission);
+        let store = Arc::clone(&self.shared.store);
+        let capacity_peer = peer_fp.clone();
+        let trigger_capacity = tokio::task::spawn_blocking(move || {
+            admission.reconstruct_origin_send_log_capacity(&store, &capacity_peer)
+        })
+        .await
+        .expect("origin capacity reconstruction task panicked");
         let compaction_task = tokio::spawn(run_origin_compaction_task(
             Arc::clone(&self.shared.store),
             peer_fp,
@@ -13412,6 +13821,8 @@ struct PeerSession {
     #[cfg(test)]
     test_effect_status_lookup_panics: Arc<AtomicBool>,
     #[cfg(test)]
+    before_confirmation_store: StdMutex<Option<OneShotTestHook>>,
+    #[cfg(test)]
     startup_buffered: Option<Arc<Notify>>,
     #[cfg(test)]
     snapshot_send_failures: Arc<AtomicU64>,
@@ -13622,6 +14033,12 @@ fn peer_bind_identity(
     })
 }
 
+async fn confirmation_store_unit<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
 impl PeerSession {
     fn peer(&self) -> &Peer {
         &self.peer
@@ -13732,7 +14149,7 @@ impl PeerSession {
                 .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier, &catalog_rx)
                 .await
             {
-                retention.close_reachable_time();
+                retention.close_reachable_time_async().await;
                 forwarder.shutdown();
                 return reason;
             }
@@ -13746,7 +14163,7 @@ impl PeerSession {
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
             .await
         {
-            retention.close_reachable_time();
+            retention.close_reachable_time_async().await;
             forwarder.shutdown();
             return reason;
         }
@@ -13844,7 +14261,7 @@ impl PeerSession {
                     if let Some(Ok(catalog)) = catalog {
                         self.send_snapshot(&catalog, &mut last_sent_catalog).await;
                     }
-                    retention.prune_due();
+                    retention.prune_due_async().await;
                 }
                 () = self.session_fence.cancelled() => {
                     close_reason = CloseReason::LocalBye {
@@ -13907,7 +14324,7 @@ impl PeerSession {
         }
         // Reachability and provider teardown remain per-session; peer-link origin
         // state is torn down by ConnectionManager after it classifies the close.
-        retention.close_reachable_time();
+        retention.close_reachable_time_async().await;
         #[cfg(test)]
         {
             *self
@@ -14326,17 +14743,24 @@ impl PeerSession {
                         code: "fed_admission_fenced".to_string(),
                     });
                 };
-                if let Some(ranges) = confirmed_effects.filter(|ranges| !ranges.is_empty()) {
-                    if let Err(error) = self.shared.store.ledger_apply_confirmed_ranges(
-                        &self.peer().public_key.fingerprint(),
-                        &ranges,
-                    ) {
-                        tracing::error!(target: "runtime", "confirmation apply failed: {error}");
+                let store = Arc::clone(&self.shared.store);
+                let peer_fp = self.peer().public_key.fingerprint();
+                let retention = Arc::clone(retention);
+                #[cfg(test)]
+                let before_store = self.before_confirmation_store.lock().unwrap().take();
+                confirmation_store_unit(move || {
+                    #[cfg(test)]
+                    if let Some(hook) = before_store { hook(); }
+                    let _admission_guard = _admission_guard;
+                    if let Some(ranges) = confirmed_effects.filter(|ranges| !ranges.is_empty()) {
+                        if let Err(error) = store.ledger_apply_confirmed_ranges(&peer_fp, &ranges) {
+                            tracing::error!(target: "runtime", "confirmation apply failed: {error}");
+                        }
                     }
-                }
-                if let Some(watermark) = confirmed_watermark {
-                    retention.note_watermark(&watermark);
-                }
+                    if let Some(watermark) = confirmed_watermark {
+                        retention.note_watermark(&watermark);
+                    }
+                }).await.expect("keepalive confirmation task panicked");
                 None
             }
             Some(SessionEvent::Closed(reason)) => {
@@ -14481,7 +14905,11 @@ impl PeerSession {
             *last_sent_catalog = Some(catalog_key);
             return;
         }
-        let generation = match self.shared.store.next_catalog_generation() {
+        let store = Arc::clone(&self.shared.store);
+        let generation = match tokio::task::spawn_blocking(move || store.next_catalog_generation())
+            .await
+            .expect("catalog generation task panicked")
+        {
             Ok(g) => g,
             Err(e) => {
                 tracing::error!(target: "runtime", "catalog generation mint failed: {e}");
@@ -14647,20 +15075,28 @@ impl PeerSession {
                         .await;
                     return PeerSessionState::Active;
                 }
-                if let Some(ranges) = confirmed_effects.as_ref() {
-                    if let Err(error) = self.shared.store.ledger_apply_confirmed_ranges(
-                        &self.peer().public_key.fingerprint(),
-                        ranges,
-                    ) {
-                        tracing::error!(target: "runtime", "confirmation apply failed: {error}");
-                    }
-                }
+                let dispatch_guard = if let Some(ranges) = confirmed_effects {
+                    let store = Arc::clone(&self.shared.store);
+                    let peer_fp = self.peer().public_key.fingerprint();
+                    #[cfg(test)]
+                    let before_store = self.before_confirmation_store.lock().unwrap().take();
+                    confirmation_store_unit(move || {
+                        #[cfg(test)]
+                        if let Some(hook) = before_store { hook(); }
+                        if let Err(error) = store.ledger_apply_confirmed_ranges(&peer_fp, &ranges) {
+                            tracing::error!(target: "runtime", "confirmation apply failed: {error}");
+                        }
+                        dispatch_guard
+                    }).await.expect("call confirmation task panicked")
+                } else {
+                    dispatch_guard
+                };
                 let ledgered =
                     self.negotiated.peer_supports_effects() && matches!(mutating, Some(true));
                 let fallback_watermark = confirmed_watermark.clone();
                 if !ledgered {
                     if let Some(watermark) = confirmed_watermark.as_ref() {
-                        retention.note_watermark(watermark);
+                        retention.note_watermark_async(watermark.clone()).await;
                     }
                 }
                 let authority_snapshot = permit.snapshot.clone();
@@ -14685,7 +15121,9 @@ impl PeerSession {
                     // refusal or replay writes no admitted row, so the read-first fallback
                     // preserves that watermark without adding a common-path fsync.
                     if let Some(watermark) = fallback_watermark.as_ref() {
-                        retention.note_watermark_if_unconfirmed(watermark);
+                        retention
+                            .note_watermark_if_unconfirmed_async(watermark.clone())
+                            .await;
                     }
                 }
                 // The bounded enqueue may drain older terminals while it waits for
@@ -16240,6 +16678,18 @@ struct ReexportHandler {
     metadata_parse_count: AtomicU64,
 }
 
+async fn origin_store_unit<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
+async fn origin_terminal_store_unit<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
 impl ReexportHandler {
     fn bind_surface(
         &self,
@@ -16290,7 +16740,7 @@ impl ReexportHandler {
         body: Vec<u8>,
         provider_generation: Option<u64>,
         provider_facts: Option<SessionFacts>,
-        ledgered_effect: Option<&std::sync::OnceLock<EffectRef>>,
+        ledgered_effect: Option<Arc<std::sync::OnceLock<EffectRef>>>,
     ) -> subc_client_rs::HandlerOutcome {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
@@ -16368,7 +16818,11 @@ impl ReexportHandler {
             };
         }
 
-        let seq = match self.store.next_seq() {
+        let store = Arc::clone(&self.store);
+        let seq = match tokio::task::spawn_blocking(move || store.next_seq())
+            .await
+            .expect("effect sequence task panicked")
+        {
             Ok(sequence) => sequence,
             Err(error) => {
                 if let Some(admission) = mutation.as_mut() {
@@ -16385,42 +16839,58 @@ impl ReexportHandler {
             incarnation: self.store.incarnation().to_string(),
             seq,
         };
-        if let Some(admission) = mutation.as_mut() {
-            admission.guard.set_effect(effect.clone());
-            if let Err(error) = self.store.send_log_intent(
-                &self.peer_fp,
-                &facts.peer_incarnation,
-                &facts.peer_ledger_epoch,
-                &effect,
-                &self.remote_module,
-                call_name.as_deref().unwrap_or(""),
-            ) {
-                admission.guard.commit_failed();
-                tracing::error!(target: "runtime", "send-log intent failed: {error}");
-                return subc_client_rs::HandlerOutcome::Error {
-                    code: "fed_internal".to_string(),
-                    message: "send-log intent failed".to_string(),
-                };
-            }
-            #[cfg(any(test, feature = "fault-hooks"))]
-            self.store
-                .fault_hooks()
-                .check(FaultPoint::AfterIntentFsyncBeforeSend);
-            if !admission.guard.commit_succeeded() {
+        if let Some(mut admission) = mutation.take() {
+            let store = Arc::clone(&self.store);
+            let peer_fp = self.peer_fp.clone();
+            let intent_facts = facts.clone();
+            let intent_effect = effect.clone();
+            let module = self.remote_module.clone();
+            let name = call_name.clone().unwrap_or_default();
+            let (admission, committed) = origin_store_unit(move || {
+                admission.guard.set_effect(intent_effect.clone());
+                if let Err(error) = store.send_log_intent(
+                    &peer_fp,
+                    &intent_facts.peer_incarnation,
+                    &intent_facts.peer_ledger_epoch,
+                    &intent_effect,
+                    &module,
+                    &name,
+                ) {
+                    admission.guard.commit_failed();
+                    tracing::error!(target: "runtime", "send-log intent failed: {error}");
+                    return (admission, Err(()));
+                }
+                #[cfg(any(test, feature = "fault-hooks"))]
+                store
+                    .fault_hooks()
+                    .check(FaultPoint::AfterIntentFsyncBeforeSend);
+                let committed = admission.guard.commit_succeeded();
+                if committed {
+                    if let Some(slot) = ledgered_effect {
+                        let _ = slot.set(intent_effect);
+                    }
+                }
+                (admission, Ok(committed))
+            })
+            .await
+            .expect("origin intent publication task panicked");
+            mutation = Some(admission);
+            let committed = match committed {
+                Ok(committed) => committed,
+                Err(()) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_internal".to_string(),
+                        message: "send-log intent failed".to_string(),
+                    }
+                }
+            };
+            if !committed {
                 return self.ambiguous_error(
                     true,
                     &effect,
                     "fed_partition",
                     "session changed while the durable intent was committing",
                 );
-            }
-            // The durable intent row now exists and the guard is armed. Publish
-            // the effect id so a caller that drops this future (the provider
-            // drain's force-cancel) can still tell the consumer which mutation
-            // has an unknown outcome. Pure calls never publish: they have no
-            // durable row for anyone to reconcile later.
-            if let Some(slot) = ledgered_effect {
-                let _ = slot.set(effect.clone());
             }
         }
 
@@ -16440,7 +16910,12 @@ impl ReexportHandler {
             effect: effect.clone(),
         };
         let watermark = if mutating {
-            match self.store.send_log_settled_watermark(&self.peer_fp) {
+            let store = Arc::clone(&self.store);
+            let peer_fp = self.peer_fp.clone();
+            match tokio::task::spawn_blocking(move || store.send_log_settled_watermark(&peer_fp))
+                .await
+                .expect("origin watermark read task panicked")
+            {
                 Ok(watermark) => watermark,
                 Err(error) => {
                     tracing::error!(target: "runtime", "send-log watermark read failed: {error}");
@@ -16528,16 +17003,32 @@ impl ReexportHandler {
                 // Only size errors prove pre-enqueue refusal. Closed sessions
                 // and timed-out writes still require recovery of durable intent.
                 self.outbound.lock().await.remove(&effect);
-                if let Some(admission) = mutation.as_mut() {
-                    let settled = match self.store.send_log_settle_state(&effect, "not_sent") {
-                        Ok(SettlementTransition::Applied) => true,
-                        Ok(SettlementTransition::AlreadyTerminal(row)) => row.state == "not_sent",
-                        Ok(SettlementTransition::Conflict) | Err(_) => false,
-                    };
+                if let Some(mut mutation) = mutation.take() {
+                    let store = Arc::clone(&self.store);
+                    let admission = Arc::clone(&self.admission);
+                    let refused_effect = effect.clone();
+                    let settled = origin_store_unit(move || {
+                        let settled = match store.send_log_settle_state(&refused_effect, "not_sent")
+                        {
+                            Ok(SettlementTransition::Applied) => true,
+                            Ok(SettlementTransition::AlreadyTerminal(row)) => {
+                                row.state == "not_sent"
+                            }
+                            Ok(SettlementTransition::Conflict) | Err(_) => false,
+                        };
+                        if settled {
+                            admission.release_origin_reservation(&refused_effect);
+                            mutation.guard.disarm();
+                        } else {
+                            mutation
+                                .guard
+                                .handoff("local size-refusal settlement failed or conflicted");
+                        }
+                        settled
+                    })
+                    .await
+                    .expect("origin size refusal publication task panicked");
                     if !settled {
-                        admission
-                            .guard
-                            .handoff("local size-refusal settlement failed or conflicted");
                         return self.ambiguous_error(
                             true,
                             &effect,
@@ -16545,8 +17036,6 @@ impl ReexportHandler {
                             "could not persist local size refusal",
                         );
                     }
-                    self.admission.release_origin_reservation(&effect);
-                    admission.guard.disarm();
                 }
                 return outcome;
             }
@@ -16578,7 +17067,7 @@ impl ReexportHandler {
             effect,
             reply_rx,
             cancellation,
-            mutation.as_mut(),
+            mutation,
             exact_session,
             deadline,
         )
@@ -16621,7 +17110,7 @@ impl ReexportHandler {
         // recovery (the same handoff the session-lost path in `await_outcome`
         // performs) and the send_log row is left untouched. This slot is how
         // the cancel arm still reports which effect that was.
-        let ledgered_effect = std::sync::OnceLock::new();
+        let ledgered_effect = Arc::new(std::sync::OnceLock::new());
         tokio::select! {
             biased;
             () = force_cancel.cancelled() => {
@@ -16644,7 +17133,7 @@ impl ReexportHandler {
                     body,
                     Some(permit.provider_generation),
                     Some(facts),
-                    Some(&ledgered_effect),
+                    Some(Arc::clone(&ledgered_effect)),
                 ).await
             } => outcome,
         }
@@ -16697,7 +17186,7 @@ impl ReexportHandler {
         effect: EffectRef,
         mut reply_rx: oneshot::Receiver<OutboundReply>,
         cancellation: CancellationToken,
-        mut mutation: Option<&mut MutationAdmission>,
+        mut mutation: Option<MutationAdmission>,
         exact_session: Option<ExactSession>,
         deadline: tokio::time::Instant,
     ) -> subc_client_rs::HandlerOutcome {
@@ -16723,8 +17212,8 @@ impl ReexportHandler {
                             self.store
                                 .fault_hooks()
                                 .check(FaultPoint::AfterTerminalReceivedBeforeOriginSettle);
-                            if let Some(admission) = mutation.as_mut() {
-                                if let Err(error) = self.settle_terminal(&effect, &terminal, &mut admission.guard).await {
+                            if let Some(admission) = mutation.take() {
+                                if let Err(error) = self.settle_terminal(&effect, &terminal, admission).await {
                                     return error;
                                 }
                             }
@@ -16899,69 +17388,84 @@ impl ReexportHandler {
         &self,
         effect: &EffectRef,
         terminal: &OutboundTerminal,
-        guard: &mut MutationGuard,
+        mut mutation: MutationAdmission,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
         if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
             self.health
                 .set_gate_closed(&self.peer_name, "peer returned a non-settling terminal");
-            self.admission
-                .fence_generation(guard.generation(), "peer returned a non-settling terminal");
-            guard.handoff("non-settling terminal requires recovery");
+            self.admission.fence_generation(
+                mutation.guard.generation(),
+                "peer returned a non-settling terminal",
+            );
+            mutation
+                .guard
+                .handoff("non-settling terminal requires recovery");
             return Err(self.ambiguous_error(true, effect, &code, &message));
         }
-        #[cfg(any(test, feature = "fault-hooks"))]
-        self.store
-            .fault_hooks()
-            .check(FaultPoint::AfterTerminalBeforeSettle);
+        let store = Arc::clone(&self.store);
+        let admission = Arc::clone(&self.admission);
+        let peer_fp = self.peer_fp.clone();
+        let durable_effect = effect.clone();
         let disposition = Self::ledgered_terminal_disposition(effect, terminal);
-        let transition = match disposition {
-            LedgeredTerminalDisposition::Recorded => {
-                self.store
-                    .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
-            }
-            LedgeredTerminalDisposition::NotSent => {
-                self.store.send_log_settle_state(effect, "not_sent")
-            }
-            LedgeredTerminalDisposition::Ambiguous => {
-                self.store.send_log_settle_state(effect, "ambiguous")
-            }
-        };
-        match transition {
-            Ok(SettlementTransition::Applied) => match disposition {
-                LedgeredTerminalDisposition::Recorded => self
-                    .admission
-                    .record_origin_terminal(effect, terminal.body.len() as u64),
-                LedgeredTerminalDisposition::NotSent | LedgeredTerminalDisposition::Ambiguous => {
-                    self.admission.release_origin_reservation(effect)
+        let kind = terminal.kind;
+        let body = terminal.body.clone();
+        // Move the guard with the durable write. Dropping the async waiter must
+        // neither disarm it early nor separate settlement from reservation release.
+        let (_mutation, result) = origin_terminal_store_unit(move || {
+            let result = (|| {
+                #[cfg(any(test, feature = "fault-hooks"))]
+                store
+                    .fault_hooks()
+                    .check(FaultPoint::AfterTerminalBeforeSettle);
+                let transition = match disposition {
+                    LedgeredTerminalDisposition::Recorded => {
+                        store.send_log_settle(&durable_effect, kind.as_str(), &body)
+                    }
+                    LedgeredTerminalDisposition::NotSent => {
+                        store.send_log_settle_state(&durable_effect, "not_sent")
+                    }
+                    LedgeredTerminalDisposition::Ambiguous => {
+                        store.send_log_settle_state(&durable_effect, "ambiguous")
+                    }
+                };
+                match transition {
+                    Ok(SettlementTransition::Applied) => match disposition {
+                        LedgeredTerminalDisposition::Recorded => {
+                            admission.record_origin_terminal(&durable_effect, body.len() as u64)
+                        }
+                        LedgeredTerminalDisposition::NotSent
+                        | LedgeredTerminalDisposition::Ambiguous => {
+                            admission.release_origin_reservation(&durable_effect)
+                        }
+                    },
+                    Ok(SettlementTransition::AlreadyTerminal(_)) => {
+                        admission.release_origin_reservation(&durable_effect)
+                    }
+                    Ok(SettlementTransition::Conflict) => {
+                        mutation
+                            .guard
+                            .handoff("durable terminal conflicted with an existing settlement");
+                        return Err(
+                            "send-log settlement conflicted before the terminal could be returned",
+                        );
+                    }
+                    Err(error) => {
+                        mutation.guard.handoff("durable terminal settlement failed");
+                        tracing::error!(target: "runtime", "send-log settle failed: {error}");
+                        return Err("send-log settle failed before the terminal could be returned");
+                    }
                 }
-            },
-            Ok(SettlementTransition::AlreadyTerminal(_)) => {
-                self.admission.release_origin_reservation(effect);
-            }
-            Ok(SettlementTransition::Conflict) => {
-                guard.handoff("durable terminal conflicted with an existing settlement");
-                return Err(self.ambiguous_error(
-                    true,
-                    effect,
-                    "fed_internal",
-                    "send-log settlement conflicted before the terminal could be returned",
-                ));
-            }
-            Err(error) => {
-                guard.handoff("durable terminal settlement failed");
-                tracing::error!(target: "runtime", "send-log settle failed: {error}");
-                return Err(self.ambiguous_error(
-                    true,
-                    effect,
-                    "fed_internal",
-                    "send-log settle failed before the terminal could be returned",
-                ));
-            }
-        }
-        // Disarm before watermark publication performs an await.
-        let generation = guard.generation();
-        guard.disarm();
-        match self.store.send_log_settled_watermark(&self.peer_fp) {
+                let generation = mutation.guard.generation();
+                mutation.guard.disarm();
+                Ok((generation, store.send_log_settled_watermark(&peer_fp)))
+            })();
+            (mutation, result)
+        })
+        .await
+        .expect("origin terminal publication task panicked");
+        let (generation, watermark) = result
+            .map_err(|message| self.ambiguous_error(true, effect, "fed_internal", message))?;
+        match watermark {
             Ok(Some(watermark)) => {
                 if let Some(session) = self.admission.current_exact_session(generation) {
                     let _ = session.set_watermark(watermark).await;
@@ -17083,6 +17587,180 @@ fn rand_f64() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn accept_store_wait_does_not_block_async_heartbeat() {
+        let key = DeviceKeypair::generate().unwrap();
+        let (root, store) = store_with_reenrolled_peer("accept-async-progress", key.public());
+        store
+            .roster_commit(key.public(), RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        let ledger_effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed(
+                "hold-store",
+                &ledger_effect,
+                1,
+                10,
+                1000,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+        let (held_tx, held_rx) = oneshot::channel();
+        let (store_release_tx, store_release_rx) = std::sync::mpsc::channel();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeLedgerCommit, move || {
+                let _ = held_tx.send(());
+                store_release_rx.recv().unwrap();
+            });
+        let held_store = Arc::clone(&store);
+        let holder = tokio::task::spawn_blocking(move || {
+            held_store.ledger_flush_reachable_time("hold-store", 1)
+        });
+        held_rx.await.unwrap();
+        let router = AcceptRouter::new_with_roster(
+            store,
+            RosterAuthority::new(),
+            Some(LocalMembershipAuthority::new()),
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        router.register(key.public(), tx);
+        let (park, progress) = super::async_progress_probe::probe();
+        *router.inner.before_route_store.lock().unwrap() = Some(Box::new(park));
+        let work = tokio::spawn(async move { accept_router_admits(&router, &mut rx, &key).await });
+        let progressed = progress.await.unwrap();
+        store_release_tx.send(()).unwrap();
+        holder.await.unwrap().unwrap_err();
+        let admitted = work.await.unwrap();
+        assert!(
+            progressed,
+            "accept blocked the async heartbeat until the store was released"
+        );
+        assert!(
+            admitted,
+            "verified peer must still be routed after the store resumes"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn exposure_commit_wait_does_not_block_async_heartbeat() {
+        let (root, store, admission, _) = exposure_test_authority();
+        let (park, progress) = super::async_progress_probe::probe();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::ExposureAfterLatch, park);
+        let worker_admission = Arc::clone(&admission);
+        let work = tokio::spawn(async move {
+            worker_admission
+                .reconcile_exposure(MemberExposureClaims::from_claim(
+                    Some(vec![exposure_entry("stub", "read")]),
+                    true,
+                ))
+                .await
+        });
+        let progressed = progress.await.unwrap();
+        assert!(work.await.unwrap());
+        assert!(
+            progressed,
+            "exposure commit blocked the async heartbeat until the store was released"
+        );
+        assert_eq!(
+            admission.authority_snapshot().org_grant_exposure.as_deref(),
+            Some(&[exposure_entry("stub", "read")][..])
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn origin_intent_and_terminal_waits_do_not_block_async_heartbeat() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let store = Arc::clone(&handler.store);
+        let (park, intent_progress) = super::async_progress_probe::probe();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::AfterIntentFsyncBeforeSend, park);
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        let intent_progressed = intent_progress.await.unwrap();
+        assert!(
+            intent_progressed,
+            "origin intent blocked the async heartbeat until the store was released"
+        );
+        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(30)).await);
+        let (park, terminal_progress) = super::async_progress_probe::probe();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::AfterTerminalBeforeSettle, park);
+        harness
+            .send_terminal(&effect, "response", b"mutated".to_vec())
+            .await;
+        let terminal_progressed = terminal_progress.await.unwrap();
+        assert!(
+            terminal_progressed,
+            "origin terminal blocked the async heartbeat until the store was released"
+        );
+        assert!(
+            matches!(task.await.unwrap(), subc_client_rs::HandlerOutcome::Response(body) if body == b"mutated")
+        );
+        harness.cleanup();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn uncached_profile_check_does_not_block_async_health_peer() {
+        let health = Arc::new(HealthState::default());
+        let root = temp_dir("profile-health-progress");
+        let path = root.join("profile.json");
+        let boot =
+            br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[]}},"peers":[]}"#;
+        let edited = br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[{"module":"stub","tool":"read"}]}},"peers":[]}"#;
+        std::fs::write(&path, boot).unwrap();
+        health.set_profile(path.clone(), boot, PublicKey([0; 32]));
+        let gauge = Arc::clone(health.profile.lock().unwrap().as_ref().unwrap());
+        struct ParkedApplier(StdMutex<Option<Box<dyn FnOnce() + Send>>>);
+        impl ExposureApplier for ParkedApplier {
+            fn apply(&self, _: &Profile) -> Result<(), (Vec<String>, bool)> {
+                self.0.lock().unwrap().take().unwrap()();
+                Ok(())
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        gauge.install_applier(Arc::new(ParkedApplier(StdMutex::new(Some(Box::new(
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+        ))))));
+        std::fs::write(&path, edited).unwrap();
+        let reconcile = tokio::task::spawn_blocking(move || gauge.reconcile_now());
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap()
+        })
+        .await
+        .unwrap();
+        let (park, progress) = super::async_progress_probe::probe();
+        *health.before_profile_snapshot.lock().unwrap() = Some(Box::new(park));
+        let work = tokio::spawn(async move { health.snapshot_async().await });
+        let progressed = progress.await.unwrap();
+        release_tx.send(()).unwrap();
+        work.await.unwrap();
+        reconcile.await.unwrap();
+        assert!(
+            progressed,
+            "profile health blocked the async heartbeat until the check was released"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::{
@@ -19736,6 +20414,8 @@ mod tests {
                 pending_list_ids: Arc::new(Mutex::new(HashSet::new())),
                 startup_buffer_policy: StartupBufferPolicy::default(),
                 test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                before_confirmation_store: StdMutex::new(None),
                 startup_buffered,
                 snapshot_send_failures: Arc::new(AtomicU64::new(0)),
                 snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
@@ -20587,6 +21267,76 @@ mod tests {
         );
 
         forwarder.shutdown();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn confirmation_store_wait_does_not_block_async_heartbeat() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]).await;
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 1,
+        };
+        harness
+            .store
+            .ledger_admit_typed(&harness.peer_fp, &effect, 1, 10, 1000, 0, None, &mut || {
+                true
+            })
+            .unwrap();
+        let commits = harness.store.durable_transaction_commit_count();
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+        let (held_tx, held_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        harness
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeLedgerCommit, move || {
+                let _ = held_tx.send(());
+                release_rx.recv().unwrap();
+            });
+        let store = Arc::clone(&harness.store);
+        let peer_fp = harness.peer_fp.clone();
+        let holder =
+            tokio::task::spawn_blocking(move || store.ledger_flush_reachable_time(&peer_fp, 1));
+        held_rx.await.unwrap();
+        let (park, progress) = super::async_progress_probe::probe();
+        *session.before_confirmation_store.lock().unwrap() = Some(Box::new(park));
+        let task = tokio::spawn(async move {
+            let event = SessionEvent::Keepalive {
+                confirmed_watermark: None,
+                confirmed_effects: Some(vec![fed_core::frame::ConfirmedRange {
+                    incarnation: INC_B.to_string(),
+                    from: 1,
+                    to: 1,
+                }]),
+            };
+            let mut state = PeerSessionState::Active;
+            assert!(session
+                .handle_session_event(
+                    Some(event),
+                    &forwarder,
+                    &retention,
+                    &mut incoming,
+                    &mut state,
+                    None
+                )
+                .await
+                .is_none());
+            forwarder.shutdown();
+        });
+        let progressed = progress.await.unwrap();
+        release_tx.send(()).unwrap();
+        holder.await.unwrap().unwrap_err();
+        task.await.unwrap();
+        assert!(
+            progressed,
+            "confirmation blocked the async heartbeat until the store was released"
+        );
+        assert_eq!(
+            harness.store.durable_transaction_commit_count(),
+            commits + 1,
+            "the confirmation must commit once after the store is released"
+        );
         harness.cleanup();
     }
 
@@ -23200,8 +23950,7 @@ mod tests {
             "the newer re-revocation must be queued instead of discarded"
         );
 
-        tokio::time::advance(TOMBSTONE_RETRY_INITIAL).await;
-        tokio::task::yield_now().await;
+        advance_one_roster_retry(&router).await;
         assert!(
             router
                 .inner
@@ -23216,13 +23965,7 @@ mod tests {
             "T1 alone must remain superseded before T2's retry runs"
         );
 
-        tokio::time::advance(TOMBSTONE_RETRY_INITIAL).await;
-        for _ in 0..10 {
-            if store.rdv_is_tombstoned(peer).unwrap() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        advance_one_roster_retry(&router).await;
         assert!(store.rdv_is_tombstoned(peer).unwrap());
         assert_eq!(
             store.rdv_tombstones(peer).unwrap(),
@@ -23381,7 +24124,7 @@ mod tests {
             if let Some(local_addr) = local_addr_override {
                 router.route_with_local_addr(stream, session, local_addr);
             } else {
-                router.route(stream, session);
+                router.route_task(stream, session).await.unwrap();
             }
         };
         let dial = async {
@@ -23621,7 +24364,7 @@ mod tests {
         let accept = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
-            router.route(stream, session);
+            router.route_task(stream, session).await.unwrap();
         };
         let dial = async {
             let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -23759,7 +24502,7 @@ mod tests {
         let accept = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
-            router.route(stream, session);
+            router.route_task(stream, session).await.unwrap();
         };
         let dial = async {
             let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -25777,8 +26520,8 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
-    #[test]
-    fn reconnect_classification_skips_the_redundant_sentinel_existence_read() {
+    #[tokio::test]
+    async fn reconnect_classification_skips_the_redundant_sentinel_existence_read() {
         let (root, shared) = catalog_test_shared("reconnect-sentinel-skip", Vec::new());
         let mut manager = registry_test_manager(Arc::clone(&shared));
         let peer_fp = manager.peer().public_key.fingerprint();
@@ -25798,8 +26541,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(shared.store.send_log_sentinel_read_counts(), (0, 0));
-        let first_sentinel_present =
-            manager.recorded_sentinel_present_for_activation(&peer_fp, peer_epoch);
+        let first_sentinel_present = manager
+            .recorded_sentinel_present_for_activation_async(&peer_fp, peer_epoch)
+            .await;
         assert!(first_sentinel_present);
         assert_eq!(
             activation_recovery_for_state(false, false, first_sentinel_present, true),
@@ -25809,8 +26553,9 @@ mod tests {
         assert_eq!(shared.store.send_log_sentinel_read_counts(), (1, 0));
 
         manager.has_connected_before = true;
-        let reconnect_sentinel_present =
-            manager.recorded_sentinel_present_for_activation(&peer_fp, peer_epoch);
+        let reconnect_sentinel_present = manager
+            .recorded_sentinel_present_for_activation_async(&peer_fp, peer_epoch)
+            .await;
         assert!(!reconnect_sentinel_present);
         assert_eq!(
             activation_recovery_for_state(true, false, reconnect_sentinel_present, true),
@@ -26280,6 +27025,36 @@ mod tests {
                 expires_at_ms: DecimalString::from(60_001),
             },
         )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn relay_receipt_wait_does_not_block_async_heartbeat() {
+        let (root, shared) = catalog_test_shared("relay-receipt-progress", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        let (park, progress) = super::async_progress_probe::probe();
+        shared
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::RdvRelayAttemptWrite, park);
+        let work =
+            tokio::spawn(
+                async move { runtime.apply_relay_grant(dormant_relay_ticket(peer)).await },
+            );
+        let progressed = progress.await.unwrap();
+        work.await.unwrap();
+        assert!(
+            progressed,
+            "relay receipt blocked the async heartbeat until the store was released"
+        );
+        assert!(
+            matches!(peer_runtime.control_rx.recv().await, Some(PeerControl::RelayGrant(ticket)) if ticket.receipt.relay_attempt_row_id().is_none())
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -29246,13 +30021,16 @@ mod tests {
         harness.cleanup();
     }
 
-    async fn advance_one_roster_retry() {
-        // Let a newly spawned retry arm its sleep before moving paused time.
+    async fn advance_one_roster_retry(router: &AcceptRouter) {
+        let before = router.inner.retry_passes.load(Ordering::SeqCst);
+        // Arm the retry's timer before advancing time, then wait for its actual
+        // store and publication pass rather than a fixed number of task yields.
         tokio::task::yield_now().await;
         tokio::time::advance(TOMBSTONE_RETRY_INITIAL).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        super::async_progress_probe::wait_until(&router.inner.retry_pass_finished, || {
+            router.inner.retry_passes.load(Ordering::SeqCst) > before
+        })
+        .await;
     }
 
     fn seed_org_member(shared: &Arc<Shared>, peer: PublicKey, epoch: u64) -> RosterEntry {
@@ -29327,7 +30105,7 @@ mod tests {
             .unwrap();
         router.publish_tombstone(peer, Some(1), "old-enrollment");
 
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
 
         assert_eq!(
             shared.store.roster_entry(peer).unwrap(),
@@ -29391,7 +30169,7 @@ mod tests {
                 .await,
             EpochPushDisposition::Refused
         );
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
 
         let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(recovered.membership_epoch, Some(2));
@@ -29449,8 +30227,8 @@ mod tests {
             EpochPushDisposition::Refused
         );
 
-        advance_one_roster_retry().await;
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
+        advance_one_roster_retry(&runtime.router).await;
 
         let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(recovered.membership_epoch, Some(3));
@@ -29514,9 +30292,9 @@ mod tests {
                 .all(|request| request.expected_predecessor.as_ref() == Some(&initial)));
         }
 
-        advance_one_roster_retry().await;
-        advance_one_roster_retry().await;
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
+        advance_one_roster_retry(&runtime.router).await;
+        advance_one_roster_retry(&runtime.router).await;
 
         let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(recovered.membership_epoch, Some(4));
@@ -29611,8 +30389,8 @@ mod tests {
         );
         let unrelated_winner = shared.store.roster_entry(peer).unwrap().unwrap();
 
-        advance_one_roster_retry().await;
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
+        advance_one_roster_retry(&runtime.router).await;
 
         assert_eq!(
             shared.store.roster_entry(peer).unwrap(),
@@ -35412,7 +36190,11 @@ mod tests {
         assert_eq!(latched.roster_version, predecessor.roster_version + 1);
         assert_eq!(runtime.effective_verified(peer), Some(false));
 
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
+        super::async_progress_probe::wait_until(&runtime.router.inner.grace_retry_finished, || {
+            runtime.router.grace_retry_counts().0 == 0
+        })
+        .await;
         let committed = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(
             committed.provenance,
@@ -35460,14 +36242,29 @@ mod tests {
         assert_eq!(runtime.router.grace_retry_counts(), (1, 1));
         assert_eq!(runtime.effective_verified(peer), Some(false));
 
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
+        super::async_progress_probe::wait_until(&runtime.router.inner.grace_retry_finished, || {
+            runtime
+                .router
+                .inner
+                .grace_retries
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .is_some_and(|state| state.active.expected_predecessor == newer)
+        })
+        .await;
         assert_eq!(
             shared.store.roster_entry(peer).unwrap(),
             Some(newer.clone())
         );
         assert_eq!(runtime.router.grace_retry_counts(), (1, 1));
 
-        advance_one_roster_retry().await;
+        advance_one_roster_retry(&runtime.router).await;
+        super::async_progress_probe::wait_until(&runtime.router.inner.grace_retry_finished, || {
+            runtime.router.grace_retry_counts().0 == 0
+        })
+        .await;
         let committed = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(
             committed.provenance,
@@ -37353,9 +38150,10 @@ mod tests {
 
         tokio::task::yield_now().await;
         tokio::time::advance(EXPOSURE_RECOVERY_RETRY_INITIAL).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        super::async_progress_probe::wait_until(&admission.changed, || {
+            !admission.exposure_retry_state().0
+        })
+        .await;
 
         assert_eq!(admission.exposure_retry_state(), (false, None, 1));
         assert_eq!(
@@ -37408,9 +38206,10 @@ mod tests {
 
         tokio::task::yield_now().await;
         tokio::time::advance(EXPOSURE_RECOVERY_RETRY_INITIAL).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        super::async_progress_probe::wait_until(&admission.changed, || {
+            !admission.exposure_retry_state().0
+        })
+        .await;
 
         assert_eq!(admission.exposure_retry_state(), (false, None, 1));
         assert_eq!(
@@ -37453,9 +38252,10 @@ mod tests {
 
         tokio::task::yield_now().await;
         tokio::time::advance(EXPOSURE_RECOVERY_RETRY_INITIAL).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        super::async_progress_probe::wait_until(&admission.changed, || {
+            !admission.exposure_retry_state().0
+        })
+        .await;
 
         assert_eq!(admission.exposure_retry_state(), (false, None, 1));
         assert_eq!(
@@ -37562,9 +38362,10 @@ mod tests {
         restarted.ensure_exposure_retry_worker();
         tokio::task::yield_now().await;
         tokio::time::advance(EXPOSURE_RECOVERY_RETRY_INITIAL).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        super::async_progress_probe::wait_until(&restarted.changed, || {
+            !restarted.exposure_retry_state().0
+        })
+        .await;
         assert_eq!(restarted.exposure_retry_state(), (false, None, 1));
         let committed = store.exposure_record(peer).unwrap().unwrap();
         assert_eq!(committed.org_grant_exposure, None);
@@ -41312,5 +42113,62 @@ mod n1_identity_tests {
         node_b.stop();
         std::fs::remove_dir_all(root_a).ok();
         std::fs::remove_dir_all(root_b).ok();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod async_progress_probe {
+    pub(crate) async fn wait_until(notify: &tokio::sync::Notify, done: impl Fn() -> bool) {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let mut watchdog = tokio::task::spawn_blocking(move || {
+            stop_rx.recv_timeout(std::time::Duration::from_secs(30))
+        });
+        loop {
+            let changed = notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if done() {
+                let _ = stop_tx.send(());
+                return;
+            }
+            tokio::select! {
+                () = &mut changed => {},
+                _ = &mut watchdog => panic!("retry completion did not arrive before the anti-hang bound"),
+            }
+        }
+    }
+
+    /// Park synchronous work until an independent task acknowledges a heartbeat.
+    /// A separate OS thread releases the park on failure so a blocked executor
+    /// cannot also prevent the test's anti-hang bound from running.
+    pub(crate) fn probe() -> (
+        impl FnOnce() + Send + 'static,
+        tokio::sync::oneshot::Receiver<bool>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (heartbeat_tx, heartbeat_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if heartbeat_rx.await.is_ok() {
+                let _ = ack_tx.send(());
+            }
+        });
+        std::thread::spawn(move || {
+            let bound = std::time::Duration::from_secs(30);
+            let progressed = entered_rx.recv_timeout(bound).is_ok()
+                && heartbeat_tx.send(()).is_ok()
+                && ack_rx.recv_timeout(bound).is_ok();
+            let _ = release_tx.send(());
+            let _ = result_tx.send(progressed);
+        });
+        (
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+            result_rx,
+        )
     }
 }

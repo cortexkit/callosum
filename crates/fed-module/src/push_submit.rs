@@ -1,5 +1,5 @@
 use super::{
-    load_credential, validate_target_x25519_pubkey_hex, HandlerOutcome, PushDeviceReader,
+    load_push_credential, validate_target_x25519_pubkey_hex, HandlerOutcome, PushDeviceReader,
     StatusCode, Value, PUSH_SUBMIT_OPERATION,
 };
 use base64::{
@@ -19,9 +19,14 @@ fn bad(message: String) -> HandlerOutcome {
     }
 }
 
+#[cfg(test)]
 fn request(body: &[u8]) -> Result<Value, String> {
     let value: Value =
         serde_json::from_slice(body).map_err(|_| "request body must be JSON".to_string())?;
+    request_value(&value)
+}
+
+fn request_value(value: &Value) -> Result<Value, String> {
     if value["method"] != PUSH_SUBMIT_OPERATION {
         return Err("method must be callosum.push_submit".into());
     }
@@ -156,15 +161,26 @@ fn caller_name(caller: Option<&Principal>) -> String {
         None => "unknown".into(),
     }
 }
+#[cfg(test)]
 pub(super) async fn handle(
     reader: Option<&PushDeviceReader>,
     caller: Option<&Principal>,
     body: &[u8],
 ) -> HandlerOutcome {
-    let request = match request(body) {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(value) => handle_value(reader, caller, &value).await,
+        Err(_) => bad("request body must be JSON".into()),
+    }
+}
+
+pub(super) async fn handle_value(
+    reader: Option<&PushDeviceReader>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    let request = match request_value(value) {
         Ok(request) => request,
         Err(error) => {
-            let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
             let target = value["params"]["target_x25519_pubkey_hex"]
                 .as_str()
                 .unwrap_or("");
@@ -191,7 +207,7 @@ pub(super) async fn handle(
             ),
         }
     } else if let Some(reader) = reader {
-        match load_credential(&reader.credential_path) {
+        match load_push_credential(reader.credential_path.clone()).await {
             Err(_) => unavailable(),
             Ok(credential) => {
                 let url = reader.base_url.join("/v1/push/submit").unwrap();
