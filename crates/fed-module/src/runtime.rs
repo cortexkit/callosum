@@ -1682,11 +1682,11 @@ impl HealthState {
             .map(|gauge| gauge.check())
     }
 
-    pub async fn snapshot_async(self: &Arc<Self>) -> serde_json::Value {
+    pub async fn report_async(self: &Arc<Self>) -> ((bool, bool), serde_json::Value) {
         // The reconciliation thread holds the profile cache while applying an
         // edit. Even a cached health read can wait for that filesystem/store work.
         let health = Arc::clone(self);
-        tokio::task::spawn_blocking(move || health.snapshot())
+        tokio::task::spawn_blocking(move || (health.status(), health.snapshot()))
             .await
             .expect("health snapshot task panicked")
     }
@@ -6094,6 +6094,7 @@ enum ActivationRecovery {
     SynchronousReconnect,
 }
 
+#[cfg(test)]
 impl ActivationRecovery {
     fn is_synchronous(self) -> bool {
         matches!(
@@ -8049,7 +8050,9 @@ impl PeerAdmission {
             // refusal or accidentally consume another generation's result.
             && state.org_transport_gate.is_admitted(generation)
             && state.session.as_ref().is_some_and(|session| {
-                session.generation == generation && !session.fence.is_cancelled()
+                session.generation == generation
+                    && !session.fence.is_cancelled()
+                    && !session.handle.is_closed()
             })
             && !matches!(
                 state.gate,
@@ -11000,6 +11003,12 @@ struct ConnectionManager {
     #[cfg(test)]
     before_recovery: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
+    before_final_activation_scan: StdMutex<Option<OneShotTestHook>>,
+    #[cfg(test)]
+    activation_buffered: Option<Arc<Notify>>,
+    #[cfg(test)]
+    activation_session_closed: Option<Arc<Notify>>,
+    #[cfg(test)]
     relay_grant_attempt: StdMutex<Option<TestRelayGrantAttempt>>,
     #[cfg(test)]
     enter_dormant_count: std::sync::atomic::AtomicUsize,
@@ -11047,6 +11056,12 @@ impl ConnectionManager {
             before_hello: StdMutex::new(None),
             #[cfg(test)]
             before_recovery: StdMutex::new(None),
+            #[cfg(test)]
+            before_final_activation_scan: StdMutex::new(None),
+            #[cfg(test)]
+            activation_buffered: None,
+            #[cfg(test)]
+            activation_session_closed: None,
             #[cfg(test)]
             relay_grant_attempt: StdMutex::new(None),
             #[cfg(test)]
@@ -12768,18 +12783,7 @@ impl ConnectionManager {
         }
 
         let pending_status = Arc::clone(&self.link.pending_status);
-        let (barrier_tx, startup_barrier) = if recovery.is_synchronous() {
-            let (tx, rx) = oneshot::channel();
-            (
-                Some(tx),
-                Some(StartupBarrier {
-                    done: rx,
-                    pending_status: Arc::clone(&pending_status),
-                }),
-            )
-        } else {
-            (None, None)
-        };
+        let (barrier_tx, startup_barrier) = activation_startup_barrier(recovery, pending_status);
 
         let driver_abort = driver_task.abort_handle();
         let session = PeerSession {
@@ -12803,7 +12807,9 @@ impl ConnectionManager {
             #[cfg(test)]
             before_confirmation_store: StdMutex::new(None),
             #[cfg(test)]
-            startup_buffered: None,
+            before_snapshot_mint: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            startup_buffered: self.activation_buffered.clone(),
             #[cfg(test)]
             snapshot_send_failures: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -12828,9 +12834,15 @@ impl ConnectionManager {
             session_close_task_id: Arc::new(StdMutex::new(None)),
         };
         let (notice_tx, notices) = mpsc::channel(1);
+        #[cfg(test)]
+        let activation_session_closed = self.activation_session_closed.clone();
         let task = tokio::spawn(async move {
             let reason = session.run_with_notice(events, notice_tx).await;
             driver_task.abort();
+            #[cfg(test)]
+            if let Some(closed) = activation_session_closed {
+                closed.notify_waiters();
+            }
             reason
         });
 
@@ -12843,8 +12855,13 @@ impl ConnectionManager {
                         match tokio::time::timeout_at(deadline.into(), recovery).await {
                             Ok(result) => result,
                             Err(_) => {
-                                task.abort();
-                                let _ = task.await;
+                                self.finish_failed_activation(
+                                    task,
+                                    &handle,
+                                    "fed_recovery_incomplete",
+                                    "session recovery deadline elapsed",
+                                )
+                                .await;
                                 driver_abort.abort();
                                 return None;
                             }
@@ -12871,10 +12888,13 @@ impl ConnectionManager {
                 &peer.name,
                 poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
             );
-            let _ = handle.bye("fed_recovery_incomplete").await;
-            self.link.admission.close("session recovery incomplete");
-            task.abort();
-            let _ = task.await;
+            self.finish_failed_activation(
+                task,
+                &handle,
+                "fed_recovery_incomplete",
+                "session recovery incomplete",
+            )
+            .await;
             driver_abort.abort();
             return None;
         }
@@ -12899,8 +12919,13 @@ impl ConnectionManager {
             }
         }
         if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            task.abort();
-            let _ = task.await;
+            self.finish_failed_activation(
+                task,
+                &handle,
+                "fed_recovery_incomplete",
+                "session activation deadline elapsed",
+            )
+            .await;
             driver_abort.abort();
             return None;
         }
@@ -12909,8 +12934,13 @@ impl ConnectionManager {
             .activate_session(admission_generation, local_max_in_flight)
             .await
         {
-            task.abort();
-            let _ = task.await;
+            self.finish_failed_activation(
+                task,
+                &handle,
+                "fed_admission_fenced",
+                "session activation was fenced",
+            )
+            .await;
             driver_abort.abort();
             return None;
         }
@@ -12933,6 +12963,22 @@ impl ConnectionManager {
             carrier,
             negotiated,
         })
+    }
+
+    async fn finish_failed_activation(
+        &self,
+        task: tokio::task::JoinHandle<CloseReason>,
+        handle: &SessionHandle,
+        code: &str,
+        reason: &str,
+    ) {
+        // Serving admission stays closed behind the startup barrier. The BYE
+        // tells the peer why activation failed. Wait for the driver's close
+        // event before fencing the transport, or the queued BYE could be lost
+        // and buffered callers would see EOF without an explicit refusal.
+        let _ = handle.bye(code).await;
+        let _ = task.await;
+        self.link.admission.close(reason);
     }
 
     async fn synchronous_recovery_barrier(
@@ -12984,7 +13030,13 @@ impl ConnectionManager {
         let store = Arc::clone(&self.runtime.shared.store);
         let peer_fp = peer_fp.to_owned();
         let admission = Arc::clone(&self.link.admission);
+        #[cfg(test)]
+        let before_scan = self.before_final_activation_scan.lock().unwrap().take();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = before_scan {
+                hook();
+            }
             let _permit = permit;
             match store.send_log_unsettled_for_peer(&peer_fp) {
                 Ok(rows) if rows.is_empty() && admission.obligations_clear() => {
@@ -13796,6 +13848,23 @@ struct StartupBarrier {
     pending_status: PendingStatusQueries,
 }
 
+// Even a clean first connection awaits store bookkeeping before serving
+// admission opens. Buffer ordinary frames until that work and activation finish;
+// hello completion alone must not allow calls to hit the still-closed gate.
+fn activation_startup_barrier(
+    _recovery: ActivationRecovery,
+    pending_status: PendingStatusQueries,
+) -> (Option<oneshot::Sender<()>>, Option<StartupBarrier>) {
+    let (tx, rx) = oneshot::channel();
+    (
+        Some(tx),
+        Some(StartupBarrier {
+            done: rx,
+            pending_status,
+        }),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PeerSessionState {
     Active,
@@ -13822,6 +13891,8 @@ struct PeerSession {
     test_effect_status_lookup_panics: Arc<AtomicBool>,
     #[cfg(test)]
     before_confirmation_store: StdMutex<Option<OneShotTestHook>>,
+    #[cfg(test)]
+    before_snapshot_mint: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
     startup_buffered: Option<Arc<Notify>>,
     #[cfg(test)]
@@ -14830,6 +14901,14 @@ impl PeerSession {
         local: &LocalCatalog,
         last_sent_catalog: &mut Option<(u64, u64)>,
     ) {
+        while self.send_snapshot_once(local, last_sent_catalog).await {}
+    }
+
+    async fn send_snapshot_once(
+        &self,
+        local: &LocalCatalog,
+        last_sent_catalog: &mut Option<(u64, u64)>,
+    ) -> bool {
         let authority = self.link.admission.authority_snapshot();
         let catalog_key = (local.generation, authority.authority_generation);
         if last_sent_catalog.is_some_and(|sent_key| sent_key == catalog_key) {
@@ -14840,7 +14919,7 @@ impl PeerSession {
             // `authority_generation`. An unchanged key therefore has the same
             // suppression verdict, so skipping its computation is safe. If the
             // daemon generation contract weakens, this check has no fallback.
-            return;
+            return false;
         }
         #[cfg(test)]
         self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
@@ -14903,19 +14982,44 @@ impl PeerSession {
         };
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
             *last_sent_catalog = Some(catalog_key);
-            return;
+            return self
+                .link
+                .admission
+                .authority_snapshot()
+                .authority_generation
+                != authority.authority_generation;
         }
         let store = Arc::clone(&self.shared.store);
-        let generation = match tokio::task::spawn_blocking(move || store.next_catalog_generation())
-            .await
-            .expect("catalog generation task panicked")
+        #[cfg(test)]
+        let before_mint = self.before_snapshot_mint.lock().unwrap().take();
+        let generation = match tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = before_mint {
+                hook();
+            }
+            store.next_catalog_generation()
+        })
+        .await
+        .expect("catalog generation task panicked")
         {
             Ok(g) => g,
             Err(e) => {
                 tracing::error!(target: "runtime", "catalog generation mint failed: {e}");
-                return;
+                return false;
             }
         };
+        // The durable counter can wait behind another store transaction while
+        // exposure changes. Rebuild before publishing a body captured under the
+        // older authority; its notification may arrive while this task is busy.
+        if self
+            .link
+            .admission
+            .authority_snapshot()
+            .authority_generation
+            != authority.authority_generation
+        {
+            return true;
+        }
         if self
             .send_catalog_frame(OutboundFrame {
                 header_json: catalog_header(generation),
@@ -14925,6 +15029,11 @@ impl PeerSession {
         {
             *last_sent_catalog = Some(catalog_key);
         }
+        self.link
+            .admission
+            .authority_snapshot()
+            .authority_generation
+            != authority.authority_generation
     }
 
     async fn send_catalog_frame(&self, frame: OutboundFrame) -> bool {
@@ -17750,7 +17859,7 @@ mod tests {
         .unwrap();
         let (park, progress) = super::async_progress_probe::probe();
         *health.before_profile_snapshot.lock().unwrap() = Some(Box::new(park));
-        let work = tokio::spawn(async move { health.snapshot_async().await });
+        let work = tokio::spawn(async move { health.report_async().await });
         let progressed = progress.await.unwrap();
         release_tx.send(()).unwrap();
         work.await.unwrap();
@@ -20046,6 +20155,11 @@ mod tests {
 
     impl ActivationPeer {
         async fn next_frame(&mut self, within: Duration) -> FedFrame {
+            self.next_frame_with_message(within, "activation peer frame timed out or closed")
+                .await
+        }
+
+        async fn next_frame_with_message(&mut self, within: Duration, failure: &str) -> FedFrame {
             if let Some(frame) = self.pending.pop_front() {
                 return frame;
             }
@@ -20059,8 +20173,8 @@ mod tests {
                         .recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext),
                 )
                 .await
-                .expect("activation peer frame timed out")
-                .unwrap();
+                .expect(failure)
+                .expect(failure);
                 self.pending
                     .extend(self.assembler.feed(&plaintext).unwrap());
                 if let Some(frame) = self.pending.pop_front() {
@@ -20416,6 +20530,8 @@ mod tests {
                 test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 before_confirmation_store: StdMutex::new(None),
+                #[cfg(test)]
+                before_snapshot_mint: Arc::new(StdMutex::new(None)),
                 startup_buffered,
                 snapshot_send_failures: Arc::new(AtomicU64::new(0)),
                 snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
@@ -20577,6 +20693,20 @@ mod tests {
                 let frames = self.peer_assembler.feed(&plaintext).unwrap();
                 self.peer_pending.extend(frames);
                 if let Some(frame) = self.peer_pending.pop_front() {
+                    return frame;
+                }
+            }
+        }
+
+        async fn next_peer_catalog_frame(&mut self) -> FedFrame {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let frame = self
+                    .next_peer_frame(
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await;
+                if !matches!(frame.header, FedHeader::Keepalive { .. }) {
                     return frame;
                 }
             }
@@ -23251,6 +23381,161 @@ mod tests {
             .expect("startup buffering session did not close")
             .unwrap();
         harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn background_activation_buffers_calls_until_admission_opens() {
+        for phase in 0..3 {
+            let fail_activation = phase == 1;
+            let close_before_activation = phase == 2;
+            let (root, store, mut manager, prepared, mut peer_wire, _) =
+                first_clean_activation_fixture().await;
+            let admission = Arc::clone(&manager.link.admission);
+            let dispatch = Arc::clone(&manager.runtime.shared.dispatch);
+            let shutdown = manager.runtime.shared.shutdown.clone();
+            let peer_fp = manager.peer().public_key.fingerprint();
+            let buffered = Arc::new(Notify::new());
+            let buffered_signal = buffered.notified();
+            manager.activation_buffered = Some(Arc::clone(&buffered));
+            let closed = Arc::new(Notify::new());
+            let closed_signal = closed.notified();
+            manager.activation_session_closed = Some(Arc::clone(&closed));
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *manager.before_final_activation_scan.lock().unwrap() = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                release_rx.recv().unwrap();
+            }));
+            let activation = tokio::spawn(async move {
+                let active = manager
+                    .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
+                    .await;
+                (manager, active)
+            });
+            timeout(Duration::from_secs(30), entered_rx)
+                .await
+                .expect("background final scan was not reached")
+                .unwrap();
+            assert!(
+                !admission
+                    .state
+                    .lock()
+                    .unwrap()
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .serving_admission_open
+            );
+            let header = call_header(
+                INC_B,
+                181,
+                "remote",
+                Some(&CallSurface::Tool),
+                Some(false),
+                None,
+                30_000,
+            );
+            peer_wire
+                .noise
+                .send_all(
+                    &mut peer_wire.stream,
+                    &encode_frame(&header, &call_body("mutate")),
+                )
+                .await
+                .unwrap();
+            let early_close = timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    () = buffered_signal => None,
+                    frame = async {
+                        loop {
+                            let frame = peer_wire.next_frame(Duration::from_secs(30)).await;
+                            if matches!(frame.header, FedHeader::Bye { .. } | FedHeader::CallFrame { .. }) { return frame; }
+                        }
+                    } => Some(frame),
+                }
+            }).await.expect("early call was neither buffered nor refused");
+            if fail_activation {
+                let store = Arc::clone(&store);
+                let peer_fp = peer_fp.clone();
+                tokio::task::spawn_blocking(move || {
+                    store
+                        .send_log_intent(
+                            &peer_fp,
+                            INC_B,
+                            "new-obligation",
+                            &EffectRef {
+                                incarnation: store.incarnation().to_string(),
+                                seq: 1,
+                            },
+                            "remote",
+                            "mutate",
+                        )
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+            }
+            if close_before_activation {
+                peer_wire.send_bye().await;
+                timeout(Duration::from_secs(30), closed_signal)
+                    .await
+                    .expect("session did not close behind the activation barrier");
+            }
+            let _ = release_tx.send(());
+            assert!(early_close.is_none(), "clean activation must buffer calls instead of returning fed_admission_fenced: {:?}", early_close.map(|frame| frame.header));
+            assert_eq!(
+                dispatch.dispatched_calls(),
+                0,
+                "buffered activation call must not dispatch under closed admission"
+            );
+            let (_manager, active) = activation.await.unwrap();
+            if close_before_activation {
+                assert!(
+                    active.is_none(),
+                    "a session closed during activation must not reopen admission"
+                );
+                assert_eq!(dispatch.dispatched_calls(), 0);
+                shutdown.cancel();
+                std::fs::remove_dir_all(root).ok();
+                continue;
+            }
+            let terminal = loop {
+                let frame = peer_wire.next_frame_with_message(Duration::from_secs(30), "failed activation must explicitly refuse buffered calls before closing the wire").await;
+                if matches!(
+                    frame.header,
+                    FedHeader::Bye { .. } | FedHeader::CallFrame { .. }
+                ) {
+                    break frame;
+                }
+            };
+            if fail_activation {
+                assert!(active.is_none());
+                assert!(
+                    matches!(terminal.header, FedHeader::Bye { ref code, .. } if code == "fed_recovery_incomplete"),
+                    "failed activation must explicitly refuse buffered calls, got {:?}",
+                    terminal.header
+                );
+                assert_eq!(dispatch.dispatched_calls(), 0);
+            } else {
+                assert!(
+                    matches!(terminal.header, FedHeader::CallFrame { ref effect, kind: CallFrameKind::Error, .. } if effect.seq == 181),
+                    "buffered call must reach ordinary post-activation refusal, got {:?}",
+                    terminal.header
+                );
+                assert_ne!(
+                    serde_json::from_slice::<serde_json::Value>(&terminal.body).unwrap()["error"]
+                        ["code"],
+                    "fed_admission_fenced"
+                );
+                peer_wire.send_bye().await;
+                timeout(Duration::from_secs(30), active.unwrap().task)
+                    .await
+                    .expect("activated session did not close")
+                    .unwrap();
+            }
+            shutdown.cancel();
+            std::fs::remove_dir_all(root).ok();
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -26573,8 +26858,14 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn first_clean_activation_does_not_reconcile_a_live_armed_intent() {
+    async fn first_clean_activation_fixture() -> (
+        PathBuf,
+        Arc<FedStore>,
+        ConnectionManager,
+        PreparedSession,
+        ActivationPeer,
+        Arc<HealthState>,
+    ) {
         let root = temp_dir("first-clean-activation");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         let local_key = Arc::new(DeviceKeypair::generate().unwrap());
@@ -26623,7 +26914,7 @@ mod tests {
         );
         let local_negotiated = local_negotiated.unwrap();
         let peer_negotiated = peer_negotiated.unwrap();
-        let mut peer_wire = ActivationPeer {
+        let peer_wire = ActivationPeer {
             stream: peer_stream,
             noise: peer_noise,
             records: RecordReader::new(),
@@ -26671,7 +26962,7 @@ mod tests {
             accepted_rx,
             control_rx,
         };
-        let mut manager = ConnectionManager::new(runtime);
+        let manager = ConnectionManager::new(runtime);
         let durable_unsettled = store.send_log_has_unsettled_for_peer(&peer_fp).unwrap();
         let sentinel_present = store
             .send_log_has_recorded_for_epoch(&peer_fp, &local_negotiated.peer_ledger_epoch)
@@ -26695,6 +26986,16 @@ mod tests {
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
         };
+        (root, store, manager, prepared, peer_wire, health)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_clean_activation_does_not_reconcile_a_live_armed_intent() {
+        let (root, store, mut manager, prepared, mut peer_wire, health) =
+            first_clean_activation_fixture().await;
+        let peer_fp = manager.peer().public_key.fingerprint();
+        let shutdown = manager.runtime.shared.shutdown.clone();
+        let recovery = ActivationRecovery::Background;
         let active = manager
             .activate_prepared_with_recovery(prepared, recovery, None)
             .await
@@ -39348,7 +39649,10 @@ mod tests {
         harness.cleanup();
     }
 
-    #[tokio::test(start_paused = true)]
+    // The compare-and-swap hook controls the race. SQLite runs on real blocking
+    // threads, so frame reads use a wall-clock anti-hang bound rather than
+    // auto-advancing paused time while a store task is still pending.
+    #[tokio::test]
     async fn lower_generation_cas_winner_after_static_catalog_bump_republishes_winner() {
         let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
         let (session, events, _dispatch, _link) = harness.peer_session(None, None);
@@ -39377,13 +39681,13 @@ mod tests {
             .unwrap()
             .admission = Arc::clone(&admission);
         let task = tokio::spawn(session.run(events));
-        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let _ = harness.next_peer_catalog_frame().await;
         let mut candidate = runtime.shared.profile.clone();
         candidate.peers[0]
             .expose
             .push(exposure_entry("remote", "added"));
         assert_eq!(runtime.apply(&candidate), Ok(()));
-        let (_, added) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (_, added) = catalog_frame(harness.next_peer_catalog_frame().await);
         assert!(added["modules"][0]["tools"]
             .as_array()
             .unwrap()
@@ -39423,7 +39727,7 @@ mod tests {
         );
         let mut saw_winner = false;
         for _ in 0..3 {
-            let (_, body) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+            let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
             if body["modules"].as_array().unwrap().iter().any(|module| {
                 module["tools"]
                     .as_array()
@@ -39441,6 +39745,58 @@ mod tests {
         );
         shutdown.cancel();
         let _ = task.await.unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn snapshot_store_wait_rechecks_authority_before_publication() {
+        let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let local = sender_local_catalog(
+            7,
+            vec![sender_local_module(
+                "remote".into(),
+                vec!["mutate".into(), "winner".into()],
+                Vec::new(),
+            )],
+        );
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+        runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&session.peer.public_key)
+            .unwrap()
+            .admission = Arc::clone(&harness.admission);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *session.before_snapshot_mint.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        let work = tokio::spawn(async move {
+            let mut last_sent = None;
+            session.send_snapshot(&local, &mut last_sent).await;
+        });
+        timeout(Duration::from_secs(30), entered_rx)
+            .await
+            .expect("snapshot generation mint was not reached")
+            .unwrap();
+        let mut changed = runtime.shared.profile.clone();
+        changed.peers[0].expose = vec![exposure_entry("remote", "winner")];
+        assert_eq!(runtime.apply(&changed), Ok(()));
+        release_tx.send(()).unwrap();
+        work.await.unwrap();
+        let (_, body) = catalog_frame(harness.next_peer_frame(Duration::from_secs(30)).await);
+        let tools = body["modules"][0]["tools"].as_array().unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["winner"],
+            "snapshot published stale exposure captured before store work"
+        );
         harness.cleanup();
     }
 

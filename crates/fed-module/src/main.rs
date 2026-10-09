@@ -901,7 +901,7 @@ impl ModuleHandler for FedModuleHandler {
         // AND at least one genuinely down; awaiting_dial is neutral because an
         // accept-only peer parks there forever by design waiting for the remote
         // to dial, and a Failing self-report risks a reap that drops the listener.
-        let (all_down, some_down) = self.state.health.status();
+        let ((all_down, some_down), metrics) = self.state.health.report_async().await;
         subc_protocol::session::HealthReport {
             status: if all_down {
                 subc_protocol::session::HealthStatus::Failing
@@ -911,7 +911,7 @@ impl ModuleHandler for FedModuleHandler {
                 subc_protocol::session::HealthStatus::Ok
             },
             detail: None,
-            metrics: Some(self.state.health.snapshot_async().await),
+            metrics: Some(metrics),
         }
     }
 

@@ -81,6 +81,8 @@ const DRAINING_MESSAGE: &str = "serving module is draining";
 pub struct ServingDrain {
     draining: AtomicBool,
     ledgered_in_flight: AtomicU64,
+    #[cfg(test)]
+    completion_changed: tokio::sync::Notify,
 }
 
 impl ServingDrain {
@@ -106,6 +108,8 @@ impl ServingDrain {
 
     fn hold_ledgered(self: &Arc<Self>) -> LedgeredInFlight {
         self.ledgered_in_flight.fetch_add(1, AtomicOrdering::SeqCst);
+        #[cfg(test)]
+        self.completion_changed.notify_waiters();
         LedgeredInFlight {
             drain: Arc::clone(self),
         }
@@ -125,6 +129,8 @@ impl Drop for LedgeredInFlight {
         self.drain
             .ledgered_in_flight
             .fetch_sub(1, AtomicOrdering::SeqCst);
+        #[cfg(test)]
+        self.drain.completion_changed.notify_waiters();
     }
 }
 
@@ -7764,31 +7770,20 @@ mod tests {
             Duration::from_millis(500),
         ));
         let (store, dir) = temp_store("ledger-truth");
-        let (fwd, mut rx) = ledger_forwarder(
+        let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
             Arc::clone(&store),
-            4,
-            64,
-            u64::MAX,
             Duration::from_secs(5),
         );
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
         inbound.deadline_ms = 250;
         fwd.on_call(peer, inbound).await;
-
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_deadline");
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !dispatch.completed() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
+        // Dispatch completion does not imply that the blocking ledger write has
+        // finished. The gauge falls only after recording or abandoning the row.
+        wait_for_gauge(&drain, 0).await;
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
@@ -7801,9 +7796,7 @@ mod tests {
             vec!["allowed", "settled"]
         );
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                .await
-                .is_err(),
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
             "the late truth must not emit a second call_frame"
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -8408,21 +8401,13 @@ mod tests {
         .unwrap()
     }
 
-    /// The gauge is released by the dispatch task after the terminal is
-    /// queued, so a test that has just read the terminal waits for it here.
+    /// Wait for the dispatch task to release its post-settlement gauge, rather
+    /// than infer durable completion from how long the module call has finished.
     async fn wait_for_gauge(drain: &ServingDrain, expected: u64) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while drain.ledgered_in_flight() != expected {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
+        crate::runtime::async_progress_probe::wait_until(&drain.completion_changed, || {
+            drain.ledgered_in_flight() == expected
         })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "ledgered_in_flight stayed at {} instead of reaching {expected}",
-                drain.ledgered_in_flight()
-            )
-        });
+        .await;
     }
 
     #[tokio::test]
