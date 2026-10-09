@@ -17855,7 +17855,7 @@ mod tests {
         assert_eq!(state.origin_send_log.recorded_body_bytes, 8);
     }
 
-        #[tokio::test(start_paused = true)]
+    #[tokio::test(start_paused = true)]
     async fn guard_only_notifications_do_not_take_catalog_authority_snapshot() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, _dispatch, link) = harness.peer_session(None, None);
@@ -17902,7 +17902,10 @@ mod tests {
                 );
             }
         });
-        async fn drive(tx: &mpsc::Sender<Drive>, request: fn(oneshot::Sender<u64>) -> Drive) -> u64 {
+        async fn drive(
+            tx: &mpsc::Sender<Drive>,
+            request: fn(oneshot::Sender<u64>) -> Drive,
+        ) -> u64 {
             let (done, wait) = oneshot::channel();
             tx.send(request(done)).await.unwrap();
             tokio::time::timeout(Duration::from_secs(30), wait)
@@ -17910,11 +17913,13 @@ mod tests {
                 .unwrap()
                 .unwrap()
         }
-        // Startup takes two snapshot passes: the retained catalog is sent before
-        // the loop starts, and the maintenance interval's immediate first tick
-        // takes another. Their store work finishes on the blocking pool across
-        // later polls, so measure only once both passes report completion. The
-        // paused clock keeps the next maintenance tick from intervening.
+        // Startup takes two snapshot passes: one sends the retained catalog
+        // before the session loop starts, and the maintenance interval's
+        // immediate first tick takes another. Each pass's store work runs on the
+        // blocking pool, so a single manual poll of the session does not finish
+        // it; run the session until both passes report completion before taking
+        // the baseline. The paused clock keeps a later maintenance tick from
+        // adding passes while the guard-only wakes are measured.
         let before = drive(&drive_tx, |done| Drive::UntilPasses(2, done)).await;
         for _ in 0..8 {
             drop(link.admission.mint_guard(0));
@@ -39869,10 +39874,11 @@ mod tests {
     }
 
     // Authority changes reach the session loop through `notify_waiters`, which
-    // only wakes a future registered at that moment. The session loop is parked
-    // in a keepalive confirmation's store step (on the blocking pool) while the
-    // exposure widens, so the change must still be republished once the step
-    // returns, without falling back to the periodic maintenance tick.
+    // only wakes a waiter registered at that moment. Here the loop is parked in
+    // the blocking-pool store step that records a keepalive's confirmed
+    // watermark while the peer's exposure widens. The loop must still send the
+    // widened catalog once that store step returns, without relying on the
+    // periodic maintenance tick to notice the change.
     #[tokio::test(start_paused = true)]
     async fn exposure_change_during_session_store_step_republishes_without_maintenance_tick() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -39914,8 +39920,10 @@ mod tests {
         let (_, first) = catalog_frame(harness.next_peer_catalog_frame().await);
         assert_eq!(first["modules"][0]["tools"].as_array().unwrap().len(), 1);
 
-        // A bare keepalive stays inside the session driver; a confirmed
-        // watermark makes it a session event that takes the store step.
+        // The session driver absorbs a keepalive without confirmations. One
+        // carrying a confirmed watermark (the highest effect the peer has
+        // acknowledged) is delivered to the session loop, which records it in
+        // the store step held by the hook above.
         let watermark = EffectRef {
             incarnation: INC_B.to_string(),
             seq: 1,
@@ -39936,8 +39944,9 @@ mod tests {
             .expose
             .push(exposure_entry("remote", "added"));
         assert_eq!(runtime.apply(&candidate), Ok(()));
-        // The change must be published while the store step is still held;
-        // otherwise the loop would simply observe it on its next select.
+        // The exposure change must be published while the keepalive store step
+        // is still held; a change published after release would be seen by the
+        // loop's next select and prove nothing about the held window.
         assert!(harness.admission.authority_snapshot().authority_generation > before);
         release_tx.send(()).unwrap();
 
