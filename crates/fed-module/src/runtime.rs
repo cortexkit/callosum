@@ -12687,6 +12687,8 @@ impl ConnectionManager {
             #[cfg(test)]
             snapshot_build_attempts: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
+            snapshot_passes_completed: Arc::new(watch::channel(0).0),
+            #[cfg(test)]
             session_loop_task_id: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             forwarder_output_wait: Arc::new(StdMutex::new(None)),
@@ -13766,6 +13768,8 @@ struct PeerSession {
     #[cfg(test)]
     snapshot_build_attempts: Arc<AtomicU64>,
     #[cfg(test)]
+    snapshot_passes_completed: Arc<watch::Sender<u64>>,
+    #[cfg(test)]
     session_loop_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
     #[cfg(test)]
     forwarder_output_wait: Arc<StdMutex<Option<TestStageWait>>>,
@@ -14777,6 +14781,12 @@ impl PeerSession {
         last_sent_catalog: &mut Option<(u64, u64)>,
     ) {
         while self.send_snapshot_once(local, last_sent_catalog).await {}
+        // The store work inside a pass runs on the blocking pool, so a test
+        // cannot tell from its own polls when a pass has finished. Counting
+        // finished passes gives it an explicit point to wait for.
+        #[cfg(test)]
+        self.snapshot_passes_completed
+            .send_modify(|passes| *passes += 1);
     }
 
     async fn send_snapshot_once(
@@ -17845,7 +17855,7 @@ mod tests {
         assert_eq!(state.origin_send_log.recorded_body_bytes, 8);
     }
 
-    #[tokio::test(start_paused = true)]
+        #[tokio::test(start_paused = true)]
     async fn guard_only_notifications_do_not_take_catalog_authority_snapshot() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, _dispatch, link) = harness.peer_session(None, None);
@@ -17853,13 +17863,38 @@ mod tests {
             .shared
             .catalog_tx
             .send_replace(Some(Ok(Arc::new(local_catalog(1)))));
-        let (poll_tx, mut poll_rx) = mpsc::channel::<oneshot::Sender<u64>>(1);
+        let mut passes = session.snapshot_passes_completed.subscribe();
+        enum Drive {
+            // Poll the session once, then report the authority read count.
+            Once(oneshot::Sender<u64>),
+            // Run the session until this many snapshot passes have finished,
+            // then report the authority read count.
+            UntilPasses(u64, oneshot::Sender<u64>),
+        }
+        let (drive_tx, mut drive_rx) = mpsc::channel::<Drive>(1);
         let admission = Arc::clone(&link.admission);
         let task = tokio::spawn(async move {
             let run = session.run(events);
             tokio::pin!(run);
-            while let Some(done) = poll_rx.recv().await {
-                assert!(futures_util::poll!(run.as_mut()).is_pending());
+            while let Some(drive) = drive_rx.recv().await {
+                let done = match drive {
+                    Drive::Once(done) => {
+                        assert!(futures_util::poll!(run.as_mut()).is_pending());
+                        done
+                    }
+                    Drive::UntilPasses(target, done) => {
+                        tokio::select! {
+                            biased;
+                            reached = passes.wait_for(|finished| *finished >= target) => {
+                                reached.expect("snapshot pass counter closed");
+                            }
+                            reason = run.as_mut() => {
+                                panic!("session ended before its startup snapshots: {reason:?}")
+                            }
+                        }
+                        done
+                    }
+                };
                 let _ = done.send(
                     admission
                         .authority_snapshot_attempts
@@ -17867,23 +17902,24 @@ mod tests {
                 );
             }
         });
-        async fn poll_loop(tx: &mpsc::Sender<oneshot::Sender<u64>>) -> u64 {
+        async fn drive(tx: &mpsc::Sender<Drive>, request: fn(oneshot::Sender<u64>) -> Drive) -> u64 {
             let (done, wait) = oneshot::channel();
-            tx.send(done).await.unwrap();
+            tx.send(request(done)).await.unwrap();
             tokio::time::timeout(Duration::from_secs(30), wait)
                 .await
                 .unwrap()
                 .unwrap()
         }
-        poll_loop(&poll_tx).await;
-        // Consume the interval's immediate startup tick before measuring guard
-        // wakes; the paused clock prevents later maintenance ticks intervening.
-        tokio::time::advance(Duration::ZERO).await;
-        let before = poll_loop(&poll_tx).await;
+        // Startup takes two snapshot passes: the retained catalog is sent before
+        // the loop starts, and the maintenance interval's immediate first tick
+        // takes another. Their store work finishes on the blocking pool across
+        // later polls, so measure only once both passes report completion. The
+        // paused clock keeps the next maintenance tick from intervening.
+        let before = drive(&drive_tx, |done| Drive::UntilPasses(2, done)).await;
         for _ in 0..8 {
             drop(link.admission.mint_guard(0));
             assert_eq!(
-                poll_loop(&poll_tx).await,
+                drive(&drive_tx, Drive::Once).await,
                 before,
                 "guard-only wakes must not take the catalog authority snapshot"
             );
@@ -17891,10 +17927,10 @@ mod tests {
         link.admission
             .set_org_grant_exposure(Some(vec![]), ExposureProvenance::OrgGrant);
         assert!(
-            poll_loop(&poll_tx).await > before,
+            drive(&drive_tx, Drive::Once).await > before,
             "exposure authority must still wake catalog publication"
         );
-        drop(poll_tx);
+        drop(drive_tx);
         task.await.unwrap();
         harness.cleanup();
     }
@@ -20669,6 +20705,7 @@ mod tests {
                 snapshot_send_failures: Arc::new(AtomicU64::new(0)),
                 snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
                 snapshot_build_attempts: Arc::new(AtomicU64::new(0)),
+                snapshot_passes_completed: Arc::new(watch::channel(0).0),
                 session_loop_task_id: Arc::new(StdMutex::new(None)),
                 forwarder_output_wait: Arc::new(StdMutex::new(None)),
                 inline_forwarder_output_wait: Arc::new(StdMutex::new(None)),
