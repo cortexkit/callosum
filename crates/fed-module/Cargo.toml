@@ -81,6 +81,7 @@ sha2 = { workspace = true }
 signal-hook = "0.3"
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["hooks"] }
 cortexkit-test-support = "0.1.1"
 # The end-to-end rigs spawn `ck-subc` with tokio::process. The feature was
 # reaching this crate through the now-removed subc-core dev-dep's own tokio
