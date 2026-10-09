@@ -106,7 +106,8 @@ use crate::{
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
     profile_health::{ProfileHealthGauge, ProfileHealthStatus},
     rdv_relay::{
-        connect_relay_noise, RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole,
+        connect_relay_noise_with_store, RelayControlHandle, RelayDialError, RelayGrantTicket,
+        RelayNoiseRole,
     },
     reachability::{PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES},
     recovery::{
@@ -11761,7 +11762,7 @@ impl ConnectionManager {
         }
 
         let role = RelayNoiseRole::for_side(ticket.grant.side);
-        match connect_relay_noise(keypair, peer_key, &ticket, role).await {
+        match connect_relay_noise_with_store(keypair, peer_key, &ticket, role, Some(store)).await {
             Ok((stream, noise)) => {
                 if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
                     if let Err(error) =

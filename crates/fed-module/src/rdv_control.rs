@@ -2253,6 +2253,16 @@ impl Ipv4Subnet {
     fn prefix_len(self) -> u8 {
         u32::from(self.netmask).count_ones() as u8
     }
+
+    fn is_network_or_broadcast(self) -> bool {
+        if self.prefix_len() > 30 {
+            return false;
+        }
+        let address = u32::from(self.address);
+        let mask = u32::from(self.netmask);
+        let network = address & mask;
+        address == network || address == (network | !mask)
+    }
 }
 
 /// The candidate advertisement this node would publish: the listen port plus the
@@ -3083,6 +3093,18 @@ fn candidates_from_interface_table(
     for interface in &table.interfaces {
         let is_default_route = interface.name == table.default_interface;
         for &ip in &interface.addresses {
+            // Use the OS-provided mask, not address shape: a bridge can hold
+            // its subnet's network or broadcast address, neither a dial target.
+            // /31 and /32 have no such reserved endpoints (RFC 3021).
+            if let IpAddr::V4(address) = ip {
+                if interface
+                    .ipv4_subnets
+                    .iter()
+                    .any(|subnet| subnet.address == address && subnet.is_network_or_broadcast())
+                {
+                    continue;
+                }
+            }
             // RFC 4941 privacy addresses rotate by design, so they cannot remain
             // dependable inbound dial candidates for either cloud discovery or mDNS.
             if interface.temporary_addresses.contains(&ip) || !seen.insert(ip) {
@@ -9033,6 +9055,69 @@ mod tests {
             lan_addresses(&set.lan_candidates),
             ["10.0.0.8:7841", "172.17.0.1:7841"]
         );
+    }
+
+    #[test]
+    fn ipv4_network_and_broadcast_addresses_are_not_lan_candidates() {
+        for (address, prefix, should_publish) in [
+            ("192.168.215.0", 24, false),
+            ("192.168.215.255", 24, false),
+            ("192.168.215.42", 24, true),
+            ("192.168.215.0", 30, false),
+            ("192.168.215.3", 30, false),
+            ("192.168.215.0", 31, true),
+            ("192.168.215.1", 31, true),
+            ("192.168.215.254", 31, true),
+            ("192.168.215.255", 31, true),
+            ("192.168.215.0", 32, true),
+            ("192.168.215.255", 32, true),
+            ("192.168.215.0", 16, true),
+            ("192.168.215.255", 16, true),
+            ("192.168.0.0", 16, false),
+            ("192.168.255.255", 16, false),
+        ] {
+            let interfaces = interface_records(
+                vec![default_net::Interface {
+                    index: 103,
+                    name: "bridge103".to_string(),
+                    friendly_name: None,
+                    description: None,
+                    if_type: default_net::interface::InterfaceType::Ethernet,
+                    mac_addr: None,
+                    ipv4: vec![default_net::ip::Ipv4Net::new(
+                        address.parse().unwrap(),
+                        prefix,
+                    )],
+                    ipv6: Vec::new(),
+                    flags: 0,
+                    transmit_speed: None,
+                    receive_speed: None,
+                    gateway: None,
+                }],
+                Ok(Ipv6AddressFlagsByInterface::default()),
+            );
+            assert_eq!(interfaces[0].addresses.len(), 1);
+            assert_eq!(interfaces[0].ipv4_subnets[0].prefix_len(), prefix);
+            let table = InterfaceTable {
+                default_interface: "en0".to_string(),
+                interfaces,
+            };
+            let (port, lan, public) = candidates_from_interface_table(7841, &table);
+            assert_eq!(port, 7841);
+            assert!(public.is_empty());
+            if should_publish {
+                assert_eq!(
+                    lan_addresses(&lan),
+                    [format!("{address}:7841")],
+                    "host address must remain published: {address}/{prefix}"
+                );
+            } else {
+                assert!(
+                    lan.is_empty(),
+                    "IPv4 network or broadcast address must not be published: {address}/{prefix}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -32,6 +32,8 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
+use crate::store::{FedStore, RelayAttemptStage};
+
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_POP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_READY_TIMEOUT_CAP: Duration = Duration::from_secs(60);
@@ -238,6 +240,16 @@ pub async fn connect_relay_noise(
     ticket: &RelayGrantTicket,
     role: RelayNoiseRole,
 ) -> Result<(RelayCarrier, NoiseSession), RelayDialError> {
+    connect_relay_noise_with_store(keypair, peer_key, ticket, role, None).await
+}
+
+pub(crate) async fn connect_relay_noise_with_store(
+    keypair: &DeviceKeypair,
+    peer_key: PublicKey,
+    ticket: &RelayGrantTicket,
+    role: RelayNoiseRole,
+    store: Option<&FedStore>,
+) -> Result<(RelayCarrier, NoiseSession), RelayDialError> {
     let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
         .map_err(|e| RelayDialError::BadGrant(format!("grant peer is not a public key: {e}")))?;
     if grant_peer != peer_key {
@@ -246,7 +258,7 @@ pub async fn connect_relay_noise(
         ));
     }
 
-    let mut carrier = connect_relay_carrier(keypair, ticket).await?;
+    let mut carrier = connect_relay_carrier(keypair, ticket, store).await?;
     let noise = match role {
         RelayNoiseRole::Initiator => initiate(&mut carrier, keypair, peer_key)
             .await
@@ -383,9 +395,10 @@ fn same_relay_origin(
 async fn connect_relay_carrier(
     keypair: &DeviceKeypair,
     ticket: &RelayGrantTicket,
+    store: Option<&FedStore>,
 ) -> Result<RelayCarrier, RelayDialError> {
     let ready_deadline = relay_setup_deadline(ticket)?;
-    connect_relay_carrier_with_ready_deadline(keypair, ticket, ready_deadline).await
+    connect_relay_carrier_with_ready_deadline(keypair, ticket, ready_deadline, store).await
 }
 
 fn relay_setup_deadline(ticket: &RelayGrantTicket) -> Result<Instant, RelayDialError> {
@@ -417,6 +430,7 @@ async fn connect_relay_carrier_with_ready_deadline(
     keypair: &DeviceKeypair,
     ticket: &RelayGrantTicket,
     ready_deadline: Instant,
+    store: Option<&FedStore>,
 ) -> Result<RelayCarrier, RelayDialError> {
     let relay_pipe_url = relay_pipe_url(ticket)?;
     let raw_token = URL_SAFE_NO_PAD
@@ -439,6 +453,7 @@ async fn connect_relay_carrier_with_ready_deadline(
     .await
     .map_err(|_| RelayDialError::WebSocket("connect timeout".to_string()))?
     .map_err(|e| RelayDialError::WebSocket(format!("connect: {e}")))?;
+    record_relay_attempt_stage(store, ticket, RelayAttemptStage::PipeOpen);
 
     let challenge = tokio::time::timeout_at(
         setup_stage_deadline(ready_deadline, RELAY_POP_TIMEOUT),
@@ -479,6 +494,7 @@ async fn connect_relay_carrier_with_ready_deadline(
     tokio::time::timeout_at(ready_deadline, read_relay_ready(&mut ws))
         .await
         .map_err(|_| RelayDialError::ReadyTimeout)??;
+    record_relay_attempt_stage(store, ticket, RelayAttemptStage::RelayReady);
 
     Ok(WsCarrier::new(ws))
 }
@@ -489,7 +505,28 @@ async fn connect_relay_carrier_with_ready_timeout(
     ticket: &RelayGrantTicket,
     ready_timeout: Duration,
 ) -> Result<RelayCarrier, RelayDialError> {
-    connect_relay_carrier_with_ready_deadline(keypair, ticket, Instant::now() + ready_timeout).await
+    connect_relay_carrier_with_ready_deadline(keypair, ticket, Instant::now() + ready_timeout, None)
+        .await
+}
+
+fn record_relay_attempt_stage(
+    store: Option<&FedStore>,
+    ticket: &RelayGrantTicket,
+    stage: RelayAttemptStage,
+) {
+    let local_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    if let (Some(store), Some(row_id)) = (store, ticket.receipt.relay_attempt_row_id()) {
+        if let Err(error) = store.rdv_mark_relay_attempt_stage(row_id, stage, local_at_ms) {
+            // A missing diagnostic stamp must not prevent redemption of the grant.
+            tracing::warn!(target: "rdv-relay",
+                "dropping relay-attempt {stage:?} stamp for pipe {}: {error}",
+                ticket.grant.pipe_id
+            );
+        }
+    }
 }
 
 async fn read_relay_challenge(ws: &mut RelayWebSocket) -> Result<RelayChallenge, RelayDialError> {
@@ -567,6 +604,7 @@ fn map_noise_error(error: TransportError) -> RelayDialError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::{
         profile::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT},
         rdv::{parse_client_message, DecimalString},
@@ -581,6 +619,35 @@ mod tests {
     const PIPE_ID: &str = "01JTESTRELAYPIPE0000000000";
     const CLIENT_INCARNATION: &str = "1777d7c4-4245-476a-b5b0-658f375c8df6";
     const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    fn attempt_store() -> (std::path::PathBuf, FedStore) {
+        let dir = std::env::temp_dir().join(format!("relay-stamps-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FedStore::open(&StorageDescriptor {
+            module_id: "callosum".to_string(),
+            storage_namespace: "default".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        (dir, store)
+    }
+
+    fn track_ticket(store: &FedStore, ticket: &mut RelayGrantTicket) {
+        let row_id = store
+            .rdv_begin_relay_attempt(
+                &ticket.grant.pipe_id,
+                ticket.grant.issued_at_ms.as_str(),
+                ticket.receipt.local_received_at_ms,
+            )
+            .unwrap();
+        ticket.receipt.set_relay_attempt_row_id(row_id);
+        store
+            .rdv_mark_relay_attempt_dial_started(row_id, ticket.receipt.local_received_at_ms, 0)
+            .unwrap();
+    }
 
     // In-crate INTEGRATION proof of the relay dial sequence (grant → WS →
     // relay_challenge → dual-PoP relay_hello → relay_ready → Noise → hello) and
@@ -642,7 +709,7 @@ mod tests {
         let mut ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
         ticket.relay_base_url = "ws://127.0.0.1:1".to_string();
 
-        let error = match connect_relay_carrier(&client, &ticket).await {
+        let error = match connect_relay_carrier(&client, &ticket, None).await {
             Ok(_) => panic!("mismatched relay origin unexpectedly connected"),
             Err(error) => error,
         };
@@ -661,12 +728,40 @@ mod tests {
 
     #[tokio::test]
     async fn relay_grant_connects_redeems_pop_and_carries_noise() {
-        relay_roundtrip(false).await;
+        relay_roundtrip(false, None, false).await;
+    }
+
+    #[tokio::test]
+    async fn successful_relay_dial_records_pipe_open_and_ready() {
+        let (dir, store) = attempt_store();
+        relay_roundtrip(false, Some(&store), false).await;
+        let row = store.rdv_relay_attempts().unwrap().pop().unwrap();
+        let open = row
+            .local_pipe_open_at_ms
+            .expect("successful relay dial must record pipe-open timestamp");
+        let ready = row
+            .local_relay_ready_at_ms
+            .expect("successful relay dial must record relay-ready timestamp");
+        assert!(open >= row.local_dial_started_at_ms.unwrap());
+        assert!(open <= ready, "pipe must open no later than relay-ready");
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn relay_setup_stamp_write_failures_do_not_fail_dial() {
+        let (dir, store) = attempt_store();
+        relay_roundtrip(false, Some(&store), true).await;
+        let row = store.rdv_relay_attempts().unwrap().pop().unwrap();
+        assert_eq!(row.local_pipe_open_at_ms, None);
+        assert_eq!(row.local_relay_ready_at_ms, None);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn relay_setup_tolerates_ping_and_pong_before_challenge_and_ready() {
-        relay_roundtrip(true).await;
+        relay_roundtrip(true, None, false).await;
         let client = DeviceKeypair::generate().unwrap();
         let peer = DeviceKeypair::generate().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -728,7 +823,7 @@ mod tests {
                 .unwrap();
             }
         });
-        let result = connect_relay_carrier(&client, &ticket).await;
+        let result = connect_relay_carrier(&client, &ticket, None).await;
         assert!(
             matches!(result, Err(RelayDialError::BadGrant(ref message)) if message.contains("base64url"))
         );
@@ -739,12 +834,24 @@ mod tests {
         );
     }
 
-    async fn relay_roundtrip(with_controls: bool) {
+    async fn relay_roundtrip(
+        with_controls: bool,
+        store: Option<&FedStore>,
+        fail_stage_writes: bool,
+    ) {
         let client = DeviceKeypair::generate().unwrap();
         let peer = DeviceKeypair::generate().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        let mut ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        if let Some(store) = store {
+            track_ticket(store, &mut ticket);
+            if fail_stage_writes {
+                store
+                    .fault_hooks()
+                    .arm_times(crate::store::FaultPoint::RdvRelayAttemptWrite, 2);
+            }
+        }
         let server_ticket = ticket.clone();
         let peer_pub = peer.public();
         let client_pub = client.public();
@@ -818,10 +925,15 @@ mod tests {
             (server_ticket, carrier, noise)
         });
 
-        let (mut carrier, mut noise) =
-            connect_relay_noise(&client, peer_pub, &ticket, RelayNoiseRole::Initiator)
-                .await
-                .unwrap();
+        let (mut carrier, mut noise) = connect_relay_noise_with_store(
+            &client,
+            peer_pub,
+            &ticket,
+            RelayNoiseRole::Initiator,
+            store,
+        )
+        .await
+        .unwrap();
         let ours = hello_params("client");
         let negotiated = exchange_hello(&mut carrier, &mut noise, &ours)
             .await
@@ -879,7 +991,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let error = match connect_relay_carrier(&client, &ticket).await {
+        let error = match connect_relay_carrier(&client, &ticket, None).await {
             Ok(_) => panic!("relay dial unexpectedly succeeded without relay_ready"),
             Err(error) => error,
         };
@@ -950,7 +1062,7 @@ mod tests {
             .unwrap();
         });
 
-        let carrier = connect_relay_carrier(&client, &ticket)
+        let carrier = connect_relay_carrier(&client, &ticket, None)
             .await
             .expect("relay_ready within the remaining grant TTL must be accepted");
         drop(carrier);
@@ -1012,7 +1124,9 @@ mod tests {
         let peer = DeviceKeypair::generate().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        let mut ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        let (dir, store) = attempt_store();
+        track_ticket(&store, &mut ticket);
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1041,10 +1155,12 @@ mod tests {
             .unwrap();
         });
 
-        let error = match connect_relay_carrier_with_ready_timeout(
+        let error = match connect_relay_noise_with_store(
             &client,
+            peer.public(),
             &ticket,
-            Duration::from_secs(1),
+            RelayNoiseRole::Initiator,
+            Some(&store),
         )
         .await
         {
@@ -1060,6 +1176,14 @@ mod tests {
             }
         );
         server.await.unwrap();
+        let row = store.rdv_relay_attempts().unwrap().pop().unwrap();
+        assert!(row.local_pipe_open_at_ms.is_some());
+        assert_eq!(
+            row.local_relay_ready_at_ms, None,
+            "dial closed before relay-ready must leave its timestamp NULL"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
