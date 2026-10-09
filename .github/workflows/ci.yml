@@ -41,7 +41,7 @@ env:
   # Keep it equal to the pin at the top of mutations.toml and to
   # mutations.yml's CK_MUTATE_REV. It must be a commit on commons' default
   # branch (master), never a train/* tip.
-  CK_MUTATE_REV: dfdb11293eba0e5f03bd5d8e73c7c4b64dae1f73
+  CK_MUTATE_REV: 73c7e66145e131eadffdd874c82d93548868b668
 
 jobs:
   # Runners are Blacksmith, not GitHub-hosted: these repos are owned by a free-plan
