@@ -105,9 +105,11 @@ fn binary_inputs(root: &Path) -> Vec<PathBuf> {
     inputs
 }
 
-/// `Some(true)` for matching production inputs, `Some(false)` for changed
-/// inputs, `None` when Git cannot answer. Disable optional locks so status
-/// cannot refresh the very index whose mtime Cargo watches.
+/// `Some(true)` when the production inputs match HEAD, `Some(false)` when they
+/// differ, `None` when Git cannot answer. Plain `git status` may rewrite
+/// `.git/index` to refresh its cached file stats; `--no-optional-locks` stops
+/// that. Cargo reruns this script when the index's mtime changes, so a
+/// rewrite here would trigger a rebuild on every build.
 fn git_tree_state(root: &Path, inputs: &[PathBuf]) -> Option<bool> {
     let output = std::process::Command::new("git")
         .args([

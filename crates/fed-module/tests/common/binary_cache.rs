@@ -186,9 +186,12 @@ mod tests {
 
     #[test]
     fn rig_binary_is_a_tmp_copy_not_a_cargo_hard_link() {
-        // ckdev_callosum supplies the rig's supervised module and CLI commands.
-        // Test its returned path, so bypassing shared publication there cannot
-        // be hidden by testing cortexkit-test-support directly with a fixture.
+        // ckdev_callosum gives the daemon rig the executable it supervises and
+        // runs CLI commands with. cortexkit-test-support should hand back a
+        // copy of Cargo's build output under /tmp. This tests the path the rig
+        // really uses, so a later edit that skips the shared helper and runs
+        // Cargo's output directly fails here. Testing the shared helper alone
+        // with a fixture binary would not catch that.
         let program = super::super::ckdev_callosum();
         assert!(
             program.starts_with("/tmp"),

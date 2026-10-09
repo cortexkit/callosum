@@ -3087,7 +3087,11 @@ pub enum RelayAttemptOutcome {
     },
 }
 
-/// A locally observed setup milestone, before Noise and the terminal outcome.
+/// A step of a relay dial that the Mac observes before the Noise handshake,
+/// recorded on the `rdv_relay_attempts` row with the local wall-clock time.
+/// `PipeOpen`: the WebSocket to the relay pipe is open. `RelayReady`: the relay
+/// reported both sides present. The row's `outcome` is written later, once the
+/// dial succeeds or fails.
 #[derive(Debug, Clone, Copy)]
 pub enum RelayAttemptStage {
     PipeOpen,
@@ -6655,7 +6659,9 @@ impl FedStore {
         })
     }
 
-    /// Record a setup milestone without replacing its first observation.
+    /// Record when a relay dial reached `stage`. Writes only while the column
+    /// is still NULL and the attempt has no outcome, so an earlier timestamp
+    /// for the same stage is never overwritten.
     pub fn rdv_mark_relay_attempt_stage(
         &self,
         row_id: i64,

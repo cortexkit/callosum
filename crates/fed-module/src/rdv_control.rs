@@ -3093,9 +3093,11 @@ fn candidates_from_interface_table(
     for interface in &table.interfaces {
         let is_default_route = interface.name == table.default_interface;
         for &ip in &interface.addresses {
-            // Use the OS-provided mask, not address shape: a bridge can hold
-            // its subnet's network or broadcast address, neither a dial target.
-            // /31 and /32 have no such reserved endpoints (RFC 3021).
+            // A bridge interface can hold its subnet's network address (all
+            // host bits 0) or broadcast address (all host bits 1), and no peer
+            // can dial either. Decide that from the interface's own netmask,
+            // not from the address's last octet. /31 and /32 subnets have no
+            // network or broadcast address (RFC 3021), so they are kept.
             if let IpAddr::V4(address) = ip {
                 if interface
                     .ipv4_subnets

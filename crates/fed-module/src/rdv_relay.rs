@@ -520,7 +520,8 @@ fn record_relay_attempt_stage(
         .unwrap_or(0);
     if let (Some(store), Some(row_id)) = (store, ticket.receipt.relay_attempt_row_id()) {
         if let Err(error) = store.rdv_mark_relay_attempt_stage(row_id, stage, local_at_ms) {
-            // A missing diagnostic stamp must not prevent redemption of the grant.
+            // These timestamps only diagnose slow relay dials. Failing to
+            // store one must not stop the dial from using the relay grant.
             tracing::warn!(target: "rdv-relay",
                 "dropping relay-attempt {stage:?} stamp for pipe {}: {error}",
                 ticket.grant.pipe_id
