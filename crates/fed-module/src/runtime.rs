@@ -17931,10 +17931,18 @@ mod tests {
         }
         link.admission
             .set_org_grant_exposure(Some(vec![]), ExposureProvenance::OrgGrant);
-        assert!(
-            drive(&drive_tx, Drive::Once).await > before,
-            "exposure authority must still wake catalog publication"
-        );
+        // The woken snapshot pass also crosses the blocking pool, so one poll may
+        // not reach its authority read on a loaded host. Poll until it does; the
+        // real-time bound only stops a hang and never advances the paused clock,
+        // so no maintenance tick can stand in for the authority wake.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while drive(&drive_tx, Drive::Once).await <= before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exposure authority must still wake catalog publication"
+            );
+            tokio::task::yield_now().await;
+        }
         drop(drive_tx);
         task.await.unwrap();
         harness.cleanup();
