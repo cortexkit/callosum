@@ -136,10 +136,6 @@ impl RosterEntry {
             Provenance::OrgGrant(OrgMembership::Tombstoned) => false,
         }
     }
-
-    pub fn is_downgrade(&self) -> bool {
-        !self.effective_verified()
-    }
 }
 
 /// Whether a new org-grant session may use this assertion. Local peers do not

@@ -825,10 +825,6 @@ impl RawSignedEnvelope {
             sig_hex: self.sig_hex,
         })
     }
-
-    pub fn canonical_payload(&self) -> Result<String, MessageError> {
-        Ok(json::canonical_string(&self.payload)?)
-    }
 }
 
 impl SignedEnvelope {

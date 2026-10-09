@@ -47,6 +47,7 @@ jobs:
   test:
     name: Test (ubuntu)
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
     defaults:
       run:
         working-directory: subc-federation
@@ -76,6 +77,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+
+      - name: Record Rust compiler version
+        id: rustc-version
+        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust build artifacts
+        uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            subc-federation/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       # `cargo fmt --all` follows path dependencies out of the workspace, so a
       # future path dependency would get checked (and by hand, rewritten) and
@@ -140,6 +154,7 @@ jobs:
   mutations-diff:
     name: Mutation proofs (diff, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:

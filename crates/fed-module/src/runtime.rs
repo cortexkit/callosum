@@ -5532,12 +5532,6 @@ fn spawn_tombstone_retry(
     });
 }
 
-/// Build one runtime per profile peer plus the accept router.
-pub fn build_runtimes(shared: Arc<Shared>) -> (Vec<PeerRuntime>, AcceptRouter) {
-    let (runtimes, router, _) = build_runtimes_with_control(shared);
-    (runtimes, router)
-}
-
 pub fn build_runtimes_with_control(
     shared: Arc<Shared>,
 ) -> (Vec<PeerRuntime>, AcceptRouter, Arc<RendezvousRuntime>) {
@@ -6134,7 +6128,6 @@ async fn wait_active_event(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionCloseClass {
     Partition,
-    #[allow(dead_code)]
     Dormant,
     Graceful,
     Rotation,
@@ -6190,10 +6183,13 @@ struct PeerLinkHandle {
 
 enum PeerLinkState {
     Down,
+    /// The session accepts new calls. Its generation stays with it through a
+    /// transition to `Draining`, so outstanding work remains tied to that session.
     Active {
         handle: SessionHandle,
         generation: u64,
     },
+    /// The old session can finish existing work while new calls wait for a replacement.
     Draining {
         handle: SessionHandle,
         generation: u64,
@@ -6374,6 +6370,9 @@ impl PeerLinkHandle {
         )
     }
 
+    /// Return the current session generation while it is active or draining.
+    /// Rotation keeps the same generation so outstanding work can be matched
+    /// to the session that carried it.
     fn draining_generation(&self) -> Option<u64> {
         match &*self.state.lock().expect("peer link session slot poisoned") {
             PeerLinkState::Draining { generation, .. }
@@ -9289,7 +9288,6 @@ impl PeerAdmission {
         }
     }
 
-    #[allow(dead_code)]
     fn obligations_clear(&self) -> bool {
         self.lock_state().generations.values().all(|generation| {
             generation.committing == 0 && generation.armed == 0 && generation.recovery_owned == 0
@@ -9397,6 +9395,8 @@ impl PeerAdmission {
         }
     }
 
+    /// Whether this peer has a tombstone that blocks admission. The separate
+    /// process-wide local-membership fence is checked at the admission boundary.
     fn hard_fenced(&self) -> bool {
         self.lock_state().tombstoned
     }
@@ -9676,7 +9676,6 @@ struct MutationGuard {
     id: u64,
 }
 
-#[allow(dead_code)]
 impl MutationGuard {
     fn transmit_token(&self) -> Result<TransmitToken, TransmitTokenError> {
         let _local_barrier = self.authority.local_membership.admission_barrier();

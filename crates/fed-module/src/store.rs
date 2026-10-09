@@ -5294,10 +5294,6 @@ impl FedStore {
         )
     }
 
-    pub fn roster_list(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
-        self.roster_entries()
-    }
-
     pub fn roster_delete(&self, peer: PublicKey) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
             // The row's learned facts go in the same transaction, by explicit

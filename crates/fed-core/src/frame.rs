@@ -24,6 +24,10 @@ pub const MAX_HEADER_LEN: usize = 65_536;
 /// Hard cap on a `catalog` frame body (fed-wire §5 / §7.2).
 pub const MAX_CATALOG_BODY_BYTES: u32 = 1_048_576;
 
+const MAX_HELLO_VERSIONS: usize = 16;
+const MAX_HELLO_FEATURES: usize = 64;
+const MAX_HELLO_DEVICE_NAME_BYTES: usize = 256;
+
 /// One decoded fed-frame: a validated header and its raw body bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FedFrame {
@@ -643,14 +647,14 @@ impl HelloHeader {
             MIN_KEEPALIVE_MS,
             MAX_KEEPALIVE_MS,
         )?;
-        if self.versions.is_empty() || self.versions.len() > 16 {
+        if self.versions.is_empty() || self.versions.len() > MAX_HELLO_VERSIONS {
             return Err(HelloRangeError::BadVersions);
         }
-        if self.features.len() > 64 {
+        if self.features.len() > MAX_HELLO_FEATURES {
             return Err(HelloRangeError::TooManyFeatures);
         }
         if let Some(name) = &self.device_name {
-            if name.len() > 256 {
+            if name.len() > MAX_HELLO_DEVICE_NAME_BYTES {
                 return Err(HelloRangeError::DeviceNameTooLong);
             }
         }
@@ -726,9 +730,16 @@ impl fmt::Display for HelloRangeError {
             Self::OutOfRange { field, value } => {
                 write!(f, "hello {field} = {value} outside the accepted range")
             }
-            Self::BadVersions => write!(f, "hello versions must have 1-16 entries"),
-            Self::TooManyFeatures => write!(f, "hello features exceed 64 entries"),
-            Self::DeviceNameTooLong => write!(f, "hello device_name exceeds 256 bytes"),
+            Self::BadVersions => {
+                write!(f, "hello versions must have 1-{MAX_HELLO_VERSIONS} entries")
+            }
+            Self::TooManyFeatures => {
+                write!(f, "hello features exceed {MAX_HELLO_FEATURES} entries")
+            }
+            Self::DeviceNameTooLong => write!(
+                f,
+                "hello device_name exceeds {MAX_HELLO_DEVICE_NAME_BYTES} bytes"
+            ),
             Self::BadIncarnation => write!(f, "hello incarnation is not a UUID"),
             Self::EmptyLedgerEpoch => write!(f, "hello ledger_epoch is empty"),
             Self::BadMachineId => {
@@ -2753,6 +2764,19 @@ mod tests {
     /// accepted at the cap and refused one past it.
     #[test]
     fn hello_list_and_name_caps_are_refused_one_past_the_cap() {
+        assert_eq!(
+            HelloRangeError::BadVersions.to_string(),
+            format!("hello versions must have 1-{MAX_HELLO_VERSIONS} entries")
+        );
+        assert_eq!(
+            HelloRangeError::TooManyFeatures.to_string(),
+            format!("hello features exceed {MAX_HELLO_FEATURES} entries")
+        );
+        assert_eq!(
+            HelloRangeError::DeviceNameTooLong.to_string(),
+            format!("hello device_name exceeds {MAX_HELLO_DEVICE_NAME_BYTES} bytes")
+        );
+
         let mut hello = valid_hello();
         hello.versions = (1..=16).collect();
         hello.features = (0..64).map(|i| format!("f{i}")).collect();

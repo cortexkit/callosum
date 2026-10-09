@@ -519,9 +519,7 @@ dependencies = [
  "snow",
  "tokio",
  "tokio-tungstenite",
- "tokio-util",
  "unicode-normalization",
- "uuid",
 ]
 
 [[package]]

@@ -1,9 +1,12 @@
 //! Origin-side effect-status recovery reconciliation (fed-wire §8.8).
 //!
-//! A new session can carry normal forwarded calls while this pass asks the peer's
-//! serving ledger what happened to old `intent`/`sent` rows. Each durable answer
-//! settles exactly one send-log row; rows with no answer stay unsettled for the
-//! next reconnect.
+//! The runtime holds a new session behind its synchronous activation barrier
+//! until recovery and its startup bookkeeping finish. Ordinary session frames
+//! stay buffered so calls cannot enter the forwarder against a partially
+//! reconciled send log.
+//! This pass asks the peer's serving ledger what happened to old `intent`/`sent`
+//! rows. Each durable answer settles exactly one send-log row; rows with no
+//! answer stay unsettled for the next reconnect.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 

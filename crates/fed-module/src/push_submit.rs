@@ -11,6 +11,18 @@ use subc_protocol::Principal;
 
 const PUSH_SUBMIT_CALLER: &str = "prefrontal-core";
 const PUSH_SUBMIT_REPLY_LIMIT: usize = 64 * 1024;
+const SEALED_PAYLOAD_MAX_BYTES: usize = 2097;
+const COLLAPSE_ID_MAX_BYTES: usize = 64;
+
+fn validate_sealed_payload_len(decoded_len: usize, limit: usize) -> Result<(), String> {
+    if decoded_len > limit {
+        Err(format!(
+            "params.sealed_payload_base64 exceeds {limit} decoded bytes"
+        ))
+    } else {
+        Ok(())
+    }
+}
 
 fn bad(message: String) -> HandlerOutcome {
     HandlerOutcome::Error {
@@ -81,9 +93,7 @@ fn request_value(value: &Value) -> Result<Value, String> {
     if decoded[0] != 1 {
         return Err("params.sealed_payload_base64 has unknown version".into());
     }
-    if decoded.len() > 2097 {
-        return Err("params.sealed_payload_base64 exceeds 2097 decoded bytes".into());
-    }
+    validate_sealed_payload_len(decoded.len(), SEALED_PAYLOAD_MAX_BYTES)?;
     if !matches!(
         string("kind"),
         "delivery" | "thread_update" | "retraction" | "resolved"
@@ -92,10 +102,12 @@ fn request_value(value: &Value) -> Result<Value, String> {
     }
     let collapse = string("collapse_id");
     if collapse.is_empty()
-        || collapse.len() > 64
+        || collapse.len() > COLLAPSE_ID_MAX_BYTES
         || !collapse.bytes().all(|b| (0x20..=0x7e).contains(&b))
     {
-        return Err("params.collapse_id must be 1..64 printable ASCII bytes".into());
+        return Err(format!(
+            "params.collapse_id must be 1..{COLLAPSE_ID_MAX_BYTES} printable ASCII bytes"
+        ));
     }
     let level = string("interruption_level");
     if !matches!(level, "active" | "time-sensitive")
@@ -338,6 +350,16 @@ mod tests {
         for p in invalid() {
             assert!(request(&body(p.clone())).is_err(), "accepted {p}");
         }
+    }
+
+    #[test]
+    fn sealed_payload_limit_diagnostic_tracks_the_enforced_limit() {
+        let low_limit = 4;
+        assert!(validate_sealed_payload_len(low_limit, low_limit).is_ok());
+        assert_eq!(
+            validate_sealed_payload_len(low_limit + 1, low_limit).unwrap_err(),
+            format!("params.sealed_payload_base64 exceeds {low_limit} decoded bytes")
+        );
     }
     #[tokio::test]
     async fn push_submit_all_refusals_make_zero_network_requests() {

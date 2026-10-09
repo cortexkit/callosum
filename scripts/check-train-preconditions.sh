@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
-# Asserts the CI-gated train-branch preconditions on every workflow, so a
-# later edit cannot silently narrow them during the indefinite hold before
-# branch protection exists. Each assertion names the failure it prevents:
+# This script parses workflow YAML to keep CI complete on temporary
+# `train/<name>` branches, which validate proposed changes before a fast-forward
+# to `master`. GitHub branch protection is not yet configured to require those
+# results, so these checks prevent missing or skipped runs from looking like
+# approval while that protection is being established.
 #
-#   1. the push trigger includes train/** -- else a train push produces no
-#      check at all, and once protection is on, master becomes unpushable;
-#   2. no job or step `if` keys on github.ref / github.event_name -- else the
-#      workflow fires on a train and its gate skips, which reads exactly like
-#      a job that keeps passing;
-#   3. the concurrency group keys on github.ref -- else a train push cancels
-#      the in-flight default-branch run.
+# Each check prevents a specific workflow failure:
+#
+#   1. push triggers include master and train/* -- otherwise a proposed change
+#      can receive no CI result before it is fast-forwarded;
+#   2. no job or step `if` depends on the branch or event -- otherwise the
+#      workflow may report success while skipping its actual checks;
+#   3. concurrency groups include the branch -- otherwise one branch's run can
+#      cancel the other branch's in-flight check;
+#   4. every job has a bounded timeout -- otherwise a stuck runner can occupy
+#      its slot indefinitely;
+#   5. the CI test job caches Rust artifacts by lockfile, compiler, and OS --
+#      otherwise repeated checks rebuild without a safe, versioned cache key.
 #
 # Conditions are READ from parsed YAML, not grepped: a folded `if: >-` puts
 # the condition on the lines below the key, and a line scan returns clean on
@@ -18,7 +25,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python3 - <<'EOF'
-import glob, sys, yaml
+import glob, re, sys, yaml
 
 DEFAULT_BRANCH = "master"
 
@@ -36,6 +43,29 @@ def check(path, doc):
             failures.append(f"{path}: push trigger {branches} lacks '{DEFAULT_BRANCH}' -- the only observer of an off-train push")
 
     for job_name, job in (doc.get("jobs") or {}).items():
+        timeout = job.get("timeout-minutes")
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 360:
+            failures.append(
+                f"{path}: job {job_name} lacks bounded timeout-minutes (must be an integer from 1 to 360)"
+            )
+
+        if job_name == "test":
+            cache_steps = [
+                step for step in job.get("steps") or []
+                if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/cache@")
+            ]
+            rust_cache = any(
+                re.fullmatch(r"actions/cache@[0-9a-fA-F]{40}", str(step.get("uses", "")))
+                and "Cargo.lock" in str((step.get("with") or {}).get("key", ""))
+                and "runner.os" in str((step.get("with") or {}).get("key", ""))
+                and "steps.rustc-version.outputs.version" in str((step.get("with") or {}).get("key", ""))
+                for step in cache_steps
+            )
+            if not rust_cache:
+                failures.append(
+                    f"{path}: job test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS"
+                )
+
         sites = [("job", job.get("if"))]
         sites += [(f"step '{s.get('name', s.get('uses', '?'))}'", s.get("if")) for s in job.get("steps") or []]
         for where, cond in sites:
@@ -60,11 +90,11 @@ def check(path, doc):
     )
 
 
-# Positive controls, run before the real workflows: a checker whose rules
-# stopped matching would report every real workflow as clean. Each planted
-# workflow breaks exactly one precondition and must be refused for that
-# reason; the clean one must pass. The folded `if: >-` case is the one a
-# line scan misses.
+# These in-memory YAML examples exercise the checker before it reads repository
+# workflows. `CLEAN` is an accepted sample; each deliberately invalid sample in
+# `PLANTED` breaks one rule and must be refused. This catches a checker whose
+# rules stop matching and would otherwise accept every real workflow. The
+# folded `if: >-` example is a condition that a line scan would miss.
 CLEAN = """
 on:
   push:
@@ -73,8 +103,25 @@ concurrency:
   group: ci-${{ github.ref }}
 jobs:
   test:
+    timeout-minutes: 45
     steps:
+      - name: Rust toolchain
+        id: rustc-version
+        run: rustc --version
+      - name: Cargo cache
+        uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9
+        with:
+          path: target
+          key: ${{ runner.os }}-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
       - run: true
+"""
+# This YAML fragment is the valid cache step in the accepted sample above. The
+# checker builds a second sample without it and must reject that test job.
+CARGO_CACHE_STEP = """      - name: Cargo cache
+        uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9
+        with:
+          path: target
+          key: ${{ runner.os }}-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 """
 PLANTED = {
     "lacks 'train/**'": CLEAN.replace(', "train/**"', ""),
@@ -87,12 +134,14 @@ PLANTED = {
         "      - run: true\n        if: >-\n          github.event_name == 'push'\n",
     ),
     "does not key on github.ref": CLEAN.replace("ci-${{ github.ref }}", "ci"),
+    "job test lacks bounded timeout-minutes": CLEAN.replace("    timeout-minutes: 45\n", ""),
+    "job test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS": CLEAN.replace(
+        CARGO_CACHE_STEP, ""
+    ),
 }
-# A schedule-only workflow (mutations.yml, the nightly full and broad
-# mutation replays) has no push trigger, so only the condition and concurrency
-# rules apply to it. Its clean shape must pass, and a job conditioned on the
-# ref must still be refused: the tier is chosen by the trigger, never by an
-# `if:` that could make a train run skip work master runs.
+# `mutations.yml` runs full and broad Rust mutation replays on a nightly
+# schedule or manual request, not on pushes. Keep those jobs unconditional so
+# a branch or event condition cannot skip a requested replay.
 SCHEDULE_ONLY = """
 on:
   schedule:
@@ -102,6 +151,7 @@ concurrency:
   group: mutations-full-and-broad-${{ github.ref }}
 jobs:
   full:
+    timeout-minutes: 45
     steps:
       - run: ckdev-mutate run --all
 """

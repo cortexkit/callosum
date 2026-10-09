@@ -219,21 +219,6 @@ impl DialPlan {
         )
     }
 
-    pub fn current(&self) -> Option<&DialAttempt> {
-        self.attempts.get(self.index)
-    }
-
-    pub fn advance_after_failure(&mut self) -> Option<&DialAttempt> {
-        if self.index < self.attempts.len() {
-            self.index += 1;
-        }
-        self.current()
-    }
-
-    pub fn remaining_attempts(&self) -> usize {
-        self.attempts.len().saturating_sub(self.index)
-    }
-
     pub fn attempts(&self) -> &[DialAttempt] {
         &self.attempts
     }
