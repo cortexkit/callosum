@@ -848,7 +848,10 @@ mod tests {
         }
 
         async fn next_status_query(&mut self) -> EffectRef {
-            let frame = self.next_peer_frame(Duration::from_secs(1)).await;
+            // An anti-hang bound only: the query's arrival time is not under
+            // test, and a whole-suite mutation run on a 2-vCPU CI runner can
+            // delay it well past a second.
+            let frame = self.next_peer_frame(Duration::from_secs(30)).await;
             match frame.header {
                 FedHeader::EffectStatus { effect } => {
                     assert!(frame.body.is_empty());
