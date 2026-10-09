@@ -830,15 +830,19 @@ mod tests {
             }
         }
 
+        /// Answers each query `synthetic_rtt` after it arrives, and returns the
+        /// most queries that were ever outstanding at once.
         async fn respond_after_synthetic_rtt(
             &mut self,
             query_count: usize,
             synthetic_rtt: Duration,
-        ) {
+        ) -> usize {
             let mut waiting = VecDeque::new();
             let mut received = 0;
             let mut answered = 0;
+            let mut peak_outstanding = 0;
             while answered < query_count {
+                peak_outstanding = peak_outstanding.max(waiting.len());
                 let Some((due, _)) = waiting.front() else {
                     let effect = self.next_status_query().await;
                     waiting.push_back((Instant::now() + synthetic_rtt, effect));
@@ -861,6 +865,7 @@ mod tests {
                     .await;
                 answered += 1;
             }
+            peak_outstanding
         }
 
         async fn wait_until_answer_consumed(&self, effect: &EffectRef) {
@@ -1414,21 +1419,23 @@ mod tests {
             .collect::<Vec<_>>();
         let started = Instant::now();
         let recovery = harness.spawn_recovery();
-        harness
+        let peak_outstanding = harness
             .respond_after_synthetic_rtt(ROWS, SYNTHETIC_RTT)
             .await;
         assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
-        let elapsed = started.elapsed();
         eprintln!(
-            "synthetic reconcile: rows={ROWS} rtt_ms={} elapsed_ms={} serial_rtt_floor_ms={}",
+            "synthetic reconcile: rows={ROWS} rtt_ms={} elapsed_ms={} peak_outstanding={peak_outstanding}",
             SYNTHETIC_RTT.as_millis(),
-            elapsed.as_millis(),
-            ROWS as u128 * SYNTHETIC_RTT.as_millis()
+            started.elapsed().as_millis(),
         );
 
+        // Assert overlap, not elapsed time: a loaded CI runner can take longer
+        // than the serial floor even when queries overlap. Serial reconciliation
+        // never has more than one query outstanding, because it sends the next
+        // query only after the previous reply.
         assert!(
-            elapsed < Duration::from_millis(650),
-            "eight synthetic WAN round trips should overlap instead of taking their 800ms serial floor"
+            peak_outstanding >= 2,
+            "round trips must overlap: at most {peak_outstanding} query was ever outstanding"
         );
         assert!(effects.iter().all(|effect| {
             harness.store.send_log_get(effect).unwrap().unwrap().state == "not_sent"
