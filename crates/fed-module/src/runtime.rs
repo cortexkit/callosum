@@ -6577,8 +6577,11 @@ pub(crate) enum MutationGateState {
     Closed(GateCloseReason),
 }
 
-// Poisoned epochs cannot reopen through recovery. Keep that authority decision
-// separate from the wording exposed in health diagnostics.
+// A peer's ledger epoch is poisoned when this side can no longer trust its
+// record of which mutations that epoch executed. A gate closed for that reason
+// must never be reopened by reconnect recovery, while gates closed for other
+// reasons may be. The variant, not the text shown in health, carries that
+// decision, so rewording the diagnostic can't change what reopens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateCloseReason {
     PoisonedEpoch(String),
@@ -18870,7 +18873,8 @@ mod tests {
                 display
             );
         }
-        // Identical diagnostic text on an ordinary recovery closure is not poison.
+        // Positive control: a gate closed for a reopenable reason, even with the
+        // poisoned-epoch wording as its text, must still reopen.
         admission.state.lock().unwrap().gate = MutationGateState::Closed(GateCloseReason::Other(
             "peer ledger epoch is poisoned".into(),
         ));

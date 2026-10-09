@@ -42,7 +42,9 @@ fn mask(source: &str, mask_literals: bool) -> String {
             i = quoted_end(bytes, i, b'"').unwrap_or(bytes.len());
         } else if bytes[i] == b'\''
             && quoted_end(bytes, i, b'\'').is_some_and(|end| {
-                // A lifetime has no closing quote after one character or escape.
+                // `'a'` and `'\n'` are character literals: one character or one
+                // escape between the quotes. A lifetime such as `'a` followed by
+                // a later quote has a longer body, so it is left as code.
                 let body = &source[i + 1..end - 1];
                 body.starts_with('\\') || body.chars().count() == 1
             })

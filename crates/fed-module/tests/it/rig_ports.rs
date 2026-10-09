@@ -1,4 +1,7 @@
-//! A rig must use the OS-bound address, including after replacing callosum.
+//! Rigs start callosum with listen port 0, so the operating system picks a
+//! free port, and read the real port back from callosum's health report. This
+//! checks the read-back port accepts connections both after the first start
+//! and after the rig respawns callosum, which binds a new port.
 
 use std::time::Duration;
 

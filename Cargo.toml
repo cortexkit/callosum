@@ -60,6 +60,8 @@ fs2 = "0.4"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
-# Rust 1.99 is the oldest toolchain on which the workspace gates have been
-# verified; `AtomicU64::try_update` itself stabilized in 1.95.0.
+# The newest API the code relies on, `AtomicU64::try_update`, is stable since
+# Rust 1.95.0, so an older minimum may work. 1.99 is declared because it is the
+# oldest toolchain the full build, lint and test gates have actually passed on;
+# lower it only after those gates pass on the lower version.
 rust-version = "1.99"

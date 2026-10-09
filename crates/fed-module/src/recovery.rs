@@ -1,4 +1,10 @@
-//! Origin-side effect-status recovery reconciliation (fed-wire §8.8).
+//! Reconnect recovery for calls this machine sent to a peer (fed-wire §8.8).
+//!
+//! Before a mutating call goes out, this side records it in its send log as
+//! an `intent` row (then `sent`). If the session dropped before the result came
+//! back, the row stays unsettled: the call may or may not have run on the
+//! peer. The peer keeps its own record of executed mutations (its serving
+//! ledger), and recovery asks it about each unsettled row.
 //!
 //! The runtime holds a new session behind its synchronous activation barrier
 //! until recovery and its startup bookkeeping finish. Ordinary session frames
