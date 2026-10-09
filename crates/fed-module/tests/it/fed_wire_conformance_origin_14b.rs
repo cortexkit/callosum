@@ -72,6 +72,7 @@ impl Fixture {
             &profile,
             serde_json::to_vec_pretty(&rig_profile(json!({
                 "device_key_path": origin_key,
+                "listen_addr": "127.0.0.1:0",
                 "peers": [{
                     "name": "scripted", "public_key_hex": peer_pub, "verified": true,
                     "address": peer.address().to_string(),

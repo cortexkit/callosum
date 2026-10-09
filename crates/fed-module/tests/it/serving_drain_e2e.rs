@@ -30,7 +30,7 @@ use crate::common::{
     conformance_peer::{ConformancePeer, ReadOutcome},
     connect_consumer, control_rpc, modeflip,
     serving_peer::{start_serving_peer_rig_with_callosum_settings, ServingPeerRig},
-    stub_event_count, wait_for_listener, DaemonRig,
+    stub_event_count, wait_for_callosum_listener, DaemonRig,
 };
 use fed_core::frame::{CallFrameKind, CallSurface, EffectStatusKind, FedFrame, FedHeader};
 use serde_json::{json, Value};
@@ -300,7 +300,7 @@ async fn drain_rig() -> (ServingPeerRig, modeflip::Registration) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn a_restart_drains_a_held_mutating_call_and_refuses_new_calls() {
-    let (rig, fixture) = drain_rig().await;
+    let (mut rig, fixture) = drain_rig().await;
     let daemon = rig.daemon.as_ref().expect("serving daemon");
     let data_home = daemon.rig.join("data");
     let journal = &fixture.journal;
@@ -432,7 +432,7 @@ async fn a_restart_drains_a_held_mutating_call_and_refuses_new_calls() {
     // Its effect_status answers show the held call settled `recorded` and the
     // refused call left no row.
     supervisor.wait_for_replacement(original_pid).await;
-    wait_for_listener(&rig.listen_addr, SETUP_TIMEOUT).await;
+    rig.listen_addr = wait_for_callosum_listener(daemon, SETUP_TIMEOUT).await;
     let mut successor = dial_effects(&rig, effects_hello(INCARNATION, 16 * 1024 * 1024)).await;
     let mut successor_log = Vec::new();
     successor.effect_status(1).await;

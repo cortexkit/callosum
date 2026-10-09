@@ -95,6 +95,7 @@ async fn setup(label: &str) -> Rig {
         &profile,
         serde_json::to_vec(&rig_profile(json!({
             "device_key_path": origin_key,
+            "listen_addr": "127.0.0.1:0",
             "peers": [{"name":"scripted", "public_key_hex":peer_pub, "verified":true,
                 "address":peer.address().to_string(), "keepalive_interval_ms":T.as_millis() as u64,
                 "bind_identity":{"project_root":root,"session":"scripted-peer"}}]

@@ -35,6 +35,7 @@ impl Fixture {
         let profile = root.join("profile.json");
         std::fs::write(&profile, serde_json::to_vec(&json!({
                     "device_key_path": root.join("key"),
+                    "listen_addr": "127.0.0.1:0",
                     "mdns_advertise": false,
                     "wan_port_mapping": false,
             "peers": [{"name":"peer", "public_key_hex":peer.to_hex(), "bind_identity":{"project_root":root,"session":"s"}}]

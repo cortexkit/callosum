@@ -38,8 +38,8 @@ use std::{
 use crate::common::{
     build_subc_binary, catalog_modules, ckdev_binary, ckdev_callosum, ckdev_subc, connect_consumer,
     control_rpc, count_origin_send_log_rows, fed_init, read_origin_store, recreate_origin_store,
-    reserve_port, rig_profile, route_open, start_daemon, start_origin_rig, stub_event_count,
-    tool_call, unique_temp_dir, wait_for_origin_migration, DaemonRig, OriginRig,
+    rig_profile, route_open, start_daemon, start_origin_rig, stub_event_count, tool_call,
+    unique_temp_dir, wait_for_origin_migration, DaemonRig, OriginRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{manifest::ExecutionMode, FrameType};
@@ -137,7 +137,6 @@ async fn start_fed_rig() -> FedRig {
     let (serving_pub, serving_fp) = fed_init(&serving_key);
     let (origin_pub, _origin_fp) = fed_init(&origin_key);
 
-    let fed_port = reserve_port().await;
     let stub_events = keys_dir.join("stub-events.jsonl");
 
     // The serving peer can call stub_echo and modeflip:write.
@@ -146,7 +145,7 @@ async fn start_fed_rig() -> FedRig {
         &serving_profile,
         serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": serving_key,
-            "listen_addr": format!("127.0.0.1:{fed_port}"),
+            "listen_addr": "127.0.0.1:0",
             "expose_profiles": {"serving": {"expose": [
                 { "module": "stub", "tool": "stub_echo" },
                 { "module": "modeflip", "tool": "write" }
@@ -160,28 +159,6 @@ async fn start_fed_rig() -> FedRig {
                 "bind_identity": {
                     "project_root": serving_root,
                     "session": "fed-peer-origin"
-                }
-            }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
-
-    // ORIGIN profile: dial the serving fed port; expose nothing.
-    let origin_profile = keys_dir.join("origin-profile.json");
-    std::fs::write(
-        &origin_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
-            "device_key_path": origin_key,
-            "peers": [{
-                "name": "serving",
-                "public_key_hex": serving_pub,
-                "verified": true,
-                "address": format!("127.0.0.1:{fed_port}"),
-                "keepalive_interval_ms": 1000,
-                "bind_identity": {
-                    "project_root": origin_root,
-                    "session": "fed-peer-serving"
                 }
             }]
         })))
@@ -219,7 +196,30 @@ async fn start_fed_rig() -> FedRig {
         SETUP_TIMEOUT,
     )
     .await;
-    crate::common::wait_for_listener(&format!("127.0.0.1:{fed_port}"), SETUP_TIMEOUT).await;
+    let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
+
+    // Publish the bound address before starting the peer that dials it.
+    let origin_profile = keys_dir.join("origin-profile.json");
+    std::fs::write(
+        &origin_profile,
+        serde_json::to_vec_pretty(&rig_profile(json!({
+            "device_key_path": origin_key,
+            "listen_addr": "127.0.0.1:0",
+            "peers": [{
+                "name": "serving",
+                "public_key_hex": serving_pub,
+                "verified": true,
+                "address": listen_addr,
+                "keepalive_interval_ms": 1000,
+                "bind_identity": {
+                    "project_root": origin_root,
+                    "session": "fed-peer-serving"
+                }
+            }]
+        })))
+        .unwrap(),
+    )
+    .unwrap();
 
     // ORIGIN daemon: fed-module only.
     let origin = start_daemon(

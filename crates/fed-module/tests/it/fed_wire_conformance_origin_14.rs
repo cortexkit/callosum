@@ -57,6 +57,7 @@ impl Fixture {
         std::fs::create_dir_all(&root).unwrap();
         let config_profile = rig_profile(json!({
             "device_key_path": origin_key,
+            "listen_addr": "127.0.0.1:0",
             "peers": [{
                 "name": "scripted", "public_key_hex": peer_pub,
                 "verified": true, "address": peer.address().to_string(),

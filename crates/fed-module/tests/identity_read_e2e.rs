@@ -72,7 +72,10 @@ async fn start_identity_rig() -> IdentityRig {
     let profile_path = keys_dir.join("profile.json");
     std::fs::write(
         &profile_path,
-        serde_json::to_vec_pretty(&rig_profile(json!({ "device_key_path": key_path }))).unwrap(),
+        serde_json::to_vec_pretty(&rig_profile(
+            json!({ "device_key_path": key_path, "listen_addr": "127.0.0.1:0" }),
+        ))
+        .unwrap(),
     )
     .unwrap();
 

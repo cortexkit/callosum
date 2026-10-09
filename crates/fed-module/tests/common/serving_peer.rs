@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use super::{
     build_subc_binary, catalog_modules, ckdev_binary, ckdev_callosum, ckdev_subc, connect_consumer,
-    fed_init, record_rig_listener, reserve_port, rig_profile, start_daemon, start_daemon_in,
-    unique_temp_dir, wait_for_listener, DaemonRig,
+    fed_init, rig_profile, start_daemon, start_daemon_in, unique_temp_dir,
+    wait_for_callosum_listener, DaemonRig,
 };
 
 /// The daemon and its peer credentials have the same lifetime. Keep the
@@ -30,7 +30,7 @@ pub(crate) struct ServingPeerRig {
 impl ServingPeerRig {
     /// Reuse the store and device key after rewriting `profile` if necessary.
     /// The existing daemon's exit and replacement connection are checked by
-    /// `start_daemon_in`; the fed listener is polled separately.
+    /// `start_daemon_in`; read the replacement's newly bound fed address.
     pub(crate) async fn respawn(&mut self, setup_timeout: Duration, read_timeout: Duration) {
         let previous = self.daemon.take().expect("serving daemon available");
         let rig = previous.rig.clone();
@@ -44,11 +44,11 @@ impl ServingPeerRig {
             )
             .await,
         );
-        record_rig_listener(
-            &self.listen_addr,
-            self.daemon.as_ref().and_then(|daemon| daemon.child.id()),
-        );
-        wait_for_listener(&self.listen_addr, setup_timeout).await;
+        self.listen_addr = wait_for_callosum_listener(
+            self.daemon.as_ref().expect("serving daemon"),
+            setup_timeout,
+        )
+        .await;
         wait_for_stub(
             self.daemon.as_ref().expect("serving daemon"),
             setup_timeout,
@@ -191,8 +191,6 @@ async fn start_rig(
     let peer_key = keys_dir.join("peer.key");
     let (serving_public_key, _) = fed_init(&serving_key);
     let (peer_pub, _) = fed_init(&peer_key);
-    let port = reserve_port().await;
-    let listen_addr = format!("127.0.0.1:{port}");
     let stub_events = keys_dir.join("stub-events.jsonl");
     let profile = keys_dir.join("serving-profile.json");
     let mut peer = json!({
@@ -239,7 +237,7 @@ async fn start_rig(
         &profile,
         serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": serving_key,
-            "listen_addr": listen_addr,
+            "listen_addr": "127.0.0.1:0",
             "expose_profiles": {"scripted_peer": {"expose": expose}},
             "peers": peers
         })))
@@ -291,8 +289,7 @@ async fn start_rig(
         setup_timeout,
     )
     .await;
-    record_rig_listener(&listen_addr, daemon.child.id());
-    wait_for_listener(&listen_addr, setup_timeout).await;
+    let listen_addr = wait_for_callosum_listener(&daemon, setup_timeout).await;
     wait_for_stub(&daemon, setup_timeout, read_timeout).await;
     let rig = ServingPeerRig {
         daemon: Some(daemon),
