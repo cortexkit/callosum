@@ -39868,6 +39868,105 @@ mod tests {
         harness.cleanup();
     }
 
+    // Authority changes reach the session loop through `notify_waiters`, which
+    // only wakes a future registered at that moment. The session loop is parked
+    // in a keepalive confirmation's store step (on the blocking pool) while the
+    // exposure widens, so the change must still be republished once the step
+    // returns, without falling back to the periodic maintenance tick.
+    #[tokio::test(start_paused = true)]
+    async fn exposure_change_during_session_store_step_republishes_without_maintenance_tick() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (mut session, events, _dispatch, _link) = harness.peer_session(None, None);
+        // The maintenance tick also republishes the catalog. Push it far past
+        // the anti-hang bound below so only the authority wake can deliver the
+        // widened catalog in time.
+        let mut peer = (*session.peer).clone();
+        peer.keepalive_interval_ms = 3_600_000;
+        session.peer = Arc::new(peer);
+        let catalog = sender_local_catalog(
+            7,
+            vec![sender_local_module(
+                "remote".into(),
+                vec!["mutate".into(), "added".into()],
+                Vec::new(),
+            )],
+        );
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(catalog))));
+        let shutdown = session.shared.shutdown.clone();
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+        runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&session.peer.public_key)
+            .unwrap()
+            .admission = Arc::clone(&harness.admission);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *session.before_confirmation_store.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        let task = tokio::spawn(session.run(events));
+        let (_, first) = catalog_frame(harness.next_peer_catalog_frame().await);
+        assert_eq!(first["modules"][0]["tools"].as_array().unwrap().len(), 1);
+
+        // A bare keepalive stays inside the session driver; a confirmed
+        // watermark makes it a session event that takes the store step.
+        let watermark = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 1,
+        };
+        send_peer_wire_frame(
+            &mut harness,
+            fed_core::session::keepalive_header(Some(&watermark)),
+            &[],
+        )
+        .await;
+        timeout(Duration::from_secs(30), entered_rx)
+            .await
+            .expect("keepalive confirmation store step was not reached")
+            .unwrap();
+        let before = harness.admission.authority_snapshot().authority_generation;
+        let mut candidate = runtime.shared.profile.clone();
+        candidate.peers[0]
+            .expose
+            .push(exposure_entry("remote", "added"));
+        assert_eq!(runtime.apply(&candidate), Ok(()));
+        // The change must be published while the store step is still held;
+        // otherwise the loop would simply observe it on its next select.
+        assert!(harness.admission.authority_snapshot().authority_generation > before);
+        release_tx.send(()).unwrap();
+
+        let widened = timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = harness.next_peer_frame(Duration::from_secs(3_600)).await;
+                if !matches!(frame.header, FedHeader::Keepalive { .. }) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("exposure change published during a session store step was not republished");
+        let (_, widened) = catalog_frame(widened);
+        let names = widened["modules"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            names.contains(&"mutate") && names.contains(&"added"),
+            "widened catalog: {widened}"
+        );
+        shutdown.cancel();
+        let _ = task.await.unwrap();
+        harness.cleanup();
+    }
+
     // The compare-and-swap hook controls the race. SQLite runs on real blocking
     // threads, so frame reads use a wall-clock anti-hang bound rather than
     // auto-advancing paused time while a store task is still pending.
