@@ -18001,11 +18001,22 @@ mod tests {
         assert!(admission.exposure_retry_state().0);
         tokio::task::yield_now().await;
         tokio::time::advance(EXPOSURE_RECOVERY_RETRY_INITIAL).await;
-        tokio::task::yield_now().await;
+        // The retry's CAS runs on the blocking pool, so wait for that attempt to
+        // land rather than assuming one yield is enough. Yielding keeps the paused
+        // clock from advancing to a later backoff; the real-time bound only stops
+        // a hang.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while admission.exposure_cas_attempts.load(Ordering::Relaxed) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the backoff owner must perform the later retry"
+            );
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             admission.exposure_cas_attempts.load(Ordering::Relaxed),
             2,
-            "the backoff owner must perform the later retry"
+            "the backoff owner must perform exactly one later retry"
         );
         admission.cancel_exposure_retry_for_test();
         let retry = admission
