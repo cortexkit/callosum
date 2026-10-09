@@ -417,8 +417,8 @@ exactly one `allowed`/`settled` pair and one `replayed`.
 
 ## 10. Relay + dormant drills (phase 3, slice H)
 
-Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, config
-`workers/rendezvous/wrangler.dev.jsonc`) plus the two-daemon rig. The rig here
+Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, whose
+config is in cortexkit-cloud; ask CLOUD to deploy it) plus the two-daemon rig. The rig here
 is a temporary cloud VM ("the box") and the laptop; both enroll under one dev
 account (`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
 There is no standing box: create one for the drill, and delete it when the
@@ -849,47 +849,16 @@ unit/integration coverage never surfaces them):
    disposable rigs.
 
 
-## Prod rendezvous worker redeploy (2026-07-25)
+## The rendezvous worker lives in cortexkit-cloud (since 2026-10-08)
 
-`subc-rendezvous` @ rdv.cortexkit.io redeployed from master `9c29f53`
-(version `1e027237`; prior `c5f5c907` = July-16 code, retained as the
-rollback target via Cloudflare deployment history). This closed a ~9-day
-gap that predated ~60 worker fixes, including the epoch-push replay fix
-that un-wedges device revocation, the pipe-token exact-expiry boundary,
-T1 `supersession_generation` emission, and the stale offer/grant/refusal
-session fences.
-
-Deploy the production worker with `scripts/deploy-worker.sh`, from a clean
-checkout at `origin/master`. It refuses unless that exact commit has a
-successful `ci.yml` run whose `Workers (ubuntu)` job passed. It then runs the
-deploy preflight and `wrangler deploy`, and finally the battery below, failing
-on any mismatch. `--check` runs only the preconditions. Local gates do not run
-the worker suite, so the CI run is the only gate the deploy can rely on.
-
-Negative-smoke battery (run after every prod deploy — all must hold):
-
-| probe | expect |
-| --- | --- |
-| `GET /healthz` | 200 |
-| `GET /v1/ws` (no upgrade) | 426 |
-| `POST /v1/device/enroll/challenge` (no JWT) | 401 |
-| `POST /v1/device/enroll` (no JWT) | 401 |
-| `POST /v1/device/enroll/challenge` w/ `Bearer fake:<acct>` | 401 (the `fake:` synthesis era stays dead) |
-| `POST /v1/device/rotate-token` (no auth) | 401 |
-| `POST /v1/device/epoch-push` (no auth) | 401 |
-| `GET /v1/pipe/<id>` (no token) | 401 |
-| `GET /v1/debug/pipe/<id>` | 404 (dev-only route, absent in prod) |
-| `GET /v1/device/record` (no auth) | 401 (503 would mean the signing key is missing) |
-
-Route-name trap: enrollment is `/v1/device/enroll{,/challenge}`, NOT
-`/v1/enroll` — a wrong path returns 404 and reads like a missing route
-rather than an auth failure. `ck-callosum enroll --control-url` takes the
-BASE origin only; the client appends the paths.
-
-Deploy-time flake note: the combined worker suite can fail
-`closes live relay pipes on revoke push` on a 5s budget under parallel
-load. Re-run it isolated before treating it as a real failure.
-
+The `subc-rendezvous` Cloudflare Worker (rdv.cortexkit.io) moved, with its
+history, to the private cortexkit-cloud repository, which CLOUD owns. Its code,
+tests, deploys and post-deploy smoke checks live there; send any change to the
+worker to CLOUD. This repository keeps the wire contracts the worker
+implements (`docs/rdv-wire.md`, `docs/push-wire.md`) and their vectors
+(`test-vectors/rdv-wire`, `test-vectors/push-submit`). cortexkit-cloud pins
+copies of those and byte-compares them against this repository's first-parent
+master in CI, so a vector change lands here first and CLOUD then moves its pin.
 
 ### device_epoch 0 on pre-2026-07-25 devices (expected, not an anomaly)
 

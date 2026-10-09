@@ -10,3 +10,5 @@
 {"name":"nfc-non-ascii-literal","value":{"name":"café"},"canonical":"{\"name\":\"café\"}"}
 {"name":"empty-object-and-array","value":{"o":{},"a":[]},"canonical":"{\"a\":[],\"o\":{}}"}
 {"name":"key-sort-by-byte-not-locale","value":{"Z":"1","a":"2"},"canonical":"{\"Z\":\"1\",\"a\":\"2\"}"}
+{"name":"proto-key-is-ordinary-sorted-key","value":{"z":"last","__proto__":{"admin":true},"a":"first"},"canonical":"{\"__proto__\":{\"admin\":true},\"a\":\"first\",\"z\":\"last\"}"}
+{"name":"constructor-key-is-ordinary-sorted-key","value":{"z":"last","constructor":{"prototype":{"admin":true}},"a":"first"},"canonical":"{\"a\":\"first\",\"constructor\":{\"prototype\":{\"admin\":true}},\"z\":\"last\"}"}
