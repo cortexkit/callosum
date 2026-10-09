@@ -16,7 +16,6 @@ mod audit_scripts;
 
 use std::{
     collections::BTreeMap,
-    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -266,30 +265,63 @@ pub(crate) async fn start_daemon_in(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let process_group = child.id();
-    DaemonRig {
+    let daemon = DaemonRig {
         child,
         rig,
         connection_file,
         cleanup: true,
         process_group,
+    };
+    if subc_jsonc["modules"].get("callosum").is_some() {
+        wait_for_callosum_listener(&daemon, deadline.saturating_duration_since(Instant::now()))
+            .await;
     }
+    daemon
 }
 
-/// Poll a fed listener until TCP accepts connections, within the rig's setup budget.
-pub(crate) async fn wait_for_listener(listen_addr: &str, setup_timeout: Duration) {
-    let deadline = Instant::now() + setup_timeout;
-    loop {
-        if let Ok(Ok(_)) = tokio::time::timeout_at(deadline, TcpStream::connect(listen_addr)).await
-        {
-            return;
+/// Read the OS-bound fed address from a fresh health probe, then verify TCP
+/// readiness. Registration can precede binding, and a replacement gets a new
+/// port, so neither the profile nor a cached supervisor health row is enough.
+pub(crate) async fn wait_for_callosum_listener(
+    daemon: &DaemonRig,
+    setup_timeout: Duration,
+) -> String {
+    let mut last_health = Value::Null;
+    let ready = tokio::time::timeout(setup_timeout, async {
+        let mut stream = connect_consumer(&daemon.connection_file).await;
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut corr = 1;
+        loop {
+            poll.tick().await;
+            let frame = control_rpc(
+                &mut stream,
+                corr,
+                json!({"op": "supervisor.health_probe", "module_id": "callosum"}),
+                setup_timeout,
+            )
+            .await;
+            corr += 1;
+            last_health = serde_json::from_slice(&frame.body).expect("health probe JSON");
+            if frame.header.ty != FrameType::Response {
+                continue;
+            }
+            let address = last_health["metrics"]["listen_addr"]
+                .as_str()
+                .and_then(|address| address.parse::<std::net::SocketAddr>().ok());
+            if let Some(address) = address.filter(|address| address.port() != 0) {
+                if TcpStream::connect(address).await.is_ok() {
+                    let listen_addr = address.to_string();
+                    record_rig_listener(&listen_addr, daemon.child.id());
+                    return listen_addr;
+                }
+            }
         }
-        assert!(
-            Instant::now() < deadline,
-            "listener {listen_addr} did not become ready"
-        );
-        // Space connection attempts so concurrent rigs do not busy-spin during startup.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await;
+    ready.unwrap_or_else(|_| {
+        panic!("callosum did not report a ready bound listener within {setup_timeout:?}: {last_health}")
+    })
 }
 
 pub(crate) fn subconscious_root() -> PathBuf {
@@ -369,46 +401,6 @@ fn assert_ckdev_programs(subc_core: &Path, subc_jsonc: &Value) {
             }
         }
     }
-}
-
-/// Reserve a free loopback port for a daemon to bind later.
-///
-/// The reservation briefly holds a listening socket on the port, and that
-/// socket can outlive this function. On macOS a new socket is made
-/// close-on-exec by a second system call after it is created, and Rust's
-/// process spawning does not close inherited descriptors, so a child that
-/// another test thread spawns in between (a cargo build, a keygen run, another
-/// rig's subc-core) inherits the socket. Once this function listens on it, the
-/// child keeps the port listening after our copy is dropped. The daemon then
-/// cannot bind the port, while the readiness probe and the first dial are
-/// accepted into the orphaned socket's queue and reset when the child exits.
-/// So after dropping the reservation, make sure nothing accepts on the port any
-/// more, and reserve another one if something does.
-pub(crate) async fn reserve_port() -> u16 {
-    reserve_port_with(|_| {}).await
-}
-
-/// As `reserve_port`; `before_release` runs while the reservation socket is
-/// still open, which lets a test hand it to a child process on purpose.
-pub(crate) async fn reserve_port_with(
-    mut before_release: impl FnMut(&tokio::net::TcpListener),
-) -> u16 {
-    const ATTEMPTS: usize = 16;
-    for _ in 0..ATTEMPTS {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        before_release(&listener);
-        drop(listener);
-        // Refused means no process holds the socket any more. Anything else,
-        // most often an accepted connection, means the port is not free.
-        match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => return port,
-            _ => continue,
-        }
-    }
-    panic!("no loopback port stayed free after its reservation in {ATTEMPTS} attempts");
 }
 
 /// The subc-core pid of the rig daemon that owns each fed listen port in this
@@ -771,6 +763,7 @@ pub(crate) async fn start_origin_rig(
         &profile,
         serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": key,
+            "listen_addr": "127.0.0.1:0",
             "peers": [{
                 "name": "scripted",
                 "public_key_hex": peer_pub,

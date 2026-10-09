@@ -29,7 +29,7 @@ use std::{
 
 use crate::common::{
     catalog_modules, ckdev_callosum, ckdev_subc, connect_consumer, control_rpc, fed_init,
-    read_frame_timeout, reserve_port, rig_profile, start_daemon, unique_temp_dir, DaemonRig,
+    read_frame_timeout, rig_profile, start_daemon, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
@@ -196,14 +196,13 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
     let origin_key = keys_dir.join("origin.key");
     let (serving_pub, serving_fp) = fed_init(&serving_key);
     let (origin_pub, _origin_fp) = fed_init(&origin_key);
-    let fed_port = reserve_port().await;
 
     let serving_profile = keys_dir.join("serving-profile.json");
     std::fs::write(
         &serving_profile,
         serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": serving_key,
-            "listen_addr": format!("127.0.0.1:{fed_port}"),
+            "listen_addr": "127.0.0.1:0",
             "expose_profiles": {"serving": {"expose": [ { "module": "aft", "tool": "read" } ]}},
             "peers": [{
                 "name": "origin",
@@ -216,32 +215,6 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
                     "session": "fed-peer-origin"
                 }
             }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mut origin_peer = json!({
-        "name": "serving",
-        "public_key_hex": serving_pub,
-        "verified": true,
-        "address": format!("127.0.0.1:{fed_port}"),
-        "keepalive_interval_ms": 1000,
-        "bind_identity": {
-            "project_root": origin_root,
-            "session": "fed-peer-serving"
-        }
-    });
-    if let Some(max_body) = origin_max_body_bytes {
-        origin_peer["max_body_bytes"] = json!(max_body);
-    }
-
-    let origin_profile = keys_dir.join("origin-profile.json");
-    std::fs::write(
-        &origin_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
-            "device_key_path": origin_key,
-            "peers": [origin_peer]
         })))
         .unwrap(),
     )
@@ -269,6 +242,34 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
         SETUP_TIMEOUT,
     )
     .await;
+
+    let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
+    let mut origin_peer = json!({
+        "name": "serving",
+        "public_key_hex": serving_pub,
+        "verified": true,
+        "address": listen_addr,
+        "keepalive_interval_ms": 1000,
+        "bind_identity": {
+            "project_root": origin_root,
+            "session": "fed-peer-serving"
+        }
+    });
+    if let Some(max_body) = origin_max_body_bytes {
+        origin_peer["max_body_bytes"] = json!(max_body);
+    }
+
+    let origin_profile = keys_dir.join("origin-profile.json");
+    std::fs::write(
+        &origin_profile,
+        serde_json::to_vec_pretty(&rig_profile(json!({
+            "device_key_path": origin_key,
+            "listen_addr": "127.0.0.1:0",
+            "peers": [origin_peer]
+        })))
+        .unwrap(),
+    )
+    .unwrap();
 
     let origin = start_daemon(
         &subc_core,

@@ -443,6 +443,7 @@ async fn run_module() -> Result<Stop, String> {
         push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
+        listen_addr: std::sync::OnceLock::new(),
         health: Arc::clone(&health),
     });
     let handler = FedModuleHandler {
@@ -593,13 +594,21 @@ async fn run_module() -> Result<Stop, String> {
 
     let router = Arc::new(router);
     if let Some(listener) = listener {
-        tracing::info!(target: "callosum",
-            "fed listener on {}",
-            listener
-                .local_addr()
-                .map(|address| address.to_string())
-                .unwrap_or_else(|_| "<unknown>".to_string())
-        );
+        // Report the socket's address, not the profile's: port zero asks the OS
+        // to choose a port, which is only known after the listener binds. The
+        // address is informational, so failing to read it leaves the health
+        // field null instead of stopping a listener that is already bound.
+        match listener.local_addr() {
+            Ok(listen_addr) => {
+                let _ = handler_state.listen_addr.set(listen_addr);
+                tracing::info!(target: "callosum", "fed listener on {listen_addr}");
+            }
+            Err(error) => {
+                tracing::warn!(target: "callosum",
+                    "fed listener bound, but its address is unreadable: {error}"
+                );
+            }
+        }
         tokio::spawn(run_listener(
             listener,
             Arc::clone(&keypair),
@@ -755,6 +764,7 @@ struct FedModuleHandlerState {
     /// The runtime that owns the one accessor for peer names and keys, set
     /// once the peer runtimes are built.
     peer_keys: std::sync::Mutex<Option<Arc<RendezvousRuntime>>>,
+    listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     health: Arc<HealthState>,
 }
 
@@ -901,7 +911,9 @@ impl ModuleHandler for FedModuleHandler {
         // AND at least one genuinely down; awaiting_dial is neutral because an
         // accept-only peer parks there forever by design waiting for the remote
         // to dial, and a Failing self-report risks a reap that drops the listener.
-        let ((all_down, some_down), metrics) = self.state.health.report_async().await;
+        let ((all_down, some_down), mut metrics) = self.state.health.report_async().await;
+        metrics["listen_addr"] =
+            serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
         subc_protocol::session::HealthReport {
             status: if all_down {
                 subc_protocol::session::HealthStatus::Failing
@@ -1624,6 +1636,7 @@ mod tests {
                 push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),
+                listen_addr: std::sync::OnceLock::new(),
                 health: Arc::new(HealthState::default()),
             }),
         }
@@ -1651,6 +1664,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn health_reports_os_bound_listener_address() {
+        let handler = test_handler();
+        let metrics = handler.health().await.metrics.unwrap();
+        assert!(metrics["listen_addr"].is_null());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_ne!(address.port(), 0);
+        handler.state.listen_addr.set(address).unwrap();
+
+        let metrics = handler.health().await.metrics.unwrap();
+        assert_eq!(metrics["listen_addr"], address.to_string());
     }
 
     #[tokio::test]

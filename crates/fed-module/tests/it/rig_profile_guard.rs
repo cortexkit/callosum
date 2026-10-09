@@ -5,6 +5,8 @@
 //! prompt. `common::rig_profile` sets the two keys; this test fails if any
 //! fed profile written by a test (a `json!` block naming `"device_key_path"`)
 //! bypasses it without disabling mDNS itself.
+//! A listener must also request port zero: choosing a free port and releasing
+//! its probe socket leaves a race before callosum binds it.
 //!
 //! The scanner walks Rust source by hand rather than matching lines, so that a
 //! profile split across lines is still found and an example inside a comment
@@ -17,6 +19,7 @@ use std::{fs, path::Path};
 struct ProfileUse {
     line: usize,
     compliant: bool,
+    ephemeral_listener: bool,
 }
 
 fn skip_quoted(bytes: &[u8], start: usize) -> usize {
@@ -164,6 +167,44 @@ fn wraps_with_rig_profile(source: &str, macro_start: usize) -> bool {
         })
 }
 
+fn has_only_ephemeral_listener(body: &[u8]) -> bool {
+    let field = b"\"listen_addr\"";
+    let mut found = false;
+    let mut index = 0;
+    while index < body.len() {
+        if body.get(index..index + field.len()) == Some(field) {
+            found = true;
+            index += field.len();
+            while body.get(index).is_some_and(u8::is_ascii_whitespace) {
+                index += 1;
+            }
+            if body.get(index) != Some(&b':') {
+                return false;
+            }
+            index += 1;
+            while body.get(index).is_some_and(u8::is_ascii_whitespace) {
+                index += 1;
+            }
+            if body.get(index) != Some(&b'"') {
+                return false;
+            }
+            let end = skip_quoted(body, index);
+            let address = serde_json::from_slice::<String>(&body[index..end])
+                .ok()
+                .and_then(|value| value.parse::<std::net::SocketAddr>().ok());
+            if !address.is_some_and(|address| address.port() == 0) {
+                return false;
+            }
+            index = end;
+        } else if let Some(end) = skip_comment_or_string(body, index) {
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    found
+}
+
 fn profile_uses(source: &str) -> Vec<ProfileUse> {
     let bytes = source.as_bytes();
     let mut profiles = Vec::new();
@@ -196,6 +237,7 @@ fn profile_uses(source: &str) -> Vec<ProfileUse> {
                                 .count()
                                 + 1,
                             compliant: wrapped || disabled,
+                            ephemeral_listener: has_only_ephemeral_listener(body),
                         });
                     }
                     index = end + 1;
@@ -229,16 +271,22 @@ fn prove_scanner_examples() {
     assert!(compliant_uses.iter().all(|profile| profile.compliant));
 }
 
-fn scan_rust_files(directory: &Path, root: &Path, found: &mut usize, violations: &mut Vec<String>) {
+fn scan_rust_files(
+    directory: &Path,
+    root: &Path,
+    found: &mut usize,
+    violations: &mut Vec<String>,
+    compliant: fn(&ProfileUse) -> bool,
+) {
     for entry in fs::read_dir(directory).expect("read tests directory") {
         let path = entry.expect("read tests directory entry").path();
         if path.is_dir() {
-            scan_rust_files(&path, root, found, violations);
+            scan_rust_files(&path, root, found, violations, compliant);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             let source = fs::read_to_string(&path).expect("read Rust test source");
             for profile in profile_uses(&source) {
                 *found += 1;
-                if !profile.compliant {
+                if !compliant(&profile) {
                     let relative = path.strip_prefix(root).unwrap_or(&path);
                     violations.push(format!("{}:{}", relative.display(), profile.line));
                 }
@@ -254,7 +302,9 @@ fn daemon_rig_profiles_disable_lan_discovery() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut found = 0;
     let mut violations = Vec::new();
-    scan_rust_files(&root, &root, &mut found, &mut violations);
+    scan_rust_files(&root, &root, &mut found, &mut violations, |profile| {
+        profile.compliant
+    });
 
     assert!(
         found > 0,
@@ -263,6 +313,51 @@ fn daemon_rig_profiles_disable_lan_discovery() {
     assert!(
         violations.is_empty(),
         "daemon profile JSON must use rig_profile or explicitly disable mDNS: {}",
+        violations.join(", ")
+    );
+}
+
+#[test]
+fn daemon_rig_profiles_use_os_assigned_listen_ports() {
+    let planted = r###"
+        let fixed = rig_profile(json!({
+            "device_key_path": "key",
+            "listen_addr": "127.0.0.1:31001"
+        }));
+        let preselected = rig_profile(json!({
+            "device_key_path": "key",
+            "listen_addr": format!("127.0.0.1:{port}")
+        }));
+        let missing = rig_profile(json!({"device_key_path": "key"}));
+        let ephemeral = rig_profile(json!({
+            "device_key_path": "key", "listen_addr": "127.0.0.1:0"
+        }));
+        let ipv6 = json! {"device_key_path": "key", "listen_addr": "[::1]:0"};
+        // json!({"device_key_path": "key", "listen_addr": "127.0.0.1:99"});
+        let example = r##"json!({"device_key_path": "key", "listen_addr": "127.0.0.1:99"})"##;
+    "###;
+    let profiles = profile_uses(planted);
+    assert_eq!(profiles.len(), 5);
+    assert!(profiles[..3]
+        .iter()
+        .all(|profile| !profile.ephemeral_listener));
+    assert!(profiles[3..]
+        .iter()
+        .all(|profile| profile.ephemeral_listener));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut found = 0;
+    let mut violations = Vec::new();
+    scan_rust_files(&root, &root, &mut found, &mut violations, |profile| {
+        profile.ephemeral_listener
+    });
+    assert!(
+        found > 0,
+        "the test profile scan found no device_key_path profiles"
+    );
+    assert!(
+        violations.is_empty(),
+        "daemon profile JSON must request an OS-assigned listen port with listen_addr port 0: {}",
         violations.join(", ")
     );
 }
