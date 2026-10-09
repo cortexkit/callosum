@@ -38,7 +38,7 @@ jobs:
   # Each row against its own target, as ci.yml's diff job replays it.
   full:
     name: Full catalogue (shard ${{ matrix.shard }}/4)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 340
     strategy:
       fail-fast: false
@@ -99,7 +99,7 @@ jobs:
   # the whole package rather than one target.
   broad:
     name: Broad audit (shard ${{ matrix.shard }}/6)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 340
     strategy:
       fail-fast: false
