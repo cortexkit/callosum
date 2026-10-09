@@ -691,6 +691,7 @@ impl Drop for PendingRelayGrants {
 enum ControlError {
     Io(String),
     Protocol(String),
+    SignedPayloadParse(MessageError),
     Message(fed_core::rdv::MessageError),
     AccountKeyMismatch,
     TombstoneNotDurable,
@@ -705,19 +706,27 @@ enum ControlError {
     CredentialExpired,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeterministicRefusalReason {
+    SignedPayload(MessageError),
+    CandidateUpdate(String),
+}
+
 #[derive(Debug, Default)]
 struct ConsecutiveDeterministicRefusal {
-    reason: Option<String>,
+    reason: Option<DeterministicRefusalReason>,
     count: usize,
 }
 
 impl ConsecutiveDeterministicRefusal {
     fn observe(&mut self, error: &ControlError) -> bool {
         let reason = match error {
-            ControlError::Protocol(message) if message.starts_with("signed payload parse:") => {
-                Some(message.clone())
+            ControlError::SignedPayloadParse(error) => {
+                Some(DeterministicRefusalReason::SignedPayload(error.clone()))
             }
-            ControlError::CandidateUpdateRefused(message) => Some(message.clone()),
+            ControlError::CandidateUpdateRefused(message) => {
+                Some(DeterministicRefusalReason::CandidateUpdate(message.clone()))
+            }
             _ => None,
         };
         let Some(reason) = reason else {
@@ -726,7 +735,7 @@ impl ConsecutiveDeterministicRefusal {
             return false;
         };
 
-        if self.reason.as_deref() == Some(reason.as_str()) {
+        if self.reason.as_ref() == Some(&reason) {
             self.count += 1;
         } else {
             self.reason = Some(reason);
@@ -768,6 +777,7 @@ impl fmt::Display for ControlError {
             ),
             Self::Io(e) => write!(f, "{e}"),
             Self::Protocol(e) => write!(f, "{e}"),
+            Self::SignedPayloadParse(e) => write!(f, "signed payload parse: {e}"),
             Self::Message(e) => write!(f, "{e}"),
             Self::AccountKeyMismatch => write!(f, "account signing key mismatch"),
             Self::TombstoneNotDurable => {
@@ -1388,8 +1398,7 @@ where
     let ParsedSignedPayload {
         payload,
         dropped_registry_rows,
-    } = parse_payload(raw.payload)
-        .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
+    } = parse_payload(raw.payload).map_err(ControlError::SignedPayloadParse)?;
     Ok(Some(AuthenticatedSignedPayload {
         payload,
         dropped_registry_rows,
@@ -5289,7 +5298,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(ControlError::Protocol(message)) if message.contains("decode signed payload")
+            Err(ControlError::SignedPayloadParse(MessageError::Serde(message))) if message.contains("decode signed payload")
         ));
         assert_eq!(parse_count.get(), 1);
         assert_eq!(state.server_cursor.expected_next, Some(2));
@@ -8362,12 +8371,37 @@ mod tests {
     }
 
     #[test]
+    fn signed_payload_refusal_classification_is_structural() {
+        let typed = ControlError::SignedPayloadParse(MessageError::Validation(
+            "wording is not a refusal tag".into(),
+        ));
+        let lookalike = ControlError::Protocol(typed.to_string());
+        let mut tracker = ConsecutiveDeterministicRefusal::default();
+        for _ in 0..DETERMINISTIC_REFUSAL_THRESHOLD {
+            assert!(
+                !tracker.observe(&lookalike),
+                "display text cannot classify a protocol error"
+            );
+        }
+        for count in 1..=DETERMINISTIC_REFUSAL_THRESHOLD {
+            assert_eq!(
+                tracker.observe(&typed),
+                count == DETERMINISTIC_REFUSAL_THRESHOLD
+            );
+        }
+        assert_eq!(
+            typed.to_string(),
+            "signed payload parse: rdv validation: wording is not a refusal tag"
+        );
+    }
+
+    #[test]
     fn repeated_identical_control_plane_refusals_surface_a_health_signal() {
         let health = crate::runtime::HealthState::default();
         let mut tracker = ConsecutiveDeterministicRefusal::default();
-        let error = ControlError::Protocol(
-            "signed payload parse: candidate list allows at most 4 public".to_string(),
-        );
+        let error = ControlError::SignedPayloadParse(MessageError::Validation(
+            "candidate list allows at most 4 public".to_string(),
+        ));
 
         assert!(!record_control_failure_health(
             &mut tracker,

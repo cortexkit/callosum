@@ -41,6 +41,9 @@ pub use admission::{
 };
 
 #[cfg(test)]
+mod source_scan;
+
+#[cfg(test)]
 mod logger_name_tests {
     /// Every source file that logs, paired with the one `tracing` target its
     /// lines are emitted under. The fleet logger turns a target into the
@@ -86,12 +89,17 @@ mod logger_name_tests {
 
     /// Every string literal passed as `target: "..."` in `source`.
     fn targets_in(source: &str) -> Vec<&str> {
-        const MARKER: &str = "target: \"";
-        source
-            .match_indices(MARKER)
-            .map(|(start, _)| {
-                let rest = &source[start + MARKER.len()..];
-                &rest[..rest.find('"').expect("target literal is closed")]
+        const MARKER: &str = "target:";
+        let code = crate::source_scan::code(source);
+        let uncommented = crate::source_scan::without_comments(source);
+        code.match_indices(MARKER)
+            .filter_map(|(start, _)| {
+                let rest = uncommented[start + MARKER.len()..]
+                    .trim_start()
+                    .strip_prefix('"')?;
+                let literal_start = source.len() - rest.len();
+                let len = rest.find('"').expect("target literal is closed");
+                Some(&source[literal_start..literal_start + len])
             })
             .collect()
     }
@@ -99,6 +107,8 @@ mod logger_name_tests {
     /// Every `tracing` event or `enabled!` check in `source` that does NOT
     /// open with `target:`, as a short excerpt for the failure message.
     fn untargeted_calls(source: &str) -> Vec<String> {
+        let source = crate::source_scan::code(source);
+        let source = source.as_str();
         const MACROS: &[&str] = &[
             "tracing::trace!(",
             "tracing::debug!(",
@@ -134,6 +144,14 @@ mod logger_name_tests {
         // this test asserts, so a blind matcher would otherwise pass.
         let planted = "tracing::warn!(\n    \"lost component\");\ntracing::info!(target: \"runtime\", \"kept\");";
         let found = untargeted_calls(planted);
+        assert_eq!(
+            untargeted_calls("tracing::warn!(/* target: \"runtime\", */ \"lost\");").len(),
+            1
+        );
+        assert!(untargeted_calls(
+            "/* tracing::warn!(\"lost\"); */ let x = r#\"tracing::warn!(\"lost\");\"#;"
+        )
+        .is_empty());
         assert!(
             found.len() == 1 && found[0].starts_with("tracing::warn!("),
             "the untargeted-call matcher must report exactly the planted call: {found:?}"
@@ -162,6 +180,13 @@ mod logger_name_tests {
             "an uppercase target must be refused"
         );
         assert!(is_segment("runtime") && is_segment("rdv-control"));
+        assert!(
+            targets_in("/* target: \"runtime\" */ let x = r#\"target: \"runtime\"\"#;").is_empty()
+        );
+        assert_eq!(
+            targets_in("tracing::warn!(target: /* explanation */ \"Rdv_Control\", \"x\");"),
+            vec!["Rdv_Control"]
+        );
 
         for (file, source, component) in LOGGING_FILES {
             let targets = targets_in(source);
