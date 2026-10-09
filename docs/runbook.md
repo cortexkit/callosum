@@ -1318,7 +1318,7 @@ the top of `mutations.toml`, and CI installs the same commit:
 
 ```sh
 cargo install --locked --git https://github.com/cortexkit/commons \
-  --rev dfdb11293eba0e5f03bd5d8e73c7c4b64dae1f73 cortexkit-mutate
+  --rev 0c99c7e16d8ae22b6e114136b6b7b68be6f1394e cortexkit-mutate
 ```
 
 A row counts only when a replay grades it CAUGHT. A mutant that survives (its
