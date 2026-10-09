@@ -66,14 +66,21 @@ pub(crate) fn validate_class_a(modules: &[RemoteModule]) -> Result<(), CatalogCa
     Ok(())
 }
 
-pub(crate) fn translated_manifest_bytes<'a>(
+pub(crate) fn preflight_manifests<'a>(
     fingerprint: &str,
     modules: impl Iterator<Item = &'a RemoteModule>,
-) -> Result<usize, serde_json::Error> {
-    let manifests: Vec<_> = modules
-        .map(|module| reexport_manifest(fingerprint, module))
+) -> Result<(usize, std::collections::HashMap<String, ModuleManifest>), serde_json::Error> {
+    let staged: Vec<_> = modules
+        .map(|module| {
+            (
+                module.module_id.clone(),
+                reexport_manifest(fingerprint, module),
+            )
+        })
         .collect();
-    serde_json::to_vec(&manifests).map(|bytes| bytes.len())
+    let manifests: Vec<_> = staged.iter().map(|(_, manifest)| manifest).collect();
+    let bytes = serde_json::to_vec(&manifests)?.len();
+    Ok((bytes, staged.into_iter().collect()))
 }
 
 /// True when this build can re-export the remote module through a loopback
@@ -105,6 +112,8 @@ pub(crate) fn reexportable_for_peer(
 
 /// Build the full manifest for one `fed:<peer-fingerprint>:<module>` re-export.
 pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
+    #[cfg(test)]
+    MANIFEST_BUILDS.with(|count| count.set(count.get() + 1));
     let module_id = format!("fed:{fp}:{}", module.module_id);
     let provides = provider_roles(fp, module);
 
@@ -122,6 +131,16 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .provides(provides)
         .build()
+}
+
+#[cfg(test)]
+thread_local! {
+    static MANIFEST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn manifest_builds_for_test() -> usize {
+    MANIFEST_BUILDS.with(std::cell::Cell::get)
 }
 
 fn provider_roles(fp: &str, module: &RemoteModule) -> Vec<ProviderRole> {
