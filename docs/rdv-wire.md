@@ -308,9 +308,14 @@ decoding a token is not verification or authorization.
 
 #### Device-token renewal (client behaviour)
 
-The server's renewal contract is **cortexkit-cloud
-docs/designs/device-credential-exchange.md, Part A** (r2). Callosum uses the
-enrolled device's companion Ed25519 key, without another user login:
+A device token expires 90 days after it was issued. Renewal extends that
+expiry without a user login: the device proves it still holds the Ed25519
+signing key it enrolled with (the companion of its X25519 identity), and the
+service extends the expiry recorded for that device. Renewal keeps the token ID,
+version and enrollment unchanged, so open sockets and relay pipes stay
+authorized through it. The service owner's full contract, including its
+concurrency rules, is cortexkit-cloud `docs/designs/device-credential-exchange.md`,
+Part A. The client relies on these parts:
 
 - `POST /v1/device/token/renew/challenge`, empty body, bearer device token
   (including an expired token), returns `challenge_id`, `nonce` and
@@ -357,11 +362,13 @@ wait; retryable failures keep retrying. Other 4003 reasons and `4001 revoked`
 keep their previous behavior. This expiry extension is distinct from revoke or
 rotation: the old token remains valid until its original expiry.
 
-Contract-derived fixtures live in
-`crates/fed-module/tests/it/rdv_renew_cloud_vectors.json`, checked by
-`rdv_renew::tests::cloud_vendored_renewal_vectors`. That is the named ingestion
-point for CLOUD's tagged real vectors when deployment makes them available;
-the current fixtures are not claimed to be server-generated.
+The test `rdv_renew::tests::cloud_vendored_renewal_vectors` runs the client's
+request building and reply parsing against
+`crates/fed-module/tests/it/rdv_renew_cloud_vectors.json`. Today that file is
+written by hand from the contract above. When the service deploys renewal, its
+owner publishes request and reply vectors generated from the live routes, under
+an immutable tag. They replace this file, and the same test then checks the
+client against the server's actual bytes.
 
 ### 3.4 Revoke / rotate effects
 
