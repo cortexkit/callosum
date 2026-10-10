@@ -3263,7 +3263,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reachability_logs_info_once_per_transition_with_port_and_reprobe_time() {
-        use crate::rdv_control::tests::{install_test_logger, test_records_since};
+        use crate::rdv_control::{install_test_logger, test_records_since};
         let mark = install_test_logger();
         let now = Instant::now();
         // This port distinguishes this test's records in the shared logger

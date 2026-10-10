@@ -3542,8 +3542,13 @@ where
     .await
 }
 
+// Other modules' tests share this module's mark-based log reader and its one
+// process-wide sink. A second global subscriber would fight over the sink.
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) use tests::{install_test_logger, test_records_since};
+
+#[cfg(test)]
+mod tests {
     async fn assert_blocking_unit_keeps_heartbeat_running<F, Fut>(run: F)
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) -> Fut,
@@ -4056,12 +4061,9 @@ pub(crate) mod tests {
     /// sorted. Everything from the last test module on is skipped, and so is a
     /// helper gated by its own `#[cfg(test)]`.
     fn raw_control_write_sites(source: &str) -> Vec<String> {
-        let mut boundaries = source.match_indices("\n#[cfg(test)]\npub(crate) mod tests {");
-        let boundary = boundaries.next().expect("test module boundary").0;
-        assert!(
-            boundaries.next().is_none(),
-            "exactly one test module boundary"
-        );
+        let boundary = source
+            .rfind("\n#[cfg(test)]\nmod tests {")
+            .expect("last test module boundary");
         let production = &source[..boundary];
 
         let raw_write = "ws.send(";
@@ -4111,7 +4113,7 @@ pub(crate) mod tests {
         // in a test-only helper and in the test module.
         let planted = "fn planted_unbounded_write(ws: &mut W) {\n    ws.send(message);\n}\n\
                        #[cfg(test)]\nfn planted_test_helper(ws: &mut W) {\n    ws.send(message);\n}\n\
-                       \n#[cfg(test)]\npub(crate) mod tests {\n    fn planted_test(ws: &mut W) {\n        ws.send(message);\n    }\n}\n";
+                       \n#[cfg(test)]\nmod tests {\n    fn planted_test(ws: &mut W) {\n        ws.send(message);\n    }\n}\n";
         assert_eq!(
             raw_control_write_sites(planted),
             vec!["planted_unbounded_write".to_string()],
@@ -8349,7 +8351,6 @@ pub(crate) mod tests {
     /// `relay_grant_routed_to_waiter_logs_peer_and_seq` saw an empty log under
     /// load. Other tests' lines can still appear after a mark, so assertions
     /// match on content unique to the test (a peer fingerprint, a name).
-    // Other modules' tests share this mark-based reader and global sink.
     pub(crate) fn install_test_logger() -> usize {
         use tracing_subscriber::layer::SubscriberExt;
         static INSTALL: std::sync::Once = std::sync::Once::new();
