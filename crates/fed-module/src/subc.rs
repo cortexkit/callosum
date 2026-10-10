@@ -1694,16 +1694,14 @@ mod tests {
     /// `!entry.ready`. Adding that filter must turn this test red.
     #[test]
     fn a_not_ready_module_is_still_advertised_to_peers() {
-        let module = local_module_from_catalog_entry(CatalogEntry {
-            module_id: "warming".to_string(),
-            module_version: None,
-            capabilities: None,
-            roles: vec![management_role(Concurrency::ModuleManaged)],
-            control_ops: vec![],
-            self_signals: None,
-            ready: false,
-            not_ready: None,
-        });
+        let module = local_module_from_catalog_entry(
+            CatalogEntry::new(
+                "warming",
+                vec![management_role(Concurrency::ModuleManaged)],
+                vec![],
+            )
+            .with_ready(false),
+        );
         assert!(
             module.is_some(),
             "a module still warming must stay in the peer catalog"
@@ -1712,16 +1710,11 @@ mod tests {
 
     #[test]
     fn catalog_entry_maps_management_only_modules_without_concurrency() {
-        let module = local_module_from_catalog_entry(CatalogEntry {
-            module_id: "quota".to_string(),
-            module_version: None,
-            capabilities: None,
-            roles: vec![management_role(Concurrency::ModuleManaged)],
-            control_ops: vec![],
-            self_signals: None,
-            ready: true,
-            not_ready: None,
-        })
+        let module = local_module_from_catalog_entry(CatalogEntry::new(
+            "quota",
+            vec![management_role(Concurrency::ModuleManaged)],
+            vec![],
+        ))
         .expect("management-only module should survive catalog mapping");
 
         assert_eq!(module.module_id, "quota");
@@ -1740,16 +1733,11 @@ mod tests {
 
     #[test]
     fn catalog_entry_merges_tool_and_management_roles() {
-        let module = local_module_from_catalog_entry(CatalogEntry {
-            module_id: "quota".to_string(),
-            module_version: None,
-            capabilities: None,
-            roles: vec![tool_role(), management_role(Concurrency::StatelessParallel)],
-            control_ops: vec![],
-            self_signals: None,
-            ready: true,
-            not_ready: None,
-        })
+        let module = local_module_from_catalog_entry(CatalogEntry::new(
+            "quota",
+            vec![tool_role(), management_role(Concurrency::StatelessParallel)],
+            vec![],
+        ))
         .expect("mixed module should survive catalog mapping");
 
         assert_eq!(module.concurrency, Some(WireConcurrency::StatelessParallel));
@@ -1760,16 +1748,10 @@ mod tests {
 
     #[test]
     fn catalog_entry_preserves_present_module_version() {
-        let module = local_module_from_catalog_entry(CatalogEntry {
-            module_id: "quota".to_string(),
-            module_version: Some("1.0.0".to_string()),
-            capabilities: None,
-            roles: vec![tool_role()],
-            control_ops: vec![],
-            self_signals: None,
-            ready: true,
-            not_ready: None,
-        })
+        let module = local_module_from_catalog_entry(
+            CatalogEntry::new("quota", vec![tool_role()], vec![])
+                .with_module_version(Some("1.0.0".to_string())),
+        )
         .expect("tool module should survive catalog mapping");
 
         assert_eq!(module.module_version, "1.0.0");
@@ -1777,28 +1759,18 @@ mod tests {
 
     #[test]
     fn catalog_entry_uses_unversioned_for_daemon_predating_module_version() {
-        let module = local_module_from_catalog_entry(CatalogEntry {
-            module_id: "quota".to_string(),
-            module_version: None,
-            capabilities: None,
-            roles: vec![tool_role()],
-            control_ops: vec![],
-            self_signals: None,
-            ready: true,
-            not_ready: None,
-        })
-        .expect("tool module should survive catalog mapping");
+        let module =
+            local_module_from_catalog_entry(CatalogEntry::new("quota", vec![tool_role()], vec![]))
+                .expect("tool module should survive catalog mapping");
 
         assert_eq!(module.module_version, "unversioned");
     }
 
     #[test]
     fn catalog_entry_drops_non_federated_role_only_modules() {
-        let module = local_module_from_catalog_entry(CatalogEntry {
-            module_id: "pipeline".to_string(),
-            module_version: None,
-            capabilities: None,
-            roles: vec![ProviderRole::PipelineStage {
+        let module = local_module_from_catalog_entry(CatalogEntry::new(
+            "pipeline",
+            vec![ProviderRole::PipelineStage {
                 stage: PipelineStageKind::Transform,
                 applies_to: PipelineAppliesTo {
                     provider: "anthropic".to_string(),
@@ -1809,11 +1781,8 @@ mod tests {
                 needs_signals: vec![],
                 conformance_class: "lossless".to_string(),
             }],
-            control_ops: vec![],
-            self_signals: None,
-            ready: true,
-            not_ready: None,
-        });
+            vec![],
+        ));
 
         assert!(module.is_none());
     }
