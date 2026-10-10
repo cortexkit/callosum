@@ -51,7 +51,16 @@ pub fn run_from_env() -> ExitCode {
     }
 }
 
+/// The one line `ck` lists for this domain. `ck` runs `ck-callosum --ck-domain`
+/// and hands `ck callosum <args>` to this binary only when that exits 0 and
+/// prints exactly one non-empty line.
+const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
+
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
+    if args.len() == 1 && args[0] == "--ck-domain" {
+        println!("{CK_DOMAIN_HEADLINE}");
+        return Ok(());
+    }
     let Some(command) = args.first() else {
         return Err(CliError::usage(
             "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust> ...",
