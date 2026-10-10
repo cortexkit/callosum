@@ -1527,9 +1527,13 @@ where
             0
         } else {
             let prior_misses = prior_misses.unwrap_or_else(|| {
-                // Only a new failed probe confirms a stored negative. Recover
-                // its tier from its original lifetime so restarting on CGNAT
-                // costs one confirmation, not a whole new escalation sequence.
+                // After a restart the miss count is gone, but a stored negative
+                // row still says how long it was cached for (expires minus
+                // verified). A 1 h or longer lifetime means at least two earlier
+                // misses. Resuming from that count means a network that can
+                // never accept inbound connections (carrier-grade NAT, say)
+                // costs one extra probe per restart, not the whole 10 min, 1 h,
+                // 24 h sequence again.
                 stored_verdict.as_ref().map_or(0, |row| {
                     if row.verdict != WanReachabilityVerdict::UnreachableFromProbeVantage {
                         return 0;
@@ -2115,8 +2119,10 @@ mod tests {
             ],
             now,
         );
-        // Establish the long tier before checking that public-address changes
-        // are still observed every thirty minutes on an unchanged LAN set.
+        // Three misses first, so the negative verdict is cached for the full
+        // 24 h. The test then checks that, even so, a change of public address
+        // is still noticed at the regular 30-minute check while the LAN
+        // addresses stay the same.
         stable.echo.set_knocks([false, false, false, true]);
         stable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         stable
@@ -3113,8 +3119,9 @@ mod tests {
             assert_eq!(verdict_lifetime_ms(row), ttl_ms);
             assert_eq!(mapping.client.deleted.len(), deleted_before + 1);
             probe_at += Duration::from_millis(ttl_ms);
-            // Leave the echo throttle's minute before expiry, so this cache
-            // check cannot delay the next scheduled probe.
+            // Check the cache one minute before the verdict expires. The public
+            // address lookup runs at most once a minute, so checking any
+            // closer to expiry would push back the next real probe.
             refresh_at(&mut mapping, probe_at - Duration::from_secs(60)).await;
             assert_eq!(mapping.echo.probes.lock().unwrap().len(), index + 1);
         }
@@ -3159,8 +3166,9 @@ mod tests {
             },
             "restart must re-probe a stored day-long negative within ten minutes"
         );
-        // The restart cap is local; retain the original lifetime for a failed
-        // confirmation to recover the prior escalation step.
+        // The 10-minute limit on trusting a stored negative after a restart
+        // is applied in memory only. The stored row keeps its original 24 h
+        // lifetime, so a failed re-probe can resume from three misses.
         assert_eq!(
             store
                 .wan_reachability_verdict(&default_fingerprint())
