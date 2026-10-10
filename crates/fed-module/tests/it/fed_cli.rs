@@ -47,6 +47,21 @@ fn ck_domain_probe_prints_one_headline_line() {
     assert!(!output.status.success());
 }
 
+/// `ck callosum --help` is how an operator discovers the verbs, so it answers
+/// on stdout and succeeds rather than reporting an unknown command.
+#[test]
+fn help_lists_the_commands_and_exits_zero() {
+    for flag in ["--help", "-h", "help"] {
+        let output = cli_command().arg(flag).output().unwrap();
+        assert!(output.status.success(), "{flag} must exit 0: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("usage: ck callosum") && stdout.contains("expose"),
+            "{flag} must print the usage: {stdout:?}"
+        );
+    }
+}
+
 #[test]
 fn login_unused_operator_secret_is_not_accepted() {
     let dir = TempDir::new("login-unused-secret");

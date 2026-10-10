@@ -56,17 +56,21 @@ pub fn run_from_env() -> ExitCode {
 /// prints exactly one non-empty line.
 const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
 
+const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust> ...";
+
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     if args.len() == 1 && args[0] == "--ck-domain" {
         println!("{CK_DOMAIN_HEADLINE}");
         return Ok(());
     }
     let Some(command) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust> ...",
-        ));
+        return Err(CliError::usage(TOP_LEVEL_USAGE));
     };
     match string_arg(command, "command")?.as_str() {
+        "--help" | "-h" | "help" => {
+            println!("ck callosum — {CK_DOMAIN_HEADLINE}\n\n{TOP_LEVEL_USAGE}");
+            Ok(())
+        }
         "keygen" => cmd_keygen(&args[1..]),
         "key" => cmd_key(&args[1..]),
         "fingerprint" => cmd_fingerprint(&args[1..]),
