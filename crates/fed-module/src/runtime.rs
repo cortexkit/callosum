@@ -119,8 +119,8 @@ use crate::{
         CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
     roster::{
-        org_session_admission_fresh, DomainGenerationSet, LocalMembershipAuthority, LocalTrust,
-        OrgMembership, Provenance, RosterAuthority, RosterEntry,
+        org_session_admission_fresh, DeviceClass, DomainGenerationSet, LocalMembershipAuthority,
+        LocalTrust, OrgMembership, Provenance, RosterAuthority, RosterEntry,
     },
     store::{
         AuditPruneContinuation, AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity,
@@ -13986,10 +13986,16 @@ impl RecoveryOwner {
 }
 
 fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
-    let class = entry
-        .and_then(|entry| entry.device_class.map(|class| class.as_str()))
-        .unwrap_or("unknown");
-    format!("fed-{class}:{}", peer.public_key.fingerprint())
+    device_class_harness(entry.and_then(|entry| entry.device_class), &peer.public_key)
+}
+
+/// The harness a peer's calls carry on their local route: `fed-<class>:` and the
+/// peer's fed-wire fingerprint. Local modules gate user authority on the exact
+/// `fed-phone:` prefix, and their tests pin these bytes through
+/// `test-vectors/device-class-harness/`, so changing this format breaks them.
+fn device_class_harness(class: Option<DeviceClass>, key: &PublicKey) -> String {
+    let class = class.map_or("unknown", DeviceClass::as_str);
+    format!("fed-{class}:{}", key.fingerprint())
 }
 
 fn peer_bind_identity(
@@ -17831,6 +17837,66 @@ mod tests {
     }
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+
+    /// A valid X25519 public key that belongs to no real device, so the
+    /// committed harness vectors can be reproduced by anyone.
+    const HARNESS_VECTOR_KEY_HEX: &str =
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+
+    fn generated_device_class_harness_vectors() -> Vec<serde_json::Value> {
+        let key = PublicKey::from_hex(HARNESS_VECTOR_KEY_HEX).unwrap();
+        [
+            Some(DeviceClass::Phone),
+            Some(DeviceClass::Sim),
+            Some(DeviceClass::Mac),
+            None,
+        ]
+        .into_iter()
+        .map(|class| {
+            serde_json::json!({
+                "class": class.map(DeviceClass::as_str),
+                "public_key_hex": HARNESS_VECTOR_KEY_HEX,
+                "harness": device_class_harness(class, &key),
+            })
+        })
+        .collect()
+    }
+
+    #[test]
+    fn device_class_harness_vectors_match_the_production_builder() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/device-class-harness/harness.jsonl"),
+        )
+        .expect("device-class harness vectors must be present");
+        let vectors: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("harness vector must parse"))
+            .collect();
+        assert_eq!(
+            vectors.len(),
+            4,
+            "vector count is pinned so a truncated file fails loudly"
+        );
+        assert_eq!(vectors, generated_device_class_harness_vectors());
+        // Only the operator-declared phone class may carry the prefix modules
+        // gate user authority on.
+        let phone: Vec<_> = vectors
+            .iter()
+            .filter(|row| row["harness"].as_str().unwrap().starts_with("fed-phone:"))
+            .collect();
+        assert_eq!(phone.len(), 1);
+        assert_eq!(phone[0]["class"], "phone");
+    }
+
+    #[test]
+    #[ignore = "fixture generator for committed device-class harness vectors"]
+    fn print_generated_device_class_harness_vectors() {
+        for vector in generated_device_class_harness_vectors() {
+            println!("{}", serde_json::to_string(&vector).unwrap());
+        }
+    }
     use fed_core::{
         frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,
