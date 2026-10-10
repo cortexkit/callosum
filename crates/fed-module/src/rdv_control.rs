@@ -48,6 +48,7 @@ use tokio_tungstenite::{
 
 use crate::{
     rdv_relay::{RelayControlError, RelayControlReceiver, RelayGrantTicket, RelayOpenRequest},
+    rdv_renew::{CheckOutcome, Renewal},
     runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
     wan_mapping::{
         BoundInterface, NativeIgdPortMapper, PortMappingController, RendezvousAddressEcho,
@@ -818,93 +819,143 @@ impl fmt::Display for ControlError {
 pub fn spawn_control_client(
     shared: Arc<Shared>,
     runtime: Arc<RendezvousRuntime>,
+    relay_requests: RelayControlReceiver,
+    candidate_updates: watch::Receiver<CandidateSet>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let config = shared.profile.rendezvous.clone()?;
+    let renewal = Arc::new(Renewal::production(
+        config.device_token_path.clone(),
+        &config.control_url,
+        Arc::clone(&shared.keypair),
+    ));
+    spawn_control_client_with_renewal(shared, runtime, relay_requests, candidate_updates, renewal)
+}
+
+fn spawn_control_client_with_renewal(
+    shared: Arc<Shared>,
+    runtime: Arc<RendezvousRuntime>,
     mut relay_requests: RelayControlReceiver,
     mut candidate_updates: watch::Receiver<CandidateSet>,
+    renewal: Arc<Renewal>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let config = shared.profile.rendezvous.clone()?;
     Some(tokio::spawn(async move {
-        let mut backoff = CONTROL_BACKOFF_INITIAL;
-        let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
-        loop {
-            if shared.shutdown.is_cancelled() {
-                return;
-            }
-            let mut healthy_since = None;
-            let outcome = run_control_session_with_health(
-                Arc::clone(&shared),
-                Arc::clone(&runtime),
-                &config,
-                &mut relay_requests,
-                &mut candidate_updates,
-                &mut healthy_since,
-            )
-            .await;
-            backoff = backoff_after_session(
-                backoff,
-                outcome.is_ok(),
-                healthy_since.map_or(Duration::ZERO, |since: Instant| since.elapsed()),
-            );
-            match outcome {
-                Ok(()) => {
-                    deterministic_refusal.reset();
-                    shared.health.set_rendezvous(RendezvousHealth::Unreachable);
-                }
-                Err(ControlError::AccountKeyMismatch) => {
-                    tracing::error!(target: "rdv-control",
-                        "rendezvous account signing key mismatch; cloud state is locked out until interactive reset"
-                    );
-                    shared
-                        .health
-                        .set_rendezvous(RendezvousHealth::AccountKeyMismatch);
+        let control = async {
+            let mut backoff = CONTROL_BACKOFF_INITIAL;
+            let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
+            loop {
+                if shared.shutdown.is_cancelled() {
                     return;
                 }
-                Err(ControlError::CredentialExpired) => {
-                    shared.health.set_rendezvous(RendezvousHealth::Refused);
-                    tracing::error!(target: "rdv-control", "rendezvous device credential expired; waiting for credential replacement");
-                    // Local expiry is diagnostic, not authorization. A valid-looking
-                    // replacement still has to authenticate with the service.
-                    loop {
-                        tokio::select! {
-                            () = shared.shutdown.cancelled() => return,
-                            () = sleep(ACK_OUTBOX_POLL_INTERVAL) => {}
-                        }
-                        if load_credential(&config.device_token_path)
-                            .ok()
-                            .and_then(|credential| {
-                                decode_device_token_claims(&credential.device_token).ok()
-                            })
-                            .is_some()
-                        {
-                            break;
-                        }
+                let mut healthy_since = None;
+                let outcome = run_control_session_with_health(
+                    Arc::clone(&shared),
+                    Arc::clone(&runtime),
+                    &config,
+                    &mut relay_requests,
+                    &mut candidate_updates,
+                    &mut healthy_since,
+                )
+                .await;
+                backoff = backoff_after_session(
+                    backoff,
+                    outcome.is_ok(),
+                    healthy_since.map_or(Duration::ZERO, |since: Instant| since.elapsed()),
+                );
+                match outcome {
+                    Ok(()) => {
+                        deterministic_refusal.reset();
+                        shared.health.set_rendezvous(RendezvousHealth::Unreachable);
                     }
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {e}");
-                    let deterministic = record_control_failure_health(
-                        &mut deterministic_refusal,
-                        &shared.health,
-                        &e,
-                    );
-                    if deterministic {
+                    Err(ControlError::AccountKeyMismatch) => {
                         tracing::error!(target: "rdv-control",
-                            "rendezvous control plane is down after {} consecutive identical refusals: {e}",
-                            DETERMINISTIC_REFUSAL_THRESHOLD
+                            "rendezvous account signing key mismatch; cloud state is locked out until interactive reset"
                         );
+                        shared
+                            .health
+                            .set_rendezvous(RendezvousHealth::AccountKeyMismatch);
+                        return;
+                    }
+                    Err(ControlError::CredentialExpired) => {
+                        shared.health.set_rendezvous(RendezvousHealth::Refused);
+                        if !resume_after_credential_expired(
+                            &renewal,
+                            &config.device_token_path,
+                            &shared.shutdown,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {e}");
+                        let deterministic = record_control_failure_health(
+                            &mut deterministic_refusal,
+                            &shared.health,
+                            &e,
+                        );
+                        if deterministic {
+                            tracing::error!(target: "rdv-control",
+                                "rendezvous control plane is down after {} consecutive identical refusals: {e}",
+                                DETERMINISTIC_REFUSAL_THRESHOLD
+                            );
+                        }
                     }
                 }
-            }
 
-            let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
-            let wait = backoff.mul_f64(jitter);
-            backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
-            tokio::select! {
-                () = sleep(wait) => {}
-                () = shared.shutdown.cancelled() => return,
+                let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
+                let wait = backoff.mul_f64(jitter);
+                backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
+                tokio::select! {
+                    () = sleep(wait) => {}
+                    () = shared.shutdown.cancelled() => return,
+                }
             }
+        };
+        tokio::select! {
+            () = control => {},
+            () = renewal.run(&shared.shutdown) => {},
         }
     }))
+}
+
+async fn resume_after_credential_expired(
+    renewal: &Renewal,
+    path: &Path,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let rejected_token = load_credential(path)
+        .ok()
+        .map(|credential| credential.device_token);
+    loop {
+        if load_credential(path).ok().is_some_and(|credential| {
+            Some(&credential.device_token) != rejected_token.as_ref()
+                && decode_device_token_claims(&credential.device_token).is_ok()
+        }) {
+            return true;
+        }
+        let outcome = tokio::select! {
+            () = shutdown.cancelled() => return false,
+            outcome = renewal.check(true) => outcome,
+        };
+        let deadline = match outcome {
+            CheckOutcome::Usable => return true,
+            CheckOutcome::RetryAt(deadline) => {
+                deadline.min(Instant::now() + ACK_OUTBOX_POLL_INTERVAL)
+            }
+            CheckOutcome::Terminal => {
+                // Local expiry is diagnostic, not authorization. A hand-replaced
+                // credential still has to authenticate with the service.
+                Instant::now() + ACK_OUTBOX_POLL_INTERVAL
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            () = sleep_until(deadline) => {},
+        }
+    }
 }
 
 async fn commit_reconnect_resync(
@@ -1028,7 +1079,7 @@ async fn run_control_session_with_health(
     let (mut ws, response) = tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect_async(request))
         .await
         .map_err(|_| ControlError::Protocol("connect timeout".to_string()))?
-        .map_err(|e| ControlError::Protocol(format!("websocket connect: {e}")))?;
+        .map_err(control_connect_error)?;
     let protocol_ok = response
         .headers()
         .get(SEC_WEBSOCKET_PROTOCOL)
@@ -3353,9 +3404,29 @@ fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
         Message::Text(text) => Ok(text.to_string().into_bytes()),
         Message::Binary(bytes) => Ok(bytes.to_vec()),
         Message::Ping(_) | Message::Pong(_) => Ok(Vec::new()),
+        Message::Close(Some(frame))
+            if frame.code == CloseCode::from(4003) && frame.reason == "device_token_expired" =>
+        {
+            Err(ControlError::CredentialExpired)
+        }
         Message::Close(_) => Err(ControlError::Protocol("websocket closed".to_string())),
         Message::Frame(_) => Ok(Vec::new()),
     }
+}
+
+fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> ControlError {
+    if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
+        if response.status().as_u16() == 401
+            && response.body().as_ref().is_some_and(|body| {
+                serde_json::from_slice::<Value>(body)
+                    .ok()
+                    .is_some_and(|body| body["error"] == "device_token_expired")
+            })
+        {
+            return ControlError::CredentialExpired;
+        }
+    }
+    ControlError::Protocol(format!("websocket connect: {error}"))
 }
 
 pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
@@ -3379,6 +3450,47 @@ pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
 }
 
 pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
+    let _writer = credential_writer(path)?;
+    write_credential_locked(path, credential)
+}
+
+/// Mutate the latest credential rather than publishing a session's stale copy.
+/// The stable sidecar lock also serializes daemon renewal with operator writes
+/// across processes; locking the credential inode would not survive rename.
+pub fn update_credential<F>(path: &Path, update: F) -> Result<(), String>
+where
+    F: FnOnce(&mut RendezvousCredential) -> Result<(), String>,
+{
+    let _writer = credential_writer(path)?;
+    let mut current = load_credential(path)?;
+    update(&mut current)?;
+    write_credential_locked(path, &current)
+}
+
+fn credential_writer(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("credential directory: {e}"))?;
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(name)
+        .map_err(|e| format!("credential writer lock: {e}"))?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|e| format!("credential writer lock: {e}"))?;
+    Ok(file)
+}
+
+fn write_credential_locked(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
     let rendered = serde_json::to_vec_pretty(credential)
         .map_err(|e| format!("rendezvous credential serialization failed: {e}"))?;
     if let Some(parent) = path.parent() {
@@ -3394,10 +3506,6 @@ pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Resul
     // collision loud rather than silent, and the pid+random name means it does
     // not fire on a stale temp left by a crashed process.
     //
-    // Today the only writers are operator commands, which are not run
-    // concurrently. That changes if the daemon ever writes this file itself:
-    // a background writer would then overlap an operator running `login`,
-    // which is precisely when someone reaches for that command.
     let temp = path.with_extension(format!(
         "tmp-fed-rdv-{}-{}",
         std::process::id(),
@@ -4057,6 +4165,105 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn expired_renewal_resumes_dialing_and_terminal_refusal_waits() {
+        use crate::rdv_renew::tests::{reply, Harness};
+        let harness = Harness::new(-1);
+        let replacement = harness.success();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        assert!(timeout(
+            Duration::from_secs(10),
+            resume_after_credential_expired(&harness.renewal, &harness.path, &shutdown,)
+        )
+        .await
+        .expect("expired-state renewal must resume dialing"));
+        assert_eq!(
+            harness.http.count(),
+            2,
+            "expired state must attempt renewal before waiting"
+        );
+        assert_eq!(
+            load_credential(&harness.path).unwrap().device_token,
+            replacement
+        );
+
+        let harness = Harness::new(-1);
+        harness.http.push(Ok(reply(
+            401,
+            serde_json::json!({"error":"device_removed"}),
+        )));
+        let renewal = Arc::clone(&harness.renewal);
+        let path = harness.path.clone();
+        let cancel = shutdown.clone();
+        let task =
+            tokio::spawn(
+                async move { resume_after_credential_expired(&renewal, &path, &cancel).await },
+            );
+        for _ in 0..1000 {
+            if harness.http.count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(harness.http.count(), 1);
+        tokio::time::advance(ACK_OUTBOX_POLL_INTERVAL * 3).await;
+        assert!(
+            !task.is_finished(),
+            "terminal refusal must retain the replacement wait"
+        );
+        assert_eq!(
+            harness.http.count(),
+            1,
+            "terminal refusal must not renew again"
+        );
+        shutdown.cancel();
+        assert!(
+            !task.await.unwrap(),
+            "credential wait must observe shutdown"
+        );
+    }
+
+    #[test]
+    fn expired_control_close_and_http_401_are_classified_precisely() {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        for (code, reason, expired) in [
+            (4003, "device_token_expired", true),
+            (4003, "auth_failed", false),
+            (4001, "revoked", false),
+            (4001, "device_token_expired", false),
+        ] {
+            let error = message_bytes(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            })))
+            .unwrap_err();
+            assert_eq!(
+                matches!(error, ControlError::CredentialExpired),
+                expired,
+                "{code} {reason}"
+            );
+        }
+        for (status, code, expired) in [
+            (401, "device_token_expired", true),
+            (401, "revoked", false),
+            (403, "device_token_expired", false),
+        ] {
+            let response = tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(status)
+                .body(Some(
+                    serde_json::to_vec(&serde_json::json!({"error":code})).unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(
+                matches!(
+                    control_connect_error(tokio_tungstenite::tungstenite::Error::Http(response)),
+                    ControlError::CredentialExpired
+                ),
+                expired
+            );
+        }
+    }
+
     /// Every production function in `source` that calls `ws.send(` directly,
     /// sorted. Everything from the last test module on is skipped, and so is a
     /// helper gated by its own `#[cfg(test)]`.
@@ -4540,13 +4747,13 @@ mod tests {
             );
         }
 
-        // No temp files survive: every writer either renamed its own away or
-        // failed loudly, so none is left to be mistaken for a credential.
+        // Only the credential and stable writer lock survive. The lock must
+        // keep its inode across renames; it is not a leftover temporary file.
         let leftovers: Vec<_> = fs::read_dir(&temp_dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "rendezvous.json")
+            .filter(|name| name != "rendezvous.json" && name != "rendezvous.json.lock")
             .collect();
         assert!(
             leftovers.is_empty(),

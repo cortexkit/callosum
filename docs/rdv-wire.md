@@ -298,12 +298,70 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 }
 ```
 
-**Device-token internals are private** (Oracle 17): the token is opaque
-to devices and non-conformant territory — server-side it names
+**Device-token internals are server-owned**: server-side it names
 `{account_id, x25519_pubkey, token_id, token_version, expires_at_ms}`
 and how that is sealed or stored is an implementation choice. (Pipe
 tokens are the opposite: §7.1 is normative wire contract.) Custody:
-written 0600 at the profile's `device_token_path`.
+written 0600 at the profile's `device_token_path`. The renewal contract below
+permits the client to decode the claims needed for its proof and schedule;
+decoding a token is not verification or authorization.
+
+#### Device-token renewal (client behaviour)
+
+The server's renewal contract is **cortexkit-cloud
+docs/designs/device-credential-exchange.md, Part A** (r2). Callosum uses the
+enrolled device's companion Ed25519 key, without another user login:
+
+- `POST /v1/device/token/renew/challenge`, empty body, bearer device token
+  (including an expired token), returns `challenge_id`, `nonce` and
+  `expires_at_ms`. Challenges live 300 seconds and are single-use.
+- `POST /v1/device/token/renew`, same bearer, sends `challenge_id` and
+  `ed25519_sig_hex`. It signs exactly these UTF-8 bytes, with the fixed literal
+  service name, not the configured control host:
+  `cortexkit-device-renew|v1|rdv.cortexkit.io|<account_ulid>|<x25519_pubkey_hex>|<token_id>|<challenge_id>|<nonce>`.
+  ULIDs, lowercase 64-character hex and the 43-character base64url nonce are
+  validated before signing; transcript fields cannot contain `|`.
+- The success reply carries `device_token` and **decimal-string**
+  `token_expires_at_ms` (a JSON number is refused). The replacement must retain
+  the token ID and account/device/version binding, have a later unexpired expiry,
+  and its body expiry must equal the reply expiry. A mismatch keeps the file.
+
+One single-flight task checks at startup and every six hours, renewing with
+30 days or fewer remaining, including immediately on expiry. Local time is
+only a scheduling hint; the service accepts or refuses the proof. Retryable
+failures use exponential backoff (30 seconds to one hour); `Retry-After` seconds
+take precedence, with `retry_after_s` as fallback. `challenge_expired` and
+`challenge_spent` (409, renew step) refetch immediately, at most three challenges
+per attempt. `rate_limited` / `challenge_limit` (429) and
+`account_check_unavailable` (503) honor the delay. `device_removed` (401),
+`signature_invalid` (401, renew step), `account_not_active` (403), and challenge
+bearer errors `auth_failed` / `revoked` (401) stop automatic renewal for that
+credential and log the code once at ERROR. Unknown, network and malformed
+failures back off without modifying the file. A lost success reply is recovered
+by renewing again with the token still held: the service reissues the token.
+
+Renewal re-reads the credential under the stable sidecar writer lock shared with
+operator writes, replacing only `device_token` through the atomic credential
+writer. Metadata updates use the same locked read-modify-write operation so a
+stale session projection cannot restore the old token. Join receipts and
+tombstones in current daemon sessions are persisted to the managed store;
+legacy metadata in the credential remains unchanged by renewal. An operator
+replacement during HTTP is never overwritten. Success logs only the new UTC
+expiry and does not reconnect an open control socket; push-submit already reads
+the file per request.
+
+HTTP 401 `device_token_expired` on the control upgrade and control close
+`4003 device_token_expired` enter credential-expired recovery: try renewal and
+resume dialing on success. Only terminal refusal retains the hand-replacement
+wait; retryable failures keep retrying. Other 4003 reasons and `4001 revoked`
+keep their previous behavior. This expiry extension is distinct from revoke or
+rotation: the old token remains valid until its original expiry.
+
+Contract-derived fixtures live in
+`crates/fed-module/tests/it/rdv_renew_cloud_vectors.json`, checked by
+`rdv_renew::tests::cloud_vendored_renewal_vectors`. That is the named ingestion
+point for CLOUD's tagged real vectors when deployment makes them available;
+the current fixtures are not claimed to be server-generated.
 
 ### 3.4 Revoke / rotate effects
 

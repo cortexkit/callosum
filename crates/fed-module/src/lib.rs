@@ -22,6 +22,7 @@ mod listener_rate;
 mod profile_health;
 pub mod rdv_control;
 pub mod rdv_relay;
+pub mod rdv_renew;
 pub mod reachability;
 pub mod recovery;
 pub mod reexport;
@@ -58,6 +59,7 @@ mod logger_name_tests {
             include_str!("rdv_control.rs"),
             "rdv-control",
         ),
+        ("rdv_renew.rs", include_str!("rdv_renew.rs"), "rdv-renew"),
         (
             "reachability.rs",
             include_str!("reachability.rs"),
