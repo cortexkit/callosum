@@ -2,6 +2,7 @@
 //! combines verified assigned ports with interface-bound public-address echoes.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,6 +35,8 @@ const LOST_RETRY_INITIAL: Duration = Duration::from_secs(30);
 const SEND_REFUSED_RETRY_INITIAL: Duration = Duration::from_secs(30);
 const ECHO_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const NETWORK_VERDICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const NETWORK_NEGATIVE_INITIAL_TTL: Duration = Duration::from_secs(10 * 60);
+const NETWORK_NEGATIVE_SECOND_TTL: Duration = Duration::from_secs(60 * 60);
 const PROBE_WINDOW: Duration = Duration::from_secs(5);
 const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAPPING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1052,6 +1055,8 @@ pub(crate) struct PortMappingController<C, E, M> {
     /// invalidates that network's failure verdict without shortening backoff.
     failed_discovery_lan_ips: Option<Vec<IpAddr>>,
     last_verdict: Option<WanReachabilityReport>,
+    /// Miss streaks are per network, not per router port; zero records a hit.
+    consecutive_probe_misses: HashMap<[u8; 32], u8>,
     monotonic_origin: Instant,
     unix_origin_ms: u64,
     last_network_ips: Vec<IpAddr>,
@@ -1117,6 +1122,7 @@ where
             discovery_failing: false,
             failed_discovery_lan_ips: None,
             last_verdict: None,
+            consecutive_probe_misses: HashMap::new(),
             monotonic_origin: now,
             unix_origin_ms,
             last_network_ips: Vec::new(),
@@ -1447,18 +1453,30 @@ where
     ) -> MappingUpdate {
         let unix_ms = self.unix_ms(now);
         let fingerprint = network_fingerprint(&interface, observed_ip);
-        match self.memory.verdict(&fingerprint) {
-            Ok(Some(row))
-                if row.verdict == WanReachabilityVerdict::UnreachableFromProbeVantage
-                    && row.expires_unix_ms > unix_ms =>
-            {
-                return self
-                    .mark_unreachable(now, previous, row.expires_unix_ms, false)
-                    .await;
-            }
-            Ok(_) => {}
+        let stored_verdict = match self.memory.verdict(&fingerprint) {
+            Ok(row) => row,
             Err(error) => {
-                tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}")
+                tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}");
+                None
+            }
+        };
+        if let Some(row) = &stored_verdict {
+            if row.verdict == WanReachabilityVerdict::UnreachableFromProbeVantage {
+                // A persisted miss is not yet confirmed in this process. Bound
+                // its trust from startup, so old long-lived rows recover promptly.
+                let cached_until = if self.consecutive_probe_misses.contains_key(&fingerprint) {
+                    row.expires_unix_ms
+                } else {
+                    row.expires_unix_ms.min(
+                        self.unix_origin_ms
+                            .saturating_add(NETWORK_NEGATIVE_INITIAL_TTL.as_millis() as u64),
+                    )
+                };
+                if cached_until > unix_ms {
+                    return self
+                        .mark_unreachable(now, previous, cached_until, false)
+                        .await;
+                }
             }
         }
 
@@ -1495,17 +1513,73 @@ where
                 "reachability probe request unavailable".into(),
             );
         }
-        let expires_unix_ms = unix_ms.saturating_add(
-            NETWORK_VERDICT_TTL
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
-        );
+        let prior_misses = self.consecutive_probe_misses.get(&fingerprint).copied();
+        let previous_verdict = prior_misses
+            .map(|misses| {
+                if misses == 0 {
+                    WanReachabilityVerdict::Reachable
+                } else {
+                    WanReachabilityVerdict::UnreachableFromProbeVantage
+                }
+            })
+            .or_else(|| stored_verdict.as_ref().map(|row| row.verdict));
+        let misses = if knocked {
+            0
+        } else {
+            let prior_misses = prior_misses.unwrap_or_else(|| {
+                // Only a new failed probe confirms a stored negative. Recover
+                // its tier from its original lifetime so restarting on CGNAT
+                // costs one confirmation, not a whole new escalation sequence.
+                stored_verdict.as_ref().map_or(0, |row| {
+                    if row.verdict != WanReachabilityVerdict::UnreachableFromProbeVantage {
+                        return 0;
+                    }
+                    let WanReachabilityVerdictRow {
+                        verified_unix_ms,
+                        expires_unix_ms,
+                        ..
+                    } = row;
+                    let lifetime =
+                        Duration::from_millis(expires_unix_ms.saturating_sub(*verified_unix_ms));
+                    if lifetime >= NETWORK_NEGATIVE_SECOND_TTL {
+                        2
+                    } else {
+                        1
+                    }
+                })
+            });
+            prior_misses.saturating_add(1).min(3)
+        };
+        self.consecutive_probe_misses.insert(fingerprint, misses);
+        // A slow router can miss the first knock while installing a new port.
+        // Only repeated misses justify suppressing probes for a full day.
+        let ttl = match misses {
+            0 => NETWORK_VERDICT_TTL,
+            1 => NETWORK_NEGATIVE_INITIAL_TTL,
+            2 => NETWORK_NEGATIVE_SECOND_TTL,
+            _ => NETWORK_VERDICT_TTL,
+        }
+        .min(NETWORK_VERDICT_TTL);
+        let expires_unix_ms = unix_ms.saturating_add(ttl.as_millis() as u64);
         let verdict = if knocked {
             WanReachabilityVerdict::Reachable
         } else {
             WanReachabilityVerdict::UnreachableFromProbeVantage
         };
+        let next_reprobe_unix_ms = if knocked {
+            unix_ms.saturating_add(MAPPING_RENEW_AFTER.as_millis() as u64)
+        } else {
+            expires_unix_ms
+        };
+        if previous_verdict != Some(verdict) {
+            tracing::info!(target: "wan-mapping", ?verdict, port = external_port,
+                next_reprobe_unix_ms,
+                "WAN reachability verdict changed to {verdict:?} on port {external_port}; next re-probe at {next_reprobe_unix_ms} Unix ms");
+        } else {
+            tracing::debug!(target: "wan-mapping", ?verdict, port = external_port,
+                next_reprobe_unix_ms,
+                "WAN reachability verdict unchanged at {verdict:?} on port {external_port}; next re-probe at {next_reprobe_unix_ms} Unix ms");
+        }
         self.last_verdict = Some(WanReachabilityReport {
             verdict,
             expires_unix_ms: None,
@@ -2035,22 +2109,34 @@ mod tests {
             [
                 Ok(ip([8, 8, 8, 8])),
                 Ok(ip([8, 8, 8, 8])),
+                Ok(ip([8, 8, 8, 8])),
+                Ok(ip([8, 8, 8, 8])),
                 Ok(ip([9, 9, 9, 9])),
             ],
             now,
         );
-        stable.echo.set_knocks([false, true]);
+        // Establish the long tier before checking that public-address changes
+        // are still observed every thirty minutes on an unchanged LAN set.
+        stable.echo.set_knocks([false, false, false, true]);
         stable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         stable
-            .refresh(now + MAPPING_RETRY_AFTER, &[ip([192, 168, 3, 4])])
+            .refresh(now + Duration::from_secs(600), &[ip([192, 168, 3, 4])])
+            .await;
+        let confirmed_at = now + Duration::from_secs(4200);
+        stable.refresh(confirmed_at, &[ip([192, 168, 3, 4])]).await;
+        stable
+            .refresh(confirmed_at + MAPPING_RETRY_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert_eq!(
             stable.echo.probes.lock().unwrap().len(),
-            1,
+            3,
             "same-network negative cache must remain effective"
         );
         stable
-            .refresh(now + MAPPING_RETRY_AFTER * 2, &[ip([192, 168, 3, 4])])
+            .refresh(
+                confirmed_at + MAPPING_RETRY_AFTER * 2,
+                &[ip([192, 168, 3, 4])],
+            )
             .await;
         assert!(
             stable.candidate().is_some(),
@@ -2939,6 +3025,275 @@ mod tests {
         network_fingerprint(&interface(), Ipv4Addr::new(8, 8, 8, 8))
     }
 
+    async fn refresh_at<M: ReachabilityMemory>(
+        mapping: &mut PortMappingController<FakeIgd, FakeEcho, M>,
+        at: Instant,
+    ) -> MappingUpdate {
+        tokio::time::advance(at.saturating_duration_since(Instant::now())).await;
+        mapping
+            .refresh(Instant::now(), &[ip([192, 168, 3, 4])])
+            .await
+    }
+
+    fn negative_row(
+        mapping: &PortMappingController<FakeIgd, FakeEcho, FakeMemory>,
+    ) -> WanReachabilityVerdictRow {
+        let row = mapping
+            .memory
+            .verdict(&default_fingerprint())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.verdict,
+            WanReachabilityVerdict::UnreachableFromProbeVantage
+        );
+        assert_eq!(mapping.candidate(), None);
+        assert!(mapping.held.is_none());
+        row
+    }
+
+    fn verdict_lifetime_ms(row: WanReachabilityVerdictRow) -> u64 {
+        let WanReachabilityVerdictRow {
+            verified_unix_ms,
+            expires_unix_ms,
+            ..
+        } = row;
+        expires_unix_ms - verified_unix_ms
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_probe_miss_retries_after_ten_minutes_and_publishes_on_hit() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            mappings: VecDeque::from([Ok(53331), Ok(7841)]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [], now);
+        mapping.echo.set_knocks([false, true]);
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+
+        refresh_at(&mut mapping, now + Duration::from_millis(599_999)).await;
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
+        let update = refresh_at(&mut mapping, now + Duration::from_secs(600)).await;
+        assert_eq!(
+            mapping.echo.probes.lock().unwrap().len(),
+            2,
+            "first miss must re-probe after ten minutes, not a day"
+        );
+        assert!(update.candidate_changed);
+        assert_eq!(
+            mapping.state(),
+            &MappingState::Mapped {
+                external_port: 7841
+            }
+        );
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+        assert_eq!(mapping.client.deleted, vec![53331]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_probe_misses_escalate_per_network_not_per_port() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            mappings: VecDeque::from([Ok(53331), Ok(62471), Ok(7841), Ok(7842)]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [], now);
+        mapping.echo.set_knocks([false; 4]);
+        let mut probe_at = now;
+        for (index, ttl_ms) in [600_000, 3_600_000, 86_400_000, 86_400_000]
+            .into_iter()
+            .enumerate()
+        {
+            let deleted_before = mapping.client.deleted.len();
+            let update = refresh_at(&mut mapping, probe_at).await;
+            assert!(update.withdraw_immediately);
+            assert_eq!(mapping.echo.probes.lock().unwrap().len(), index + 1);
+            let row = negative_row(&mapping);
+            assert_eq!(verdict_lifetime_ms(row), ttl_ms);
+            assert_eq!(mapping.client.deleted.len(), deleted_before + 1);
+            probe_at += Duration::from_millis(ttl_ms);
+            // Leave the echo throttle's minute before expiry, so this cache
+            // check cannot delay the next scheduled probe.
+            refresh_at(&mut mapping, probe_at - Duration::from_secs(60)).await;
+            assert_eq!(mapping.echo.probes.lock().unwrap().len(), index + 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reachable_probe_resets_negative_escalation() {
+        let now = Instant::now();
+        let mut mapping = controller(FakeIgd::default(), [], now);
+        mapping.echo.set_knocks([false, false, true, false]);
+        refresh_at(&mut mapping, now).await;
+        refresh_at(&mut mapping, now + Duration::from_secs(600)).await;
+        assert_eq!(verdict_lifetime_ms(negative_row(&mapping)), 3_600_000);
+        let hit_at = now + Duration::from_secs(4200);
+        refresh_at(&mut mapping, hit_at).await;
+        assert!(matches!(mapping.state(), MappingState::Mapped { .. }));
+        assert!(mapping.candidate().is_some());
+        refresh_at(&mut mapping, hit_at + Duration::from_secs(1800)).await;
+        let row = negative_row(&mapping);
+        assert_eq!(verdict_lifetime_ms(row), 600_000);
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_caps_stored_day_negative_at_ten_minutes_and_recovers_on_hit() {
+        let (dir, store) = temp_store("restart-day-hit");
+        let now = Instant::now();
+        let unix_ms = 1_789_000_000_000;
+        let original = verdict_row(
+            default_fingerprint(),
+            WanReachabilityVerdict::UnreachableFromProbeVantage,
+            unix_ms + 86_400_000,
+        );
+        store.wan_upsert_reachability_verdict(&original).unwrap();
+        let mut mapping = stored_controller(&store, [true], now, unix_ms);
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+        assert!(mapping.echo.probes.lock().unwrap().is_empty());
+        assert_eq!(
+            mapping.state(),
+            &MappingState::UnreachableFromProbeVantage {
+                cached_until: unix_ms + 600_000,
+            },
+            "restart must re-probe a stored day-long negative within ten minutes"
+        );
+        // The restart cap is local; retain the original lifetime for a failed
+        // confirmation to recover the prior escalation step.
+        assert_eq!(
+            store
+                .wan_reachability_verdict(&default_fingerprint())
+                .unwrap(),
+            Some(original)
+        );
+        refresh_at(&mut mapping, now + Duration::from_millis(599_999)).await;
+        assert!(mapping.echo.probes.lock().unwrap().is_empty());
+        refresh_at(&mut mapping, now + Duration::from_secs(600)).await;
+        assert_eq!(
+            mapping.echo.probes.lock().unwrap().len(),
+            1,
+            "restart must re-probe a stored day-long negative within ten minutes"
+        );
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+        assert!(matches!(mapping.state(), MappingState::Mapped { .. }));
+        mapping.echo.set_knocks([false]);
+        refresh_at(&mut mapping, now + Duration::from_secs(2400)).await;
+        let row = store
+            .wan_reachability_verdict(&default_fingerprint())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            verdict_lifetime_ms(row),
+            600_000,
+            "the hit must reset even an inherited day-long negative"
+        );
+        drop((mapping, store));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_confirmation_continues_stored_negative_tier() {
+        for (stored_ms, expected_ms) in [(86_400_000, 86_400_000), (600_000, 3_600_000)] {
+            let now = Instant::now();
+            let unix_ms = 1_789_000_000_000;
+            let mut mapping = controller(FakeIgd::default(), [], now);
+            mapping.memory.rows.lock().unwrap().insert(
+                default_fingerprint(),
+                verdict_row(
+                    default_fingerprint(),
+                    WanReachabilityVerdict::UnreachableFromProbeVantage,
+                    unix_ms + stored_ms,
+                ),
+            );
+            mapping.echo.set_knocks([false]);
+            refresh_at(&mut mapping, now).await;
+            assert!(mapping.echo.probes.lock().unwrap().is_empty());
+            refresh_at(&mut mapping, now + Duration::from_secs(600)).await;
+            assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
+            let row = negative_row(&mapping);
+            assert_eq!(verdict_lifetime_ms(row), expected_ms);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_respects_sooner_row_expiry_and_caps_from_start_not_first_lookup() {
+        let now = Instant::now();
+        let unix_ms = 1_789_000_000_000;
+        let mut mapping = controller(FakeIgd::default(), [], now);
+        mapping.memory.rows.lock().unwrap().insert(
+            default_fingerprint(),
+            verdict_row(
+                default_fingerprint(),
+                WanReachabilityVerdict::UnreachableFromProbeVantage,
+                unix_ms + 120_000,
+            ),
+        );
+        refresh_at(&mut mapping, now).await;
+        assert_eq!(
+            mapping.state(),
+            &MappingState::UnreachableFromProbeVantage {
+                cached_until: unix_ms + 120_000
+            }
+        );
+        refresh_at(&mut mapping, now + Duration::from_secs(120)).await;
+        assert!(mapping.candidate().is_some());
+
+        let mut delayed = controller(FakeIgd::default(), [], now);
+        delayed.memory.rows.lock().unwrap().insert(
+            default_fingerprint(),
+            verdict_row(
+                default_fingerprint(),
+                WanReachabilityVerdict::UnreachableFromProbeVantage,
+                unix_ms + 86_400_000,
+            ),
+        );
+        refresh_at(&mut delayed, now + Duration::from_secs(600)).await;
+        assert_eq!(delayed.echo.probes.lock().unwrap().len(), 1);
+        assert!(delayed.candidate().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reachability_logs_info_once_per_transition_with_port_and_reprobe_time() {
+        use crate::rdv_control::tests::{install_test_logger, test_records_since};
+        let mark = install_test_logger();
+        let now = Instant::now();
+        // This port distinguishes this test's records in the shared logger
+        // from events emitted by concurrently running WAN tests.
+        let fake = FakeIgd {
+            mappings: VecDeque::from(vec![Ok(49173); 6]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [], now);
+        mapping
+            .echo
+            .set_knocks([true, true, false, false, true, true]);
+        for seconds in [0, 1800, 3600, 4200, 7800, 9600] {
+            refresh_at(&mut mapping, now + Duration::from_secs(seconds)).await;
+        }
+        let messages = || {
+            test_records_since(mark)
+                .into_iter()
+                .filter(|record| {
+                    record.target == "wan-mapping" && record.message.contains("on port 49173;")
+                })
+                .map(|record| record.message)
+                .collect::<Vec<_>>()
+        };
+        let lines = messages();
+        assert_eq!(lines, vec![
+            "WAN reachability verdict changed to Reachable on port 49173; next re-probe at 1789001800000 Unix ms",
+            "WAN reachability verdict changed to UnreachableFromProbeVantage on port 49173; next re-probe at 1789004200000 Unix ms",
+            "WAN reachability verdict changed to Reachable on port 49173; next re-probe at 1789009600000 Unix ms",
+        ]);
+        assert_eq!(
+            messages(),
+            lines,
+            "shared log reads must not consume other tests' records"
+        );
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 6);
+    }
+
     #[tokio::test]
     async fn probe_watch_is_armed_before_post_dispatch() {
         let now = Instant::now();
@@ -2987,10 +3342,7 @@ mod tests {
             row.verdict,
             WanReachabilityVerdict::UnreachableFromProbeVantage
         );
-        assert_eq!(
-            row.expires_unix_ms,
-            1_789_000_000_000 + NETWORK_VERDICT_TTL.as_millis() as u64
-        );
+        assert_eq!(row.expires_unix_ms, 1_789_000_000_000 + 600_000);
         assert_eq!(
             unreachable.state(),
             &MappingState::UnreachableFromProbeVantage {
@@ -3138,8 +3490,8 @@ mod tests {
             WanReachabilityVerdict::UnreachableFromProbeVantage
         );
 
-        let later = now + Duration::from_secs(60 * 60);
-        let mut second = stored_controller(&store, [], later, unix_ms + 60 * 60 * 1000);
+        let later = now + Duration::from_secs(60);
+        let mut second = stored_controller(&store, [], later, unix_ms + 60 * 1000);
         second.refresh(later, &[ip([192, 168, 3, 4])]).await;
         let probes =
             first.echo.probes.lock().unwrap().len() + second.echo.probes.lock().unwrap().len();
