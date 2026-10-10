@@ -144,6 +144,12 @@ mod logger_name_tests {
         // this test asserts, so a blind matcher would otherwise pass.
         let planted = "tracing::warn!(\n    \"lost component\");\ntracing::info!(target: \"runtime\", \"kept\");";
         let found = untargeted_calls(planted);
+        assert!(
+            found.len() == 1 && found[0].starts_with("tracing::warn!("),
+            "the untargeted-call matcher must report exactly the planted call: {found:?}"
+        );
+        // A `target:` inside a comment doesn't count, and a call inside a
+        // comment or string isn't a call.
         assert_eq!(
             untargeted_calls("tracing::warn!(/* target: \"runtime\", */ \"lost\");").len(),
             1
@@ -152,10 +158,6 @@ mod logger_name_tests {
             "/* tracing::warn!(\"lost\"); */ let x = r#\"tracing::warn!(\"lost\");\"#;"
         )
         .is_empty());
-        assert!(
-            found.len() == 1 && found[0].starts_with("tracing::warn!("),
-            "the untargeted-call matcher must report exactly the planted call: {found:?}"
-        );
 
         for (file, source, _) in LOGGING_FILES {
             let missing = untargeted_calls(source);
