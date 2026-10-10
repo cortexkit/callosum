@@ -1242,6 +1242,81 @@ fn trust_export_records_the_store_machine_id_not_the_local_file() {
     );
 }
 
+#[test]
+fn machine_id_data_home_precedence_uses_explicit_environment() {
+    let windows_id = |id| {
+        if cfg!(windows) {
+            Some(id)
+        } else {
+            Some(MACHINE_X)
+        }
+    };
+    let scenarios = [
+        ("xdg", "appdata", "userprofile", true, Some(MACHINE_X)),
+        ("", "appdata", "userprofile", true, windows_id(MACHINE_Y)),
+        ("", "", "userprofile", true, windows_id(MACHINE_Z)),
+        ("", "", "", true, Some(MACHINE_X)),
+        ("", "", "", false, None),
+    ];
+    for (number, (xdg, appdata, profile, has_home, expected)) in scenarios.into_iter().enumerate() {
+        let case = machine_id_case(
+            &format!("machine-home-precedence-{number}"),
+            Some(MACHINE_X),
+        );
+        let home = case.temp.path.join("home");
+        write_machine_id_file(&case.temp.path.join("xdg"), &format!("{MACHINE_X}\n"));
+        write_machine_id_file(&case.temp.path.join("appdata"), &format!("{MACHINE_Y}\n"));
+        write_machine_id_file(
+            &case
+                .temp
+                .path
+                .join("userprofile")
+                .join("AppData")
+                .join("Roaming"),
+            &format!("{MACHINE_Z}\n"),
+        );
+        write_machine_id_file(
+            &home.join(".local").join("share"),
+            &format!("{MACHINE_X}\n"),
+        );
+        let value = |name: &str| {
+            if name.is_empty() {
+                PathBuf::new()
+            } else {
+                case.temp.path.join(name)
+            }
+        };
+        // Subprocess environments isolate concurrent tests. A controlled working
+        // directory also keeps the resolver's relative fallback away from host files.
+        let output = cli_command()
+            .current_dir(&case.temp.path)
+            .env("XDG_DATA_HOME", value(xdg))
+            .env("APPDATA", value(appdata))
+            .env("USERPROFILE", value(profile))
+            .env("HOME", if has_home { home } else { PathBuf::new() })
+            .args([
+                "trust",
+                "import",
+                case.document_path.to_str().unwrap(),
+                "--into",
+                case.target_directory.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        match expected {
+            Some(MACHINE_X) => assert!(
+                output.status.success(),
+                "data-home precedence case {number} must select the matching machine id: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Some(id) => {
+                assert_machine_id_refusal(&case, &output, &format!("this machine's id is {id}"))
+            }
+            None => assert_machine_id_refusal(&case, &output, "has no machine id"),
+        }
+    }
+}
+
 /// A recorded id and no machine-id file on the importing machine is
 /// refused, not waved through.
 ///

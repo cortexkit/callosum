@@ -498,8 +498,6 @@ struct PushSealKeyFile {
 }
 
 fn check_permissions(path: &Path) -> Result<(), IdentityError> {
-    #[cfg(not(unix))]
-    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -509,6 +507,25 @@ fn check_permissions(path: &Path) -> Result<(), IdentityError> {
             return Err(IdentityError::KeyFilePermissions { mode });
         }
     }
+    protect_key_file(path)?;
+    Ok(())
+}
+
+// Restrict Windows ACLs before writing or reading secret bytes. Unix keeps its
+// existing 0600 create mode and strict load refusal; it must not repair a load
+// that would previously have been refused.
+fn protect_key_file(path: &Path) -> Result<(), IdentityError> {
+    #[cfg(test)]
+    KEY_PROTECTION_HOOK.with(|hook| {
+        if let Some(protect) = hook.get() {
+            protect(path)?;
+        }
+        Ok(())
+    })?;
+    #[cfg(windows)]
+    cortexkit_lease::protect_file(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    #[cfg(not(windows))]
+    let _ = path;
     Ok(())
 }
 
@@ -524,6 +541,7 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
     let mut file = opts
         .open(path)
         .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    protect_key_file(path)?;
     file.write_all(contents.as_bytes())
         .and_then(|_| file.sync_all())
         .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
@@ -633,8 +651,12 @@ fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), Identi
 }
 
 #[cfg(test)]
+type KeyProtectionHook = fn(&Path) -> Result<(), IdentityError>;
+
+#[cfg(test)]
 thread_local! {
     static KEY_PUBLICATION_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
+    static KEY_PROTECTION_HOOK: std::cell::Cell<Option<KeyProtectionHook>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -958,6 +980,108 @@ mod tests {
         let v1 = committed_code(&rows, "v1_both_ids_absent");
         assert_eq!(committed_code(&rows, "v1_lower_key_id_absent"), v1);
         assert_eq!(committed_code(&rows, "v1_higher_key_id_absent"), v1);
+    }
+
+    struct ProtectionHookReset;
+
+    impl Drop for ProtectionHookReset {
+        fn drop(&mut self) {
+            KEY_PROTECTION_HOOK.with(|hook| hook.set(None));
+        }
+    }
+
+    #[test]
+    fn key_file_writes_require_owner_protection_before_secret_bytes() {
+        let dir = unique_test_dir("protection-write");
+        fs::create_dir_all(&dir).unwrap();
+        let device = DeviceKeypair::generate().unwrap();
+        let push = PushSealKeypair::generate();
+        let push_path = dir.join("push.key");
+        push.save(&push_path).unwrap();
+        let legacy_path = dir.join("legacy.key");
+        write_new_key_file(
+            &legacy_path,
+            &KeyFile {
+                private_key_hex: hex::encode(device.private_bytes()),
+                public_key_hex: device.public().to_hex(),
+                ed25519_private_hex: None,
+            },
+        )
+        .unwrap();
+        let push_before = fs::read(&push_path).unwrap();
+        let legacy_before = fs::read(&legacy_path).unwrap();
+        let denial = IdentityError::KeyFileIo("owner protection denied".into());
+        KEY_PROTECTION_HOOK.with(|hook| {
+            hook.set(Some(|path| {
+                if fs::metadata(path).unwrap().len() == 0 {
+                    Err(IdentityError::KeyFileIo("owner protection denied".into()))
+                } else {
+                    Ok(())
+                }
+            }))
+        });
+        let _reset = ProtectionHookReset;
+        assert_eq!(
+            device.save(&dir.join("new-device.key")),
+            Err(denial.clone()),
+            "device creation must propagate protection denial before writing"
+        );
+        assert_eq!(
+            push.save(&dir.join("new-push.key")),
+            Err(denial.clone()),
+            "push-seal creation must propagate protection denial before writing"
+        );
+        assert_eq!(
+            PushSealKeypair::generate().replace(&push_path),
+            Err(denial.clone()),
+            "push-seal replacement must protect its temporary file before writing"
+        );
+        assert!(
+            matches!(DeviceKeypair::upgrade_with_signing_key(&legacy_path), Err(error) if error == denial),
+            "device upgrade must protect its temporary file before writing"
+        );
+        assert_eq!(
+            fs::metadata(dir.join("new-device.key")).unwrap().len(),
+            0,
+            "failed device creation must leave no secret bytes"
+        );
+        assert!(!dir.join("new-push.key").exists());
+        assert_eq!(fs::read(&push_path).unwrap(), push_before);
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_before);
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                assert_eq!(
+                    entry.metadata().unwrap().len(),
+                    0,
+                    "protection denial must leave no secret bytes in temporary files"
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn key_file_loads_require_owner_protection_before_deserialization() {
+        let dir = unique_test_dir("protection-load");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("invalid.key");
+        write_new_key_file(&path, &"not a key file").unwrap();
+        KEY_PROTECTION_HOOK.with(|hook| {
+            hook.set(Some(|_| {
+                Err(IdentityError::KeyFileIo("owner protection denied".into()))
+            }))
+        });
+        let _reset = ProtectionHookReset;
+        assert!(
+            matches!(DeviceKeypair::load(&path), Err(IdentityError::KeyFileIo(message)) if message == "owner protection denied"),
+            "device load must fail on protection denial before parsing invalid bytes"
+        );
+        assert!(
+            matches!(PushSealKeypair::load(&path), Err(IdentityError::KeyFileIo(message)) if message == "owner protection denied"),
+            "push-seal load must fail on protection denial before parsing invalid bytes"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -45,9 +45,49 @@ import hashlib
 import os
 import sqlite3
 import sys
-from typing import Callable, NamedTuple, TypeVar, Union
+from typing import Callable, Mapping, NamedTuple, TypeVar, Union
 
-DEFAULT_STORE = os.path.expanduser("~/.local/share/cortexkit/callosum/store.db")
+
+def resolve_data_home(env: Mapping[str, str], platform: str) -> str:
+    """Mirror the daemon's data-home order without consulting ambient env in tests."""
+    if env.get("XDG_DATA_HOME"):
+        return env["XDG_DATA_HOME"]
+    if platform == "win32":
+        if env.get("APPDATA"):
+            return env["APPDATA"]
+        if env.get("USERPROFILE"):
+            return os.path.join(env["USERPROFILE"], "AppData", "Roaming")
+    if env.get("HOME"):
+        return os.path.join(env["HOME"], ".local", "share")
+    raise ValueError("no data home: set XDG_DATA_HOME or pass an explicit store path")
+
+
+def default_store(env: Mapping[str, str], platform: str) -> str:
+    return os.path.join(resolve_data_home(env, platform), "cortexkit", "callosum", "store.db")
+
+
+def data_home_self_test() -> None:
+    """Exercise competing and empty variables without changing the process env."""
+    env = {"XDG_DATA_HOME": "xdg", "APPDATA": "app", "USERPROFILE": "profile", "HOME": "home"}
+    cases = [
+        (env, "win32", "xdg"),
+        ({**env, "XDG_DATA_HOME": ""}, "win32", "app"),
+        ({"APPDATA": "", "USERPROFILE": "profile", "HOME": "home"}, "win32",
+         os.path.join("profile", "AppData", "Roaming")),
+        ({"USERPROFILE": "", "HOME": "home"}, "win32", os.path.join("home", ".local", "share")),
+        ({**env, "XDG_DATA_HOME": ""}, "linux", os.path.join("home", ".local", "share")),
+        (env, "darwin", "xdg"),
+    ]
+    for values, platform, expected in cases:
+        actual = resolve_data_home(values, platform)
+        if actual != expected:
+            raise RuntimeError(f"data-home precedence self-test failed: {actual!r} != {expected!r}")
+    try:
+        resolve_data_home({"XDG_DATA_HOME": "", "HOME": ""}, "win32")
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("data-home self-test failed: missing variables must not guess a path")
 GENESIS = "fed-audit-genesis"
 
 # Every column, in schema order. Spelled out rather than SELECT * so that a
@@ -508,7 +548,16 @@ def self_test(
 
 
 def main() -> None:
-    path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_STORE
+    data_home_self_test()
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-test-data-home":
+        print("data-home self-test: 7 cases passed")
+        return
+    try:
+        path = sys.argv[1] if len(sys.argv) > 1 else default_store(os.environ, sys.platform)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(2) from error
+    print(f"store path   : {path}", flush=True)
     if not os.path.exists(path):
         print(f"no store at {path}", file=sys.stderr)
         raise SystemExit(2)

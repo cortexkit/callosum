@@ -7,6 +7,7 @@ publish.workspace = true
 description = "InterSUBC federation core: profile/identity, Noise IK session layer, fed-frame codec, catalog filter/translate, effect-id minting. Pure protocol logic per docs/fed-wire.md; no subc wiring."
 
 [dependencies]
+cortexkit-lease = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["unbounded_depth"] }
 snow = { workspace = true }

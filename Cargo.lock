@@ -506,6 +506,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "blake3",
+ "cortexkit-lease",
  "curve25519-dalek",
  "ed25519-dalek",
  "futures-util",

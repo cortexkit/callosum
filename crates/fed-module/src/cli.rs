@@ -1549,17 +1549,10 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     explicit.or_else(|| std::env::var_os(FED_STORE_PATH_ENV).map(PathBuf::from))
 }
 
-/// The data home the daemon keeps its files under: `$XDG_DATA_HOME` when set
-/// and non-empty, else `$HOME/.local/share`. This is the same rule the daemon
-/// uses. The daemon hands callosum its store path directly, so the CLI needs
-/// this only to find daemon-owned files such as the machine id. With neither
-/// variable set there is no data home, rather than a guess relative to the
-/// current directory.
-fn data_home() -> Option<PathBuf> {
-    let non_empty = |key: &str| std::env::var_os(key).filter(|value| !value.is_empty());
-    non_empty("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))
+/// Use the store/logger resolver so daemon-owned files are found in the same
+/// data home, including native Windows locations and XDG overrides.
+fn data_home() -> PathBuf {
+    PathBuf::from(cortexkit_store_types::resolve_data_home())
 }
 
 /// This machine's id from the daemon's `<data home>/cortexkit/machine-id` file.
@@ -1568,7 +1561,7 @@ fn data_home() -> Option<PathBuf> {
 /// malformed file reads as `None`, exactly as the daemon itself treats it: the
 /// CLI never mints a substitute and never turns a bad file into an error here.
 fn read_local_machine_id() -> Option<MachineId> {
-    let path = data_home()?.join("cortexkit").join("machine-id");
+    let path = data_home().join("cortexkit").join("machine-id");
     let contents = fs::read_to_string(path).ok()?;
     // The same line endings the daemon's own reader accepts: none, LF, CRLF.
     let value = contents

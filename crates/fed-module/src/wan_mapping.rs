@@ -162,7 +162,12 @@ impl SocketDeviceBinder for NativeSocketDeviceBinder {
                 .bind_device(Some(interface.name.as_bytes()))
                 .map_err(|error| format!("could not bind socket to {}: {error}", interface.name))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            let _ = (socket, interface);
+            windows_interface_binding_unavailable()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
         {
             let _ = (socket, interface);
             Err(
@@ -171,6 +176,14 @@ impl SocketDeviceBinder for NativeSocketDeviceBinder {
             )
         }
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_interface_binding_unavailable() -> Result<(), String> {
+    // Keep the request fail-closed until socket2 offers a safe Windows
+    // IP_UNICAST_IF setter. The IPv4 interface index must use network byte order;
+    // a multicast option or an unbound connection would not pin this route.
+    Err("interface-bound rendezvous requests are unavailable: no safe Windows IP_UNICAST_IF API exists yet".to_string())
 }
 
 /// Uses a fresh interface-bound HTTPS connection for both address echo and
@@ -3730,6 +3743,13 @@ mod tests {
             self.interfaces.lock().unwrap().push(interface.clone());
             Err("structural pin".to_string())
         }
+    }
+
+    #[test]
+    fn windows_binding_without_safe_api_refuses_unbound_fallback() {
+        let error = windows_interface_binding_unavailable()
+            .expect_err("Windows requests must refuse rather than use an unbound socket");
+        assert!(error.contains("no safe Windows IP_UNICAST_IF API"));
     }
 
     #[tokio::test]
