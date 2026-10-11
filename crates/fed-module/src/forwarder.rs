@@ -3191,7 +3191,6 @@ mod tests {
     struct FakeDispatch {
         calls: AtomicUsize,
         cancels: AtomicUsize,
-        completed: AtomicBool,
         observed: StdMutex<Vec<(String, CallSurfaceKind, Vec<u8>)>>,
         delay: Duration,
         plan: DispatchPlan,
@@ -3202,7 +3201,6 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
-                completed: AtomicBool::new(false),
                 observed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 plan: DispatchPlan::Finish(outcome),
@@ -3213,7 +3211,6 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
-                completed: AtomicBool::new(false),
                 observed: StdMutex::new(Vec::new()),
                 delay,
                 plan: DispatchPlan::Finish(outcome),
@@ -3224,7 +3221,6 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
-                completed: AtomicBool::new(false),
                 observed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 plan: DispatchPlan::Never,
@@ -3235,7 +3231,6 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
-                completed: AtomicBool::new(false),
                 observed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 plan: DispatchPlan::Panic,
@@ -3247,10 +3242,6 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
-        }
-
-        fn completed(&self) -> bool {
-            self.completed.load(Ordering::SeqCst)
         }
     }
 
@@ -3271,10 +3262,7 @@ mod tests {
                 tokio::time::sleep(self.delay).await;
             }
             match &self.plan {
-                DispatchPlan::Finish(outcome) => {
-                    self.completed.store(true, Ordering::SeqCst);
-                    outcome.clone()
-                }
+                DispatchPlan::Finish(outcome) => outcome.clone(),
                 DispatchPlan::Never => std::future::pending().await,
                 DispatchPlan::Panic => panic!("scripted dispatch task panic"),
             }
@@ -3286,10 +3274,11 @@ mod tests {
     }
 
     /// Dispatch helper that announces entry and waits for the test to release
-    /// it, keeping the true terminal outcome behind an explicit synchronization
-    /// point while the advisory path is exercised.
+    /// it, keeping the real outcome from completing until the asserted terminal
+    /// path has been observed.
     struct ControlledDispatch {
         calls: AtomicUsize,
+        cancels: AtomicUsize,
         call_entered: Semaphore,
         release_call: Semaphore,
         outcome: DispatchOutcome,
@@ -3299,6 +3288,7 @@ mod tests {
         fn new(outcome: DispatchOutcome) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
+                cancels: AtomicUsize::new(0),
                 call_entered: Semaphore::new(0),
                 release_call: Semaphore::new(0),
                 outcome,
@@ -3336,7 +3326,9 @@ mod tests {
             self.outcome.clone()
         }
 
-        async fn cancel(&self, _module: &str) {}
+        async fn cancel(&self, _module: &str) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     struct ShutdownGatedDispatch {
@@ -6131,6 +6123,11 @@ mod tests {
             "nothing committed, so nothing may be abandoned"
         );
         assert_eq!(run.dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            run.dispatch.cancels.load(Ordering::SeqCst),
+            0,
+            "an admission deadline sends fed_deadline before dispatch.cancel can run"
+        );
         assert_eq!(run.forwarder.execution_budget.available_permits(), 1);
         std::fs::remove_dir_all(&run.dir).ok();
     }
@@ -7790,10 +7787,9 @@ mod tests {
     async fn ledgered_deadline_keeps_dispatch_running_and_records_the_true_outcome_later() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(b"truth".to_vec()),
-            Duration::from_millis(500),
-        ));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
+            b"truth".to_vec(),
+        )));
         let (store, dir) = temp_store("ledger-truth");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
@@ -7801,11 +7797,29 @@ mod tests {
             Duration::from_secs(5),
         );
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
-        inbound.deadline_ms = 250;
+        inbound.deadline_ms = 2_000;
         fwd.on_call(peer, inbound).await;
-        let frame = rx.recv().await.unwrap();
+
+        let entered = tokio::time::timeout(TEST_EVENT_DEADLINE, dispatch.call_entered.acquire())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("ledger admission exceeded the deadline before dispatch was entered")
+            })
+            .expect("dispatch entry gate must remain open");
+        entered.forget();
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+
+        // ControlledDispatch remains inside call until released below, so this
+        // terminal can only come from the running-dispatch deadline path.
+        let frame = recv_frame(&mut rx, "the dispatch-deadline terminal").await;
         assert_eq!(error_code(&frame), "fed_deadline");
-        assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dispatch.cancels.load(Ordering::SeqCst),
+            1,
+            "dispatch deadline must cancel the running module"
+        );
+        dispatch.release_call();
+
         // Dispatch completion does not imply that the blocking ledger write has
         // finished. The gauge falls only after recording or abandoning the row.
         wait_for_gauge(&drain, 0).await;
@@ -8045,33 +8059,39 @@ mod tests {
     async fn late_ambiguous_dispatch_after_deadline_keeps_admitted_row() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Ambiguous("response lost after execution".to_string()),
-            Duration::from_millis(500),
-        ));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Ambiguous(
+            "response lost after execution".to_string(),
+        )));
         let (store, dir) = temp_store("ledger-late-dispatch-ambiguous");
-        let (fwd, mut rx) = ledger_forwarder(
+        let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
             Arc::clone(&store),
-            4,
-            64,
-            u64::MAX,
             Duration::from_secs(5),
         );
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
-        inbound.deadline_ms = 250;
+        inbound.deadline_ms = 2_000;
         fwd.on_call(peer, inbound).await;
 
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_deadline");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !dispatch.completed() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let entered = tokio::time::timeout(TEST_EVENT_DEADLINE, dispatch.call_entered.acquire())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("ledger admission exceeded the deadline before dispatch was entered")
+            })
+            .expect("dispatch entry gate must remain open");
+        entered.forget();
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "the dispatch-deadline terminal").await),
+            "fed_deadline"
+        );
+        assert_eq!(
+            dispatch.cancels.load(Ordering::SeqCst),
+            1,
+            "dispatch deadline must cancel the running module"
+        );
 
+        dispatch.release_call();
+        wait_for_gauge(&drain, 0).await;
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
@@ -8081,9 +8101,7 @@ mod tests {
         assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
         assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                .await
-                .is_err(),
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
             "a late ambiguous outcome must not emit a second terminal"
         );
         std::fs::remove_dir_all(&dir).ok();
