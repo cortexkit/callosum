@@ -1334,20 +1334,24 @@ Windows directory synchronization currently has an explicit interim no-op
 policy: file bytes are synced before publication and NTFS rename is atomic,
 but a freshly created directory entry may be lost after an immediate power
 cut. Unix directory sync and error handling remain unchanged. The Windows job
-also replays `windows-directory-sync-does-not-open-parent` and
-the journal controls `windows-journal-append-lock-requires-read-access` and
-`windows-journal-read-uses-lock-owner` using the pinned mutation runner. These
-check that directory sync never attempts the Unix open and that
-the retirement journal retains the Windows read access needed for locking
-without changing append placement. Pairing confirmation reads through that
+also replays the small `windows-directory-sync-does-not-open-parent` control
+using the pinned mutation runner. The journal controls
+`windows-journal-append-lock-requires-read-access` and
+`windows-journal-read-uses-lock-owner` remain in the Linux diff/nightly replay:
+rebuilding fed-module twice on Windows added about 15 minutes in the diagnostic
+run. Both were caught natively during CI bring-up, and the full Windows suite
+continues to test lock/read/append behaviour on every train. The retirement
+journal retains the Windows read access needed for locking without changing
+append placement. Pairing confirmation reads through that
 same locked handle because Windows byte-range locks deny reads from a second
 handle. The planned commons durable-replace helper
 shared with SUBC must replace this policy; see cross-platform census findings
 7, 8 and 12.
 
 `.gitattributes` preserves committed fixture bytes instead of relying on a
-CI-only Git configuration. Native mutation source anchors also retain LF line
-endings. Both test jobs print `git ls-files --eol` for the pinned files and check
+CI-only Git configuration. Every Rust source retains LF line endings for
+structural scanners and mutation anchors. Both test jobs print
+`git ls-files --eol` for the pinned files and check
 that fixture checkout bytes match the index.
 
 ## Mutation catalogue: adding a row and replaying it (2026-10-07)

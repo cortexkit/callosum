@@ -18532,8 +18532,36 @@ mod tests {
             &replacement,
             &registry.peers.lock().unwrap().get(&peer).unwrap().admission
         ));
+        // Cancellation requests exit but does not join detached peer owners.
+        // Retain one store owner and wait until every other SQLite owner leaves.
+        let store = Arc::clone(&shared.store);
         shared.shutdown.cancel();
+        let retry_tasks = [&old, &replacement]
+            .into_iter()
+            .filter_map(|admission| admission.exposure_retry_task.lock().unwrap().take())
+            .collect::<Vec<_>>();
         drop((old, replacement, registry, shared));
+        // Detached shutdown can include timer-bound work; leave scheduling
+        // headroom while still failing teardown if an owner never exits.
+        let store = tokio::time::timeout(Duration::from_secs(90), async move {
+            for task in retry_tasks {
+                task.await
+                    .expect("exposure retry task failed during teardown");
+            }
+            let mut store = store;
+            loop {
+                match Arc::try_unwrap(store) {
+                    Ok(store) => break store,
+                    Err(still_owned) => {
+                        store = still_owned;
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("SQLite owners did not drain during test teardown");
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
