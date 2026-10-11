@@ -1963,6 +1963,8 @@ mod tests {
         assert_eq!(listener.local_addr().unwrap(), address);
         assert!(store.rdv_is_tombstoned(key).unwrap());
         drop(listener);
+        // SQLite handles must close before Windows can delete their files.
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 

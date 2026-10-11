@@ -2584,9 +2584,13 @@ mod tests {
     }
     #[test]
     fn discovery_classifies_local_socket_refusal() {
-        // BSD/macOS uses 65 for EHOSTUNREACH; Linux uses 113.
-        let host_unreachable = if cfg!(target_os = "macos") { 65 } else { 113 };
-        for errno in [host_unreachable, 1, 13] {
+        // Use native raw errors: WSAEHOSTUNREACH, WSAEACCES and
+        // ERROR_ACCESS_DENIED on Windows; EHOSTUNREACH, EPERM and EACCES on Unix.
+        #[cfg(windows)]
+        let refused_errors = [10065, 10013, 5];
+        #[cfg(not(windows))]
+        let refused_errors = [if cfg!(target_os = "macos") { 65 } else { 113 }, 1, 13];
+        for errno in refused_errors {
             let error = std::io::Error::from_raw_os_error(errno);
             assert!(matches!(
                 DiscoveryError::from(igd_next::SearchError::IoError(error)),

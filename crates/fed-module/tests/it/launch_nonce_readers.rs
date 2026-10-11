@@ -130,9 +130,15 @@ fn no_shipped_source_reads_the_launch_nonce_directly() {
 
     // The scan must cover the files it is about; an empty or misdirected
     // population would pass for nothing.
+    // Display strings use native separators; normalize only those strings so
+    // the population and source-location assertions describe the same paths.
     let names: Vec<String> = sources
         .iter()
-        .map(|(path, _)| path.display().to_string())
+        .map(|(path, _)| {
+            path.display()
+                .to_string()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        })
         .collect();
     for required in [
         "fed-module/src/main.rs",
@@ -181,7 +187,9 @@ fn no_shipped_source_reads_the_launch_nonce_directly() {
         "expected one launch_nonce() call; found {accessor_calls:?}"
     );
     assert!(
-        accessor_calls[0].contains("fed-module/src/main.rs"),
+        accessor_calls[0]
+            .replace(std::path::MAIN_SEPARATOR, "/")
+            .contains("fed-module/src/main.rs"),
         "the one launch_nonce() call must be in main.rs; found {accessor_calls:?}"
     );
 }

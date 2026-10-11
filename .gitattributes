@@ -1,0 +1,9 @@
+# Signed and golden fixtures are compared byte-for-byte with generated output.
+# Preserve their committed LF bytes on Windows too, without Git CRLF conversion.
+# -text also leaves non-text fixtures unchanged rather than normalizing content.
+test-vectors/** -text
+
+# Native Windows mutation replays match multiline anchors in these sources.
+# Keep those anchors at LF on disk as well as in the mutation catalogue.
+crates/fed-core/src/identity.rs text eol=lf
+crates/fed-module/src/store.rs text eol=lf

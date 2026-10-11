@@ -2030,11 +2030,34 @@ fn read_roster_retirement_journal(store_dir: &Path) -> Result<Vec<RosterJournalE
             )));
         }
     };
+    parse_roster_retirement_journal(&raw)
+}
+
+fn parse_roster_retirement_journal(raw: &str) -> Result<Vec<RosterJournalEntry>, StoreError> {
     let mut entries = Vec::new();
     for (index, line) in raw.lines().enumerate() {
         entries.push(parse_journal_line(index + 1, line)?);
     }
     Ok(entries)
+}
+
+#[cfg(any(windows, test))]
+fn read_locked_roster_retirement_journal(
+    file: &mut File,
+    store_dir: &Path,
+) -> Result<Vec<RosterJournalEntry>, StoreError> {
+    use std::io::{Read, Seek};
+
+    let mut raw = String::new();
+    file.rewind()
+        .and_then(|_| file.read_to_string(&mut raw))
+        .map_err(|error| {
+            trust_error(format!(
+                "read locked roster retirement journal '{}': {error}",
+                store_dir.join(ROSTER_RETIREMENTS_JOURNAL).display()
+            ))
+        })?;
+    parse_roster_retirement_journal(&raw)
 }
 
 /// Creates the retirement journal empty if it is absent, so it exists from
@@ -2073,6 +2096,12 @@ fn ensure_roster_retirement_journal(store_dir: &Path) -> Result<(), StoreError> 
     Ok(())
 }
 
+fn roster_retirement_journal_open_options(read_access: bool) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).read(read_access);
+    options
+}
+
 fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, StoreError> {
     fs::create_dir_all(store_dir).map_err(|error| {
         StoreError::Backend(format!(
@@ -2081,9 +2110,10 @@ fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, StoreError> 
         ))
     })?;
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    // Windows LockFileEx needs GENERIC_READ or GENERIC_WRITE; append-only
+    // handles have neither. Add read access there without changing append
+    // placement, locking, or the Unix handle's access flags.
+    let file = roster_retirement_journal_open_options(cfg!(windows))
         .open(&journal_path)
         .map_err(|error| {
             StoreError::Backend(format!(
@@ -3788,18 +3818,27 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     // retirement as the journal's last word. A crash between this commit and the
     // Repair append makes the next trust import retire this peer again. That's
     // the safe direction, and pairing again fixes it.
-    if outcome == RdvPairingConfirmationOutcome::Granted
-        && read_roster_retirement_journal(store_dir)?
+    if outcome == RdvPairingConfirmationOutcome::Granted {
+        // Windows byte-range locks are mandatory: a second handle cannot read
+        // the range this journal handle owns. Read through the lock owner;
+        // append mode still places any Repair record at EOF after the read.
+        #[cfg(windows)]
+        let entries = read_locked_roster_retirement_journal(&mut journal, store_dir)?;
+        // Preserve Unix's append-only access flags and advisory-lock read path.
+        #[cfg(not(windows))]
+        let entries = read_roster_retirement_journal(store_dir)?;
+        if entries
             .iter()
             .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
-    {
-        append_locked_roster_retirement_journal(
-            &mut journal,
-            &RosterJournalEntry::Repair {
-                peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                at_ms: now_ms as u64,
-            },
-        )?;
+        {
+            append_locked_roster_retirement_journal(
+                &mut journal,
+                &RosterJournalEntry::Repair {
+                    peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                    at_ms: now_ms as u64,
+                },
+            )?;
+        }
     }
     Ok(outcome)
 }
@@ -15454,6 +15493,91 @@ mod tests {
         }
         // Positive control: the table exercises the accepting arm.
         assert_eq!(accepted, 2);
+    }
+
+    #[test]
+    fn windows_journal_append_handle_supports_locking_without_overwriting() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let dir = temp_dir("windows-journal-lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ROSTER_RETIREMENTS_JOURNAL);
+        std::fs::write(&path, b"older\n").unwrap();
+        // Request the Windows access mode on every runner, so removing its
+        // read access is caught on Unix too rather than only cross-compiled.
+        let mut file = roster_retirement_journal_open_options(true)
+            .open(&path)
+            .unwrap();
+        file.lock()
+            .expect("Windows journal append handle must support locking and reading");
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(b"newer\n").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
+            .expect("Windows journal append handle must support locking and reading");
+        assert_eq!(
+            contents, "older\nnewer\n",
+            "append must not overwrite existing records"
+        );
+        drop(file);
+
+        let mut file = lock_roster_retirement_journal(&dir).unwrap();
+        file.write_all(b"last\n").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"older\nnewer\nlast\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn journal_read_then_append_uses_the_same_locked_handle() {
+        let dir = temp_dir("journal-lock-owner-read");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ROSTER_RETIREMENTS_JOURNAL);
+        let archived = dir.join("archived-retirements.jsonl");
+        let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+        let retired = RosterJournalEntry::Retire {
+            peer_pubkey_hex: peer.clone(),
+            roster_version_retired: 1,
+            retired_at_ms: 10,
+        };
+        let repaired = RosterJournalEntry::Repair {
+            peer_pubkey_hex: peer,
+            at_ms: 20,
+        };
+        let mut file = roster_retirement_journal_open_options(true)
+            .open(&path)
+            .unwrap();
+        file.lock().unwrap();
+        append_locked_roster_retirement_journal(&mut file, &retired).unwrap();
+        assert_eq!(
+            read_locked_roster_retirement_journal(&mut file, &dir)
+                .expect("journal read must use the locked handle"),
+            vec![retired.clone()],
+            "journal read must use the locked handle"
+        );
+        // A pathname change must not redirect the lock owner's read. This
+        // also catches a reopened-path mutation on Unix's advisory locks.
+        std::fs::rename(&path, &archived).unwrap();
+        assert_eq!(
+            read_locked_roster_retirement_journal(&mut file, &dir)
+                .expect("journal read must use the locked handle"),
+            vec![retired.clone()],
+            "journal read must use the locked handle"
+        );
+        append_locked_roster_retirement_journal(&mut file, &repaired).unwrap();
+        assert_eq!(
+            read_locked_roster_retirement_journal(&mut file, &dir).unwrap(),
+            vec![retired.clone(), repaired.clone()],
+            "reading under the lock must not overwrite earlier records on append"
+        );
+        drop(file);
+        assert_eq!(
+            parse_roster_retirement_journal(&std::fs::read_to_string(&archived).unwrap()).unwrap(),
+            vec![retired, repaired]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Concurrent appenders must never tear a line. Each append is one
