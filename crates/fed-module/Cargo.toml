@@ -37,6 +37,7 @@ rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
+cortexkit-lease = "0.1.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
@@ -79,6 +80,12 @@ sha2 = { workspace = true }
 # signal-hook's safe `emulate_default_handler` rather than raw libc.
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Safe netlink transport and decoders already used by default-net in the lock.
+netlink-sys = "0.8.8"
+netlink-packet-core = "0.7.0"
+netlink-packet-route = "0.17.1"
 
 [dev-dependencies]
 rusqlite = { version = "0.32", features = ["hooks"] }

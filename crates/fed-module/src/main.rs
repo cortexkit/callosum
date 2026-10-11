@@ -22,7 +22,8 @@ use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::rdv_control::{
-    load_credential, spawn_control_client, spawn_local_candidate_advertiser,
+    bind_candidate_listener, load_credential, spawn_control_client,
+    spawn_local_candidate_advertiser, ListenerFamilies,
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
@@ -92,7 +93,7 @@ async fn replay_tombstones_then_bind(
     }
 
     match listen_addr {
-        Some(address) => tokio::net::TcpListener::bind(address)
+        Some(address) => bind_candidate_listener(address)
             .await
             .map(Some)
             .map_err(|error| format!("listen on {address}: {error}")),
@@ -593,6 +594,12 @@ async fn run_module() -> Result<Stop, String> {
     }
 
     let router = Arc::new(router);
+    let listener_families = listener
+        .as_ref()
+        .map(ListenerFamilies::from_listener)
+        .transpose()
+        .map_err(|error| format!("could not read listener address families: {error}"))?
+        .unwrap_or_default();
     if let Some(listener) = listener {
         // Report the socket's address, not the profile's: port zero asks the OS
         // to choose a port, which is only known after the listener binds. The
@@ -619,7 +626,7 @@ async fn run_module() -> Result<Stop, String> {
         ));
     }
     let (candidate_updates, advertiser_task) =
-        spawn_local_candidate_advertiser(Arc::clone(&shared)).await;
+        spawn_local_candidate_advertiser(Arc::clone(&shared), listener_families).await;
     for runtime in runtimes {
         tokio::spawn(runtime.run());
     }
