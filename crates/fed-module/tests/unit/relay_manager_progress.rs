@@ -569,7 +569,7 @@ mod relay_manager_progress {
         let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
         let (joined, hello) = timeout(PROMPT, async {
             tokio::join!(
-                manager.preparations.join_next(),
+                manager.preparations.join_next_with_id(),
                 exchange_hello(&mut wire.stream, &mut wire.noise, &ours)
             )
         })
@@ -638,6 +638,59 @@ mod relay_manager_progress {
         let mut accepted = connect_peer(&fixture).await;
         assert!(matches!(
             accepted.frame().await.header,
+            FedHeader::Catalog { .. }
+        ));
+        finish(fixture, task).await;
+        stalled.closed().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepted_hello_does_not_block_outbound_activation() {
+        let (fixture, mut manager) = idle_fixture();
+        let mut stalled = unanswered_hello(&fixture, false).await;
+        let (stream, noise) = manager.runtime.accepted_rx.recv().await.unwrap();
+        manager.start_preparation(RawConnection {
+            stream,
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        });
+        assert!(matches!(
+            stalled.frame().await.header,
+            FedHeader::Hello { .. }
+        ));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        manager.runtime.peer = Arc::new(Peer {
+            address: Some(listener.local_addr().unwrap().to_string()),
+            ..(*manager.runtime.peer).clone()
+        });
+        let task = tokio::spawn(manager.run());
+        let (mut stream, _) = timeout(PROMPT, listener.accept())
+            .await
+            .expect("pending accepted hello suppressed outbound dialing")
+            .unwrap();
+        let mut noise = respond(
+            &mut stream,
+            &fixture.peer_key,
+            &[fixture.shared.keypair.public()],
+        )
+        .await
+        .unwrap();
+        let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+        let negotiated = timeout(PROMPT, exchange_hello(&mut stream, &mut noise, &ours))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut outbound = WirePeer {
+            stream: Box::new(stream),
+            noise,
+            records: RecordReader::new(),
+            assembler: FrameAssembler::new(negotiated.peer_max_body_bytes as usize),
+            pending: VecDeque::new(),
+        };
+        assert!(matches!(
+            outbound.frame().await.header,
             FedHeader::Catalog { .. }
         ));
         finish(fixture, task).await;
