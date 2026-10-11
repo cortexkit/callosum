@@ -183,6 +183,33 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+      - name: Restore pinned mutation runner
+        id: mutate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/ckdev-mutate.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
+
+      - name: Install pinned mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+
+      # Directory synchronization is an explicit Windows no-op until a safe
+      # durable-replace primitive is available. Replay the open-parent break
+      # natively so a return to Unix directory I/O cannot silently regress it.
+      - name: Windows directory-sync policy mutation
+        run: |
+          ckdev-mutate --version
+          ckdev-mutate run --only windows-directory-sync-does-not-open-parent \
+            --report "$RUNNER_TEMP/windows-directory-sync.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-directory-sync-mutation
+          path: ${{ runner.temp }}/windows-directory-sync.json
+          if-no-files-found: ignore
+
   # Mutation proofs for the rows this change touches (see "Mutation
   # catalogue" in docs/runbook.md). Unconditional on purpose: train, master
   # and pull-request runs do identical work, which the train-preconditions

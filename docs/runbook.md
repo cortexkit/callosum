@@ -1330,6 +1330,15 @@ local rigs on macOS with `scripts/local-gates.sh --e2e`. Native Windows CI is
 runtime evidence for the non-ignored suite, not a Windows daemon installation,
 router discovery or WAN-probe test.
 
+Windows directory synchronization currently has an explicit interim no-op
+policy: file bytes are synced before publication and NTFS rename is atomic,
+but a freshly created directory entry may be lost after an immediate power
+cut. Unix directory sync and error handling remain unchanged. The Windows job
+also replays `windows-directory-sync-does-not-open-parent` using the pinned
+mutation runner, checking that the helper never attempts the Unix directory
+open. The planned commons durable-replace helper shared with SUBC must replace
+this policy; see cross-platform census findings 7, 8 and 12.
+
 ## Mutation catalogue: adding a row and replaying it (2026-10-07)
 
 `mutations.toml` at the repository root lists deliberate breaks of production
