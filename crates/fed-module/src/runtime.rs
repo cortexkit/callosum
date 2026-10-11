@@ -2406,6 +2406,41 @@ struct InboundAcceptDropLogState {
     suppressed: usize,
 }
 
+/// At most one log line per peer in this interval for dropped authenticated
+/// connections; the drops in between are counted and reported on the next line.
+const ACCEPT_DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Decides whether a dropped accept from `peer` is logged at `now`. Returns the
+/// number of drops not logged since the previous line when this one should be
+/// logged, or `None` when it falls inside the interval and is only counted.
+/// The caller passes the time, so tests can use exact instants.
+fn accept_drop_log_decision(
+    states: &mut HashMap<PublicKey, InboundAcceptDropLogState>,
+    peer: PublicKey,
+    now: tokio::time::Instant,
+) -> Option<usize> {
+    match states.get_mut(&peer) {
+        Some(state) if now.duration_since(state.last_logged_at) < ACCEPT_DROP_LOG_INTERVAL => {
+            state.suppressed += 1;
+            None
+        }
+        Some(state) => {
+            state.last_logged_at = now;
+            Some(std::mem::take(&mut state.suppressed))
+        }
+        None => {
+            states.insert(
+                peer,
+                InboundAcceptDropLogState {
+                    last_logged_at: now,
+                    suppressed: 0,
+                },
+            );
+            Some(0)
+        }
+    }
+}
+
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
     inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
@@ -2954,59 +2989,32 @@ impl AcceptRouter {
             match tx.try_send((Box::new(stream), session)) {
                 Ok(()) => {}
                 Err(error) => {
-                    let peer_fingerprint = peer_static.fingerprint();
-                    let full = match error {
-                        mpsc::error::TrySendError::Full(_) => true,
-                        mpsc::error::TrySendError::Closed(_) => false,
+                    let reason = match error {
+                        mpsc::error::TrySendError::Full(_) => "its accept queue was full",
+                        mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
                     };
-                    let suppressed = {
-                        let now = tokio::time::Instant::now();
+                    let decision = {
                         let mut states = self
                             .inner
                             .inbound_accept_drop_logs
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match states.get_mut(&peer_static) {
-                            Some(state)
-                                if now.duration_since(state.last_logged_at)
-                                    < Duration::from_secs(10) =>
-                            {
-                                state.suppressed += 1;
-                                None
-                            }
-                            Some(state) => {
-                                let suppressed = state.suppressed;
-                                state.last_logged_at = now;
-                                state.suppressed = 0;
-                                Some(suppressed)
-                            }
-                            None => {
-                                states.insert(
-                                    peer_static,
-                                    InboundAcceptDropLogState {
-                                        last_logged_at: now,
-                                        suppressed: 0,
-                                    },
-                                );
-                                Some(0)
-                            }
-                        }
+                        accept_drop_log_decision(
+                            &mut states,
+                            peer_static,
+                            tokio::time::Instant::now(),
+                        )
                     };
-                    if let Some(suppressed) = suppressed {
-                        match (full, suppressed == 0) {
-                            (true, true) => {
-                                tracing::warn!(target: "runtime", "accepted connection was closed because peer {peer_fingerprint}'s accept queue was full")
-                            }
-                            (false, true) => {
-                                tracing::warn!(target: "runtime", "accepted connection was closed because peer runtime is gone: {peer_fingerprint}")
-                            }
-                            (true, false) => {
-                                tracing::warn!(target: "runtime", "accepted connection was closed because peer {peer_fingerprint}'s accept queue was full; suppressed {suppressed} inbound accept drops since the previous warning")
-                            }
-                            (false, false) => {
-                                tracing::warn!(target: "runtime", "accepted connection was closed because peer runtime is gone: {peer_fingerprint}; suppressed {suppressed} inbound accept drops since the previous warning")
-                            }
-                        }
+                    if let Some(suppressed) = decision {
+                        let earlier = if suppressed == 0 {
+                            String::new()
+                        } else {
+                            format!("; {suppressed} earlier drop(s) for this peer were not logged")
+                        };
+                        tracing::warn!(target: "runtime",
+                            "closed an authenticated connection from peer {}: {reason}{earlier}",
+                            peer_static.fingerprint()
+                        );
                     }
                 }
             }
@@ -25119,7 +25127,44 @@ mod tests {
         tokio::join!(accept, dial);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[test]
+    fn accept_drop_log_decision_logs_once_per_interval_per_peer() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let other = DeviceKeypair::generate().unwrap().public();
+        let mut states = HashMap::new();
+        let start = tokio::time::Instant::now();
+        assert_eq!(accept_drop_log_decision(&mut states, peer, start), Some(0));
+        assert_eq!(
+            accept_drop_log_decision(&mut states, peer, start + Duration::from_secs(9)),
+            None,
+            "a drop inside the interval is only counted"
+        );
+        assert_eq!(
+            accept_drop_log_decision(&mut states, other, start + Duration::from_secs(9)),
+            Some(0),
+            "the interval is per peer"
+        );
+        assert_eq!(
+            accept_drop_log_decision(&mut states, peer, start + ACCEPT_DROP_LOG_INTERVAL),
+            Some(1),
+            "the first drop after the interval logs and reports the counted one"
+        );
+        assert_eq!(
+            accept_drop_log_decision(
+                &mut states,
+                peer,
+                start + ACCEPT_DROP_LOG_INTERVAL + Duration::from_secs(1)
+            ),
+            None,
+            "the interval restarts from the last logged drop"
+        );
+    }
+
+    // Real time on purpose: these connections do real socket I/O, and a paused
+    // tokio clock auto-advances while the runtime waits on it, which can make
+    // the ten-second interval appear to pass between two immediate drops. The
+    // interval itself is covered with exact instants in the test above.
+    #[tokio::test]
     async fn full_accept_queue_warns_once_per_peer_and_reports_suppressed_drops() {
         crate::rdv_control::install_test_logger();
         let (root, store, peer_key, router, accepted_rx) =
@@ -25154,23 +25199,15 @@ mod tests {
         );
         assert!(first_warnings[0]
             .message
-            .contains("accepted connection was closed because peer"));
+            .contains("closed an authenticated connection from peer"));
         assert!(first_warnings[0].message.contains("accept queue was full"));
 
         route_authenticated_connection_for_test(&router, &peer_key).await;
         assert_eq!(
             warnings().len(),
             1,
-            "a second drop inside ten seconds should be suppressed"
+            "an immediate second drop should only be counted"
         );
-
-        tokio::time::advance(Duration::from_secs(10)).await;
-        route_authenticated_connection_for_test(&router, &peer_key).await;
-        let warnings_after_interval = warnings();
-        assert_eq!(warnings_after_interval.len(), 2);
-        assert!(warnings_after_interval[1]
-            .message
-            .contains("suppressed 1 inbound accept drop"));
 
         drop(accepted_rx);
         drop(router);
