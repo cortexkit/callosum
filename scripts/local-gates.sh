@@ -36,6 +36,10 @@ run_gate path-deps python3 scripts/check-path-deps.py
 run_gate audit-verifier env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_verify_audit_chain.py
 run_gate local-gates-script bash scripts/tests/local-gates.test.sh
 run_gate deploy-local-script bash scripts/tests/deploy-local.test.sh
+# Each deliberate-break row anchors on exact source text, comments included, so
+# rewording a comment can orphan a row. CI checks the catalogue too; checking it
+# here catches the orphan before a train spends a full CI run on it.
+run_gate mutation-catalogue ckdev-mutate check
 run_gate fmt cargo fmt --check
 run_gate clippy cargo clippy --locked --workspace --all-targets -- -D warnings
 run_gate test cargo test --locked --workspace
