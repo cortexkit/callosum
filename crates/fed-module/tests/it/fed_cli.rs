@@ -129,10 +129,7 @@ fn cli_command() -> Command {
     let mut command = Command::new(fed_cli());
     command.env(
         "XDG_DATA_HOME",
-        std::env::temp_dir().join(format!(
-            "fed-cli-test-absent-data-home-{}",
-            std::process::id()
-        )),
+        crate::common::unique_temp_dir("fed-cli-test-absent-data-home"),
     );
     command
 }

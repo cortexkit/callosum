@@ -76,7 +76,7 @@ async fn control_rpc(
 }
 
 async fn route_open(stream: &mut TcpStream, module_id: &str) -> (u16, u32) {
-    let project_root = std::env::temp_dir().join("fed-wan-consumer");
+    let project_root = crate::common::unique_temp_dir("fed-wan-consumer");
     std::fs::create_dir_all(&project_root).unwrap();
     let frame = control_rpc(
         stream,

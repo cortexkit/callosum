@@ -109,11 +109,26 @@ fn descriptor(path: &std::path::Path) -> StorageDescriptor {
 }
 
 fn test_store(name: &str) -> (Arc<fed_module::store::FedStore>, std::path::PathBuf) {
-    let path =
-        std::env::temp_dir().join(format!("fed-accept-refusal-{name}-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "fed-accept-refusal-{name}-{}-{sequence}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&path).unwrap();
     let store = Arc::new(fed_module::store::FedStore::open(&descriptor(&path)).unwrap());
     (store, path)
+}
+
+#[test]
+fn test_store_same_name_opens_independent_stores() {
+    let (first, first_dir) = test_store("same-name");
+    let (second, second_dir) = test_store("same-name");
+    assert_ne!(first_dir, second_dir);
+    drop(first);
+    drop(second);
+    std::fs::remove_dir_all(first_dir).unwrap();
+    std::fs::remove_dir_all(second_dir).unwrap();
 }
 
 struct CountingStream {
