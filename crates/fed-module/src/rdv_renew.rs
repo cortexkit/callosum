@@ -1115,15 +1115,19 @@ pub(crate) mod tests {
         let cancel = shutdown.clone();
         let task = tokio::spawn(async move { renewal.run(&cancel).await });
         // The spawned startup check records the token while holding the renewal
-        // state mutex through file IO and HTTP. Acquiring that mutex after it
-        // starts lets this test observe the completed check before advancing time.
-        tokio::task::yield_now().await;
-        let guard = harness.renewal.state.lock().await;
-        assert!(
-            guard.observed_token.is_some(),
-            "startup check must read the credential"
-        );
-        drop(guard);
+        // state mutex through file IO and HTTP. A single yield doesn't guarantee
+        // the task has taken the mutex yet on a loaded host, so wait until the
+        // recorded token is visible, bounded so a check that never runs fails
+        // here instead of hanging.
+        let mut observed = false;
+        for _ in 0..1000 {
+            if harness.renewal.state.lock().await.observed_token.is_some() {
+                observed = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(observed, "startup check must read the credential");
         assert_eq!(harness.http.count(), 0);
         tokio::time::advance(CHECK_INTERVAL - Duration::from_secs(1)).await;
         assert_eq!(harness.http.count(), 0);
