@@ -2659,6 +2659,7 @@ where
 /// discovery remains available when the internet is not.
 pub async fn spawn_local_candidate_advertiser(
     shared: Arc<Shared>,
+    listener_families: ListenerFamilies,
 ) -> (watch::Receiver<CandidateSet>, tokio::task::JoinHandle<()>) {
     let mdns_advertise = shared.profile.mdns_advertise && shared.profile.listen_addr.is_some();
     let transport_pubkey = shared.keypair.public();
@@ -2682,6 +2683,7 @@ pub async fn spawn_local_candidate_advertiser(
                 &updates,
                 &mut consecutive_failures,
                 mapping.as_mut(),
+                listener_families,
             ),
         )
         .await;
@@ -2693,7 +2695,7 @@ pub async fn spawn_local_candidate_advertiser(
                 _ = candidate_refresh.tick() => {
                     if !advertiser_refresh(&shared.shutdown, refresh_local_candidates_with_mapping(
                         &shared, &mut candidate_publication, mdns_advertise, transport_pubkey,
-                        &mut mdns, &updates, &mut consecutive_failures, mapping.as_mut(),
+                        &mut mdns, &updates, &mut consecutive_failures, mapping.as_mut(), listener_families,
                     )).await { break; }
                 }
             }
@@ -2774,12 +2776,13 @@ async fn refresh_local_candidates_with_mapping<M>(
             StoredReachabilityMemory,
         >,
     >,
+    listener_families: ListenerFamilies,
 ) where
     M: MdnsPublisher,
 {
     let listen_addr = shared.profile.listen_addr.clone();
     let base = enumerate_local_candidates_with(move || {
-        local_candidate_advertisement(listen_addr.as_deref())
+        local_candidate_advertisement(listen_addr.as_deref(), listener_families)
     })
     .await;
     let mut mode = CandidatePublicationMode::Settle;
@@ -2921,6 +2924,7 @@ fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
 /// blocking pool through `enumerate_local_candidates_with`.
 fn local_candidate_advertisement(
     listen_addr: Option<&str>,
+    listener_families: ListenerFamilies,
 ) -> Result<CandidateSet, CandidateEnumerationError> {
     // Outbound LAN policy needs every interface even when the listener is
     // concrete or disabled. Publishing prefixes never advertises extra endpoints.
@@ -2932,7 +2936,9 @@ fn local_candidate_advertisement(
         }
     };
     publish_private_subnets(own_private_subnets(), &table);
-    candidate_advertisement_from_listen_addr(listen_addr, || Ok(table))
+    let mut candidates = candidate_advertisement_from_listen_addr(listen_addr, || Ok(table))?;
+    retain_listener_families(&mut candidates, listener_families);
+    Ok(candidates)
 }
 
 fn publish_private_subnets(updates: &watch::Sender<Vec<PrivateSubnet>>, table: &InterfaceTable) {
@@ -2980,6 +2986,68 @@ where
         .map_err(|error| CandidateEnumerationError::Other(error.to_string()))?
 }
 
+/// Families accepted by the bound socket, rather than inferred from OS defaults.
+#[derive(Clone, Copy, Default)]
+pub struct ListenerFamilies {
+    ipv4: bool,
+    ipv6: bool,
+}
+
+impl ListenerFamilies {
+    pub fn from_listener(listener: &tokio::net::TcpListener) -> std::io::Result<Self> {
+        let address = listener.local_addr()?;
+        Ok(Self {
+            ipv4: address.is_ipv4()
+                || (address.ip().is_unspecified()
+                    && !socket2::SockRef::from(listener).only_v6()?),
+            ipv6: address.is_ipv6(),
+        })
+    }
+
+    fn accepts(self, address: &str) -> bool {
+        address.parse::<SocketAddr>().is_ok_and(|address| {
+            if address.is_ipv4() {
+                self.ipv4
+            } else {
+                self.ipv6
+            }
+        })
+    }
+}
+
+fn retain_listener_families(candidates: &mut CandidateSet, families: ListenerFamilies) {
+    candidates
+        .lan_candidates
+        .retain(|c| families.accepts(&c.addr));
+    candidates
+        .public_candidates
+        .retain(|c| families.accepts(&c.addr));
+}
+
+/// Request dual-stack explicitly; if the OS refuses, advertise only what the
+/// resulting socket accepts. Concrete IPv6 binds remain IPv6-only.
+pub async fn bind_candidate_listener(address: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let address: SocketAddr = address
+        .parse()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    if address.is_ipv6() {
+        if let Err(error) = socket.set_only_v6(!address.ip().is_unspecified()) {
+            tracing::warn!(target: "rdv-control", "could not set listener IPv6-only policy: {error}");
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
 fn candidate_advertisement_from_listen_addr<F>(
     listen_addr: Option<&str>,
     enumerate: F,
@@ -2999,7 +3067,7 @@ where
         return Ok(CandidateSet::empty());
     }
 
-    if !socket.ip().is_unspecified() {
+    if !socket.ip().is_unspecified() && socket.is_ipv4() {
         let (lan, public) = candidates_for_ip(socket.ip(), socket.port(), false);
         return Ok(CandidateSet {
             listen_port: socket.port(),
@@ -3011,42 +3079,56 @@ where
     match enumerate() {
         Ok(table) => {
             let (port, lan, public) = candidates_from_interface_table(socket.port(), &table);
-            Ok(CandidateSet {
+            let mut candidates = CandidateSet {
                 listen_port: port,
                 lan_candidates: lan,
                 public_candidates: public,
-            })
+            };
+            // An IPv4 wildcard is never dual-stack. IPv6 wildcards request
+            // dual-stack at bind time; the live option is checked separately.
+            retain_listener_families(
+                &mut candidates,
+                ListenerFamilies {
+                    ipv4: true,
+                    ipv6: socket.is_ipv6(),
+                },
+            );
+            if !socket.ip().is_unspecified() {
+                // A configured IPv6 address still needs authoritative privacy
+                // flags. Explicit configuration cannot make unknown status stable.
+                let bound = socket.to_string();
+                candidates.lan_candidates.retain(|c| c.addr == bound);
+                candidates.public_candidates.retain(|c| c.addr == bound);
+            }
+            Ok(candidates)
         }
         Err(error) => Err(error),
     }
 }
 
 fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationError> {
-    let default_interface = default_net::get_default_interface().map_err(|error| {
-        CandidateEnumerationError::DefaultRouteUnavailable(format!(
-            "default-route interface lookup failed: {error}"
-        ))
-    })?;
     let interfaces = default_net::get_interfaces();
+    interface_table_with_optional_default(
+        interfaces,
+        default_net::get_default_interface().map(|i| i.name),
+    )
+}
+
+fn interface_table_with_optional_default(
+    interfaces: Vec<default_net::Interface>,
+    default_interface: Result<String, String>,
+) -> Result<InterfaceTable, CandidateEnumerationError> {
+    // A route to an unrelated public IPv4 address is only a ranking hint.
+    // LAN-only hosts and gateway subnet matching still need the full table.
+    let flags = ipv6_address_flags_by_interface(&interfaces);
     Ok(InterfaceTable {
-        default_interface: default_interface.name,
-        interfaces: interface_records(interfaces, ipv6_address_flags_by_interface()),
+        default_interface: default_interface.unwrap_or_default(),
+        interfaces: interface_records(interfaces, flags),
     })
 }
 
-/// Builds the per-interface records from the OS interface list and the
-/// per-address IPv6 flag read. A FAILED flag read is not the same as "no
-/// address is flagged": on a platform whose reader exists, a failure means
-/// the temporary/deprecated status of every IPv6 address is unknown, and the
-/// fail-closed answer is to withhold all of them from publication (they land
-/// in `temporary_addresses`). Publishing an address of unknown status would
-/// re-create the churn the flag read exists to prevent -- a rotating privacy
-/// address advertised as a dial target -- with only a warning to notice it
-/// by. IPv4 candidates are unaffected, so LAN direct dial and relay both
-/// survive the degraded read. `Ok(default)` from a platform with no reader
-/// (non-macOS) still means "no flags known" and publishes as before; that
-/// gap is the reader's absence, recorded at the platform arm, not a
-/// substitution at this site.
+/// Unknown per-address flags are not evidence of stability. Withhold IPv6
+/// when the flag source is unavailable, leaving IPv4 and relay usable.
 fn interface_records(
     interfaces: Vec<default_net::Interface>,
     address_flags: Result<Ipv6AddressFlagsByInterface, String>,
@@ -3054,9 +3136,7 @@ fn interface_records(
     let (address_flags, flags_unreadable) = match address_flags {
         Ok(flags) => (flags, false),
         Err(error) => {
-            tracing::warn!(target: "rdv-control",
-                "could not read IPv6 address flags; withholding every IPv6 address from candidate publication until the read succeeds: {error}"
-            );
+            warn_ipv6_flags_unavailable(&error);
             (Ipv6AddressFlagsByInterface::default(), true)
         }
     };
@@ -3091,7 +3171,7 @@ fn interface_records(
                 .map(|network| IpAddr::V4(network.addr))
                 .chain(ipv6_addresses.iter().copied())
                 .collect();
-            let temporary_addresses = if flags_unreadable {
+            let mut temporary_addresses = if flags_unreadable {
                 ipv6_addresses.into_iter().collect()
             } else {
                 address_flags
@@ -3100,6 +3180,20 @@ fn interface_records(
                     .cloned()
                     .unwrap_or_default()
             };
+            if let Some(observed) = &address_flags.observed {
+                // The interface and flag snapshots can race an address change.
+                // An address missing from the flag snapshot has unknown status.
+                temporary_addresses.extend(interface.ipv6.iter().filter_map(|network| {
+                    let ip = IpAddr::V6(network.addr);
+                    (!observed
+                        .get(&name)
+                        .is_some_and(|addresses| addresses.contains(&ip)))
+                    .then(|| {
+                        warn_ipv6_flags_unavailable("address absent from the native flag snapshot");
+                        ip
+                    })
+                }));
+            }
             InterfaceRecord {
                 deprecated_addresses: address_flags
                     .deprecated
@@ -3117,14 +3211,22 @@ fn interface_records(
         .collect()
 }
 
-/// The operating system exposes deprecation and privacy per IPv6 address, not
-/// in `getifaddrs` interface flags. On macOS, `ifconfig -a` reports the
-/// kernel's authoritative per-address flags. Unknown platforms deliberately
-/// return no flags so address shape is never used as a privacy heuristic.
+fn warn_ipv6_flags_unavailable(error: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(target: "rdv-control",
+            "could not read IPv6 address flags; withholding unclassified IPv6 addresses from candidate publication until the read succeeds: {error}"
+        );
+    }
+}
+
+/// Privacy and deprecation belong to individual IPv6 addresses, not the
+/// interface flags returned by `getifaddrs`.
 #[derive(Default)]
 struct Ipv6AddressFlagsByInterface {
     deprecated: HashMap<String, HashSet<IpAddr>>,
     temporary: HashMap<String, HashSet<IpAddr>>,
+    observed: Option<HashMap<String, HashSet<IpAddr>>>,
 }
 
 /// A command for a fixed system binary, by absolute path, with the module's
@@ -3144,7 +3246,9 @@ pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command 
 }
 
 #[cfg(target_os = "macos")]
-fn ipv6_address_flags_by_interface() -> Result<Ipv6AddressFlagsByInterface, String> {
+fn ipv6_address_flags_by_interface(
+    _interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
     let output = system_tool_command("/sbin/ifconfig")
         .arg("-a")
         .output()
@@ -3204,9 +3308,173 @@ fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInte
     address_flags
 }
 
-#[cfg(not(target_os = "macos"))]
-fn ipv6_address_flags_by_interface() -> Result<Ipv6AddressFlagsByInterface, String> {
-    Ok(Ipv6AddressFlagsByInterface::default())
+#[cfg(windows)]
+fn ipv6_address_flags_by_interface(
+    _interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    // Windows exposes IPv6 privacy origin and deprecation lifetime through
+    // the IP Helper API. That reader is deferred until it can be executed on
+    // a Windows test runner. Without those flags rotating privacy addresses
+    // cannot be distinguished from stable dial targets, so withhold IPv6
+    // rather than guess; IPv4 and relay remain usable.
+    Err("Windows IPv6 address flags are unavailable".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_ipv6_flags(flags: u32, preferred_lifetime: Option<u32>) -> (bool, bool) {
+    // Linux IFA_F_TEMPORARY aliases IFA_F_SECONDARY, but the reader calls
+    // this classifier only for IPv6. A zero preferred lifetime is deprecated
+    // even if the kernel has not yet updated IFA_F_DEPRECATED.
+    const TEMPORARY: u32 = 0x01;
+    const DEPRECATED: u32 = 0x20;
+    (
+        flags & TEMPORARY != 0,
+        flags & DEPRECATED != 0 || preferred_lifetime == Some(0),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn ipv6_address_flags_by_interface(
+    interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    read_linux_ipv6_flags(interfaces).map_err(|error| format!("read rtnetlink IPv6 flags: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_ipv6_flags(
+    interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    use netlink_packet_core::{
+        NetlinkMessage, NetlinkPayload, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
+    };
+    use netlink_packet_route::{address::nlas::Nla, AddressMessage, RtnlMessage, AF_INET6};
+    use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr as NetlinkAddr};
+
+    let mut socket = Socket::new(NETLINK_ROUTE).map_err(|e| e.to_string())?;
+    socket.bind_auto().map_err(|e| e.to_string())?;
+    socket
+        .connect(&NetlinkAddr::new(0, 0))
+        .map_err(|e| e.to_string())?;
+    socket2::SockRef::from(&socket)
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    let mut address = AddressMessage::default();
+    address.header.family = AF_INET6 as u8;
+    let mut request = NetlinkMessage::from(RtnlMessage::GetAddress(address));
+    request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    request.header.sequence_number = 1;
+    request.finalize();
+    let mut bytes = vec![0; request.buffer_len()];
+    request.serialize(&mut bytes);
+    if socket.send(&bytes, 0).map_err(|e| e.to_string())? != bytes.len() {
+        return Err("short netlink request".into());
+    }
+    let names: HashMap<_, _> = interfaces
+        .iter()
+        .map(|i| (i.index, i.name.as_str()))
+        .collect();
+    let mut result = Ipv6AddressFlagsByInterface {
+        observed: Some(HashMap::new()),
+        ..Default::default()
+    };
+    // Bound both receive time and total work. A truncated, interrupted or
+    // incomplete dump must not be mistaken for an authoritative empty set.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut buffer = vec![0; 64 * 1024];
+    for _ in 0..1024 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let (length, sender) = socket
+            .recv_from(&mut &mut buffer[..], 0)
+            .map_err(|e| e.to_string())?;
+        if sender.port_number() != 0 || length == 0 || length >= buffer.len() {
+            return Err("invalid or truncated netlink datagram".into());
+        }
+        let mut offset = 0;
+        while offset < length {
+            let message = NetlinkMessage::<RtnlMessage>::deserialize(&buffer[offset..length])
+                .map_err(|e| e.to_string())?;
+            let size = message.header.length as usize;
+            if size < 16
+                || size > length - offset
+                || message.header.sequence_number != 1
+                || message.header.flags & NLM_F_DUMP_INTR != 0
+            {
+                return Err("invalid or interrupted netlink dump".into());
+            }
+            offset += (size + 3) & !3;
+            match message.payload {
+                NetlinkPayload::Done(done) => {
+                    if done.code != 0 {
+                        return Err(format!("netlink dump error: {}", done.code));
+                    }
+                    return Ok(result);
+                }
+                NetlinkPayload::Error(error) => return Err(format!("netlink error: {error:?}")),
+                NetlinkPayload::InnerMessage(RtnlMessage::NewAddress(address)) => {
+                    if address.header.family != AF_INET6 as u8 {
+                        continue;
+                    }
+                    let Some(name) = names.get(&address.header.index) else {
+                        continue;
+                    };
+                    let mut flags = u32::from(address.header.flags);
+                    let mut preferred = None;
+                    let mut ip = None;
+                    for nla in address.nlas {
+                        match nla {
+                            Nla::Address(bytes) => {
+                                let octets: [u8; 16] =
+                                    bytes.try_into().map_err(|_| "invalid IPv6 address")?;
+                                ip = Some(IpAddr::V6(octets.into()));
+                            }
+                            Nla::Flags(value) => flags = value,
+                            Nla::CacheInfo(bytes) => {
+                                let bytes: [u8; 16] =
+                                    bytes.try_into().map_err(|_| "invalid IPv6 cache info")?;
+                                preferred =
+                                    Some(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let ip = ip.ok_or("missing IPv6 address")?;
+                    let (temporary, deprecated) = classify_linux_ipv6_flags(flags, preferred);
+                    result
+                        .observed
+                        .as_mut()
+                        .unwrap()
+                        .entry((*name).into())
+                        .or_default()
+                        .insert(ip);
+                    if temporary {
+                        result
+                            .temporary
+                            .entry((*name).into())
+                            .or_default()
+                            .insert(ip);
+                    }
+                    if deprecated {
+                        result
+                            .deprecated
+                            .entry((*name).into())
+                            .or_default()
+                            .insert(ip);
+                    }
+                }
+                _ => return Err("unexpected netlink dump message".into()),
+            }
+        }
+    }
+    Err("incomplete netlink address dump".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn ipv6_address_flags_by_interface(
+    _interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    Err("IPv6 address flags are unsupported on this operating system".into())
 }
 
 pub(crate) async fn bound_interface_for_gateway(
@@ -3491,6 +3759,14 @@ fn credential_writer(path: &Path) -> Result<fs::File, String> {
 }
 
 fn write_credential_locked(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
+    write_credential_locked_with(path, credential, protect_credential_file)
+}
+
+fn write_credential_locked_with(
+    path: &Path,
+    credential: &RendezvousCredential,
+    protect: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let rendered = serde_json::to_vec_pretty(credential)
         .map_err(|e| format!("rendezvous credential serialization failed: {e}"))?;
     if let Some(parent) = path.parent() {
@@ -3523,6 +3799,7 @@ fn write_credential_locked(path: &Path, credential: &RendezvousCredential) -> Re
         let mut file = options
             .open(&temp)
             .map_err(|e| format!("could not create '{}': {e}", temp.display()))?;
+        protect(&temp)?;
         file.write_all(&rendered)
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("could not write '{}': {e}", temp.display()))?;
@@ -3549,8 +3826,10 @@ fn write_credential_locked(path: &Path, credential: &RendezvousCredential) -> Re
 }
 
 fn check_secret_file_permissions(path: &Path) -> Result<(), String> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
+    #[cfg(windows)]
+    protect_credential_file(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3565,6 +3844,17 @@ fn check_secret_file_permissions(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn protect_credential_file(path: &Path) -> Result<(), String> {
+    // Restrict the empty temporary file before writing bearer credentials.
+    // On Windows the same primitive repairs inherited ACLs before a read.
+    cortexkit_lease::protect_file(path).map_err(|e| {
+        format!(
+            "could not protect rendezvous token '{}': {e}",
+            path.display()
+        )
+    })
 }
 
 fn decode_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
@@ -9505,6 +9795,179 @@ mod tests {
         }
     }
 
+    fn private_test_interface() -> default_net::Interface {
+        default_net::Interface {
+            index: 4,
+            name: "lan0".into(),
+            friendly_name: None,
+            description: None,
+            if_type: default_net::interface::InterfaceType::Ethernet,
+            mac_addr: None,
+            ipv4: vec![default_net::ip::Ipv4Net::new(
+                "192.168.1.44".parse().unwrap(),
+                24,
+            )],
+            ipv6: Vec::new(),
+            flags: 0,
+            transmit_speed: None,
+            receive_speed: None,
+            gateway: None,
+        }
+    }
+
+    #[test]
+    fn no_default_route_still_publishes_private_interfaces() {
+        let table = interface_table_with_optional_default(
+            vec![private_test_interface()],
+            Err("no route to 1.1.1.1".into()),
+        )
+        .expect("LAN enumeration must not require an external route");
+        assert!(table.default_interface.is_empty());
+        assert_eq!(
+            table.interfaces[0].ipv4_subnets[0].network(),
+            "192.168.1.0".parse::<Ipv4Addr>().unwrap()
+        );
+        assert!(table.interfaces[0].ipv4_subnets[0].contains("192.168.1.1".parse().unwrap()));
+        let set = set_for_table(table);
+        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
+    }
+
+    #[test]
+    fn linux_ipv6_flag_classification_covers_temporary_and_deprecated_lifetimes() {
+        assert_eq!(classify_linux_ipv6_flags(0, Some(60)), (false, false));
+        assert_eq!(classify_linux_ipv6_flags(0x01, Some(60)), (true, false));
+        assert_eq!(classify_linux_ipv6_flags(0x20, Some(60)), (false, true));
+        assert_eq!(classify_linux_ipv6_flags(0, Some(0)), (false, true));
+        assert_eq!(classify_linux_ipv6_flags(0x21, None), (true, true));
+        assert_eq!(classify_linux_ipv6_flags(0x80, None), (false, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_native_ipv6_flag_dump_is_complete() {
+        let interfaces = default_net::get_interfaces();
+        let flags =
+            ipv6_address_flags_by_interface(&interfaces).expect("native rtnetlink dump succeeds");
+        let observed = flags
+            .observed
+            .expect("native reader records address coverage");
+        // Loopback is stable on isolated hosts too, so this assertion cannot
+        // pass solely because the candidate list happens to be empty.
+        assert!(observed
+            .values()
+            .any(|addresses| addresses.contains(&"::1".parse::<IpAddr>().unwrap())));
+    }
+
+    #[test]
+    fn ipv4_wildcard_never_publishes_ipv6() {
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok(fake_interface_table(
+                "lan0",
+                &[(
+                    "lan0",
+                    &["192.168.1.44", "fd00::1", "2606:4700::1", "8.8.8.8"],
+                )],
+            ))
+        })
+        .unwrap();
+        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
+        assert_eq!(public_addresses(&set.public_candidates), ["8.8.8.8:7841"]);
+    }
+
+    #[tokio::test]
+    async fn dual_stack_wildcard_accepts_ipv4_connection() {
+        let listener = bind_candidate_listener("[::]:0").await.unwrap();
+        let families = ListenerFamilies::from_listener(&listener).unwrap();
+        assert!(
+            families.ipv4 && families.ipv6,
+            "IPv6 wildcard must explicitly request dual-stack"
+        );
+        let port = listener.local_addr().unwrap().port();
+        let client = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (_, peer) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(peer.ip().to_canonical().is_loopback());
+        drop(client);
+        let client = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn live_ipv6_only_socket_withholds_ipv4_candidates() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        socket.set_only_v6(true).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+            .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        socket.listen(16).unwrap();
+        let listener = tokio::net::TcpListener::from_std(socket.into()).unwrap();
+        let mut candidates = set_for_table(fake_interface_table(
+            "lan0",
+            &[("lan0", &["192.168.1.44", "fd00::1"])],
+        ));
+        retain_listener_families(
+            &mut candidates,
+            ListenerFamilies::from_listener(&listener).unwrap(),
+        );
+        assert_eq!(
+            lan_addresses(&candidates.lan_candidates),
+            ["[fd00::1]:7841"]
+        );
+    }
+
+    #[test]
+    fn credential_protection_precedes_secret_write_and_replacement() {
+        let root =
+            std::env::temp_dir().join(format!("rdv-protect-{}", rand::rng().random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("credential.json");
+        fs::write(&path, b"previous credential").unwrap();
+        let credential = RendezvousCredential {
+            device_token: "bearer-secret".into(),
+            account_signing_key: AccountSigningKeyPin {
+                key_id: "key".into(),
+                ed25519_pubkey_hex: "ab".repeat(32),
+            },
+            device_joined: Vec::new(),
+            acked_device_fingerprints: Vec::new(),
+            tombstones: Vec::new(),
+        };
+        let result = write_credential_locked_with(&path, &credential, |temporary| {
+            assert!(
+                fs::read(temporary).unwrap().is_empty(),
+                "protection must precede any secret bytes"
+            );
+            Err("injected protection failure".into())
+        });
+        assert_eq!(result.unwrap_err(), "injected protection failure");
+        assert_eq!(fs::read(&path).unwrap(), b"previous credential");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn lan_addresses(candidates: &[LanCandidate]) -> Vec<&str> {
         candidates
             .iter()
@@ -9588,7 +10051,7 @@ mod tests {
     /// that pins this machine's addresses would fail on any other host and be
     /// deleted rather than fixed. What is asserted is the SHAPE the rules must
     /// produce whatever the machine looks like:
-    ///   - enumeration succeeds and names a default interface;
+    ///   - enumeration succeeds even without a default route;
     ///   - the declared port is carried through;
     ///   - nothing loopback, link-local, or unspecified is ever advertised;
     ///   - every advertised address is one the machine actually holds.
@@ -9600,7 +10063,7 @@ mod tests {
     /// whose only addresses are loopback or link-local the advertised list is
     /// legitimately empty, and the per-candidate assertions below never
     /// execute. What still holds everywhere is the part above the loop --
-    /// enumeration succeeds and names a default interface, which is the half
+    /// enumeration succeeds without requiring a default route, which is the half
     /// no fixture test reaches. Do not repair that by asserting a non-empty
     /// list: that pins an environment rather than a rule, and the next person
     /// to run this on a container would delete the test instead of fixing it.
@@ -9611,8 +10074,8 @@ mod tests {
             Err(error) => panic!("real interface enumeration must succeed: {error}"),
         };
         assert!(
-            !table.default_interface.is_empty(),
-            "a default-route interface must be identified"
+            !table.interfaces.is_empty(),
+            "the OS interface list includes loopback"
         );
 
         let held: HashSet<IpAddr> = table
@@ -9927,7 +10390,7 @@ mod tests {
     /// given interface table, so mDNS and cloud publication exercise the same
     /// builder rather than a hand-rolled second one.
     fn set_for_table(table: InterfaceTable) -> CandidateSet {
-        candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+        candidate_advertisement_from_listen_addr(Some("[::]:7841"), || {
             Ok::<_, CandidateEnumerationError>(table)
         })
         .unwrap()
@@ -9978,6 +10441,21 @@ mod tests {
             3,
             "the address list itself is intact"
         );
+        let table = InterfaceTable {
+            default_interface: "en0".into(),
+            interfaces: failed,
+        };
+        assert_eq!(
+            lan_addresses(&set_for_table(table.clone()).lan_candidates),
+            ["192.168.1.44:7841"]
+        );
+        let concrete =
+            candidate_advertisement_from_listen_addr(Some("[2606:4700::591]:7841"), || Ok(table))
+                .unwrap();
+        assert!(
+            concrete.public_candidates.is_empty(),
+            "concrete IPv6 also requires readable flags"
+        );
 
         let succeeded = interface_records(
             vec![interface()],
@@ -9986,6 +10464,21 @@ mod tests {
         assert!(
             succeeded[0].temporary_addresses.is_empty(),
             "a successful read reporting no flags withholds nothing"
+        );
+        let stable: IpAddr = "2606:4700::591".parse().unwrap();
+        let raced = interface_records(
+            vec![interface()],
+            Ok(Ipv6AddressFlagsByInterface {
+                observed: Some(HashMap::from([("en0".into(), HashSet::from([stable]))])),
+                ..Default::default()
+            }),
+        );
+        assert!(!raced[0].temporary_addresses.contains(&stable));
+        assert!(
+            raced[0]
+                .temporary_addresses
+                .contains(&"2606:4700::140c".parse::<IpAddr>().unwrap()),
+            "an address added after the flag snapshot still has unknown status"
         );
     }
 
@@ -10745,7 +11238,7 @@ mod tests {
                 ("other-v6", &["fd00::1"]),
             ],
         );
-        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+        let set = candidate_advertisement_from_listen_addr(Some("[::]:7841"), || {
             Ok::<_, CandidateEnumerationError>(table)
         })
         .unwrap();
@@ -10810,7 +11303,7 @@ mod tests {
                 ("utun7", &["fd7a:115c:a1e0::1234", "192.168.1.44"]),
             ],
         );
-        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+        let set = candidate_advertisement_from_listen_addr(Some("[::]:7841"), || {
             Ok::<_, CandidateEnumerationError>(table)
         })
         .unwrap();
@@ -10906,7 +11399,7 @@ mod tests {
             .iter()
             .map(|address| address.parse().unwrap())
             .collect();
-        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+        let set = candidate_advertisement_from_listen_addr(Some("[::]:7841"), || {
             Ok::<_, CandidateEnumerationError>(table)
         })
         .unwrap();
