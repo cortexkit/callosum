@@ -3900,19 +3900,44 @@ mod tests {
     }
 
     fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "fed-fwd-{tag}-{}-{}",
-            std::process::id(),
+        temp_store_at(
+            tag,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+        )
+    }
+
+    fn temp_store_at(tag: &str, nanos: u128) -> (Arc<FedStore>, std::path::PathBuf) {
+        // Wall-clock readings can repeat across tests that share a tag. The
+        // process-wide sequence keeps their stores and lease files independent.
+        static NEXT_TEMP_STORE: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT_TEMP_STORE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fed-fwd-{tag}-{}-{nanos}-{sequence}",
+            std::process::id(),
         ));
         std::fs::create_dir_all(&dir).unwrap();
         (
             Arc::new(FedStore::open(&store_descriptor(&dir)).unwrap()),
             dir,
         )
+    }
+
+    #[test]
+    fn temp_store_same_tag_and_timestamp_open_independent_stores() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let (first, first_dir) = temp_store_at("same-instant", nanos);
+        let (second, second_dir) = temp_store_at("same-instant", nanos);
+        assert_ne!(first_dir, second_dir);
+        drop(first);
+        drop(second);
+        std::fs::remove_dir_all(first_dir).unwrap();
+        std::fs::remove_dir_all(second_dir).unwrap();
     }
 
     // `StoreError::Lease` is a public variant, so match it structurally rather

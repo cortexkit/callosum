@@ -597,7 +597,7 @@ pub(crate) async fn route_open(
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
-    let project_root = std::env::temp_dir().join("fed-e2e-consumer");
+    let project_root = unique_temp_dir("fed-e2e-consumer");
     std::fs::create_dir_all(&project_root).unwrap();
     let identity = BindIdentity::new(project_root, "fed-e2e".to_string(), "session-1".to_string());
     let frame = control_rpc(
