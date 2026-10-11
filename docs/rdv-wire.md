@@ -1026,6 +1026,19 @@ grant to each side:
 ```
 The target's copy omits `of_seq` (unsolicited — A-C8).
 
+**Target redemption while connected.** A target redeems unsolicited grants
+regardless of its own session health: the opener may already have lost or
+abandoned the old connection while the target still sees it as healthy.
+Redemption runs independently of the peer's manager serve path, so a missing
+`relay_ready` cannot delay accepted TCP hellos, further grants, controls, or
+activation. A completed relay leg competes with any live leg under the ordinary
+carrier-independent duplicate-session arbitration (§10); the loser receives
+`fed_duplicate_session`. Session health is not a grant-refusal predicate.
+Callosum permits at most two pending grant redemptions per peer, with one
+in-flight redemption per pipe. Excess or duplicate grants are refused with a
+logged reason rather than queued. Removal, revocation and shutdown cancel
+pending redemptions; dormancy retains its original hard reconnect deadline.
+
 A replayed `relay_open` (same nonce within retention) →
 `duplicate_rejected`. Grants are single-redemption (§7.2).
 
