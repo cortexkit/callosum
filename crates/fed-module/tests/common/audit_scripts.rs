@@ -20,14 +20,21 @@ fn run_script(program: &str, path: &str, args: &[&str]) {
 
 #[test]
 fn audit_verifier_boundary_regressions() {
-    run_script("python3", "scripts/tests/test_verify_audit_chain.py", &[]);
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    run_script(python, "scripts/tests/test_verify_audit_chain.py", &[]);
 }
 
+// This deployment harness mocks macOS signing and uses POSIX chmod/symlinks;
+// it verifies the Unix deployment script, not a Windows installation path.
+#[cfg(unix)]
 #[test]
 fn deploy_local_security_regressions() {
     run_script("bash", "scripts/tests/deploy-local.test.sh", &[]);
 }
 
+// The gate-driver fixture uses POSIX shell tools and executable mode bits.
+// Native Windows CI invokes Cargo directly rather than this Unix entry point.
+#[cfg(unix)]
 #[test]
 fn local_gates_failed_cd_runs_no_checks() {
     run_script("bash", "scripts/tests/local-gates.test.sh", &[]);

@@ -1,0 +1,8 @@
+# Signed and golden fixtures are compared byte-for-byte with generated output.
+# Preserve their committed LF bytes on Windows too, without Git CRLF conversion.
+# -text also leaves non-text fixtures unchanged rather than normalizing content.
+test-vectors/** -text
+
+# Callosum's structural scanners and mutation replays match exact source lines.
+# Keep every Rust source at LF on disk so future scanners work on Windows too.
+*.rs text eol=lf

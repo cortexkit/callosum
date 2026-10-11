@@ -223,15 +223,20 @@ pub(crate) async fn start_daemon_in(
 
     let data_dir = rig.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
-    let child = Command::new(subc_core)
+    let mut command = Command::new(subc_core);
+    command
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         // Isolate managed storage per daemon: the sqlite data_home default
         // resolves through XDG_DATA_HOME, and two daemons sharing one path
         // would collide on the module store lease.
         .env("XDG_DATA_HOME", &data_dir)
-        .env("SUBC_PORT", "0")
-        .process_group(0)
+        .env("SUBC_PORT", "0");
+    // Unix rig teardown signals the daemon's entire process group. Windows
+    // has no POSIX process groups; its non-ignored suite never starts this rig.
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -909,7 +914,9 @@ pub(crate) async fn recreate_origin_store(
     }
 }
 
-#[cfg(test)]
+// These controls exercise POSIX group signals and signal.pause(), neither of
+// which exists on Windows. They verify the Unix daemon rig's shutdown path.
+#[cfg(all(test, unix))]
 mod lifecycle_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, BufReader};

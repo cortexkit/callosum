@@ -18355,6 +18355,8 @@ mod tests {
             .take()
             .unwrap();
         retry.await.unwrap();
+        // Close every SQLite owner before deleting the fixture on Windows.
+        drop((admission, store));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -18445,7 +18447,7 @@ mod tests {
         assert!(!authority.exposure_retry_state().0);
         let (root, shared) = catalog_test_shared("retry-owner-replacement", vec![]);
         let manager = registry_test_manager(shared);
-        let link = manager.link;
+        let link = Arc::clone(&manager.link);
         let old_token = Arc::new(());
         let replacement = Arc::new(());
         {
@@ -18463,6 +18465,8 @@ mod tests {
             token: replacement,
         });
         assert!(!link.provider_reconcile_retry.lock().unwrap().worker_active);
+        // Both the manager and its link retain the SQLite store.
+        drop((link, manager));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -18550,6 +18554,8 @@ mod tests {
                 .exposure_generation,
             1
         );
+        // Close every SQLite owner before deleting the fixture on Windows.
+        drop((authority, store));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -18745,8 +18751,36 @@ mod tests {
             &replacement,
             &registry.peers.lock().unwrap().get(&peer).unwrap().admission
         ));
+        // Cancellation requests exit but does not join detached peer owners.
+        // Retain one store owner and wait until every other SQLite owner leaves.
+        let store = Arc::clone(&shared.store);
         shared.shutdown.cancel();
-        drop((registry, shared));
+        let retry_tasks = [&old, &replacement]
+            .into_iter()
+            .filter_map(|admission| admission.exposure_retry_task.lock().unwrap().take())
+            .collect::<Vec<_>>();
+        drop((old, replacement, registry, shared));
+        // Detached shutdown can include timer-bound work; leave scheduling
+        // headroom while still failing teardown if an owner never exits.
+        let store = tokio::time::timeout(Duration::from_secs(90), async move {
+            for task in retry_tasks {
+                task.await
+                    .expect("exposure retry task failed during teardown");
+            }
+            let mut store = store;
+            loop {
+                match Arc::try_unwrap(store) {
+                    Ok(store) => break store,
+                    Err(still_owned) => {
+                        store = still_owned;
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("SQLite owners did not drain during test teardown");
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -18955,28 +18989,32 @@ mod tests {
                 break;
             }
         }
-        let send = link
-            .session
-            .send_stamped(frame, Duration::from_secs(10), Some(&unsent_stamp));
-        tokio::pin!(send);
-        assert!(futures_util::poll!(send.as_mut()).is_pending());
-        assert!(
-            unsent_stamp.get().is_none(),
-            "pure call stamped before command enqueue succeeded"
-        );
-        link.admission.set_rotating(&link.session, 5);
-        link.complete_rotation().await;
-        let pending = link.outbound.lock().await;
-        assert!(!pending.contains_key(&EffectRef {
-            incarnation: "probe".into(),
-            seq: 1
-        }));
-        assert!(pending.contains_key(&EffectRef {
-            incarnation: "probe".into(),
-            seq: 2
-        }));
-        drop(pending);
+        {
+            let send =
+                link.session
+                    .send_stamped(frame, Duration::from_secs(10), Some(&unsent_stamp));
+            tokio::pin!(send);
+            assert!(futures_util::poll!(send.as_mut()).is_pending());
+            assert!(
+                unsent_stamp.get().is_none(),
+                "pure call stamped before command enqueue succeeded"
+            );
+            link.admission.set_rotating(&link.session, 5);
+            link.complete_rotation().await;
+            let pending = link.outbound.lock().await;
+            assert!(!pending.contains_key(&EffectRef {
+                incarnation: "probe".into(),
+                seq: 1
+            }));
+            assert!(pending.contains_key(&EffectRef {
+                incarnation: "probe".into(),
+                seq: 2
+            }));
+            drop(pending);
+        }
         drop(driver);
+        // The pending send must drop before its manager, which owns SQLite.
+        drop(manager);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -19036,6 +19074,8 @@ mod tests {
             let dormant = manager.enter_dormant(negotiated);
             assert!(Arc::ptr_eq(&gate, &dormant.demand_gate));
             drop(driver);
+            // The dormant state and manager both retain the SQLite store.
+            drop((dormant, manager));
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -19423,25 +19463,28 @@ mod tests {
             state.pending_exposure_retry = Some(request.clone());
         }
         authority.mirror_gate(&MutationGateState::Open);
-        let notified = authority.changed.notified();
-        tokio::pin!(notified);
-        assert!(futures_util::poll!(notified.as_mut()).is_pending());
-        assert!(!authority.install_exposure_cas_winner(peer, &store, &request));
-        assert!(matches!(
-            authority.state.lock().unwrap().gate,
-            MutationGateState::Closed(_)
-        ));
-        assert!(
-            futures_util::FutureExt::now_or_never(notified.as_mut()).is_some(),
-            "CAS winner closure omitted notification"
-        );
-        assert!(
-            health.snapshot()["peers"][peer_name]["gate_closed"]
-                .as_bool()
-                .unwrap(),
-            "CAS winner closure omitted health mirror"
-        );
-        drop(store);
+        {
+            let notified = authority.changed.notified();
+            tokio::pin!(notified);
+            assert!(futures_util::poll!(notified.as_mut()).is_pending());
+            assert!(!authority.install_exposure_cas_winner(peer, &store, &request));
+            assert!(matches!(
+                authority.state.lock().unwrap().gate,
+                MutationGateState::Closed(_)
+            ));
+            assert!(
+                futures_util::FutureExt::now_or_never(notified.as_mut()).is_some(),
+                "CAS winner closure omitted notification"
+            );
+            assert!(
+                health.snapshot()["peers"][peer_name]["gate_closed"]
+                    .as_bool()
+                    .unwrap(),
+                "CAS winner closure omitted health mirror"
+            );
+        }
+        // The notification borrows authority; release it before closing SQLite.
+        drop((authority, store));
         std::fs::remove_dir_all(root).unwrap();
     }
 

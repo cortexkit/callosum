@@ -63,6 +63,12 @@ jobs:
       - name: Train preconditions
         run: scripts/check-train-preconditions.sh
 
+      - name: Fixture checkout bytes
+        run: |
+          git --version
+          git ls-files --eol -- test-vectors '*.rs'
+          git diff --exit-code -- test-vectors
+
       # The subc wire crates and the commons crates come from crates.io, but the
       # end-to-end rig builds `ck-subc` from the cortexkit/subconscious sibling
       # and spawns it. That repository is public, so a plain checkout needs no
@@ -143,6 +149,78 @@ jobs:
 
       - name: Two-daemon e2e (loopback)
         run: 'cargo test --locked -p fed-module --test it -- --ignored --nocapture two_daemon_e2e::'
+
+  windows-test:
+    name: Test (windows)
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+        working-directory: subc-federation
+    steps:
+      - name: Checkout subc-federation
+        uses: actions/checkout@v5
+        with:
+          path: subc-federation
+
+      - name: Fixture checkout bytes
+        run: |
+          git --version
+          git ls-files --eol -- test-vectors '*.rs'
+          git diff --exit-code -- test-vectors
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Record Rust compiler version
+        id: rustc-version
+        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            subc-federation/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Restore pinned mutation runner
+        id: mutate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/ckdev-mutate.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
+
+      - name: Install pinned mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+
+      # Directory synchronization is an explicit Windows no-op until a safe
+      # durable-replace primitive is available. Replay the open-parent break
+      # natively so a return to Unix directory I/O cannot silently regress it.
+      - name: Windows directory-sync policy mutation
+        run: |
+          ckdev-mutate --version
+          ckdev-mutate run --only windows-directory-sync-does-not-open-parent \
+            --report "$RUNNER_TEMP/windows-directory-sync.json"
+
+      # Daemon-rig suites are ignored and require a sibling ck-subc build;
+      # this job runs the non-ignored suite against native Windows APIs.
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-directory-sync-mutation
+          path: ${{ runner.temp }}/windows-directory-sync.json
+          if-no-files-found: ignore
 
   # Mutation proofs for the rows this change touches (see "Mutation
   # catalogue" in docs/runbook.md). Unconditional on purpose: train, master

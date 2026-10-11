@@ -1309,6 +1309,51 @@ For each vendored file under `test-vectors/` that carries a `source` key:
   otherwise a key mismatch masquerades as the refusal under test. Pure-data
   families must NOT pin a clock.
 
+## Native Windows CI
+
+`ci.yml` runs `Test (windows)` on `windows-2025` for the same triggers as
+`Test (ubuntu)`, including pushes to `train/**` and `master`. It runs
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and
+`cargo test --locked --workspace` using native Windows Rust, not WSL or a
+cross-compiler. Both test jobs have a 180-minute timeout and a SHA-pinned Cargo
+cache keyed by runner OS, lockfile and compiler version.
+
+The Windows job is unconditional. `scripts/train-push.sh` delegates the landing
+verdict to `scripts/watch-ci.sh`, which checks the entire `ci.yml` run rather
+than an allowlist of Linux jobs: a Windows failure blocks landing too. The train
+precondition checker enforces the Windows cache rules as well as the shared
+trigger, condition, concurrency and timeout rules.
+
+The normal test command does not run `#[ignore]` daemon-rig suites. Those need a
+sibling `ck-subc` build and POSIX process-group teardown; continue to run the
+local rigs on macOS with `scripts/local-gates.sh --e2e`. Native Windows CI is
+runtime evidence for the non-ignored suite, not a Windows daemon installation,
+router discovery or WAN-probe test.
+
+Windows directory synchronization currently has an explicit interim no-op
+policy: file bytes are synced before publication and NTFS rename is atomic,
+but a freshly created directory entry may be lost after an immediate power
+cut. Unix directory sync and error handling remain unchanged. The Windows job
+also replays the small `windows-directory-sync-does-not-open-parent` control
+using the pinned mutation runner. The journal controls
+`windows-journal-append-lock-requires-read-access` and
+`windows-journal-read-uses-lock-owner` remain in the Linux diff/nightly replay:
+rebuilding fed-module twice on Windows added about 15 minutes in the diagnostic
+run. Both were caught natively during CI bring-up, and the full Windows suite
+continues to test lock/read/append behaviour on every train. The retirement
+journal retains the Windows read access needed for locking without changing
+append placement. Pairing confirmation reads through that
+same locked handle because Windows byte-range locks deny reads from a second
+handle. The planned commons durable-replace helper
+shared with SUBC must replace this policy; see cross-platform census findings
+7, 8 and 12.
+
+`.gitattributes` preserves committed fixture bytes instead of relying on a
+CI-only Git configuration. Every Rust source retains LF line endings for
+structural scanners and mutation anchors. Both test jobs print
+`git ls-files --eol` for the pinned files and check
+that fixture checkout bytes match the index.
+
 ## Mutation catalogue: adding a row and replaying it (2026-10-07)
 
 `mutations.toml` at the repository root lists deliberate breaks of production

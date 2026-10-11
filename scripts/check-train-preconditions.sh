@@ -15,7 +15,7 @@
 #      cancel the other branch's in-flight check;
 #   4. every job has a bounded timeout -- otherwise a stuck runner can occupy
 #      its slot indefinitely;
-#   5. the CI test job caches Rust artifacts by lockfile, compiler, and OS --
+#   5. the CI test jobs cache Rust artifacts by lockfile, compiler, and OS --
 #      otherwise repeated checks rebuild without a safe, versioned cache key.
 #
 # Conditions are READ from parsed YAML, not grepped: a folded `if: >-` puts
@@ -49,7 +49,7 @@ def check(path, doc):
                 f"{path}: job {job_name} lacks bounded timeout-minutes (must be an integer from 1 to 360)"
             )
 
-        if job_name == "test":
+        if job_name in ("test", "windows-test"):
             cache_steps = [
                 step for step in job.get("steps") or []
                 if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/cache@")
@@ -63,7 +63,7 @@ def check(path, doc):
             )
             if not rust_cache:
                 failures.append(
-                    f"{path}: job test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS"
+                    f"{path}: job {job_name} lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS"
                 )
 
         sites = [("job", job.get("if"))]
@@ -123,6 +123,7 @@ CARGO_CACHE_STEP = """      - name: Cargo cache
           path: target
           key: ${{ runner.os }}-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 """
+CLEAN_WINDOWS = CLEAN.replace("  test:\n", "  windows-test:\n")
 PLANTED = {
     "lacks 'train/**'": CLEAN.replace(', "train/**"', ""),
     f"lacks '{DEFAULT_BRANCH}'": CLEAN.replace("master, ", ""),
@@ -136,6 +137,9 @@ PLANTED = {
     "does not key on github.ref": CLEAN.replace("ci-${{ github.ref }}", "ci"),
     "job test lacks bounded timeout-minutes": CLEAN.replace("    timeout-minutes: 45\n", ""),
     "job test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS": CLEAN.replace(
+        CARGO_CACHE_STEP, ""
+    ),
+    "job windows-test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS": CLEAN_WINDOWS.replace(
         CARGO_CACHE_STEP, ""
     ),
 }
@@ -159,7 +163,7 @@ PLANTED["job full job is path-dependent"] = SCHEDULE_ONLY.replace(
     "  full:\n", "  full:\n    if: github.ref == 'refs/heads/master'\n"
 )
 blind = []
-for name, clean in (("planted:clean", CLEAN), ("planted:schedule-only", SCHEDULE_ONLY)):
+for name, clean in (("planted:clean", CLEAN), ("planted:windows", CLEAN_WINDOWS), ("planted:schedule-only", SCHEDULE_ONLY)):
     clean_failures, _ = check(name, yaml.safe_load(clean))
     if clean_failures:
         blind.append(f"clean control refused: {clean_failures}")

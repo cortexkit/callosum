@@ -396,7 +396,11 @@ mod tests {
         let index = root.0.join(".git/index");
         let before = std::fs::metadata(&index).unwrap().modified().unwrap();
         // Make the stat cache stale without changing source bytes.
-        std::fs::File::open(root.0.join("crates/example/src/lib.rs"))
+        // Windows needs write access to set file times. Do not truncate or
+        // rewrite the source: only its stat cache should become stale.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.0.join("crates/example/src/lib.rs"))
             .unwrap()
             .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
             .unwrap();
