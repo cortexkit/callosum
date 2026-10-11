@@ -116,29 +116,29 @@ KNOWN_RETIRED_IDS = ("cortexkit-credentials", "ck-quota")
 VECTOR_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 
-# Files whose BYTES are authored in another repository and copied here verbatim.
+# Files copied byte-for-byte from another repository, with the source commit and
+# SHA-256 each copy must still match.
 #
-# Most files under test-vectors/ are locally authored: derived vectors, our own
-# signing keys and generator scripts. This table pins inbound copies, wherever
-# they live in the repository, so the scan also detects drift from their source.
+# Most files under test-vectors/ are written here: derived vectors, our own
+# signing keys and generator scripts. This table lists only the copies, wherever
+# they live in the repository, so the scan notices when a copy drifts from the
+# file it was taken from.
 #
-# A digest is the only provenance check a CONSUMER can run. The producer can
-# regenerate from its generator and assert byte-identity; we hold just the
-# artifact, so recording the source commit and the expected digest is the whole
-# of what is available. Without it, a producer re-mint leaves our tests passing
-# against bytes nobody publishes any more, and the failure surfaces as a
-# contract disagreement -- sending the first hour of debugging to the contract,
-# which is the part that is correct.
-# DIRECTION MATTERS, and a digest comparison cannot see it. Three other files
-# here are byte-identical to files in a sibling repository
-# (test-vectors/rdv-wire/device-record-key.json and signing-key.json, copied
-# into the Swift client's fixtures). Those are OUTBOUND -- we author the bytes
-# and they hold the copy -- so a divergence is theirs to detect, and adding them
-# here would pin our own generator against a stale copy of our own output.
-# Only inbound copies belong in this table.
+# A recorded digest is the only check available to the repository holding a
+# copy. The repository that writes a file can regenerate it and compare bytes;
+# we only have the file. Without a pinned digest, the source could regenerate its
+# file while our tests keep passing against bytes it no longer publishes, and the
+# mismatch would surface later as an apparent protocol disagreement.
 #
-# The renewal routes live in cortexkit-cloud; these are their published request
-# and reply observations, not fixtures authored by this consumer.
+# Only files copied INTO this repository belong here. Some of our own files are
+# copied OUT to another repository (test-vectors/rdv-wire/device-record-key.json
+# and signing-key.json, used by the Swift client's fixtures). We write those
+# bytes, so a mismatch is for the other repository to detect; listing them here
+# would pin our own generator to a possibly stale copy of its own output.
+#
+# The two renewal files are copied from cortexkit-cloud, which serves the
+# device-token renewal routes: they record that service's real requests and
+# replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/rendezvous-renewal/renewal.json": {
         "sha256": "db64c094b196eff84e75b1b411cf6b86b8e3c8c356baf0d1e877fe6773356edf",
