@@ -1309,6 +1309,27 @@ For each vendored file under `test-vectors/` that carries a `source` key:
   otherwise a key mismatch masquerades as the refusal under test. Pure-data
   families must NOT pin a clock.
 
+## Native Windows CI
+
+`ci.yml` runs `Test (windows)` on `windows-2025` for the same triggers as
+`Test (ubuntu)`, including pushes to `train/**` and `master`. It runs
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and
+`cargo test --locked --workspace` using native Windows Rust, not WSL or a
+cross-compiler. Both test jobs have a 180-minute timeout and a SHA-pinned Cargo
+cache keyed by runner OS, lockfile and compiler version.
+
+The Windows job is unconditional. `scripts/train-push.sh` delegates the landing
+verdict to `scripts/watch-ci.sh`, which checks the entire `ci.yml` run rather
+than an allowlist of Linux jobs: a Windows failure blocks landing too. The train
+precondition checker enforces the Windows cache rules as well as the shared
+trigger, condition, concurrency and timeout rules.
+
+The normal test command does not run `#[ignore]` daemon-rig suites. Those need a
+sibling `ck-subc` build and POSIX process-group teardown; continue to run the
+local rigs on macOS with `scripts/local-gates.sh --e2e`. Native Windows CI is
+runtime evidence for the non-ignored suite, not a Windows daemon installation,
+router discovery or WAN-probe test.
+
 ## Mutation catalogue: adding a row and replaying it (2026-10-07)
 
 `mutations.toml` at the repository root lists deliberate breaks of production

@@ -112,6 +112,8 @@ pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
 mod tests {
     use super::*;
     use cortexkit_test_support::ScratchDir;
+    // Unix file identity uses device/inode; Windows queries the native file ID.
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     #[test]
@@ -188,14 +190,22 @@ mod tests {
     fn rig_binary_is_a_tmp_copy_not_a_cargo_hard_link() {
         // ckdev_callosum gives the daemon rig the executable it supervises and
         // runs CLI commands with. cortexkit-test-support should hand back a
-        // copy of Cargo's build output under /tmp. This tests the path the rig
+        // copy of Cargo's build output under the platform's publication temp
+        // root. This tests the path the rig
         // really uses, so a later edit that skips the shared helper and runs
         // Cargo's output directly fails here. Testing the shared helper alone
         // with a fixture binary would not catch that.
         let program = super::super::ckdev_callosum();
+        // Unix publication deliberately uses /tmp rather than TMPDIR to avoid
+        // per-user execution assessment delays. Windows uses its native temp root.
+        #[cfg(unix)]
+        let temp_root = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let temp_root = std::env::temp_dir();
         assert!(
-            program.starts_with("/tmp"),
-            "rig binaries must execute under /tmp: {}",
+            program.starts_with(&temp_root),
+            "rig binaries must execute under {}: {}",
+            temp_root.display(),
             program.display()
         );
         assert!(program
@@ -205,11 +215,20 @@ mod tests {
             .unwrap()
             .starts_with(DEV_PREFIX));
         let source = Path::new(env!("CARGO_BIN_EXE_ck-callosum"));
-        let built = std::fs::metadata(source).unwrap();
-        let copy = std::fs::metadata(&program).unwrap();
+        #[cfg(unix)]
+        {
+            let built = std::fs::metadata(source).unwrap();
+            let copy = std::fs::metadata(&program).unwrap();
+            assert_ne!(
+                (built.dev(), built.ino()),
+                (copy.dev(), copy.ino()),
+                "rig executable must be a copy, not a hard link to Cargo's output"
+            );
+        }
+        #[cfg(windows)]
         assert_ne!(
-            (built.dev(), built.ino()),
-            (copy.dev(), copy.ino()),
+            windows_file_identity(source),
+            windows_file_identity(&program),
             "rig executable must be a copy, not a hard link to Cargo's output"
         );
         let dir = ScratchDir::new("rig-binary-keygen");
@@ -221,6 +240,57 @@ mod tests {
         )
         .expect("spawn the rig's development executable");
         assert!(key.is_file(), "the spawned executable must generate a key");
+    }
+
+    // Stable std metadata does not expose Windows file identity. The native
+    // fsutil query reads it without changing either executable. File IDs are
+    // volume-local, so include the canonical drive root in the comparison.
+    #[cfg(windows)]
+    fn windows_file_identity(path: &Path) -> (std::ffi::OsString, String) {
+        let canonical = path.canonicalize().unwrap();
+        let drive = canonical
+            .components()
+            .next()
+            .unwrap()
+            .as_os_str()
+            .to_owned();
+        let output = checked_output(
+            Command::new("fsutil")
+                .args(["file", "queryfileid"])
+                .arg(path),
+        )
+        .expect("query the executable's Windows file ID");
+        let output = String::from_utf8(output.stdout).unwrap();
+        let id = output
+            .split_whitespace()
+            .find(|word| {
+                word.starts_with("0x")
+                    && word.len() > 2
+                    && word[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .expect("fsutil must report a hexadecimal file ID")
+            .to_owned();
+        (drive, id)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_identity_distinguishes_copies_from_hard_links() {
+        let dir = ScratchDir::new("windows-file-identity");
+        let source = dir.path().join("source");
+        let linked = dir.path().join("linked");
+        let copied = dir.path().join("copied");
+        std::fs::write(&source, b"file identity fixture").unwrap();
+        std::fs::hard_link(&source, &linked).unwrap();
+        std::fs::copy(&source, &copied).unwrap();
+        assert_eq!(
+            windows_file_identity(&source),
+            windows_file_identity(&linked)
+        );
+        assert_ne!(
+            windows_file_identity(&source),
+            windows_file_identity(&copied)
+        );
     }
 
     #[test]
