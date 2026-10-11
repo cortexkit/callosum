@@ -8830,11 +8830,11 @@ mod tests {
         assert!(receive.await.unwrap().is_ok());
     }
 
-    /// One captured `tracing` event: the target it was emitted under and its
-    /// rendered message.
+    /// One captured `tracing` event: its target, severity and rendered message.
     #[derive(Clone)]
     pub(crate) struct TestLogRecord {
         pub(crate) target: String,
+        pub(crate) level: tracing::Level,
         pub(crate) message: String,
     }
 
@@ -8864,6 +8864,7 @@ mod tests {
             event.record(&mut message);
             TEST_LOG.lock().unwrap().push(TestLogRecord {
                 target: event.metadata().target().to_owned(),
+                level: *event.metadata().level(),
                 message: message.0,
             });
         }

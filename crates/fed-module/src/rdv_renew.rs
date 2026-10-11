@@ -1,7 +1,12 @@
 //! Possession-proved renewal of the enrolled rendezvous device credential.
 //! Local expiry is a scheduling hint; only the service authorizes renewal.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -117,20 +122,83 @@ struct RenewReply {
     token_expires_at_ms: DecimalString,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RetryReason {
+    site: &'static str,
+    http_status: Option<u16>,
+    refusal_code: Option<&'static str>,
+}
+
+impl RetryReason {
+    fn at(site: &'static str) -> Self {
+        Self {
+            site,
+            http_status: None,
+            refusal_code: None,
+        }
+    }
+
+    fn http(site: &'static str, status: u16, code: Option<&str>) -> Self {
+        // Server strings are untrusted and may echo credentials. Only known
+        // protocol codes can enter diagnostics or the process-wide dedup set.
+        let refusal_code = code.map(|code| match code {
+            "auth_failed" => "auth_failed",
+            "revoked" => "revoked",
+            "device_removed" => "device_removed",
+            "account_not_active" => "account_not_active",
+            "signature_invalid" => "signature_invalid",
+            "challenge_expired" => "challenge_expired",
+            "challenge_spent" => "challenge_spent",
+            "rate_limited" => "rate_limited",
+            "challenge_limit" => "challenge_limit",
+            "account_check_unavailable" => "account_check_unavailable",
+            _ => "unrecognized",
+        });
+        Self {
+            site,
+            http_status: Some(status),
+            refusal_code,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Failure {
     Terminal(String),
-    FreshChallenge,
-    Retry(Option<Duration>),
+    FreshChallenge(RetryReason),
+    Retry {
+        delay: Option<Duration>,
+        reason: RetryReason,
+    },
 }
 
-fn retry() -> Failure {
-    Failure::Retry(None)
+fn retry(site: &'static str) -> Failure {
+    Failure::Retry {
+        delay: None,
+        reason: RetryReason::at(site),
+    }
 }
 
-fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Failure> {
-    let value = fed_core::strict_json::parse(bytes).map_err(|_| retry())?;
-    serde_json::from_value(value).map_err(|_| retry())
+fn retry_http(site: &'static str, status: u16) -> Failure {
+    Failure::Retry {
+        delay: None,
+        reason: RetryReason::http(site, status, None),
+    }
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    syntax: RetryReason,
+    schema: RetryReason,
+) -> Result<T, Failure> {
+    let value = fed_core::strict_json::parse(bytes).map_err(|_| Failure::Retry {
+        delay: None,
+        reason: syntax,
+    })?;
+    serde_json::from_value(value).map_err(|_| Failure::Retry {
+        delay: None,
+        reason: schema,
+    })
 }
 
 fn valid_ulid(value: &str) -> bool {
@@ -142,12 +210,44 @@ fn valid_ulid(value: &str) -> bool {
 }
 
 fn claims(token: &str) -> Result<Claims, Failure> {
-    let (body, seal) = token.split_once('.').ok_or_else(retry)?;
+    claims_at(token, false)
+}
+
+fn claims_at(token: &str, renewed: bool) -> Result<Claims, Failure> {
+    let sites = if renewed {
+        [
+            "renewed_token.shape",
+            "renewed_token.base64",
+            "renewed_token.json",
+            "renewed_token.schema",
+            "renewed_token.fields",
+        ]
+    } else {
+        [
+            "current_token.shape",
+            "current_token.base64",
+            "current_token.json",
+            "current_token.schema",
+            "current_token.fields",
+        ]
+    };
+    let reason = |index: usize| {
+        if renewed {
+            RetryReason::http(sites[index], 200, None)
+        } else {
+            RetryReason::at(sites[index])
+        }
+    };
+    let fail = |index| Failure::Retry {
+        delay: None,
+        reason: reason(index),
+    };
+    let (body, seal) = token.split_once('.').ok_or_else(|| fail(0))?;
     if seal.is_empty() || seal.contains('.') {
-        return Err(retry());
+        return Err(fail(0));
     }
-    let bytes = URL_SAFE_NO_PAD.decode(body).map_err(|_| retry())?;
-    let claims: Claims = decode_json(&bytes)?;
+    let bytes = URL_SAFE_NO_PAD.decode(body).map_err(|_| fail(1))?;
+    let claims: Claims = decode_json(&bytes, reason(2), reason(3))?;
     if !valid_ulid(&claims.account_id)
         || !valid_ulid(&claims.token_id)
         || claims.x25519_pubkey_hex.len() != 64
@@ -157,7 +257,7 @@ fn claims(token: &str) -> Result<Claims, Failure> {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         || claims.token_version.contains('|')
     {
-        return Err(retry());
+        return Err(fail(4));
     }
     Ok(claims)
 }
@@ -173,7 +273,7 @@ fn transcript(claims: &Claims, challenge: &Challenge) -> Result<Vec<u8>, Failure
             .decode(&challenge.nonce)
             .map_or(true, |bytes| bytes.len() != 32)
     {
-        return Err(retry());
+        return Err(retry_http("transcript.challenge_fields", 200));
     }
     Ok(format!(
         "cortexkit-device-renew|v1|rdv.cortexkit.io|{}|{}|{}|{}|{}",
@@ -190,41 +290,63 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
     reply: HttpReply,
     challenge_step: bool,
 ) -> Result<T, Failure> {
+    let json_site = if challenge_step {
+        "challenge.reply_json"
+    } else {
+        "renew.reply_json"
+    };
+    let schema_site = if challenge_step {
+        "challenge.reply_schema"
+    } else {
+        "renew.reply_schema"
+    };
+    let decode = |site| RetryReason::http(site, reply.status, None);
     if reply.status == 200 {
-        return decode_json(&reply.body);
+        return decode_json(&reply.body, decode(json_site), decode(schema_site));
     }
     #[derive(Deserialize)]
     struct Refusal {
         error: String,
         retry_after_s: Option<u64>,
     }
-    let refusal: Refusal = decode_json(&reply.body)?;
+    let refusal: Refusal = decode_json(&reply.body, decode(json_site), decode(schema_site))?;
+    let refusal_site = if challenge_step {
+        "challenge.refusal"
+    } else {
+        "renew.refusal"
+    };
+    let reason = RetryReason::http(refusal_site, reply.status, Some(&refusal.error));
     match (reply.status, refusal.error.as_str()) {
         (401, "auth_failed" | "revoked") if challenge_step => Err(Failure::Terminal(refusal.error)),
         (401, "device_removed" | "signature_invalid") | (403, "account_not_active") => {
             Err(Failure::Terminal(refusal.error))
         }
-        (409, "challenge_expired" | "challenge_spent") => Err(Failure::FreshChallenge),
+        (409, "challenge_expired" | "challenge_spent") => Err(Failure::FreshChallenge(reason)),
         (429, "rate_limited" | "challenge_limit") | (503, "account_check_unavailable") => {
-            Err(Failure::Retry(
-                reply
+            Err(Failure::Retry {
+                delay: reply
                     .retry_after_s
                     .or(refusal.retry_after_s)
                     .map(Duration::from_secs),
-            ))
+                reason,
+            })
         }
-        _ => Err(retry()),
+        _ => Err(Failure::Retry {
+            delay: None,
+            reason,
+        }),
     }
 }
 
 fn renewal_base(control_url: &str) -> Result<String, Failure> {
-    let mut url = reqwest::Url::parse(control_url).map_err(|_| retry())?;
+    let mut url = reqwest::Url::parse(control_url).map_err(|_| retry("renewal_base.url"))?;
     let scheme = match url.scheme() {
         "wss" | "https" => "https",
         "ws" | "http" => "http",
-        _ => return Err(retry()),
+        _ => return Err(retry("renewal_base.scheme")),
     };
-    url.set_scheme(scheme).map_err(|_| retry())?;
+    url.set_scheme(scheme)
+        .map_err(|_| retry("renewal_base.set_scheme"))?;
     url.set_path("/v1/device/token/renew");
     url.set_query(None);
     url.set_fragment(None);
@@ -238,6 +360,7 @@ struct State {
     next_attempt: Option<Instant>,
     backoff: Option<Duration>,
     renewed_token: Option<String>,
+    failed_attempts: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -257,6 +380,7 @@ pub struct Renewal {
     http: Arc<dyn RenewalHttp>,
     clock: Arc<dyn RenewalClock>,
     state: Mutex<State>,
+    warned: Arc<StdMutex<HashSet<RetryReason>>>,
 }
 
 impl Renewal {
@@ -267,6 +391,9 @@ impl Renewal {
         http: Arc<dyn RenewalHttp>,
         clock: Arc<dyn RenewalClock>,
     ) -> Self {
+        // The timer and control recovery can share instances or construct new
+        // ones. Warning history belongs to the process, not to a credential.
+        static WARNED: OnceLock<Arc<StdMutex<HashSet<RetryReason>>>> = OnceLock::new();
         Self {
             path,
             base: renewal_base(control_url),
@@ -274,6 +401,9 @@ impl Renewal {
             http,
             clock,
             state: Mutex::new(State::default()),
+            warned: WARNED
+                .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
+                .clone(),
         }
     }
 
@@ -297,27 +427,36 @@ impl Renewal {
     }
 
     async fn exchange(&self, old_token: &str, old: &Claims) -> Result<(String, u64), Failure> {
-        let base = self.base.as_ref().map_err(|_| retry())?;
+        let base = self.base.as_ref().map_err(Clone::clone)?;
         if old.x25519_pubkey_hex != self.keypair.public().to_hex() {
-            return Err(retry());
+            return Err(retry("exchange.keypair_mismatch"));
         }
         let signing = self
             .keypair
             .require_cloud_signing_key()
-            .map_err(|_| retry())?;
+            .map_err(|_| retry("exchange.missing_signing_key"))?;
         let signing = ed25519_dalek::SigningKey::from_bytes(&signing.private_key_bytes());
+        let mut exhausted = RetryReason::at("exchange.challenge_attempts_exhausted");
         for _ in 0..MAX_CHALLENGES {
             let result = async {
                 let challenge: Challenge = parse_reply(
                     self.http
                         .post(&format!("{base}/challenge"), old_token, None)
                         .await
-                        .map_err(|_| retry())?,
+                        .map_err(|_| retry("challenge.transport"))?,
                     true,
                 )?;
-                if challenge.expires_at_ms.parse_u64().map_err(|_| retry())? <= self.clock.now_ms()
+                if challenge
+                    .expires_at_ms
+                    .parse_u64()
+                    .map_err(|_| retry_http("challenge.expiry", 200))?
+                    <= self.clock.now_ms()
                 {
-                    return Err(Failure::FreshChallenge);
+                    return Err(Failure::FreshChallenge(RetryReason::http(
+                        "challenge.expired",
+                        200,
+                        None,
+                    )));
                 }
                 let bytes = transcript(old, &challenge)?;
                 let body = RenewRequest {
@@ -328,30 +467,52 @@ impl Renewal {
                     self.http
                         .post(base, old_token, Some(body))
                         .await
-                        .map_err(|_| retry())?,
+                        .map_err(|_| retry("renew.transport"))?,
                     false,
                 )?;
-                let new = claims(&reply.device_token)?;
-                let expiry = reply.token_expires_at_ms.parse_u64().map_err(|_| retry())?;
+                let new = claims_at(&reply.device_token, true)?;
+                let expiry = reply
+                    .token_expires_at_ms
+                    .parse_u64()
+                    .map_err(|_| retry_http("renew_reply.expiry", 200))?;
                 if new.token_id != old.token_id
                     || new.account_id != old.account_id
                     || new.x25519_pubkey_hex != old.x25519_pubkey_hex
                     || new.token_version != old.token_version
-                    || new.expires_at_ms != reply.token_expires_at_ms
-                    || expiry <= self.clock.now_ms()
-                    || expiry <= old.expires_at_ms.parse_u64().map_err(|_| retry())?
                 {
-                    return Err(retry());
+                    return Err(retry_http("renew_reply.identity_binding", 200));
+                }
+                if new.expires_at_ms != reply.token_expires_at_ms {
+                    return Err(retry_http("renew_reply.expiry_mismatch", 200));
+                }
+                if expiry <= self.clock.now_ms() {
+                    return Err(retry_http("renew_reply.expired", 200));
+                }
+                if expiry
+                    <= old
+                        .expires_at_ms
+                        .parse_u64()
+                        .map_err(|_| retry("current_token.expiry"))?
+                {
+                    return Err(retry_http("renew_reply.expiry_not_extended", 200));
                 }
                 Ok((reply.device_token, expiry))
             }
             .await;
             match result {
-                Err(Failure::FreshChallenge) => continue,
+                Err(Failure::FreshChallenge(reason)) => {
+                    exhausted = RetryReason {
+                        site: "exchange.challenge_attempts_exhausted",
+                        ..reason
+                    };
+                }
                 other => return other,
             }
         }
-        Err(retry())
+        Err(Failure::Retry {
+            delay: None,
+            reason: exhausted,
+        })
     }
 
     pub(crate) async fn check(&self, force: bool) -> CheckOutcome {
@@ -360,12 +521,14 @@ impl Renewal {
         let credential = tokio::task::spawn_blocking(move || load_credential(&path)).await;
         let snapshot = match credential {
             Ok(Ok(credential)) => credential,
-            _ => return self.retry_later(&mut state, None),
+            Ok(Err(_)) => return self.retry_later(&mut state, retry("credential.read")),
+            Err(_) => return self.retry_later(&mut state, retry("credential.read_task")),
         };
         let token = snapshot.device_token.clone();
         if state.observed_token.as_ref() != Some(&token) {
             *state = State {
                 observed_token: Some(token.clone()),
+                failed_attempts: state.failed_attempts,
                 ..State::default()
             };
         }
@@ -380,11 +543,11 @@ impl Renewal {
         }
         let old = match claims(&token) {
             Ok(old) => old,
-            Err(_) => return self.retry_later(&mut state, None),
+            Err(failure) => return self.retry_later(&mut state, failure),
         };
         let expiry = match old.expires_at_ms.parse_u64() {
             Ok(expiry) => expiry,
-            Err(_) => return self.retry_later(&mut state, None),
+            Err(_) => return self.retry_later(&mut state, retry("current_token.expiry")),
         };
         if (!force && expiry.saturating_sub(self.clock.now_ms()) > RENEW_WINDOW_MS)
             || (force
@@ -401,36 +564,60 @@ impl Renewal {
                     commit_renewal(&path, &snapshot, replacement)
                 })
                 .await;
-                if !matches!(write, Ok(Ok(()))) {
-                    return self.retry_later(&mut state, None);
+                match write {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return self.retry_later(&mut state, retry("credential.write")),
+                    Err(_) => return self.retry_later(&mut state, retry("credential.write_task")),
                 }
+                let failed_attempts = state.failed_attempts;
                 *state = State {
                     observed_token: Some(new_token.clone()),
                     renewed_token: Some(new_token),
                     ..State::default()
                 };
-                tracing::info!(target: "rdv-renew", "rendezvous device credential renewed; expiry {}", expiry_date(expiry));
+                if failed_attempts > 0 {
+                    tracing::info!(target: "rdv-renew", "rendezvous device credential renewal recovered; failed_attempts={failed_attempts}; expiry {}; device={}", expiry_date(expiry), self.keypair.public().fingerprint());
+                } else {
+                    tracing::info!(target: "rdv-renew", "rendezvous device credential renewed; expiry {}", expiry_date(expiry));
+                }
                 CheckOutcome::Usable
             }
             Err(Failure::Terminal(code)) => {
                 state.terminal = true;
+                state.failed_attempts = state.failed_attempts.saturating_add(1);
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
                 CheckOutcome::Terminal
             }
-            Err(Failure::Retry(delay)) => self.retry_later(&mut state, delay),
-            Err(Failure::FreshChallenge) => self.retry_later(&mut state, None),
+            Err(failure @ Failure::Retry { .. }) => self.retry_later(&mut state, failure),
+            Err(Failure::FreshChallenge(reason)) => self.retry_later(
+                &mut state,
+                Failure::Retry {
+                    delay: None,
+                    reason,
+                },
+            ),
         }
     }
 
-    fn retry_later(&self, state: &mut State, minimum: Option<Duration>) -> CheckOutcome {
+    fn retry_later(&self, state: &mut State, failure: Failure) -> CheckOutcome {
+        let Failure::Retry {
+            delay: minimum,
+            reason,
+        } = failure
+        else {
+            unreachable!("retry scheduling requires a retryable failure")
+        };
         let backoff = state.backoff.unwrap_or(INITIAL_BACKOFF);
         state.backoff = Some((backoff * 2).min(MAX_BACKOFF));
         // Retry-After is a lower bound, including when it exceeds our cap.
         let delay = minimum.unwrap_or(backoff).max(Duration::from_secs(1));
-        let deadline = Instant::now()
-            .checked_add(delay)
-            .unwrap_or_else(|| Instant::now() + CHECK_INTERVAL);
+        let now = Instant::now();
+        let deadline = now.checked_add(delay).unwrap_or(now + CHECK_INTERVAL);
         state.next_attempt = Some(deadline);
+        state.failed_attempts = state.failed_attempts.saturating_add(1);
+        if self.warned.lock().unwrap().insert(reason) {
+            tracing::warn!(target: "rdv-renew", "rendezvous device credential renewal retry: reason={} http_status={:?} refusal_code={:?}; next attempt in {}s; device={}", reason.site, reason.http_status, reason.refusal_code, (deadline - now).as_secs(), self.keypair.public().fingerprint());
+        }
         CheckOutcome::RetryAt(deadline)
     }
 
@@ -504,6 +691,13 @@ pub(crate) mod tests {
     const CHALLENGE_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
     const NOW: u64 = 1_800_000_000_000;
     const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn isolated_renewal(mut renewal: Renewal) -> Arc<Renewal> {
+        // Parallel unit tests represent independent daemon runs. Give each
+        // harness its own warning history without changing production wiring.
+        renewal.warned = Arc::new(StdMutex::new(HashSet::new()));
+        Arc::new(renewal)
+    }
 
     type RecordedRequest = (String, String, Option<RenewRequest>);
     pub(crate) struct FakeHttp {
@@ -597,7 +791,7 @@ pub(crate) mod tests {
             };
             write_credential(&path, &original).unwrap();
             let http = Arc::new(FakeHttp::new());
-            let renewal = Arc::new(Renewal::new(
+            let renewal = isolated_renewal(Renewal::new(
                 path.clone(),
                 "wss://rdv.example/v1/ws?discard=1",
                 Arc::clone(&keypair),
@@ -1064,6 +1258,523 @@ pub(crate) mod tests {
         }
     }
 
+    fn retry_logs(h: &Harness, mark: usize) -> Vec<(tracing::Level, String)> {
+        crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|record| {
+                record.target == "rdv-renew"
+                    && record
+                        .message
+                        .contains(&format!("device={}", h.keypair.public().fingerprint()))
+            })
+            .map(|record| (record.level, record.message))
+            .collect()
+    }
+
+    async fn assert_retry_log(h: &Harness, mark: usize, reason: &str, detail: &str) {
+        assert!(matches!(
+            h.renewal.check(true).await,
+            CheckOutcome::RetryAt(_)
+        ));
+        let logs = retry_logs(h, mark);
+        let record = logs
+            .iter()
+            .find(|(_, line)| line.contains(&format!("reason={reason} ")))
+            .unwrap_or_else(|| {
+                panic!("renewal retry WARN must name reason {reason}; got {logs:?}")
+            });
+        assert_eq!(record.0, tracing::Level::WARN);
+        assert!(
+            record.1.contains("next attempt in "),
+            "retry diagnostic must name the delay"
+        );
+        assert!(
+            record.1.contains(detail),
+            "missing diagnostic detail {detail}: {}",
+            record.1
+        );
+    }
+
+    fn changed_token(token: &str, field: &str, value: serde_json::Value) -> String {
+        let mut body: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split_once('.').unwrap().0)
+                .unwrap(),
+        )
+        .unwrap();
+        body[field] = value;
+        format!(
+            "{}.sig",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_transport_diagnostic_names_reason() {
+        for renew_step in [false, true] {
+            let mark = crate::rdv_control::install_test_logger();
+            let h = Harness::new(-1);
+            if renew_step {
+                h.http.push(Ok(challenge()));
+            }
+            h.http.push(Err(()));
+            assert_retry_log(
+                &h,
+                mark,
+                if renew_step {
+                    "renew.transport"
+                } else {
+                    "challenge.transport"
+                },
+                "next attempt in 30s",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_reply_diagnostic_names_json_and_schema() {
+        for (status, body, reason) in [
+            (200, b"not json".to_vec(), "challenge.reply_json"),
+            (
+                502,
+                b"<html>upstream unavailable</html>".to_vec(),
+                "challenge.reply_json",
+            ),
+            (200, b"{}".to_vec(), "challenge.reply_schema"),
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let h = Harness::new(-1);
+            h.http.push(Ok(HttpReply {
+                status,
+                retry_after_s: None,
+                body,
+            }));
+            assert_retry_log(&h, mark, reason, &format!("http_status=Some({status})")).await;
+        }
+        for (body, reason) in [
+            (b"not json".to_vec(), "renew.reply_json"),
+            (b"{}".to_vec(), "renew.reply_schema"),
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let h = Harness::new(-1);
+            h.http.push(Ok(challenge()));
+            h.http.push(Ok(HttpReply {
+                status: 200,
+                retry_after_s: None,
+                body,
+            }));
+            assert_retry_log(&h, mark, reason, "http_status=Some(200)").await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_refusal_diagnostic_names_status_code_and_delay() {
+        for (status, code, seconds) in [
+            (429, "rate_limited", 120),
+            (429, "challenge_limit", 300),
+            (503, "account_check_unavailable", 5),
+            (500, "unknown_server_code", 30),
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let h = Harness::new(-1);
+            h.http.push(Ok(reply(
+                status,
+                serde_json::json!({"error": code, "retry_after_s": seconds}),
+            )));
+            assert_retry_log(
+                &h,
+                mark,
+                "challenge.refusal",
+                &format!("http_status=Some({status})"),
+            )
+            .await;
+            let line = &retry_logs(&h, mark)[0].1;
+            assert!(line.contains(&format!("next attempt in {seconds}s")));
+            let safe_code = if code == "unknown_server_code" {
+                "unrecognized"
+            } else {
+                code
+            };
+            assert!(line.contains(&format!("refusal_code=Some(\"{safe_code}\")")));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_current_claims_diagnostic_names_reason() {
+        for (token, reason) in [
+            ("not-a-token".into(), "current_token.shape"),
+            ("%.sig".into(), "current_token.base64"),
+            (
+                format!("{}.sig", URL_SAFE_NO_PAD.encode(b"not json")),
+                "current_token.json",
+            ),
+            (
+                format!("{}.sig", URL_SAFE_NO_PAD.encode(b"{}")),
+                "current_token.schema",
+            ),
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let mut h = Harness::new(-1);
+            h.original.device_token = token;
+            write_credential(&h.path, &h.original).unwrap();
+            assert_retry_log(&h, mark, reason, "http_status=None").await;
+        }
+        for (field, value, reason) in [
+            ("account_id", "invalid", "current_token.fields"),
+            (
+                "expires_at_ms",
+                "18446744073709551616",
+                "current_token.expiry",
+            ),
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let mut h = Harness::new(-1);
+            h.original.device_token = changed_token(&h.original.device_token, field, value.into());
+            write_credential(&h.path, &h.original).unwrap();
+            assert_retry_log(&h, mark, reason, "http_status=None").await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_key_diagnostic_names_mismatch_and_missing_signing_key() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut h = Harness::new(-1);
+        h.original.device_token = token(&DeviceKeypair::generate().unwrap(), NOW - 1);
+        write_credential(&h.path, &h.original).unwrap();
+        assert_retry_log(&h, mark, "exchange.keypair_mismatch", "http_status=None").await;
+        let mark = crate::rdv_control::install_test_logger();
+        let mut h = Harness::new(-1);
+        let path = h.root.join("legacy-key.json");
+        h.keypair.save(&path).unwrap();
+        let mut key: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        key.as_object_mut().unwrap().remove("ed25519_private_hex");
+        std::fs::write(&path, serde_json::to_vec(&key).unwrap()).unwrap();
+        Arc::get_mut(&mut h.renewal).unwrap().keypair =
+            Arc::new(DeviceKeypair::load(&path).unwrap());
+        assert_retry_log(&h, mark, "exchange.missing_signing_key", "http_status=None").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_storage_diagnostic_names_read_and_write() {
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        std::fs::remove_file(&h.path).unwrap();
+        assert_retry_log(&h, mark, "credential.read", "http_status=None").await;
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        h.success();
+        let path = h.path.clone();
+        *h.http.on_renew.lock().unwrap() = Some(Box::new(move || {
+            update_credential(&path, |current| {
+                current.device_token = "operator replacement".into();
+                Ok(())
+            })
+            .unwrap();
+        }));
+        assert_retry_log(&h, mark, "credential.write", "http_status=None").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_configuration_diagnostic_names_reason() {
+        for (url, reason) in [
+            ("not a URL", "renewal_base.url"),
+            ("file:///unused", "renewal_base.scheme"),
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let mut h = Harness::new(-1);
+            Arc::get_mut(&mut h.renewal).unwrap().base = renewal_base(url);
+            assert_retry_log(&h, mark, reason, "http_status=None").await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_challenge_diagnostic_names_validation_and_exhaustion() {
+        for (body, reason) in [
+            (
+                serde_json::json!({"challenge_id": CHALLENGE_ID, "nonce": "invalid", "expires_at_ms": (NOW + 300_000).to_string()}),
+                "transcript.challenge_fields",
+            ),
+            (
+                serde_json::json!({"challenge_id": CHALLENGE_ID, "nonce": NONCE, "expires_at_ms": "18446744073709551616"}),
+                "challenge.expiry",
+            ),
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let h = Harness::new(-1);
+            h.http.push(Ok(reply(200, body)));
+            assert_retry_log(&h, mark, reason, "http_status=Some(200)").await;
+        }
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        for _ in 0..MAX_CHALLENGES {
+            h.http.push(Ok(challenge()));
+            h.http.push(Ok(reply(
+                409,
+                serde_json::json!({"error": "challenge_spent"}),
+            )));
+        }
+        assert_retry_log(
+            &h,
+            mark,
+            "exchange.challenge_attempts_exhausted",
+            "http_status=Some(409)",
+        )
+        .await;
+        assert!(retry_logs(&h, mark)[0]
+            .1
+            .contains("refusal_code=Some(\"challenge_spent\")"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_new_token_diagnostic_names_validation_reason() {
+        for case in [
+            "shape",
+            "base64",
+            "json",
+            "schema",
+            "fields",
+            "binding",
+            "mismatch",
+            "expired",
+            "not_extended",
+            "expiry",
+        ] {
+            let mark = crate::rdv_control::install_test_logger();
+            let h = Harness::new(-1);
+            let future = NOW + 90 * DAY_MS;
+            let mut replacement = token(&h.keypair, future);
+            let mut expiry = future.to_string();
+            let reason = match case {
+                "shape" => {
+                    replacement = "not-a-token".into();
+                    "renewed_token.shape"
+                }
+                "base64" => {
+                    replacement = "%.sig".into();
+                    "renewed_token.base64"
+                }
+                "json" => {
+                    replacement = format!("{}.sig", URL_SAFE_NO_PAD.encode(b"not json"));
+                    "renewed_token.json"
+                }
+                "schema" => {
+                    replacement = format!("{}.sig", URL_SAFE_NO_PAD.encode(b"{}"));
+                    "renewed_token.schema"
+                }
+                "fields" => {
+                    replacement = changed_token(&replacement, "token_id", "invalid".into());
+                    "renewed_token.fields"
+                }
+                "binding" => {
+                    replacement = changed_token(&replacement, "token_id", CHALLENGE_ID.into());
+                    "renew_reply.identity_binding"
+                }
+                "mismatch" => {
+                    expiry = (future + 1).to_string();
+                    "renew_reply.expiry_mismatch"
+                }
+                "expired" => {
+                    expiry = (NOW - 1).to_string();
+                    replacement = token(&h.keypair, NOW - 1);
+                    "renew_reply.expired"
+                }
+                "not_extended" => {
+                    let mut original = h.original.clone();
+                    original.device_token = token(&h.keypair, NOW + 1);
+                    write_credential(&h.path, &original).unwrap();
+                    expiry = (NOW + 1).to_string();
+                    replacement = token(&h.keypair, NOW + 1);
+                    "renew_reply.expiry_not_extended"
+                }
+                "expiry" => {
+                    expiry = "18446744073709551616".into();
+                    "renew_reply.expiry"
+                }
+                _ => unreachable!(),
+            };
+            h.http.push(Ok(challenge()));
+            h.http.push(Ok(reply(
+                200,
+                serde_json::json!({"device_token": replacement, "token_expires_at_ms": expiry}),
+            )));
+            assert_retry_log(&h, mark, reason, "http_status=Some(200)").await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_repeated_reason_warns_once_and_recovers_with_failure_count() {
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        for _ in 0..3 {
+            h.http.push(Err(()));
+            let CheckOutcome::RetryAt(deadline) = h.renewal.check(true).await else {
+                panic!("retry expected")
+            };
+            tokio::time::advance(deadline - Instant::now()).await;
+        }
+        let warns = retry_logs(&h, mark)
+            .into_iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .collect::<Vec<_>>();
+        assert_eq!(warns.len(), 1, "identical retry reason must WARN once");
+        assert!(warns[0].1.contains("reason=challenge.transport"));
+        h.success();
+        assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
+        let recovery = retry_logs(&h, mark)
+            .into_iter()
+            .filter(|(level, line)| {
+                *level == tracing::Level::INFO && line.contains("recovered; failed_attempts=3")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recovery.len(),
+            1,
+            "success must report the failed-attempt count"
+        );
+        assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
+        assert_eq!(
+            retry_logs(&h, mark)
+                .iter()
+                .filter(|(_, line)| line.contains("recovered"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_changed_reason_warns_once_each_even_when_it_returns() {
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        for result in [Err(()), Ok(reply(200, serde_json::json!({}))), Err(())] {
+            h.http.push(result);
+            let CheckOutcome::RetryAt(deadline) = h.renewal.check(true).await else {
+                panic!("retry expected")
+            };
+            tokio::time::advance(deadline - Instant::now()).await;
+        }
+        let logs = retry_logs(&h, mark);
+        assert_eq!(
+            logs.len(),
+            2,
+            "returning to a seen reason must not WARN again"
+        );
+        assert!(logs[0].1.contains("reason=challenge.transport"));
+        assert!(logs[1].1.contains("reason=challenge.reply_schema"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_warning_history_is_shared_across_production_instances() {
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        let first = Renewal::new(
+            h.path.clone(),
+            "wss://rdv.example/v1/ws",
+            h.keypair.clone(),
+            h.http.clone(),
+            Arc::new(VectorClock),
+        );
+        let second = Renewal::new(
+            h.path.clone(),
+            "wss://rdv.example/v1/ws",
+            h.keypair.clone(),
+            h.http.clone(),
+            Arc::new(VectorClock),
+        );
+        assert!(Arc::ptr_eq(&first.warned, &second.warned));
+        first.retry_later(&mut State::default(), retry("test.process_shared_reason"));
+        second.retry_later(&mut State::default(), retry("test.process_shared_reason"));
+        assert_eq!(
+            retry_logs(&h, mark).len(),
+            1,
+            "process-wide reason history must outlive renewal instances"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_read_failure_is_counted_after_credential_becomes_readable() {
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        std::fs::remove_file(&h.path).unwrap();
+        assert_retry_log(&h, mark, "credential.read", "next attempt in 30s").await;
+        write_credential(&h.path, &h.original).unwrap();
+        h.success();
+        assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
+        assert!(retry_logs(&h, mark)
+            .iter()
+            .any(|(level, line)| *level == tracing::Level::INFO
+                && line.contains("recovered; failed_attempts=1")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_retry_diagnostics_never_log_secret_material() {
+        let mark = crate::rdv_control::install_test_logger();
+        let h = Harness::new(-1);
+        let private = h
+            .keypair
+            .require_cloud_signing_key()
+            .unwrap()
+            .private_key_hex();
+        h.http.push(Ok(reply(
+            500,
+            serde_json::json!({"error": h.original.device_token}),
+        )));
+        let CheckOutcome::RetryAt(deadline) = h.renewal.check(true).await else {
+            panic!("retry expected")
+        };
+        tokio::time::advance(deadline - Instant::now()).await;
+        h.http.push(Ok(reply(
+            200,
+            serde_json::json!({"challenge_id": CHALLENGE_ID, "nonce": private,
+            "expires_at_ms": (NOW + 300_000).to_string()}),
+        )));
+        let CheckOutcome::RetryAt(deadline) = h.renewal.check(true).await else {
+            panic!("retry expected")
+        };
+        tokio::time::advance(deadline - Instant::now()).await;
+        h.http.push(Ok(challenge()));
+        h.http.push(Err(()));
+        let CheckOutcome::RetryAt(deadline) = h.renewal.check(true).await else {
+            panic!("retry expected")
+        };
+        tokio::time::advance(deadline - Instant::now()).await;
+        let signature = h
+            .http
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(_, _, body)| body.as_ref().map(|body| body.ed25519_sig_hex.clone()))
+            .unwrap();
+        let renewed = h.success();
+        assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
+        let logs = retry_logs(&h, mark);
+        assert_eq!(
+            logs.len(),
+            4,
+            "three distinct WARNs and a recovery INFO must be observable"
+        );
+        for record in crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|r| r.target == "rdv-renew")
+        {
+            for secret in [
+                &h.original.device_token,
+                &renewed,
+                &private,
+                &signature,
+                NONCE,
+            ] {
+                assert!(
+                    !record.message.contains(secret),
+                    "renewal diagnostic contains secret material"
+                );
+            }
+        }
+        assert!(logs[0].1.contains("refusal_code=Some(\"unrecognized\")"));
+    }
+
     pub(crate) fn cloud_vectors() -> serde_json::Value {
         use sha2::{Digest, Sha256};
         let bytes = include_bytes!("../../../test-vectors/rendezvous-renewal/renewal.json");
@@ -1147,7 +1858,7 @@ pub(crate) mod tests {
         h.keypair = Arc::new(DeviceKeypair::load(&key_path).unwrap());
         h.original.device_token = bearer.into();
         write_credential(&h.path, &h.original).unwrap();
-        h.renewal = Arc::new(Renewal::new(
+        h.renewal = isolated_renewal(Renewal::new(
             h.path.clone(),
             "wss://rdv.example/v1/ws?discard=1",
             h.keypair.clone(),
@@ -1319,11 +2030,35 @@ pub(crate) mod tests {
                 "auth_failed" | "revoked" if challenge_step => Some(Failure::Terminal(name.into())),
                 // Bearer failures are terminal during challenge issuance. On renew
                 // they remain unknown refusals: preserve the token and back off.
-                "auth_failed" | "revoked" => Some(Failure::Retry(None)),
-                "challenge_expired" | "challenge_spent" => Some(Failure::FreshChallenge),
-                "rate_limited" => Some(Failure::Retry(Some(Duration::from_secs(120)))),
-                "challenge_limit" => Some(Failure::Retry(Some(Duration::from_secs(300)))),
-                "account_check_unavailable" => Some(Failure::Retry(Some(Duration::from_secs(5)))),
+                "auth_failed" | "revoked" => Some(Failure::Retry {
+                    delay: None,
+                    reason: RetryReason::http("renew.refusal", 401, Some(name)),
+                }),
+                "challenge_expired" | "challenge_spent" => Some(Failure::FreshChallenge(
+                    RetryReason::http("renew.refusal", 409, Some(name)),
+                )),
+                "rate_limited" | "challenge_limit" | "account_check_unavailable" => {
+                    Some(Failure::Retry {
+                        delay: Some(Duration::from_secs(match name {
+                            "rate_limited" => 120,
+                            "challenge_limit" => 300,
+                            _ => 5,
+                        })),
+                        reason: RetryReason::http(
+                            if challenge_step {
+                                "challenge.refusal"
+                            } else {
+                                "renew.refusal"
+                            },
+                            if name == "account_check_unavailable" {
+                                503
+                            } else {
+                                429
+                            },
+                            Some(name),
+                        ),
+                    })
+                }
                 other => panic!("unclassified CLOUD vector: {other}"),
             };
             let actual = if challenge_step {
@@ -1338,7 +2073,9 @@ pub(crate) mod tests {
                 h.http.push(Ok(vector_reply(accepted_challenge)));
             }
             h.http.push(Ok(vector_reply(vector)));
-            if expected == Some(Failure::FreshChallenge) || (challenge_step && expected.is_none()) {
+            if matches!(expected, Some(Failure::FreshChallenge(_)))
+                || (challenge_step && expected.is_none())
+            {
                 if expected.is_some() {
                     h.http.push(Ok(vector_reply(accepted_challenge)));
                 }
@@ -1366,7 +2103,7 @@ pub(crate) mod tests {
                     );
                     assert_eq!(h.bytes(), before, "terminal keeps credential: {label}");
                 }
-                Some(Failure::Retry(delay)) => {
+                Some(Failure::Retry { delay, .. }) => {
                     let CheckOutcome::RetryAt(deadline) = outcome else {
                         panic!("CLOUD wait action: {label}: {outcome:?}")
                     };
