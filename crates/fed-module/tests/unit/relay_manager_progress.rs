@@ -153,7 +153,8 @@ mod relay_manager_progress {
                         .unwrap();
                         let hello = ws.next().await.unwrap().unwrap();
                         assert!(hello.to_text().unwrap().contains("relay_hello"));
-                        // Receipt of PoP is the barrier: the real client has opened
+                        // Receiving relay_hello (the client's proof of possession)
+                        // is the barrier: the real client has opened
                         // its leg and cannot finish until this server sends ready.
                         tx.send(()).await.unwrap();
                         while ws.next().await.is_some_and(|message| message.is_ok()) {}
