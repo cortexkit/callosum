@@ -1039,6 +1039,17 @@ in-flight redemption per pipe. Excess or duplicate grants are refused with a
 logged reason rather than queued. Removal, revocation and shutdown cancel
 pending redemptions; dormancy retains its original hard reconnect deadline.
 
+The authenticated leg's fed-wire hello also runs outside the manager, for
+accepted TCP connections, relay completions and outbound dials alike. Callosum
+allows four concurrent hello preparations per peer across all carriers and
+sources; an excess leg is logged and closed rather than queued. The listener's
+separate half-open limit bounds Noise handshakes, not these authenticated legs.
+Hello deadlines and bounded refusal writes still apply. Completed hellos return
+to the manager for admission and arbitration, with admission and durable
+tombstones rechecked because authority may have changed during the exchange.
+Removal, revocation, shutdown and dormant partition cancel pending preparations;
+the dormant reconnect deadline is not extended by a slow hello.
+
 A replayed `relay_open` (same nonce within retention) →
 `duplicate_rejected`. Grants are single-redemption (§7.2).
 

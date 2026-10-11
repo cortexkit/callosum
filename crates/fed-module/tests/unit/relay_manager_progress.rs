@@ -8,7 +8,7 @@ mod relay_manager_progress {
     const PROMPT: Duration = Duration::from_secs(2);
 
     struct WirePeer {
-        stream: TcpStream,
+        stream: BoxedSessionStream,
         noise: NoiseSession,
         records: RecordReader,
         assembler: FrameAssembler,
@@ -16,6 +16,21 @@ mod relay_manager_progress {
     }
 
     impl WirePeer {
+        async fn closed(&mut self) {
+            let mut plain = Vec::new();
+            let received = timeout(
+                PROMPT,
+                self.records
+                    .recv_chunk(&mut self.noise, &mut self.stream, &mut plain),
+            )
+            .await
+            .expect("in-flight hello socket was not closed promptly");
+            assert!(
+                received.is_err(),
+                "refused or cancelled leg received another record"
+            );
+        }
+
         async fn frame(&mut self) -> FedFrame {
             timeout(PROMPT, async {
                 loop {
@@ -31,7 +46,7 @@ mod relay_manager_progress {
                 }
             })
             .await
-            .expect("peer frame did not arrive promptly while relay_ready was withheld")
+            .expect("peer frame did not arrive promptly while a leg was stalled")
         }
 
         async fn call(&mut self, seq: u64, mutating: bool) -> EffectRef {
@@ -61,7 +76,7 @@ mod relay_manager_progress {
     struct ActiveFixture {
         root: PathBuf,
         shared: Arc<Shared>,
-        peer_key: DeviceKeypair,
+        peer_key: Arc<DeviceKeypair>,
         admission: Arc<PeerAdmission>,
         accepted_tx: mpsc::Sender<(BoxedSessionStream, NoiseSession)>,
         control_tx: mpsc::Sender<PeerControl>,
@@ -86,7 +101,7 @@ mod relay_manager_progress {
                 .expect("accepted TCP hello waited for the pending relay dial")
                 .unwrap();
             WirePeer {
-                stream,
+                stream: Box::new(stream),
                 noise,
                 records: RecordReader::new(),
                 assembler: FrameAssembler::new(negotiated.peer_max_body_bytes as usize),
@@ -204,7 +219,7 @@ mod relay_manager_progress {
         }
     }
 
-    async fn active_fixture() -> (ActiveFixture, WirePeer, tokio::task::JoinHandle<()>) {
+    fn idle_fixture() -> (ActiveFixture, ConnectionManager) {
         let RelayManagerFixture {
             root,
             shared,
@@ -254,11 +269,16 @@ mod relay_manager_progress {
         let fixture = ActiveFixture {
             root,
             shared,
-            peer_key,
+            peer_key: Arc::new(peer_key),
             accepted_tx,
             control_tx,
             admission: Arc::clone(&manager.runtime.admission),
         };
+        (fixture, manager)
+    }
+
+    async fn active_fixture() -> (ActiveFixture, WirePeer, tokio::task::JoinHandle<()>) {
+        let (fixture, manager) = idle_fixture();
         let task = tokio::spawn(manager.run());
         let mut wire = connect_peer(&fixture).await;
         assert!(
@@ -284,6 +304,370 @@ mod relay_manager_progress {
             .await
             .expect("shutdown waited for relay setup")
             .unwrap();
+        std::fs::remove_dir_all(fixture.root).ok();
+    }
+
+    async fn unanswered_hello(fixture: &ActiveFixture, relay: bool) -> WirePeer {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer_key = Arc::clone(&fixture.peer_key);
+        let listener = Arc::new(listener);
+        let remote_listener = Arc::clone(&listener);
+        let local_key = Arc::clone(&fixture.shared.keypair);
+        let remote = tokio::spawn(async move {
+            let stream: BoxedSessionStream = if relay {
+                let (stream, _) = remote_listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                ws.send(Message::Text(
+                    serde_json::to_string(&fed_core::rdv::ServerMessage::RelayChallenge(
+                        fed_core::rdv::RelayChallenge {
+                            challenge_id: "01JCHALLENGE000000000000001".into(),
+                            nonce: "66".repeat(32),
+                            server_eph_x25519_pubkey: DeviceKeypair::generate()
+                                .unwrap()
+                                .public()
+                                .to_hex(),
+                            expires_at_ms: DecimalString::from(4_102_444_800_000_u64),
+                        },
+                    ))
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                assert!(ws
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .to_text()
+                    .unwrap()
+                    .contains("relay_hello"));
+                ws.send(Message::Text(
+                    serde_json::to_string(&fed_core::rdv::ServerMessage::RelayReady(
+                        fed_core::rdv::RelayReady {
+                            server_seq: Some(DecimalString::from(2)),
+                        },
+                    ))
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                Box::new(fed_core::transport::WsCarrier::new(ws))
+            } else {
+                Box::new(TcpStream::connect(address).await.unwrap())
+            };
+            let mut stream = stream;
+            let noise = initiate(&mut stream, &peer_key, local_key.public())
+                .await
+                .unwrap();
+            WirePeer {
+                stream,
+                noise,
+                records: RecordReader::new(),
+                assembler: FrameAssembler::new(16 * 1024 * 1024),
+                pending: VecDeque::new(),
+            }
+        });
+        if relay {
+            let mut ticket = dormant_relay_ticket(fixture.peer_key.public());
+            ticket.relay_base_url = format!("ws://{address}");
+            ticket.grant.relay_url = format!("ws://{address}/v1/pipe/{}", ticket.grant.pipe_id);
+            ticket.grant.pipe_token = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                b"test-token",
+            );
+            ticket.grant.expires_at_ms = DecimalString::from(4_102_444_800_000_u64);
+            capture_relay_attempt_receipt(&fixture.shared.store, &mut ticket);
+            fixture
+                .control_tx
+                .send(PeerControl::RelayGrant(Box::new(ticket)))
+                .await
+                .unwrap();
+        } else {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let noise = respond(
+                &mut stream,
+                &fixture.shared.keypair,
+                &[fixture.peer_key.public()],
+            )
+            .await
+            .unwrap();
+            fixture
+                .accepted_tx
+                .send((Box::new(stream), noise))
+                .await
+                .unwrap();
+        }
+        timeout(PROMPT, remote)
+            .await
+            .expect("stalled leg never reached hello")
+            .unwrap()
+    }
+
+    async fn stalled_hello(fixture: &ActiveFixture, relay: bool) -> WirePeer {
+        let mut wire = unanswered_hello(fixture, relay).await;
+        // Reading the manager's hello proves that Noise, the ceremony
+        // capture and the local announcement finished. Withhold the reply
+        // while exercising other events, rather than guessing with a sleep.
+        assert!(matches!(wire.frame().await.header, FedHeader::Hello { .. }));
+        wire
+    }
+
+    async fn assert_hello_progress(relay: bool, control: bool) {
+        let (fixture, mut active, task) = active_fixture().await;
+        let stalled = stalled_hello(&fixture, relay).await;
+        if control {
+            fixture
+                .control_tx
+                .send(PeerControl::SnapshotWithdrawn)
+                .await
+                .unwrap();
+            loop {
+                if let FedHeader::Bye { code, .. } = active.frame().await.header {
+                    assert_eq!(code, SNAPSHOT_ABSENT_BYE);
+                    break;
+                }
+            }
+        } else {
+            let mut contender = connect_peer(&fixture).await;
+            assert!(matches!(contender.frame().await.header,
+                FedHeader::Bye { ref code, .. } if code == DUPLICATE_SESSION_BYE));
+        }
+        drop(stalled);
+        finish(fixture, task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepted_hello_does_not_block_accepted_arbitration() {
+        assert_hello_progress(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepted_hello_does_not_block_control() {
+        assert_hello_progress(false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_hello_does_not_block_accepted_arbitration() {
+        assert_hello_progress(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_hello_does_not_block_control() {
+        assert_hello_progress(true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hello_preparations_share_a_four_leg_bound() {
+        let (fixture, _active, task) = active_fixture().await;
+        let mut stalled = Vec::new();
+        for relay in [true, false, false, false] {
+            stalled.push(stalled_hello(&fixture, relay).await);
+        }
+        let mut excess = unanswered_hello(&fixture, false).await;
+        excess.closed().await;
+        finish(fixture, task).await;
+        for wire in &mut stalled {
+            wire.closed().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_removal_and_revocation_cancel_inflight_hellos() {
+        for relay in [false, true] {
+            for terminal in ["shutdown", "removal", "revocation"] {
+                let (fixture, _active, task) = active_fixture().await;
+                let mut stalled = stalled_hello(&fixture, relay).await;
+                match terminal {
+                    "shutdown" => fixture.shared.shutdown.cancel(),
+                    "removal" => fixture
+                        .control_tx
+                        .send(PeerControl::SnapshotWithdrawn)
+                        .await
+                        .unwrap(),
+                    "revocation" => {
+                        fixture.admission.close_tombstone_admission();
+                        fixture
+                            .control_tx
+                            .send(PeerControl::Tombstone)
+                            .await
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                stalled.closed().await;
+                finish(fixture, task).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partition_cancels_inflight_hello() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx,
+            control_tx,
+        } = dormant_relay_test_manager("partition-hello");
+        let fixture = ActiveFixture {
+            root,
+            shared,
+            peer_key: Arc::new(peer_key),
+            accepted_tx,
+            control_tx,
+            admission: Arc::clone(&manager.runtime.admission),
+        };
+        let mut wire = unanswered_hello(&fixture, false).await;
+        let (stream, noise) = manager.runtime.accepted_rx.recv().await.unwrap();
+        manager.start_preparation(RawConnection {
+            stream,
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        });
+        assert!(matches!(wire.frame().await.header, FedHeader::Hello { .. }));
+        manager.partition_dormant("reconnect grace elapsed").await;
+        wire.closed().await;
+        assert!(manager.preparations.is_empty());
+        assert!(fixture.admission.pure_facts().is_none());
+        fixture.shared.shutdown.cancel();
+        std::fs::remove_dir_all(fixture.root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_hello_rechecks_durable_tombstone() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx,
+            control_tx,
+        } = dormant_relay_test_manager("prepared-tombstone");
+        let fixture = ActiveFixture {
+            root,
+            shared,
+            peer_key: Arc::new(peer_key),
+            accepted_tx,
+            control_tx,
+            admission: Arc::clone(&manager.runtime.admission),
+        };
+        let mut wire = unanswered_hello(&fixture, false).await;
+        let (stream, noise) = manager.runtime.accepted_rx.recv().await.unwrap();
+        manager.start_preparation(RawConnection {
+            stream,
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        });
+        let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+        let (joined, hello) = timeout(PROMPT, async {
+            tokio::join!(
+                manager.preparations.join_next(),
+                exchange_hello(&mut wire.stream, &mut wire.noise, &ours)
+            )
+        })
+        .await
+        .unwrap();
+        hello.unwrap();
+        let prepared = manager.finish_preparation(joined.unwrap()).unwrap();
+        // Simulate a durable revocation arriving after hello completes but
+        // before its result reaches arbitration, without publishing a live latch.
+        fixture
+            .shared
+            .store
+            .rdv_append_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: fixture.peer_key.public().to_hex(),
+                enrollment_id: "enrollment".into(),
+                generation: DecimalString::from(1_u64),
+                supersession_generation: None,
+                issued_at_ms: DecimalString::from(1_u64),
+            })
+            .unwrap();
+        assert!(!fixture.admission.is_tombstoned());
+        let mut active = None;
+        let mut dormant = None;
+        manager
+            .admit_prepared(&mut active, &mut dormant, prepared)
+            .await;
+        assert!(
+            active.is_none(),
+            "durably revoked prepared session activated"
+        );
+        assert!(matches!(wire.frame().await.header,
+            FedHeader::Bye { ref code, .. } if code == RECIPIENT_TOMBSTONED_BYE));
+        assert!(fixture.admission.pure_facts().is_none());
+        fixture.shared.shutdown.cancel();
+        std::fs::remove_dir_all(fixture.root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbound_hello_does_not_block_accepted_activation() {
+        let (fixture, mut manager) = idle_fixture();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        manager.runtime.peer = Arc::new(Peer {
+            address: Some(listener.local_addr().unwrap().to_string()),
+            ..(*manager.runtime.peer).clone()
+        });
+        let task = tokio::spawn(manager.run());
+        let (mut stream, _) = timeout(PROMPT, listener.accept()).await.unwrap().unwrap();
+        let noise = respond(
+            &mut stream,
+            &fixture.peer_key,
+            &[fixture.shared.keypair.public()],
+        )
+        .await
+        .unwrap();
+        let mut stalled = WirePeer {
+            stream: Box::new(stream),
+            noise,
+            records: RecordReader::new(),
+            assembler: FrameAssembler::new(16 * 1024 * 1024),
+            pending: VecDeque::new(),
+        };
+        assert!(matches!(
+            stalled.frame().await.header,
+            FedHeader::Hello { .. }
+        ));
+        let mut accepted = connect_peer(&fixture).await;
+        assert!(matches!(
+            accepted.frame().await.header,
+            FedHeader::Catalog { .. }
+        ));
+        finish(fixture, task).await;
+        stalled.closed().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dormant_hello_does_not_block_accepted_promotion() {
+        let (fixture, mut manager) = idle_fixture();
+        let dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(10));
+        let task = tokio::spawn(async move {
+            let mut dormant = dormant;
+            loop {
+                match manager.run_dormant_turn(dormant).await {
+                    DormantTransition::Remain(next) => dormant = next,
+                    DormantTransition::Promoted(active) => return (manager, active),
+                    _ => panic!("dormant hello failed to promote"),
+                }
+            }
+        });
+        let mut stalled = stalled_hello(&fixture, true).await;
+        let mut accepted = connect_peer(&fixture).await;
+        assert!(matches!(
+            accepted.frame().await.header,
+            FedHeader::Catalog { .. }
+        ));
+        let (manager, active) = timeout(PROMPT, task).await.unwrap().unwrap();
+        fixture.shared.shutdown.cancel();
+        manager.close_active_for_shutdown(Some(active), None).await;
+        stalled.closed().await;
         std::fs::remove_dir_all(fixture.root).ok();
     }
 

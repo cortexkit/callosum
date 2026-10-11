@@ -6002,6 +6002,7 @@ struct RawConnection {
 }
 
 enum DialAttempt {
+    Prepared(Box<PreparedSession>),
     Connected(Box<RawConnection>),
     Retry,
     Backoff,
@@ -6080,6 +6081,7 @@ enum SessionNotice {
 }
 
 enum ActiveEvent {
+    Prepared(Box<Result<Option<PreparedSession>, tokio::task::JoinError>>),
     RelayDialFinished(RelayDialResult),
     SessionClosed(CloseReason),
     RekeyDue(tokio::time::Instant),
@@ -10912,8 +10914,9 @@ struct ConnectionManager {
     relay_dials: tokio::task::JoinSet<Option<RawConnection>>,
     relay_pipes: HashMap<tokio::task::Id, String>,
     relay_cancel: CancellationToken,
+    preparations: tokio::task::JoinSet<Option<PreparedSession>>,
     #[cfg(test)]
-    before_hello: StdMutex<Option<TestStageWait>>,
+    before_hello: Arc<StdMutex<Option<TestStageWait>>>,
     #[cfg(test)]
     before_recovery: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
@@ -10928,6 +10931,19 @@ struct ConnectionManager {
     enter_dormant_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     dormant_dial_attempts: StdMutex<Option<TestDormantDialAttempts>>,
+}
+
+// The listener bounds unauthenticated Noise handshakes, not authenticated
+// sockets waiting for hello. Four slots shared by accepts, relay completions
+// and outbound dials leave room for contenders without unbounded hello tasks.
+const MAX_PENDING_PREPARATIONS: usize = 4;
+
+struct SessionPreparation {
+    shared: Arc<Shared>,
+    peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
+    #[cfg(test)]
+    before_hello: Arc<StdMutex<Option<TestStageWait>>>,
 }
 
 fn link_has_live_session_without_manager_owner(
@@ -10956,6 +10972,65 @@ const FED_REKEY_BYE: &str = "fed_rekey";
 const FED_REKEY_NEEDED_BYE: &str = "fed_rekey_needed";
 
 impl ConnectionManager {
+    fn preparation_context(&self) -> SessionPreparation {
+        SessionPreparation {
+            shared: Arc::clone(&self.runtime.shared),
+            peer: Arc::clone(&self.runtime.peer),
+            admission: Arc::clone(&self.runtime.admission),
+            #[cfg(test)]
+            before_hello: Arc::clone(&self.before_hello),
+        }
+    }
+
+    fn start_preparation(&mut self, raw: RawConnection) {
+        if self.preparations.len() >= MAX_PENDING_PREPARATIONS {
+            tracing::warn!(target: "runtime", peer = %self.peer().name,
+                carrier = ?raw.carrier, "refusing connection: per-peer pending hello limit reached");
+            return;
+        }
+        let context = self.preparation_context();
+        let shutdown = context.shared.shutdown.clone();
+        let membership = context.admission.membership_token();
+        let tombstone = context.admission.tombstone_token();
+        self.preparations.spawn(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => None,
+                () = membership.cancelled() => None,
+                () = tombstone.cancelled() => None,
+                prepared = context.prepare_session(raw) => prepared,
+            }
+        });
+    }
+
+    fn finish_preparation(
+        &self,
+        joined: Result<Option<PreparedSession>, tokio::task::JoinError>,
+    ) -> Option<PreparedSession> {
+        match joined {
+            Ok(prepared) if !self.runtime.shared.shutdown.is_cancelled() && !self.withdrawn => {
+                prepared
+            }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(target: "runtime", peer = %self.peer().name,
+                    "hello preparation task failed: {error}");
+                None
+            }
+        }
+    }
+
+    async fn cancel_preparations(&mut self) {
+        // Abort and drain also discard completed results. A removed or
+        // partitioned peer must not inherit a hello from its previous lifetime.
+        self.preparations.shutdown().await;
+    }
+
+    #[cfg(test)]
+    async fn prepare_session(&self, raw: RawConnection) -> Option<PreparedSession> {
+        self.preparation_context().prepare_session(raw).await
+    }
+
     async fn start_relay_dial(&mut self, ticket: RelayGrantTicket) {
         let pipe = ticket.grant.pipe_id.clone();
         let refusal = if self.relay_pipes.values().any(|pending| pending == &pipe) {
@@ -11062,6 +11137,7 @@ impl ConnectionManager {
     }
 
     async fn cancel_relay_dials(&mut self) {
+        self.cancel_preparations().await;
         self.relay_cancel.cancel();
         while let Some(joined) = self.relay_dials.join_next_with_id().await {
             self.finish_relay_dial(joined);
@@ -11082,8 +11158,9 @@ impl ConnectionManager {
             relay_dials: tokio::task::JoinSet::new(),
             relay_pipes: HashMap::new(),
             relay_cancel: CancellationToken::new(),
+            preparations: tokio::task::JoinSet::new(),
             #[cfg(test)]
-            before_hello: StdMutex::new(None),
+            before_hello: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             before_recovery: StdMutex::new(None),
             #[cfg(test)]
@@ -11108,19 +11185,6 @@ impl ConnectionManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(TestStageWait { entered, release });
-    }
-
-    #[cfg(test)]
-    async fn wait_before_hello(&self) {
-        let wait = self
-            .before_hello
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(wait) = wait {
-            let _ = wait.entered.send(());
-            let _ = wait.release.await;
-        }
     }
 
     #[cfg(test)]
@@ -11289,6 +11353,11 @@ impl ConnectionManager {
                     CandidateSet::refresh_async(&self.runtime.shared, peer, &self.live_offers)
                         .await;
                 let raw = match self.next_connection(&candidates).await {
+                    DialAttempt::Prepared(prepared) => {
+                        self.admit_prepared(&mut active, &mut dormant, *prepared)
+                            .await;
+                        continue;
+                    }
                     DialAttempt::Connected(raw) => *raw,
                     DialAttempt::Retry | DialAttempt::Shutdown => continue,
                     DialAttempt::Backoff => {
@@ -11298,11 +11367,7 @@ impl ConnectionManager {
                         raw
                     }
                 };
-                let Some(prepared) = self.prepare_session(raw).await else {
-                    continue;
-                };
-                self.admit_prepared(&mut active, &mut dormant, prepared)
-                    .await;
+                self.start_preparation(raw);
                 continue;
             }
 
@@ -11310,6 +11375,9 @@ impl ConnectionManager {
             let current_carrier = current.carrier;
             let current_negotiated = current.negotiated.clone();
             let event = tokio::select! {
+                joined = self.preparations.join_next(), if !self.preparations.is_empty() => {
+                    ActiveEvent::Prepared(Box::new(joined.expect("preparation task set was nonempty")))
+                }
                 joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                     ActiveEvent::RelayDialFinished(joined.expect("relay task set was nonempty"))
                 }
@@ -11323,15 +11391,18 @@ impl ConnectionManager {
                 ) => event,
             };
             match event {
+                ActiveEvent::Prepared(joined) => {
+                    if let Some(prepared) = self.finish_preparation(*joined) {
+                        self.admit_prepared(&mut active, &mut dormant, prepared)
+                            .await;
+                        if !self.link.session.is_draining() {
+                            drain_deadline = None;
+                        }
+                    }
+                }
                 ActiveEvent::RelayDialFinished(joined) => {
                     if let Some(raw) = self.finish_relay_dial(joined) {
-                        if let Some(prepared) = self.prepare_session(raw).await {
-                            self.admit_prepared(&mut active, &mut dormant, prepared)
-                                .await;
-                            if !self.link.session.is_draining() {
-                                drain_deadline = None;
-                            }
-                        }
+                        self.start_preparation(raw);
                     }
                 }
                 ActiveEvent::RekeyDue(at) => {
@@ -11377,24 +11448,16 @@ impl ConnectionManager {
                     }
                 }
                 ActiveEvent::Accepted(stream, noise) => {
-                    if let Some(prepared) = self
-                        .prepare_session(RawConnection {
-                            stream,
-                            noise,
-                            local_attempt_id: None,
-                            source: CandidateSource::StaticProfile,
-                            carrier: CarrierKind::Tcp,
-                        })
-                        .await
-                    {
-                        self.admit_prepared(&mut active, &mut dormant, prepared)
-                            .await;
-                        if !self.link.session.is_draining() {
-                            drain_deadline = None;
-                        }
-                    }
+                    self.start_preparation(RawConnection {
+                        stream,
+                        noise,
+                        local_attempt_id: None,
+                        source: CandidateSource::StaticProfile,
+                        carrier: CarrierKind::Tcp,
+                    });
                 }
                 ActiveEvent::AcceptedClosed => {
+                    self.cancel_preparations().await;
                     self.link
                         .admission
                         .close("accepted connection channel closed");
@@ -11579,6 +11642,7 @@ impl ConnectionManager {
             .await
         };
         enum DialWait {
+            Prepared(Box<Result<Option<PreparedSession>, tokio::task::JoinError>>),
             RelayDialFinished(RelayDialResult),
             Dialed(Option<RawConnection>),
             Accepted(Option<(BoxedSessionStream, NoiseSession)>),
@@ -11599,6 +11663,9 @@ impl ConnectionManager {
             tokio::pin!(dial);
             loop {
                 tokio::select! {
+                    joined = self.preparations.join_next(), if !self.preparations.is_empty() => {
+                        break DialWait::Prepared(Box::new(joined.expect("preparation task set was nonempty")));
+                    }
                     joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                         break DialWait::RelayDialFinished(joined.expect("relay task set was nonempty"));
                     }
@@ -11620,6 +11687,9 @@ impl ConnectionManager {
             }
         };
         let raw = match outcome {
+            DialWait::Prepared(joined) => {
+                return self.finish_dormant_preparation(dormant, *joined).await
+            }
             DialWait::RelayDialFinished(joined) => match self.finish_relay_dial(joined) {
                 Some(raw) => raw,
                 None => return DormantTransition::Remain(dormant),
@@ -11650,7 +11720,7 @@ impl ConnectionManager {
             }
         };
 
-        self.prepare_and_promote_dormant(dormant, raw).await
+        self.start_dormant_preparation(dormant, raw).await
     }
 
     async fn wait_dormant_without_candidates(
@@ -11658,9 +11728,12 @@ impl ConnectionManager {
         dormant: DormantPeerState,
     ) -> DormantTransition {
         tokio::select! {
+            joined = self.preparations.join_next(), if !self.preparations.is_empty() => {
+                self.finish_dormant_preparation(dormant, joined.expect("preparation task set was nonempty")).await
+            }
             joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                 match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
-                    Some(raw) => self.prepare_and_promote_dormant(dormant, raw).await,
+                    Some(raw) => self.start_dormant_preparation(dormant, raw).await,
                     None => DormantTransition::Remain(dormant),
                 }
             }
@@ -11674,7 +11747,7 @@ impl ConnectionManager {
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
                         };
-                        self.prepare_and_promote_dormant(dormant, raw).await
+                        self.start_dormant_preparation(dormant, raw).await
                     }
                     None => DormantTransition::Remain(dormant),
                 }
@@ -11709,9 +11782,12 @@ impl ConnectionManager {
         self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
         let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
         tokio::select! {
+            joined = self.preparations.join_next(), if !self.preparations.is_empty() => {
+                self.finish_dormant_preparation(dormant, joined.expect("preparation task set was nonempty")).await
+            }
             joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                 match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
-                    Some(raw) => self.prepare_and_promote_dormant(dormant, raw).await,
+                    Some(raw) => self.start_dormant_preparation(dormant, raw).await,
                     None => DormantTransition::Remain(dormant),
                 }
             }
@@ -11726,7 +11802,7 @@ impl ConnectionManager {
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
                         };
-                        self.prepare_and_promote_dormant(dormant, raw).await
+                        self.start_dormant_preparation(dormant, raw).await
                     }
                     None => DormantTransition::Remain(dormant),
                 }
@@ -11748,45 +11824,50 @@ impl ConnectionManager {
         }
     }
 
-    async fn prepare_and_promote_dormant(
+    async fn start_dormant_preparation(
         &mut self,
         dormant: DormantPeerState,
         raw: RawConnection,
     ) -> DormantTransition {
-        // Cleared for the same reason as the refusal in `run_dormant_turn`:
-        // `partition_dormant` has already torn the link down, so Remain would
-        // preserve a dormant state whose link is gone. This path is reached only
-        // with a connection already in hand, so it cannot produce the no-wait
-        // retry loop that motivated the change there -- and no test
-        // distinguishes Remain from Cleared at this site.
+        // A refusal partitions the retained link; returning Remain would hand
+        // the manager a dormant state whose link has already been torn down.
         if !self.runtime.admission.new_session_allowed() {
             self.partition_dormant("membership or assertion freshness refused promotion")
                 .await;
             return DormantTransition::Cleared;
         }
-        let prepared =
-            match tokio::time::timeout_at(dormant.deadline.into(), self.prepare_session(raw)).await
-            {
-                Ok(Some(prepared)) => prepared,
-                Ok(None) if Instant::now() < dormant.deadline => {
-                    return DormantTransition::Remain(dormant);
-                }
-                Ok(None) | Err(_) => {
-                    self.partition_dormant("dormant reconnect grace elapsed")
-                        .await;
-                    return DormantTransition::Cleared;
-                }
-            };
-        self.promote_dormant(dormant, prepared).await
+        if Instant::now() >= dormant.deadline {
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+        self.start_preparation(raw);
+        DormantTransition::Remain(dormant)
+    }
+
+    async fn finish_dormant_preparation(
+        &mut self,
+        dormant: DormantPeerState,
+        joined: Result<Option<PreparedSession>, tokio::task::JoinError>,
+    ) -> DormantTransition {
+        match self.finish_preparation(joined) {
+            Some(prepared) => self.promote_dormant(dormant, prepared).await,
+            None => DormantTransition::Remain(dormant),
+        }
     }
 
     async fn promote_dormant(
         &mut self,
         dormant: DormantPeerState,
-        prepared: PreparedSession,
+        mut prepared: PreparedSession,
     ) -> DormantTransition {
         if Instant::now() >= dormant.deadline {
             self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+        if !self.prepared_admitted(&mut prepared).await {
+            self.partition_dormant("session admission refused promotion")
                 .await;
             return DormantTransition::Cleared;
         }
@@ -11887,6 +11968,11 @@ impl ConnectionManager {
     }
 
     fn dialable_candidates(&self, set: &CandidateSet) -> Vec<DirectCandidate> {
+        // A transport already exchanging hello answers the current dial demand.
+        // Continue accepting contenders, but do not repeatedly redial it.
+        if !self.preparations.is_empty() {
+            return Vec::new();
+        }
         filter_dialable_candidates(
             set,
             self.may_initiate_relay(self.peer())
@@ -11904,6 +11990,12 @@ impl ConnectionManager {
             self.runtime.shared.health.set(&peer_name, "awaiting_dial");
             loop {
                 tokio::select! {
+                    joined = self.preparations.join_next(), if !self.preparations.is_empty() => {
+                        if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                            return DialAttempt::Prepared(Box::new(prepared));
+                        }
+                        return DialAttempt::Retry;
+                    }
                     joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                         if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
                             return DialAttempt::Connected(Box::new(raw));
@@ -11944,6 +12036,10 @@ impl ConnectionManager {
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
         tokio::select! {
+            joined = self.preparations.join_next(), if !self.preparations.is_empty() => {
+                self.finish_preparation(joined.expect("preparation task set was nonempty"))
+                    .map_or(DialAttempt::Retry, |prepared| DialAttempt::Prepared(Box::new(prepared)))
+            }
             joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                 self.finish_relay_dial(joined.expect("relay task set was nonempty"))
                     .map_or(DialAttempt::Retry, |raw| DialAttempt::Connected(Box::new(raw)))
@@ -12223,6 +12319,25 @@ impl ConnectionManager {
             }
         }
     }
+}
+
+impl SessionPreparation {
+    fn peer(&self) -> &Peer {
+        &self.peer
+    }
+
+    #[cfg(test)]
+    async fn wait_before_hello(&self) {
+        let wait = self
+            .before_hello
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
 
     /// This machine's hello identity fields toward this peer: its machine id
     /// when the daemon supplied one, the version it holds of each of the
@@ -12230,9 +12345,9 @@ impl ConnectionManager {
     /// each kind this peer has echoed at a version above the one served (N1
     /// design §3.3).
     async fn local_announcement(&self) -> HelloAnnouncement {
-        let shared = Arc::clone(&self.runtime.shared);
+        let shared = Arc::clone(&self.shared);
         let peer = self.peer().clone();
-        let admission = Arc::clone(&self.runtime.admission);
+        let admission = Arc::clone(&self.admission);
         tokio::task::spawn_blocking(move || {
             Self::build_local_announcement(&shared, &peer, &admission)
         })
@@ -12291,9 +12406,9 @@ impl ConnectionManager {
         captured_ceremony_counter: Option<i64>,
         announced: &HelloAnnouncement,
     ) {
-        let shared = Arc::clone(&self.runtime.shared);
+        let shared = Arc::clone(&self.shared);
         let peer = self.peer().clone();
-        let admission = Arc::clone(&self.runtime.admission);
+        let admission = Arc::clone(&self.admission);
         let announced = announced.clone();
         tokio::task::spawn_blocking(move || {
             Self::record_peer_announcement_blocking(
@@ -12403,20 +12518,18 @@ impl ConnectionManager {
 
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
-        if !self.runtime.admission.new_session_allowed() {
+        if !self.admission.new_session_allowed() {
             return None;
         }
-        if Self::is_tombstoned_async(&self.runtime.shared.store, peer, &self.runtime.admission)
-            .await
-        {
+        if ConnectionManager::is_tombstoned_async(&self.shared.store, peer, &self.admission).await {
             return None;
         }
         let ours = HelloParams {
             max_body_bytes: peer.max_body_bytes,
             max_in_flight: peer.max_in_flight,
             keepalive_interval_ms: peer.keepalive_interval_ms,
-            incarnation: self.runtime.shared.store.incarnation().to_string(),
-            ledger_epoch: self.runtime.shared.store.ledger_epoch().to_string(),
+            incarnation: self.shared.store.incarnation().to_string(),
+            ledger_epoch: self.shared.store.ledger_epoch().to_string(),
             device_name: hostname(),
             features: SUPPORTED_FEATURES
                 .iter()
@@ -12427,7 +12540,7 @@ impl ConnectionManager {
         // Captured BEFORE the peer's hello is read, so every fact this session
         // writes was announced after the capture. A pairing ceremony between
         // here and the write moves the counter, and the write is skipped.
-        let store = Arc::clone(&self.runtime.shared.store);
+        let store = Arc::clone(&self.shared.store);
         let peer_key = peer.public_key;
         let captured_ceremony_counter = match tokio::task::spawn_blocking(move || {
             store.roster_ceremony_counter(peer_key)
@@ -12485,23 +12598,14 @@ impl ConnectionManager {
             negotiated.peer_connection_attempt_id.as_deref().unwrap_or("-"),
         );
 
-        if !self.runtime.admission.new_session_allowed() {
+        if !self.admission.new_session_allowed() {
             return None;
         }
         if matches!(
-            self.runtime
-                .admission
-                .roster_entry()
-                .map(|entry| entry.provenance),
+            self.admission.roster_entry().map(|entry| entry.provenance),
             Some(Provenance::OrgGrant(OrgMembership::Member))
         ) {
-            if let Err(error) = self
-                .runtime
-                .shared
-                .catalog
-                .ensure_admission_facts_relay()
-                .await
-            {
+            if let Err(error) = self.shared.catalog.ensure_admission_facts_relay().await {
                 tracing::warn!(target: "runtime",
                     "org-member admission-facts capability probe for {} failed: {error}",
                     peer.name
@@ -12526,7 +12630,12 @@ impl ConnectionManager {
             }
         }
         let peer_fp = peer.public_key.fingerprint();
-        match self.has_unsettled_for_peer(&peer_fp).await {
+        let store = Arc::clone(&self.shared.store);
+        let unsettled =
+            tokio::task::spawn_blocking(move || store.send_log_has_unsettled_for_peer(&peer_fp))
+                .await
+                .expect("send-log feature-stability read task panicked");
+        match unsettled {
             Ok(true) if !negotiated.peer_supports_effects() => {
                 tracing::warn!(target: "runtime",
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
@@ -12561,7 +12670,7 @@ impl ConnectionManager {
                 negotiated.peer_connection_attempt_id.clone()
             },
             initiator_pubkey: if local_is_initiator {
-                self.runtime.shared.keypair.public()
+                self.shared.keypair.public()
             } else {
                 peer.public_key
             },
@@ -12577,7 +12686,9 @@ impl ConnectionManager {
             carrier: raw.carrier,
         })
     }
+}
 
+impl ConnectionManager {
     /// Install the manager's authoritative active slot and update hub cadence in
     /// the same non-awaiting operation. Every activation path funnels through here.
     fn install_active_session(
@@ -12606,25 +12717,46 @@ impl ConnectionManager {
         session
     }
 
+    async fn prepared_admitted(&self, prepared: &mut PreparedSession) -> bool {
+        // Hello runs outside the manager, so durable and live authority can
+        // change while it is in flight. Re-read both before arbitration, even
+        // when the candidate would only receive a duplicate-session bye.
+        if self.runtime.shared.shutdown.is_cancelled() || self.withdrawn {
+            return false;
+        }
+        let refusal = if Self::is_tombstoned_async(
+            &self.runtime.shared.store,
+            self.peer(),
+            &self.runtime.admission,
+        )
+        .await
+        {
+            Some((RECIPIENT_TOMBSTONED_BYE, "recipient is tombstoned"))
+        } else if !self.runtime.admission.new_session_allowed() {
+            Some((
+                FED_SUSPENDED_BYE,
+                "membership or assertion freshness refused session",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = refusal {
+            log_undelivered_bye(
+                &self.peer().name,
+                send_bye_bounded(&mut prepared.stream, &mut prepared.noise, code, reason).await,
+            );
+            return false;
+        }
+        true
+    }
+
     async fn admit_prepared(
         &mut self,
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
         mut prepared: PreparedSession,
     ) {
-        // Redemption is a second authority boundary: a relay ticket can have
-        // been minted before suspension, so preparation alone is insufficient.
-        if !self.runtime.admission.new_session_allowed() {
-            log_undelivered_bye(
-                &self.peer().name,
-                send_bye_bounded(
-                    &mut prepared.stream,
-                    &mut prepared.noise,
-                    FED_SUSPENDED_BYE,
-                    "membership or assertion freshness refused session",
-                )
-                .await,
-            );
+        if !self.prepared_admitted(&mut prepared).await {
             return;
         }
         // The slot is cleared only when this loop observes the session task's
@@ -25315,8 +25447,8 @@ mod tests {
             ActiveEvent::Control(_) => panic!("control command received after bye"),
             ActiveEvent::ControlClosed => panic!("control channel closed after bye"),
             ActiveEvent::Shutdown => panic!("shutdown won after bye"),
-            ActiveEvent::RelayDialFinished(_) => {
-                panic!("standalone active wait cannot receive relay tasks")
+            ActiveEvent::RelayDialFinished(_) | ActiveEvent::Prepared(_) => {
+                panic!("standalone active wait cannot receive manager tasks")
             }
             ActiveEvent::RekeyDue(_) | ActiveEvent::DrainReady => panic!("unexpected rotation"),
         };
@@ -28314,7 +28446,13 @@ mod tests {
             let DormantTransition::Remain(dormant) = transition else {
                 panic!("grant submission must retain dormant state");
             };
-            manager.wait_dormant_without_candidates(dormant).await
+            let mut dormant = dormant;
+            loop {
+                match manager.wait_dormant_without_candidates(dormant).await {
+                    DormantTransition::Remain(next) => dormant = next,
+                    other => break other,
+                }
+            }
         })
         .await
         .expect("in-grace dormant relay reconnect did not finish");
@@ -28417,6 +28555,10 @@ mod tests {
             "demand started a second dial while one was in flight"
         );
 
+        // Hello now runs concurrently with the grace timer. Use real time for
+        // blocking store reads so the paused clock cannot skip to grace expiry
+        // merely because the async executor is temporarily idle.
+        tokio::time::resume();
         assert!(first_dial.send(Some(raw)).is_ok());
         let (manager, transition) = turns.await.unwrap();
         let DormantTransition::Promoted(active) = transition else {
@@ -28559,8 +28701,17 @@ mod tests {
         let (entered_tx, entered_rx) = oneshot::channel();
         let (_release_tx, release_rx) = oneshot::channel();
         manager.set_before_hello_wait(entered_tx, release_rx);
-        let transition =
-            tokio::spawn(async move { manager.prepare_and_promote_dormant(dormant, raw).await });
+        let transition = tokio::spawn(async move {
+            let mut transition = manager.start_dormant_preparation(dormant, raw).await;
+            loop {
+                match transition {
+                    DormantTransition::Remain(dormant) => {
+                        transition = manager.run_dormant_turn(dormant).await;
+                    }
+                    other => break other,
+                }
+            }
+        });
         entered_rx.await.unwrap();
         let transition = tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
