@@ -1279,6 +1279,13 @@ fn machine_id_data_home_precedence_uses_explicit_environment() {
             &home.join(".local").join("share"),
             &format!("{MACHINE_X}\n"),
         );
+        // A matching id where the resolver's relative fallback would land under
+        // the working directory. The last case sets no variables, so it must still
+        // report no machine id rather than read this file.
+        write_machine_id_file(
+            &case.temp.path.join(".local").join("share"),
+            &format!("{MACHINE_X}\n"),
+        );
         let value = |name: &str| {
             if name.is_empty() {
                 PathBuf::new()
@@ -1286,8 +1293,8 @@ fn machine_id_data_home_precedence_uses_explicit_environment() {
                 case.temp.path.join(name)
             }
         };
-        // Subprocess environments isolate concurrent tests. A controlled working
-        // directory also keeps the resolver's relative fallback away from host files.
+        // Subprocess environments isolate concurrent tests, and the working
+        // directory is the case folder that holds the relative-fallback file.
         let output = cli_command()
             .current_dir(&case.temp.path)
             .env("XDG_DATA_HOME", value(xdg))
