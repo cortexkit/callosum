@@ -577,8 +577,10 @@ mod relay_manager_progress {
         .unwrap();
         hello.unwrap();
         let prepared = manager.finish_preparation(joined.unwrap()).unwrap();
-        // Simulate a durable revocation arriving after hello completes but
-        // before its result reaches arbitration, without publishing a live latch.
+        // Simulate a revocation written to the store after hello completes but
+        // before the manager arbitrates. Only the store row is written; the
+        // in-memory revocation signal that would cancel the preparation task is
+        // not raised, so this proves the manager re-reads the store itself.
         fixture
             .shared
             .store
