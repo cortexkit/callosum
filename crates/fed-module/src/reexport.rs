@@ -274,12 +274,15 @@ mod tests {
     /// so declaring the local `Busy` signal (or any other) here would claim a
     /// behavior of the remote. The local manifest declares `Busy`; this one
     /// must stay without self-signals.
-    /// A re-export must never advertise capabilities, `flow-scopes/v1` above
-    /// all. The daemon admits a flow-scoped route only to a module that
-    /// provides it, and a call through a re-export runs on the other machine
-    /// as plain `reserved:callosum`, so the flow's identity would not cross.
-    /// Copying the remote's capabilities onto this manifest would open exactly
-    /// that path.
+    /// A re-export must never advertise capabilities, in particular
+    /// `flow-scopes/v1` and `call-modes/v1`. The daemon routes flow-scoped and
+    /// run- or flow-mode calls (which carry a `call_mode` on the route bind)
+    /// only to a module that declares the matching capability. A call through a
+    /// re-export runs on the other machine as plain `reserved:callosum`, so the
+    /// flow or run identity would not cross, and the remote module could not
+    /// attribute the call. Copying the remote's capabilities onto this manifest
+    /// would open exactly that path; this stays until the federation wire
+    /// carries run and flow identity.
     #[test]
     fn reexport_manifest_declares_no_capabilities() {
         for module in [tool_module(), management_only_module()] {
