@@ -24798,7 +24798,17 @@ mod tests {
         })
         .await
         .expect("bounded-backoff retry did not persist the tombstone");
-        assert!(!router.transiently_tombstoned(harness.peer_public));
+        // The retry writes the row first and clears the in-memory tombstone
+        // after, so there is a moment where the row exists and the flag is
+        // still set. Wait for the flag too, bounded so a retry that never
+        // clears it still fails.
+        timeout(Duration::from_secs(3), async {
+            while router.transiently_tombstoned(harness.peer_public) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("persisted retry must clear the transient tombstone");
         harness.cleanup();
     }
 
