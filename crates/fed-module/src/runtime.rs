@@ -2401,8 +2401,14 @@ struct GraceRetryState {
     queued: Option<GraceRetryRequest>,
 }
 
+struct InboundAcceptDropLogState {
+    last_logged_at: tokio::time::Instant,
+    suppressed: usize,
+}
+
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
+    inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
@@ -2446,6 +2452,7 @@ impl AcceptRouter {
         Self {
             inner: Arc::new(AcceptRouterInner {
                 senders: StdMutex::new(HashMap::new()),
+                inbound_accept_drop_logs: StdMutex::new(HashMap::new()),
                 transient_tombstones: StdMutex::new(HashMap::new()),
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
@@ -2941,9 +2948,68 @@ impl AcceptRouter {
                     );
                 }
             }
-            // try_send: a peer runtime mid-session refuses extra accepts by
-            // dropping them (bounded at 2 queued, §3.5 tolerance).
-            let _ = tx.try_send((Box::new(stream), session));
+            // Keep this handoff bounded so a stalled peer runtime cannot build
+            // an unbounded backlog of authenticated sockets. The dropped socket
+            // is logged because it had already completed Noise authentication.
+            match tx.try_send((Box::new(stream), session)) {
+                Ok(()) => {}
+                Err(error) => {
+                    let peer_fingerprint = peer_static.fingerprint();
+                    let full = match error {
+                        mpsc::error::TrySendError::Full(_) => true,
+                        mpsc::error::TrySendError::Closed(_) => false,
+                    };
+                    let suppressed = {
+                        let now = tokio::time::Instant::now();
+                        let mut states = self
+                            .inner
+                            .inbound_accept_drop_logs
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match states.get_mut(&peer_static) {
+                            Some(state)
+                                if now.duration_since(state.last_logged_at)
+                                    < Duration::from_secs(10) =>
+                            {
+                                state.suppressed += 1;
+                                None
+                            }
+                            Some(state) => {
+                                let suppressed = state.suppressed;
+                                state.last_logged_at = now;
+                                state.suppressed = 0;
+                                Some(suppressed)
+                            }
+                            None => {
+                                states.insert(
+                                    peer_static,
+                                    InboundAcceptDropLogState {
+                                        last_logged_at: now,
+                                        suppressed: 0,
+                                    },
+                                );
+                                Some(0)
+                            }
+                        }
+                    };
+                    if let Some(suppressed) = suppressed {
+                        match (full, suppressed == 0) {
+                            (true, true) => {
+                                tracing::warn!(target: "runtime", "accepted connection was closed because peer {peer_fingerprint}'s accept queue was full")
+                            }
+                            (false, true) => {
+                                tracing::warn!(target: "runtime", "accepted connection was closed because peer runtime is gone: {peer_fingerprint}")
+                            }
+                            (true, false) => {
+                                tracing::warn!(target: "runtime", "accepted connection was closed because peer {peer_fingerprint}'s accept queue was full; suppressed {suppressed} inbound accept drops since the previous warning")
+                            }
+                            (false, false) => {
+                                tracing::warn!(target: "runtime", "accepted connection was closed because peer runtime is gone: {peer_fingerprint}; suppressed {suppressed} inbound accept drops since the previous warning")
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -24952,6 +25018,145 @@ mod tests {
         );
         assert!(router.reconcile_tombstone_and_admission(peer, Some(7), &admission));
         assert!(!router.transiently_tombstoned(peer));
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    fn accept_queue_router_for_test(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        Arc<FedStore>,
+        DeviceKeypair,
+        AcceptRouter,
+        mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
+    ) {
+        let root = temp_dir(tag);
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let peer_public = peer_key.public();
+        let roster_entry = RosterEntry::local(LocalTrust::Verified, 0);
+        store
+            .roster_commit(peer_public, roster_entry.clone())
+            .unwrap();
+        let local_membership = LocalMembershipAuthority::new();
+        local_membership.publish_entry(roster_entry);
+        let router = AcceptRouter::new_with_roster(
+            Arc::clone(&store),
+            RosterAuthority::new(),
+            Some(local_membership),
+        );
+        let (accepted_tx, accepted_rx) = mpsc::channel(2);
+        router.register(peer_public, accepted_tx);
+        (root, store, peer_key, router, accepted_rx)
+    }
+
+    async fn route_authenticated_connection_for_test(
+        router: &AcceptRouter,
+        peer_key: &DeviceKeypair,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener_key = DeviceKeypair::generate().unwrap();
+        let listener_public = listener_key.public();
+        let peer_public = peer_key.public();
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let session = respond(&mut stream, &listener_key, &[peer_public])
+                .await
+                .unwrap();
+            router.route_with_local_addr(stream, session, Ok(address));
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let _session = initiate(&mut stream, peer_key, listener_public)
+                .await
+                .unwrap();
+        };
+        tokio::join!(accept, dial);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_accept_queue_warns_once_per_peer_and_reports_suppressed_drops() {
+        crate::rdv_control::install_test_logger();
+        let (root, store, peer_key, router, accepted_rx) =
+            accept_queue_router_for_test("accept-queue-full-log");
+        let peer_fingerprint = peer_key.public().fingerprint();
+        let mark = crate::rdv_control::install_test_logger();
+
+        route_authenticated_connection_for_test(&router, &peer_key).await;
+        route_authenticated_connection_for_test(&router, &peer_key).await;
+        assert_eq!(
+            accepted_rx.len(),
+            2,
+            "the accept queue should hold two sessions"
+        );
+
+        route_authenticated_connection_for_test(&router, &peer_key).await;
+        let warnings = || {
+            crate::rdv_control::test_records_since(mark)
+                .into_iter()
+                .filter(|record| {
+                    record.target == "runtime"
+                        && record.level == tracing::Level::WARN
+                        && record.message.contains(&peer_fingerprint)
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_warnings = warnings();
+        assert_eq!(
+            first_warnings.len(),
+            1,
+            "one full-queue drop should log one WARN"
+        );
+        assert!(first_warnings[0]
+            .message
+            .contains("accepted connection was closed because peer"));
+        assert!(first_warnings[0].message.contains("accept queue was full"));
+
+        route_authenticated_connection_for_test(&router, &peer_key).await;
+        assert_eq!(
+            warnings().len(),
+            1,
+            "a second drop inside ten seconds should be suppressed"
+        );
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        route_authenticated_connection_for_test(&router, &peer_key).await;
+        let warnings_after_interval = warnings();
+        assert_eq!(warnings_after_interval.len(), 2);
+        assert!(warnings_after_interval[1]
+            .message
+            .contains("suppressed 1 inbound accept drop"));
+
+        drop(accepted_rx);
+        drop(router);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn closed_accept_queue_warns_that_peer_runtime_is_gone() {
+        crate::rdv_control::install_test_logger();
+        let (root, store, peer_key, router, accepted_rx) =
+            accept_queue_router_for_test("accept-queue-closed-log");
+        let peer_fingerprint = peer_key.public().fingerprint();
+        let mark = crate::rdv_control::install_test_logger();
+        drop(accepted_rx);
+
+        route_authenticated_connection_for_test(&router, &peer_key).await;
+        let warnings = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|record| {
+                record.target == "runtime"
+                    && record.level == tracing::Level::WARN
+                    && record.message.contains(&peer_fingerprint)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("peer runtime is gone"));
+
+        drop(router);
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
