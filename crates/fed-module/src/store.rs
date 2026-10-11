@@ -3820,7 +3820,7 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     // the safe direction, and pairing again fixes it.
     if outcome == RdvPairingConfirmationOutcome::Granted {
         // Windows byte-range locks are mandatory: a second handle cannot read
-        // the range this journal handle owns. Read through the lock owner;
+        // the range this journal handle owns. Read through this locked handle;
         // append mode still places any Repair record at EOF after the read.
         #[cfg(windows)]
         let entries = read_locked_roster_retirement_journal(&mut journal, store_dir)?;

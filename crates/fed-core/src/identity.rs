@@ -567,11 +567,12 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
 /// forbids unsafe native handle code. Callers still sync the file's bytes before
 /// publication; NTFS rename is atomic, so replacement does not expose torn file
 /// contents. A freshly created file's directory entry may nevertheless be lost
-/// in a power cut immediately after creation. The planned CortexKit commons
-/// durable-replace helper, shared with the SUBC supervisor, must supply safe
-/// native replacement and directory-entry durability instead of suppressing
-/// open errors. The remaining sync, replacement and journal gaps are recorded
-/// in docs/reports/cross-platform-census-2026-10-08.md, findings 7, 8 and 12.
+/// in a power cut immediately after creation. A shared helper planned in the
+/// cortexkit commons crates is meant to replace files durably on every
+/// platform, directory entry included, using safe native calls instead of
+/// suppressing open errors. Until then, this gap also affects the other
+/// rename-based writers (credential replacement and the roster-retirement
+/// journal); the cross-platform census report under docs/reports lists them.
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -588,8 +589,9 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-// Compiled in Unix tests too so the Windows policy has a mutation control on
-// runners without Windows. The native Windows caller uses this same function.
+// Also compiled into Unix test builds, so a deliberate-break check can make
+// this Windows no-op open the directory again and see a test fail even on
+// machines that never run Windows. Windows production calls this function.
 #[cfg(any(windows, test))]
 fn windows_sync_parent_directory(_path: &Path) -> io::Result<()> {
     Ok(())
@@ -1308,8 +1310,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // Only Unix opens a directory handle; Windows explicitly performs no I/O
-    // until the shared durable-replace helper provides a safe native primitive.
+    // Unix only: on Windows the parent-directory sync is a deliberate no-op
+    // (see sync_parent_directory), so there is no directory handle to check.
     #[cfg(unix)]
     #[test]
     fn sync_parent_directory_uses_read_only_syncable_handle() {

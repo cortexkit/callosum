@@ -1344,9 +1344,10 @@ continues to test lock/read/append behaviour on every train. The retirement
 journal retains the Windows read access needed for locking without changing
 append placement. Pairing confirmation reads through that
 same locked handle because Windows byte-range locks deny reads from a second
-handle. The planned commons durable-replace helper
-shared with SUBC must replace this policy; see cross-platform census findings
-7, 8 and 12.
+handle. This interim policy should be replaced by a shared helper, planned in
+the cortexkit commons crates, that replaces a file durably on every platform,
+including making the directory entry survive a power cut on Windows. See
+cross-platform census findings 7, 8 and 12.
 
 `.gitattributes` preserves committed fixture bytes instead of relying on a
 CI-only Git configuration. Every Rust source retains LF line endings for

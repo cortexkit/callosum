@@ -201,9 +201,12 @@ jobs:
         if: steps.mutate-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
 
-      # Directory synchronization is an explicit Windows no-op until a safe
-      # durable-replace primitive is available. Replay the open-parent break
-      # natively so a return to Unix directory I/O cannot silently regress it.
+      # On Windows, syncing a key file's parent directory after a rename is a
+      # deliberate no-op: an ordinary program can't open a directory there for
+      # syncing without unsafe code, and opening it fails with access denied.
+      # This deliberate-break check makes the Windows path try to open the
+      # directory again and requires the Windows test to fail, so the no-op
+      # can't silently turn back into a failing open.
       - name: Windows directory-sync policy mutation
         run: |
           ckdev-mutate --version
