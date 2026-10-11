@@ -4531,12 +4531,16 @@ mod tests {
             tokio::spawn(
                 async move { resume_after_credential_expired(&renewal, &path, &cancel).await },
             );
-        for _ in 0..1000 {
-            if harness.http.count() == 1 {
-                break;
+        // Tokio time is paused here, so use a wall-clock bound while the blocking credential load runs.
+        let http = Arc::clone(&harness.http);
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while http.count() != 1 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("HTTP request wait task must complete");
         assert_eq!(harness.http.count(), 1);
         tokio::time::advance(ACK_OUTBOX_POLL_INTERVAL * 3).await;
         assert!(

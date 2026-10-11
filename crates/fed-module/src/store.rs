@@ -22515,15 +22515,18 @@ mod tests {
         let measurements = store
             .store
             .with_conn(|conn| {
-                seed_rows(conn, "peer-single-aged", "epoch-a", aged_ms, 10_000)?;
-                seed_rows(conn, "peer-fresh", "epoch-a", fresh_ms, 10_000)?;
-                seed_rows(conn, "peer-mixed", "epoch-a", aged_ms, 2_500)?;
-                seed_rows(conn, "peer-mixed", "epoch-b", fresh_ms, 2_500)?;
-                seed_rows(conn, "peer-mixed", "epoch-c", aged_ms, 2_500)?;
-                seed_rows(conn, "peer-mixed", "epoch-d", fresh_ms, 2_500)?;
+                // Batch the seed so durable per-commit fsyncs do not dominate this query test.
+                let tx = conn.unchecked_transaction()?;
+                seed_rows(&tx, "peer-single-aged", "epoch-a", aged_ms, 10_000)?;
+                seed_rows(&tx, "peer-fresh", "epoch-a", fresh_ms, 10_000)?;
+                seed_rows(&tx, "peer-mixed", "epoch-a", aged_ms, 2_500)?;
+                seed_rows(&tx, "peer-mixed", "epoch-b", fresh_ms, 2_500)?;
+                seed_rows(&tx, "peer-mixed", "epoch-c", aged_ms, 2_500)?;
+                seed_rows(&tx, "peer-mixed", "epoch-d", fresh_ms, 2_500)?;
                 for epoch in 0..100 {
-                    seed_rows(conn, "peer-many", &format!("epoch-{epoch:03}"), aged_ms, 10)?;
+                    seed_rows(&tx, "peer-many", &format!("epoch-{epoch:03}"), aged_ms, 10)?;
                 }
+                tx.commit()?;
 
                 Ok((
                     query_with_steps(
