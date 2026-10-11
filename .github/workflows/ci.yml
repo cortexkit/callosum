@@ -179,7 +179,6 @@ jobs:
         run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust build artifacts
-        id: cargo-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -211,28 +210,10 @@ jobs:
           ckdev-mutate run --only windows-directory-sync-does-not-open-parent \
             --report "$RUNNER_TEMP/windows-directory-sync.json"
 
-      # Report per-test timings only in the test processes. The compiler keeps
-      # its stable configuration and the existing dependency cache stays valid.
+      # Daemon-rig suites are ignored and require a sibling ck-subc build;
+      # this job runs the non-ignored suite against native Windows APIs.
       - name: Test
-        run: |
-          timing_runner=$(cygpath -m "$RUNNER_TEMP/test-timing.py")
-          printf '%s\n' \
-            'import os, subprocess, sys' \
-            'os.environ["RUSTC_BOOTSTRAP"] = "1"' \
-            'raise SystemExit(subprocess.call(sys.argv[1:] + ["-Z", "unstable-options", "--report-time"]))' \
-            > "$timing_runner"
-          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="python $timing_runner"
-          cargo test --locked --workspace --no-fail-fast
-
-      - name: Save scratch build artifacts after a test failure
-        if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            subc-federation/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+        run: cargo test --locked --workspace
 
       - uses: actions/upload-artifact@v4
         if: always()
