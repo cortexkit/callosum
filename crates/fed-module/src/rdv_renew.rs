@@ -1064,23 +1064,357 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn cloud_vendored_renewal_vectors() {
-        // These fixtures come from cortexkit-cloud's device-credential-exchange
-        // contract, Part A. The cloud service owners will publish real request
-        // vectors on deployment; this loader checks their exact transcript bytes
-        // with the same builder used before signing live requests.
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/it/rdv_renew_cloud_vectors.json")).unwrap();
-        let cases = fixture["vectors"].as_array().unwrap();
-        assert!(!cases.is_empty(), "renewal vectors must not be empty");
-        for case in cases {
-            let old: Claims = serde_json::from_value(case["claims"].clone()).unwrap();
-            let challenge: Challenge = serde_json::from_value(case["challenge"].clone()).unwrap();
+    pub(crate) fn cloud_vectors() -> serde_json::Value {
+        use sha2::{Digest, Sha256};
+        let bytes = include_bytes!("../../../test-vectors/rendezvous-renewal/renewal.json");
+        let readme = include_bytes!("../../../test-vectors/rendezvous-renewal/README.md");
+        assert_eq!(
+            hex::encode(Sha256::digest(bytes)),
+            "db64c094b196eff84e75b1b411cf6b86b8e3c8c356baf0d1e877fe6773356edf",
+            "CLOUD renewal vectors must retain their published bytes"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(readme)),
+            "79914c123c618bfceca2345b4c4406bf847951834b202e9a663aeb06126e0d84",
+            "CLOUD renewal README must retain its published bytes"
+        );
+        let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let vectors = fixture["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 18, "all CLOUD renewal vectors must load");
+        for (step, count) in [("challenge", 8), ("renew", 10)] {
+            let names: std::collections::BTreeSet<_> = vectors
+                .iter()
+                .filter(|v| v["step"] == step)
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
             assert_eq!(
-                transcript(&old, &challenge).unwrap(),
-                case["transcript_utf8"].as_str().unwrap().as_bytes()
+                names.len(),
+                count,
+                "{step}: no missing or duplicate vectors"
             );
+            for excluded in fixture["not_applicable"][step].as_array().unwrap() {
+                assert!(
+                    !names.contains(excluded.as_str().unwrap()),
+                    "{step}: excluded refusal"
+                );
+            }
         }
+        fixture
+    }
+
+    pub(crate) fn vector_reply(vector: &serde_json::Value) -> HttpReply {
+        let reply = &vector["reply"];
+        HttpReply {
+            status: reply["http_status"].as_u64().unwrap().try_into().unwrap(),
+            retry_after_s: reply["retry_after"].as_str().map(|s| s.parse().unwrap()),
+            body: reply["body"].as_str().unwrap().as_bytes().to_vec(),
+        }
+    }
+
+    struct VectorClock;
+    impl RenewalClock for VectorClock {
+        fn now_ms(&self) -> u64 {
+            NOW
+        }
+    }
+
+    pub(crate) fn vector_harness(fixture: &serde_json::Value) -> Harness {
+        let mut h = Harness::new(-1);
+        let seed: [u8; 32] = hex::decode(fixture["ed25519_private_seed_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let bearer = fixture["vectors"][0]["request"]["authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        let key_path = h.root.join("device-key.json");
+        h.keypair.save(&key_path).unwrap();
+        // The fixture uses independent deterministic keys: X25519 seed [2; 32]
+        // and the published Ed25519 seed. Load both through the ordinary
+        // owner-protected key file; its loader verifies the X25519 pair.
+        std::fs::write(
+            &key_path,
+            serde_json::to_vec(&serde_json::json!({
+                "private_key_hex": "02".repeat(32),
+                "public_key_hex": claims(bearer).unwrap().x25519_pubkey_hex,
+                "ed25519_private_hex": hex::encode(seed),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        h.keypair = Arc::new(DeviceKeypair::load(&key_path).unwrap());
+        h.original.device_token = bearer.into();
+        write_credential(&h.path, &h.original).unwrap();
+        h.renewal = Arc::new(Renewal::new(
+            h.path.clone(),
+            "wss://rdv.example/v1/ws?discard=1",
+            h.keypair.clone(),
+            h.http.clone(),
+            Arc::new(VectorClock),
+        ));
+        h
+    }
+
+    async fn vector_wire_reply(
+        vector: &serde_json::Value,
+        bearer: &str,
+        body: Option<RenewRequest>,
+    ) -> HttpReply {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = vector["request"].clone();
+        let reply = vector_reply(vector);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let (header_end, length) = loop {
+                let mut chunk = [0; 1024];
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(
+                    n > 0 && request.len() + n <= 64 * 1024,
+                    "bounded HTTP request"
+                );
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = std::str::from_utf8(&request[..end]).unwrap();
+                    let length: usize = header
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, value)| value.trim().parse().unwrap());
+                    if request.len() >= end + 4 + length {
+                        break (end, length);
+                    }
+                }
+            };
+            let header = std::str::from_utf8(&request[..header_end]).unwrap();
+            let mut start = header.lines().next().unwrap().split_whitespace();
+            assert_eq!(
+                start.next().unwrap(),
+                expected["method"].as_str().unwrap(),
+                "vector method"
+            );
+            assert_eq!(
+                start.next().unwrap(),
+                expected["path"].as_str().unwrap(),
+                "vector path"
+            );
+            let authorization = header
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .unwrap()
+                .1
+                .trim();
+            assert_eq!(
+                authorization,
+                expected["authorization"].as_str().unwrap(),
+                "vector bearer"
+            );
+            assert_eq!(
+                &request[header_end + 4..header_end + 4 + length],
+                expected["body"].as_str().unwrap().as_bytes(),
+                "vector request body bytes"
+            );
+            let retry = reply
+                .retry_after_s
+                .map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
+            socket.write_all(format!("HTTP/1.1 {} Vector\r\nContent-Length: {}\r\n{retry}Connection: close\r\n\r\n",
+                reply.status, reply.body.len()).as_bytes()).await.unwrap();
+            socket.write_all(&reply.body).await.unwrap();
+        });
+        let native = NativeHttp(
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+        );
+        let request = &vector["request"];
+        let reply = native
+            .post(
+                &format!("http://{address}{}", request["path"].as_str().unwrap()),
+                bearer,
+                body,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            reply.status,
+            vector["reply"]["http_status"].as_u64().unwrap() as u16
+        );
+        assert_eq!(
+            reply.body,
+            vector["reply"]["body"].as_str().unwrap().as_bytes()
+        );
+        assert_eq!(reply.retry_after_s, vector_reply(vector).retry_after_s);
+        reply
+    }
+
+    #[tokio::test]
+    async fn cloud_vendored_renewal_vectors() {
+        let fixture = cloud_vectors();
+        let vectors = fixture["vectors"].as_array().unwrap();
+        let accepted_challenge = &vectors[0];
+        let accepted_renew = vectors
+            .iter()
+            .find(|v| v["step"] == "renew" && v["name"] == "accepted")
+            .unwrap();
+        let h = vector_harness(&fixture);
+        let old = claims(&h.original.device_token).unwrap();
+        let challenge: Challenge = parse_reply(vector_reply(accepted_challenge), true).unwrap();
+        assert_eq!(
+            transcript(&old, &challenge).unwrap(),
+            fixture["transcript"].as_str().unwrap().as_bytes(),
+            "CLOUD possession transcript bytes"
+        );
+        h.http.push(Ok(vector_reply(accepted_challenge)));
+        h.http.push(Ok(vector_reply(accepted_renew)));
+        assert_eq!(
+            h.renewal.check(true).await,
+            CheckOutcome::Usable,
+            "CLOUD accepted exchange"
+        );
+        let requests = h.http.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let mut replies = Vec::new();
+        for vector in vectors {
+            let index = usize::from(vector["step"] == "renew");
+            assert_eq!(
+                reqwest::Url::parse(&requests[index].0).unwrap().path(),
+                vector["request"]["path"].as_str().unwrap()
+            );
+            let mut body = requests[index].2.clone();
+            // The server's negative proof vector deliberately sends zeros. A
+            // normal client never creates that proof; corrupt the real signed
+            // request only for this adversarial wire-input case.
+            if vector["name"] == "signature_invalid" {
+                body.as_mut().unwrap().ed25519_sig_hex = "00".repeat(64);
+            }
+            // Invalid bearer input is another deliberate server-side negative
+            // case; every ordinary request uses the exchange's actual bearer.
+            let bearer = if vector["name"] == "auth_failed" {
+                "not.a.token"
+            } else {
+                &requests[index].1
+            };
+            replies.push(vector_wire_reply(vector, bearer, body).await);
+        }
+        // Freeze retry deadlines only after the real loopback HTTP exchanges;
+        // paused Tokio time must not turn socket latency into an HTTP timeout.
+        tokio::time::pause();
+        for (vector, reply) in vectors.iter().zip(replies) {
+            let name = vector["name"].as_str().unwrap();
+            let challenge_step = vector["step"] == "challenge";
+            let label = format!("{} / {name}", vector["step"]);
+            let expected = match name {
+                "accepted" => None,
+                "device_removed" | "account_not_active" | "signature_invalid" => {
+                    Some(Failure::Terminal(name.into()))
+                }
+                "auth_failed" | "revoked" if challenge_step => Some(Failure::Terminal(name.into())),
+                // Bearer failures are terminal during challenge issuance. On renew
+                // they remain unknown refusals: preserve the token and back off.
+                "auth_failed" | "revoked" => Some(Failure::Retry(None)),
+                "challenge_expired" | "challenge_spent" => Some(Failure::FreshChallenge),
+                "rate_limited" => Some(Failure::Retry(Some(Duration::from_secs(120)))),
+                "challenge_limit" => Some(Failure::Retry(Some(Duration::from_secs(300)))),
+                "account_check_unavailable" => Some(Failure::Retry(Some(Duration::from_secs(5)))),
+                other => panic!("unclassified CLOUD vector: {other}"),
+            };
+            let actual = if challenge_step {
+                parse_reply::<Challenge>(reply, true).map(|_| ()).err()
+            } else {
+                parse_reply::<RenewReply>(reply, false).map(|_| ()).err()
+            };
+            assert_eq!(actual, expected, "CLOUD reply classification: {label}");
+            let h = vector_harness(&fixture);
+            let before = h.bytes();
+            if !challenge_step {
+                h.http.push(Ok(vector_reply(accepted_challenge)));
+            }
+            h.http.push(Ok(vector_reply(vector)));
+            if expected == Some(Failure::FreshChallenge) || (challenge_step && expected.is_none()) {
+                if expected.is_some() {
+                    h.http.push(Ok(vector_reply(accepted_challenge)));
+                }
+                h.http.push(Ok(vector_reply(accepted_renew)));
+            }
+            let start = Instant::now();
+            let outcome = h.renewal.check(true).await;
+            let count = h.http.count();
+            match expected {
+                Some(Failure::Terminal(_)) => {
+                    assert_eq!(
+                        outcome,
+                        CheckOutcome::Terminal,
+                        "CLOUD terminal action: {label}"
+                    );
+                    assert_eq!(
+                        h.renewal.check(true).await,
+                        CheckOutcome::Terminal,
+                        "stop for good: {label}"
+                    );
+                    assert_eq!(
+                        h.http.count(),
+                        count,
+                        "terminal must not send again: {label}"
+                    );
+                    assert_eq!(h.bytes(), before, "terminal keeps credential: {label}");
+                }
+                Some(Failure::Retry(delay)) => {
+                    let CheckOutcome::RetryAt(deadline) = outcome else {
+                        panic!("CLOUD wait action: {label}: {outcome:?}")
+                    };
+                    assert_eq!(
+                        deadline - start,
+                        delay.unwrap_or(Duration::from_secs(30)),
+                        "CLOUD retry delay: {label}"
+                    );
+                    assert_eq!(
+                        h.renewal.check(true).await,
+                        outcome,
+                        "wait before retrying: {label}"
+                    );
+                    assert_eq!(h.http.count(), count, "wait must not send early: {label}");
+                    assert_eq!(h.bytes(), before, "retry keeps credential: {label}");
+                }
+                fresh_or_success => {
+                    assert_eq!(
+                        outcome,
+                        CheckOutcome::Usable,
+                        "CLOUD success/fresh-challenge action: {label}"
+                    );
+                    assert_eq!(
+                        Instant::now(),
+                        start,
+                        "fresh challenge must not wait: {label}"
+                    );
+                    assert_eq!(
+                        count,
+                        if fresh_or_success.is_some() { 4 } else { 2 },
+                        "CLOUD exchange count: {label}"
+                    );
+                    let mut expected_credential = h.original.clone();
+                    expected_credential.device_token = serde_json::from_str::<serde_json::Value>(
+                        accepted_renew["reply"]["body"].as_str().unwrap(),
+                    )
+                    .unwrap()["device_token"]
+                        .as_str()
+                        .unwrap()
+                        .into();
+                    assert_eq!(
+                        serde_json::to_value(load_credential(&h.path).unwrap()).unwrap(),
+                        serde_json::to_value(expected_credential).unwrap(),
+                        "only token changes: {label}"
+                    );
+                }
+            }
+        }
+        println!("CLOUD renewal-vectors-v1: challenge 8/8, renew 10/10; requests, replies and actions passed");
     }
 }

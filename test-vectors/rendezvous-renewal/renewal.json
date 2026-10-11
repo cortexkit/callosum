@@ -1,0 +1,290 @@
+{
+  "transcript": "cortexkit-device-renew|v1|rdv.cortexkit.io|01K00000000000000000000050|ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59|01K00000000000000000000051|01K00000000000000000000052|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "ed25519_private_seed_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+  "vectors": [
+    {
+      "name": "accepted",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 200,
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"expires_at_ms\":\"1800000300000\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "device_removed",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 401,
+        "body": "{\"error\":\"device_removed\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "account_not_active",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 403,
+        "body": "{\"error\":\"account_not_active\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "account_check_unavailable",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 503,
+        "body": "{\"error\":\"account_check_unavailable\",\"retry_after_s\":5}",
+        "retry_after": "5"
+      }
+    },
+    {
+      "name": "rate_limited",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 429,
+        "body": "{\"error\":\"rate_limited\",\"retry_after_s\":120}",
+        "retry_after": "120"
+      }
+    },
+    {
+      "name": "auth_failed",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer not.a.token",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 401,
+        "body": "{\"error\":\"auth_failed\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "revoked",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 401,
+        "body": "{\"error\":\"revoked\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "challenge_limit",
+      "step": "challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": ""
+      },
+      "reply": {
+        "http_status": 429,
+        "body": "{\"error\":\"challenge_limit\",\"retry_after_s\":300}",
+        "retry_after": "300"
+      }
+    },
+    {
+      "name": "accepted",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 200,
+        "body": "{\"device_token\":\"eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTgwNzc3NjAwMDAwMCIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.oTfXkPtTzwbIdoEiQIFH5euXag0AN5ajLF0m0_kSRjQ\",\"token_expires_at_ms\":\"1807776000000\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "device_removed",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 401,
+        "body": "{\"error\":\"device_removed\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "account_not_active",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 403,
+        "body": "{\"error\":\"account_not_active\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "account_check_unavailable",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 503,
+        "body": "{\"error\":\"account_check_unavailable\",\"retry_after_s\":5}",
+        "retry_after": "5"
+      }
+    },
+    {
+      "name": "rate_limited",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 429,
+        "body": "{\"error\":\"rate_limited\",\"retry_after_s\":120}",
+        "retry_after": "120"
+      }
+    },
+    {
+      "name": "auth_failed",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer not.a.token",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 401,
+        "body": "{\"error\":\"auth_failed\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "revoked",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 401,
+        "body": "{\"error\":\"revoked\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "signature_invalid",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\"}"
+      },
+      "reply": {
+        "http_status": 401,
+        "body": "{\"error\":\"signature_invalid\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "challenge_expired",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 409,
+        "body": "{\"error\":\"challenge_expired\"}",
+        "retry_after": null
+      }
+    },
+    {
+      "name": "challenge_spent",
+      "step": "renew",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/token/renew",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTAiLCJleHBpcmVzX2F0X21zIjoiMTc5OTk5OTk5OTk5OSIsInRva2VuX2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJ0b2tlbl92ZXJzaW9uIjoiNyIsIngyNTUxOV9wdWJrZXlfaGV4IjoiY2U4ZDNhZDFjY2I2MzNlYzdiNzBjMTc4MTRhNWM3NmVjZDAyOTY4NTA1MGQzNDQ3NDViYTA1ODcwZTU4N2Q1OSJ9.FWuvROSDk23RO94U-axynLyOLKYesL2fNgl6iBp0S3M",
+        "body": "{\"challenge_id\":\"01K00000000000000000000052\",\"ed25519_sig_hex\":\"6a749a37b154624a2dbbd288cc17b87cf3ffb84a372d1b9b2a105237f17b2708b9b3e66ce1ffcad141cab6a67cb9abb96096f5174006b083909a74fd958e1a0b\"}"
+      },
+      "reply": {
+        "http_status": 409,
+        "body": "{\"error\":\"challenge_spent\"}",
+        "retry_after": null
+      }
+    }
+  ],
+  "not_applicable": {
+    "challenge": [
+      "signature_invalid",
+      "challenge_expired",
+      "challenge_spent"
+    ],
+    "renew": [
+      "challenge_limit"
+    ]
+  },
+  "websocket": {
+    "code": 4003,
+    "reason": "device_token_expired"
+  }
+}

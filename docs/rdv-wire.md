@@ -363,12 +363,17 @@ keep their previous behavior. This expiry extension is distinct from revoke or
 rotation: the old token remains valid until its original expiry.
 
 The test `rdv_renew::tests::cloud_vendored_renewal_vectors` runs the client's
-request building and reply parsing against
-`crates/fed-module/tests/it/rdv_renew_cloud_vectors.json`. Today that file is
-written by hand from the contract above. When the service deploys renewal, its
-owner publishes request and reply vectors generated from the live routes, under
-an immutable tag. They replace this file, and the same test then checks the
-client against the server's actual bytes.
+production exchange, transcript/signature builder, HTTP transport, reply parser
+and renewal actions against `test-vectors/rendezvous-renewal/renewal.json`.
+That byte-identical corpus comes from cortexkit-cloud's immutable
+`renewal-vectors-v1` tag (`35212bd0db6647fd805f26f4ef76e2269931452b`); its
+provenance README records both published SHA-256 digests. The consuming test and
+vendored-file scanner enforce those digests and the test asserts all 18 vectors
+load (8 challenge, 10 renew). The server's deliberately invalid signature is
+injected only into its negative wire-input case, after building a real proof.
+`rdv_control::tests::cloud_vendored_renewal_websocket_vector` checks the published
+close code/reason through the control parser and expiry recovery, including a
+successful renewal before resuming dialing.
 
 ### 3.4 Revoke / rotate effects
 

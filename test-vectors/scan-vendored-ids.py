@@ -118,11 +118,9 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 
 # Files whose BYTES are authored in another repository and copied here verbatim.
 #
-# Everything under test-vectors/ is locally authored -- derived vectors, our own
-# signing keys, generator scripts. This table is the exception list, and it is
-# deliberately outside the tree above: the one foreign file does not live in
-# test-vectors/ at all, so a scan rooted there covers 22 files we wrote and
-# misses the only file that can silently disagree with its source.
+# Most files under test-vectors/ are locally authored: derived vectors, our own
+# signing keys and generator scripts. This table pins inbound copies, wherever
+# they live in the repository, so the scan also detects drift from their source.
 #
 # A digest is the only provenance check a CONSUMER can run. The producer can
 # regenerate from its generator and assert byte-identity; we hold just the
@@ -139,11 +137,20 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # here would pin our own generator against a stale copy of our own output.
 # Only inbound copies belong in this table.
 #
-# EMPTY ON PURPOSE since the rendezvous worker moved to cortexkit-cloud
-# (2026-10-08). Its two vendored cortexkit-account fixtures moved with it, and
-# cortexkit-cloud now pins them. Nothing in this repository is a copy of a file
-# another repository authors. Add an entry here if that changes.
-VENDORED_FILES: dict[str, dict[str, str]] = {}
+# The renewal routes live in cortexkit-cloud; these are their published request
+# and reply observations, not fixtures authored by this consumer.
+VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/rendezvous-renewal/renewal.json": {
+        "sha256": "db64c094b196eff84e75b1b411cf6b86b8e3c8c356baf0d1e877fe6773356edf",
+        "source_repo": "cortexkit-cloud@35212bd0db6647fd805f26f4ef76e2269931452b (renewal-vectors-v1)",
+        "source_path": "test-vectors/rendezvous/renewal.json",
+    },
+    "test-vectors/rendezvous-renewal/README.md": {
+        "sha256": "79914c123c618bfceca2345b4c4406bf847951834b202e9a663aeb06126e0d84",
+        "source_repo": "cortexkit-cloud@35212bd0db6647fd805f26f4ef76e2269931452b (renewal-vectors-v1)",
+        "source_path": "test-vectors/rendezvous/README.md",
+    },
+}
 
 # Paths that were vendored before the worker moved out. Kept so a re-added
 # copy cannot slip in unpinned.
@@ -314,8 +321,7 @@ def check_vendored_digests() -> list[str]:
     is the silent-skip this whole scan exists to refuse.
     """
     failures: list[str] = []
-    # An empty table is the deliberate state (see VENDORED_FILES). Guard
-    # against a check silently disabled the other way: if a file that used
+    # Guard against a check silently disabled the other way: if a file that used
     # to be vendored here reappears, refuse until it gets an entry.
     for retired in RETIRED_VENDORED_PATHS:
         if os.path.exists(os.path.join(REPO_ROOT, retired)) and retired not in VENDORED_FILES:

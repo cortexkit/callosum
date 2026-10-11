@@ -4455,6 +4455,48 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    #[tokio::test]
+    async fn cloud_vendored_renewal_websocket_vector() {
+        use crate::rdv_renew::tests::{cloud_vectors, vector_harness, vector_reply};
+        let fixture = cloud_vectors();
+        let close = &fixture["websocket"];
+        let message = Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: CloseCode::from(u16::try_from(close["code"].as_u64().unwrap()).unwrap()),
+            reason: close["reason"].as_str().unwrap().into(),
+        }));
+        assert!(
+            matches!(message_bytes(message), Err(ControlError::CredentialExpired)),
+            "CLOUD WebSocket expiry must enter renewal, not plain auth failure"
+        );
+        let h = vector_harness(&fixture);
+        for step in ["challenge", "renew"] {
+            let vector = fixture["vectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["step"] == step && v["name"] == "accepted")
+                .unwrap();
+            h.http.push(Ok(vector_reply(vector)));
+        }
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        assert!(timeout(
+            Duration::from_secs(10),
+            resume_after_credential_expired(&h.renewal, &h.path, &shutdown)
+        )
+        .await
+        .expect("CLOUD expiry recovery must not wait for manual replacement"));
+        assert_eq!(
+            h.http.count(),
+            2,
+            "CLOUD close must drive a real renewal exchange"
+        );
+        assert_ne!(
+            load_credential(&h.path).unwrap().device_token,
+            h.original.device_token
+        );
+        println!("CLOUD renewal-vectors-v1: WebSocket 4003 device_token_expired recovery passed");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn expired_renewal_resumes_dialing_and_terminal_refusal_waits() {
         use crate::rdv_renew::tests::{reply, Harness};
