@@ -973,7 +973,7 @@ it holds exclusivity, while the running daemon holds its own lease on the SAME
 store.db. Two writers, each correctly convinced it is alone, contending on
 different names for one file. This is why the offline-ceremony procedure requires
 the daemon STOPPED and requires tools to derive coordinates from config rather
-than from operator input — see `docs/design/f13-offline-authority-ceremonies.md`.
+than from operator input — see `.cortexkit/internal-docs/designs/f13-offline-authority-ceremonies.md`.
 
 If you see more than one, identify the live one by module id rather than by
 timestamp (a rename can leave the orphan newer than the survivor if the old
@@ -1116,7 +1116,7 @@ audit chain, the counters, and the store identity must NEVER restore, because
 a stale copy presents past mutations as unexecuted under an incarnation peers
 already hold ledger rows for, and a restored audit tip lets new rows chain
 from it with a silent gap. Whole-file placement of a backup is therefore a
-refusal, not a procedure. Design: `docs/design/b1-trust-only-restore.md`.
+refusal, not a procedure. Design: `.cortexkit/internal-docs/designs/b1-trust-only-restore.md`.
 
 Procedure (daemon STOPPED; the import refuses if any lease in the directory is
 held):

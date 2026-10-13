@@ -123,6 +123,12 @@ jobs:
       - name: No path dependencies outside the repo
         run: python3 scripts/check-path-deps.py
 
+      # Internal notes live under .cortexkit/, which git ignores apart from a
+      # short allowlist. The script fails if an ignored file there was force-added,
+      # and refuses to pass if the ignore block itself is missing.
+      - name: Internal files stay untracked
+        run: bash scripts/check-cortexkit-layout.sh
+
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

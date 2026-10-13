@@ -246,7 +246,7 @@ pub struct OrgTransportAdmission {
 
 /// Org-scoped session authority snapshot.
 ///
-/// See `F12-GEN-SET` in `docs/design/f12-authority-domains.md`.
+/// See `F12-GEN-SET` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgAuthoritySnapshot {
     pub org: String,
@@ -329,7 +329,7 @@ impl std::error::Error for OrgBindingRefusal {}
 /// path that will call it carries the org membership assertion and the device
 /// record together, and cannot be switched on until the account service can
 /// supply consistent inputs for it. Sequencing and prerequisites are in
-/// `docs/design/f12-authority-domains.md` §12.
+/// `.cortexkit/internal-docs/designs/f12-authority-domains.md` §12.
 ///
 /// Reachability analysis therefore reports this family as dead code. DO NOT
 /// DELETE IT ON THAT REPORT: its tests are what pin the refusal ORDER above,

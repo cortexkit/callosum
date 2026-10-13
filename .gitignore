@@ -1,5 +1,11 @@
 /target
-.cortexkit/
+# CortexKit layout: internal material lives under .cortexkit/ and stays out of git;
+# only release notes, skills, rules and WORKER.md are tracked there.
+/.cortexkit/*
+!/.cortexkit/release-notes/
+!/.cortexkit/skills/
+!/.cortexkit/rules/
+!/.cortexkit/WORKER.md
 .alfonso/
 *.key
 profile*.jsonc

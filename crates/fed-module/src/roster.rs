@@ -41,7 +41,7 @@ pub enum OrgMembership {
 
 /// Canonical generation vocabulary for one admitted authority domain.
 ///
-/// See `F12-GEN-SET` in `docs/design/f12-authority-domains.md`.
+/// See `F12-GEN-SET` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DomainGenerationSet {
     pub local_generation: u64,

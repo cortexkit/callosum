@@ -8,7 +8,7 @@
 //! sides to it.
 //!
 //! `F12-*` markers name invariants defined in
-//! `docs/design/f12-authority-domains.md`, which is the normative source. Rules
+//! `.cortexkit/internal-docs/designs/f12-authority-domains.md`, which is the normative source. Rules
 //! are cited rather than restated: a rule written twice goes stale in the copy
 //! nobody edits.
 

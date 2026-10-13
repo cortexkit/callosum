@@ -13,7 +13,7 @@ creates bound argument verified. Rollout: A-C5 and A-C8 SERVER-FIRST.
 The batch is LOCKED; phase-3b C2/C5/C8/B6 implement against it.)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
-decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
+decisions), `.cortexkit/internal-docs/designs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
 protocol this discovers endpoints for).
 **Scope:** everything between a fed-module and the CortexKit cloud:
 device enrollment, the control WebSocket (registry + signaling), and the
@@ -99,7 +99,7 @@ All rdv-wire JSON (HTTP bodies, WS text messages, signed payloads):
 - **Two signed shapes refuse unknown fields: `<row>` (a registry row,
   wherever it appears) and `tombstone`.** These carry the lineage and
   revocation state that decides admission (§13a "Lineage fields travel
-  together", and `docs/design/t1-tombstone-supersession.md` §9), so a change to them
+  together", and `.cortexkit/internal-docs/designs/t1-tombstone-supersession.md` §9), so a change to them
   must never be silently ignored by an older client. It goes through an
   explicit capability gate and a worker-first rollout instead.
 - **Producer rule for every other signed payload type:** a field added
@@ -767,7 +767,7 @@ row to the sender.
 
 **The DO does NOT stamp an observed public candidate from the WS source
 IP and `listen_port`.** An earlier revision did, and it was removed on
-purpose (`docs/design/f16-direct-wan-and-dial-latency.md`, "The
+purpose (`.cortexkit/internal-docs/designs/f16-direct-wan-and-dial-latency.md`, "The
 auto-inserted observed row goes"): `observed_ip:listen_port` is right only
 for a listener sitting directly on a public address, and that host already
 self-reports the address. Behind NAT the stamped row names a port nobody
@@ -1370,7 +1370,7 @@ DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
 **Lineage fields travel together.** `supersession_generation` is optional
 on a `<row>` and on a `tombstone`: a canonical decimal string holding a
 u64, the strict-total lineage watermark (`row_generation +
-tombstone_generation`; design: `docs/design/t1-tombstone-supersession.md`).
+tombstone_generation`; design: `.cortexkit/internal-docs/designs/t1-tombstone-supersession.md`).
 It is distinct from a tombstone's `generation`, which counts revocations
 only. A `<row>` carries `supersession_generation` and a non-empty
 `enrollment_id` together or neither; a row with only one of the two is

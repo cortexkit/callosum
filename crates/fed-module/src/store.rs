@@ -906,7 +906,7 @@ const MIGRATIONS: &[Migration] = &[
     },
     // v26 creates the per-org authority tables. `F12-*` markers in the CHECK
     // constraints below and in the tests name invariants defined in
-    // docs/design/f12-authority-domains.md, which is the normative source; the
+    // .cortexkit/internal-docs/designs/f12-authority-domains.md, which is the normative source; the
     // rules are cited rather than restated so there is one copy to keep true.
     Migration {
         version: 26,
@@ -2637,7 +2637,7 @@ pub enum LegacyOrgGrantBlock {
 
 /// Classify one legacy roster row without repairing absent or contradictory facts.
 ///
-/// See `F12-LEGACY-CLASSIFIER` in `docs/design/f12-authority-domains.md`.
+/// See `F12-LEGACY-CLASSIFIER` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
 pub fn classify_legacy_orggrant(entry: &RosterEntry) -> LegacyOrgGrantClassification {
     let Provenance::OrgGrant(membership) = entry.provenance else {
         return LegacyOrgGrantClassification::LocalTrust;
@@ -24258,7 +24258,7 @@ mod tests {
     }
 
     /// Enforces invariant `F12-CONFLICT-DURABLE`, defined in
-    /// `docs/design/f12-authority-domains.md`.
+    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
     #[test]
     fn an_authority_version_conflict_survives_restart() {
         let (dir, store) = authority_store("authority-conflict-durable");
@@ -24346,7 +24346,7 @@ mod tests {
     }
 
     /// Enforces invariant `F12-CLASS-FLOOR`, defined in
-    /// `docs/design/f12-authority-domains.md`.
+    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
     #[test]
     fn concurrent_account_floor_advances_keep_the_org_max_consistent() {
         let (dir, store) = authority_store("authority-floor-concurrent");
@@ -24418,7 +24418,7 @@ mod tests {
     }
 
     /// Enforces invariant `F12-CLASS-FLOOR`, defined in
-    /// `docs/design/f12-authority-domains.md`.
+    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
     #[test]
     fn a_lower_account_floor_arriving_last_cannot_reduce_the_org_max() {
         let (dir, store) = authority_store("authority-floor-monotone");
@@ -24468,7 +24468,7 @@ mod tests {
     }
 
     /// Enforces invariant `F12-CLASS-FLOOR`, defined in
-    /// `docs/design/f12-authority-domains.md`.
+    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
     #[test]
     fn lower_per_axis_floor_writes_cannot_regress_receive_watermarks() {
         let (dir, store) = authority_store("authority-per-axis-floor-monotone");
@@ -25744,7 +25744,7 @@ mod tests {
         std::fs::remove_dir_all(conflict_dir).ok();
     }
 
-    /// See `F12-RETENTION-ANCHORS` in `docs/design/f12-authority-domains.md`.
+    /// See `F12-RETENTION-ANCHORS` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
     #[test]
     fn retention_anchors_hold_for_every_severity() {
         let (dir, store) = authority_store("authority-legacy-retention-anchors");

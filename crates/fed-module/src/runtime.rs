@@ -309,7 +309,7 @@ impl Default for AuthorityDomainState {
 /// Process authority boot projection.
 ///
 /// See `F12-AXIS-DECOMP` and `F12-BOOT-BEFORE-ADMIT` in
-/// `docs/design/f12-authority-domains.md`.
+/// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
 #[derive(Debug, Default)]
 pub struct AuthorityDomains {
     state: StdRwLock<AuthorityDomainState>,
@@ -28132,7 +28132,7 @@ mod tests {
     // installed-with-one-live-handle (promote) or cleared-with-none (expiry),
     // never a half-installed slot. The EXHAUSTIVE post-transition proof over ALL
     // dimensions (slot + retained providers + reconnect timer) against a real
-    // relay 4000 is a named H-drill acceptance item (see docs/phase-3-plan.md H).
+    // relay 4000 is a named H-drill acceptance item (see .cortexkit/internal-docs/designs/phase-3-plan.md H).
     #[tokio::test]
     async fn r3_dormant_resolution_has_single_visible_slot_outcome() {
         for promote_wins in [true, false] {
@@ -29877,7 +29877,7 @@ mod tests {
     // fails parked demand as Closed and leaves no reconnectable handle. The real
     // "revoke lands during live dormancy → providers torn down, parked demand
     // cleared, reconnect refused" path is a named H-drill acceptance item
-    // (docs/phase-3-plan.md H). This test is named for the slot semantics it
+    // (.cortexkit/internal-docs/designs/phase-3-plan.md H). This test is named for the slot semantics it
     // actually drives, not the tombstone control path it does not.
     #[tokio::test]
     async fn dormant_slot_clear_fails_parked_demand_and_leaves_no_handle() {

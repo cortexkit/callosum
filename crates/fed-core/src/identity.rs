@@ -571,8 +571,8 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
 /// cortexkit commons crates is meant to replace files durably on every
 /// platform, directory entry included, using safe native calls instead of
 /// suppressing open errors. Until then, this gap also affects the other
-/// rename-based writers (credential replacement and the roster-retirement
-/// journal); the cross-platform census report under docs/reports lists them.
+/// rename-based writers: credential replacement and the roster-retirement
+/// journal.
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
