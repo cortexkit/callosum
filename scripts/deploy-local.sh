@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the landed master build of ck-callosum to this machine's daemon.
+# Deploy the local master build of ck-callosum to this machine's daemon.
 #
 # The binary is signed with the Apple Development team identity, hardened
 # runtime and no entitlements. Hardened runtime is what stops another
@@ -17,9 +17,8 @@
 # the placed file, and a debugger attach is refused.
 #
 # Usage: scripts/deploy-local.sh
-# Refuses to run unless the tree is clean and HEAD is origin/master, so only
-# code that is already on master (and so passed the local gates and CI through
-# scripts/train-push.sh) is ever placed.
+# Requires a clean tree on local master so provenance names a committed build.
+# Unpushed commits are allowed: observe the deployed change before full gates.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -116,9 +115,13 @@ if [ -z "$sign_identity" ]; then
   sign_identity="$identities"
 fi
 [ -z "$(git status --porcelain)" ] || fail "working tree is not clean"
+[ "$(git symbolic-ref --quiet --short HEAD)" = master ] || fail "deploy only from local master (not a task branch or detached HEAD)"
 git fetch -q origin
 head="$(git rev-parse HEAD)"
-[ "$head" = "$(git rev-parse origin/master)" ] || fail "HEAD ${head:0:7} is not origin/master; deploy only landed code"
+ahead="$(git rev-list --count origin/master..HEAD)"
+if [ "$ahead" -gt 0 ]; then
+  echo "deploy-local: WARNING: deployed commit ${head:0:7} isn't pushed yet (ahead of origin/master)" >&2
+fi
 
 echo "deploy-local: building ${head:0:7}"
 cargo build --locked --release -p fed-module --bin ck-callosum

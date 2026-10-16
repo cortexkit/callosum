@@ -1309,6 +1309,28 @@ For each vendored file under `test-vectors/` that carries a `source` key:
   otherwise a key mismatch masquerades as the refusal under test. Pure-data
   families must NOT pin a clock.
 
+## Landing and deploying
+
+Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
+tests, fmt, workspace clippy and cheap scans. It includes working-tree changes;
+session, call-path, store/schema and rig changes also run the daemon e2e suites
+before deployment. The protected paths are listed in `scripts/lib/quick_check.py`.
+
+Commit and fast-forward local `master`, then run `scripts/deploy-local.sh` from
+that clean branch. An unpushed master is allowed with a warning. Watch
+`ck module status callosum` and `ck --json provenance callosum`, exercise the
+phone call path, and fix forward if needed. Signing, debugger refusal, health
+wait and schema-aware automatic rollback still apply; never downgrade a store
+whose schema exceeds the backup binary's support.
+
+After observing the deploy, run `scripts/local-gates.sh --e2e` on the Mac and
+`scripts/remote-gate.sh HEAD` for the exact-commit Linux full gate, then push.
+`scripts/local-gates.sh` omits daemon rigs; `scripts/e2e-gates.sh` runs just those
+rigs and needs `../subconscious`. Full gates retain every test and catalogue
+check, print per-stage timings/log paths, and fail if any stage fails. GitHub CI
+is paused for private-repository billing; when restored, keep the Windows and
+mutation workflows in the post-deploy loop too.
+
 ## Native Windows CI
 
 `ci.yml` runs `Test (windows)` on `windows-2025` for the same triggers as

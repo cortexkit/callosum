@@ -12,7 +12,20 @@ set -eu
 name="${0##*/}"
 case "$name" in
   uname) echo Darwin ;;
-  git) case "$1" in rev-parse) printf '%040d\n' 1 ;; esac ;;
+  git)
+    case "$1" in
+      status) [ "$CK_TEST_CASE" != dirty ] || echo ' M tracked-file' ;;
+      symbolic-ref)
+        case "$CK_TEST_CASE" in
+          task_branch) echo task/example ;;
+          detached) exit 1 ;;
+          *) echo master ;;
+        esac ;;
+      rev-list)
+        [ "$CK_TEST_CASE" != missing_origin ] || exit 1
+        if [ "$CK_TEST_CASE" = ahead ]; then echo 1; else echo 0; fi ;;
+      rev-parse) printf '%040d\n' 1 ;;
+    esac ;;
   cargo) mkdir -p target/release; printf 'new binary\n' >target/release/ck-callosum ;;
   nm) : ;;
   lldb) exit 1 ;;
@@ -29,7 +42,7 @@ case "$name" in
         else sha="$(printf '%040d' 1)"; fi
         printf '{"modules":[{"module_declared":{"build":{"build_git_sha":"%s","store_schema_version":"7"}},"daemon_observed":{"running_image":{"status":"match"}}}]}\n' "$sha" ;;
       'module status callosum')
-        if [ "$CK_TEST_CASE" = temp ]; then
+        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead ]]; then
           printf 'callosum — running, healthy\n  pid 123 · started\n'
         else printf 'callosum — running, degraded\n  pid 123 · started\n'; fi ;;
     esac ;;
@@ -74,6 +87,19 @@ ENV
   if [ -e "$CK_TEST_DIR/attacker-path" ]; then rm -f "$(<"$CK_TEST_DIR/attacker-path")"; fi
   local test_name
   case "$1" in
+    master|ahead)
+      test_name="deploy_local_accepts_$1"
+      if [ "$status" != 0 ] || [ ! -f "$repo/target/release/ck-callosum" ]; then
+        echo "FAIL $test_name: clean local master did not deploy"; failed=1; return
+      fi
+      if [ "$1" = ahead ] && ! grep -q "isn't pushed yet" "$CK_TEST_DIR/output"; then
+        echo "FAIL $test_name: unpushed commit warning missing"; failed=1; return
+      fi ;;
+    dirty|task_branch|detached|missing_origin)
+      test_name="deploy_local_refuses_$1"
+      if [ "$status" = 0 ] || [ -f "$repo/target/release/ck-callosum" ]; then
+        echo "FAIL $test_name: unsafe checkout reached build"; failed=1; return
+      fi ;;
     temp)
       test_name=deploy_local_debug_output_does_not_follow_attacker_path
       if [ "$status" != 0 ] || [ "$(<"$CK_TEST_DIR/victim")" != 'victim remains intact' ]; then
@@ -100,5 +126,11 @@ run_case no_backup 7
 # refuse. Treating it as version 0 would let any old binary pass the "store not
 # newer than backup" check and start against a store it can't open.
 run_case unknown_schema 7
+run_case master 7
+run_case ahead 7
+run_case dirty 7
+run_case task_branch 7
+run_case detached 7
+run_case missing_origin 7
 [ "$failed" = 0 ]
-echo 'deploy-local: 5 mocked tests passed'
+echo 'deploy-local: 11 mocked tests passed'

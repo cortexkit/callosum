@@ -94,8 +94,13 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
+            ~/.cargo/registry/index
             subc-federation/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+            subconscious/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       # `cargo fmt --all` follows path dependencies out of the workspace, so a
       # future path dependency would get checked (and by hand, rewritten) and
@@ -108,15 +113,6 @@ jobs:
           test -n "$members" || { echo "no workspace members resolved"; exit 1; }
           echo "fmt members: $members"
           cargo fmt $members -- --check
-
-      # Without --locked cargo silently rewrites Cargo.lock to whatever it
-      # resolves, and a green run says nothing about the lock the commit
-      # carries: a stale committed lock would refuse `cargo check --locked` on
-      # every developer machine while CI stays green. Every dependency now comes
-      # from crates.io at the locked version, so a red here means the commit's
-      # Cargo.toml and Cargo.lock disagree, not a code fault.
-      - name: Lock check
-        run: cargo metadata --locked --format-version 1 > /dev/null
 
       # A path dependency on a sibling checkout makes every sibling release a
       # lock break here, and lets the build depend on the sibling's working tree.
@@ -190,8 +186,12 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
+            ~/.cargo/registry/index
             subc-federation/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -269,6 +269,26 @@ jobs:
           path: subconscious
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Record Rust compiler version
+        id: rustc-version
+        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      # Reuse the ordinary test build on the first run; save shard-specific
+      # updates without having concurrent mutation jobs overwrite one another.
+      - name: Cache mutation build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/registry/index
+            subc-federation/target
+            subconscious/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Restore pinned mutation runner
         id: mutate-cache

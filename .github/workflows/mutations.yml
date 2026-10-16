@@ -63,6 +63,26 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Record Rust compiler version
+        id: rustc-version
+        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      # Share dependency and daemon builds with CI, retaining each shard's
+      # incremental artifacts for the next nightly replay.
+      - name: Cache mutation build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/registry/index
+            subc-federation/target
+            subconscious/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+
       - name: Restore pinned mutation runner
         id: mutate-cache
         uses: actions/cache@v4
@@ -122,6 +142,26 @@ jobs:
           path: subconscious
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Record Rust compiler version
+        id: rustc-version
+        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      # Share dependency and daemon builds with CI, retaining each shard's
+      # incremental artifacts for the next nightly replay.
+      - name: Cache mutation build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/registry/index
+            subc-federation/target
+            subconscious/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Restore pinned mutation runner
         id: mutate-cache

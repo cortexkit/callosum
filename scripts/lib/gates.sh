@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Shared reporting keeps a failed background scan visible to the final verdict.
+init_gates() {
+    log_dir="$(mktemp -d "${TMPDIR:-/tmp}/callosum-gates.XXXXXX")" || return
+    echo "gate logs: $log_dir"
+}
+
+run_gate() {
+    local name="$1" status=0 start=$SECONDS
+    shift
+    local log="$log_dir/$name.log"
+    "$@" >"$log" 2>&1 || status=$?
+    if ((status == 0)); then
+        echo "PASS  $name ($((SECONDS - start))s)"
+    else
+        echo "FAIL  $name ($((SECONDS - start))s, exit $status; log: $log)"
+        touch "$log_dir/$name.failed"
+        tail -40 "$log" >&2
+    fi
+    return "$status"
+}
+
+run_scans() {
+    run_gate path-deps python3 scripts/check-path-deps.py || :
+    run_gate cortexkit-layout bash scripts/check-cortexkit-layout.sh || :
+    run_gate audit-verifier env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_verify_audit_chain.py || :
+    run_gate local-gates-script bash scripts/tests/local-gates.test.sh || :
+    run_gate quick-check-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_quick_check.py || :
+    run_gate deploy-local-script bash scripts/tests/deploy-local.test.sh || :
+    run_gate vendored-ids python3 test-vectors/scan-vendored-ids.py || :
+}
+
+finish_gates() {
+    local marker failed=()
+    for marker in "$log_dir"/*.failed; do
+        [[ -e "$marker" ]] || continue
+        marker="${marker##*/}"
+        failed+=("${marker%.failed}")
+    done
+    if ((${#failed[@]})); then
+        echo "gates FAILED: ${failed[*]}"
+        return 1
+    fi
+    echo "all gates passed"
+}

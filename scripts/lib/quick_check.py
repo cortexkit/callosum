@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Print shell-quoted test commands for changes against a local Git base."""
+import fnmatch
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+
+
+# These paths carry the phone's session/call path, persistent schema, or the rigs
+# that prove interoperability. Run real daemons before deploying their changes;
+# unrelated modules can use their own tests and defer full rigs until afterward.
+E2E_PATHS = (
+    "Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/*",
+    "crates/fed-core/src/session.rs", "crates/fed-core/src/transport.rs",
+    "crates/fed-module/src/runtime.rs", "crates/fed-module/src/forwarder.rs",
+    "crates/fed-module/src/store.rs", "crates/fed-module/src/subc.rs",
+    "crates/fed-module/src/main.rs", "crates/*/migrations/*",
+    "crates/*/Cargo.toml", "crates/*/tests/*",
+    "scripts/e2e-gates.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
+)
+CRATES = ("fed-core", "fed-module")
+
+
+def changed_files(base):
+    # --no-renames includes both the old and new path, so moving a protected
+    # file cannot bypass the daemon tests. Include untracked files as well.
+    subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", base + "^{commit}"],
+                   check=True, stdout=subprocess.DEVNULL)
+    tracked = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", base, "--"])
+    untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"])
+    return sorted(set(p.decode() for p in (tracked + untracked).split(b"\0") if p))
+
+
+def plan(paths, root):
+    e2e = any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in E2E_PATHS)
+    selections = {crate: set() for crate in CRATES}
+    for path in paths:
+        if path in ("Cargo.toml", "Cargo.lock") or path.startswith(".cargo/") or path.startswith("rust-toolchain"):
+            for crate in CRATES:
+                selections[crate].add(())
+        for crate in CRATES:
+            prefix = "crates/" + crate + "/"
+            if not path.startswith(prefix):
+                continue
+            relative = path[len(prefix):]
+            selection = ()
+            if relative.startswith("src/") and relative.endswith(".rs"):
+                module = relative.split("/")[1].removesuffix(".rs")
+                lib = root / prefix / "src/lib.rs"
+                # Only select modules actually owned by the library; binary-only
+                # files, deleted files and shared roots need the whole package.
+                if (module not in ("lib", "main") and (root / path).is_file() and lib.is_file()
+                        and re.search(r"\bmod\s+" + re.escape(module) + r"\s*;", lib.read_text())
+                        and re.search(r"#\[(?:tokio::)?test(?:\]|\()", (root / path).read_text())):
+                    selection = ("--lib", module + "::")
+            elif relative.startswith("tests/it/") and relative.endswith(".rs"):
+                module = relative[len("tests/it/"):].removesuffix(".rs")
+                if "/" not in module and module != "main" and (root / path).is_file():
+                    selection = ("--test", "it", module + "::")
+            elif relative.startswith("tests/") and relative.endswith(".rs"):
+                target = relative[len("tests/"):].removesuffix(".rs")
+                if "/" not in target and (root / path).is_file():
+                    selection = ("--test", target)
+            selections[crate].add(selection)
+    commands = []
+    for crate, selected in selections.items():
+        if () in selected:
+            selected = {()}
+        for selection in sorted(selected):
+            commands.append(["cargo", "test", "--locked", "-p", crate, *selection])
+    return e2e, commands
+
+
+def main():
+    if len(sys.argv) > 2:
+        sys.exit("usage: quick-check.sh [base (default: origin/master)]")
+    base = sys.argv[1] if len(sys.argv) == 2 else "origin/master"
+    try:
+        paths = changed_files(base)
+        e2e, commands = plan(paths, pathlib.Path.cwd())
+    except (subprocess.CalledProcessError, OSError) as error:
+        sys.exit("quick-check: cannot select changes: " + str(error))
+    print("e2e" if e2e else "no-e2e")
+    for command in commands:
+        print(shlex.join(command))
+
+
+if __name__ == "__main__":
+    main()
