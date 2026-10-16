@@ -34,8 +34,8 @@ use fed_module::runtime::{
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
-    cli, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
-    PUSH_TARGETS_READ_OPERATION,
+    cli, ACCOUNT_READ_OPERATION, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION,
+    PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
 };
 mod push_submit;
 mod push_targets;
@@ -359,6 +359,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: ACCOUNT_READ_OPERATION.to_string(),
+                    description: Some("Returns the CortexKit account id in this device's local rendezvous credential; local only.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: PEER_KEYS_READ_OPERATION.to_string(),
                     description: Some("Returns each paired peer this device will name or seal to right now, with the machine id bound at pairing and the peer's public key record; local only, never served to a remote peer.".to_string()),
                     kind: ManagementOperationKind::Query,
@@ -450,6 +455,7 @@ async fn run_module() -> Result<Stop, String> {
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
+        account_credential_path: std::sync::Mutex::new(None),
         push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
@@ -514,6 +520,13 @@ async fn run_module() -> Result<Stop, String> {
         .as_ref()
         .map(PushDeviceReader::from_rendezvous)
         .transpose()?;
+    *handler_state
+        .account_credential_path
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = profile
+        .rendezvous
+        .as_ref()
+        .map(|config| config.device_token_path.clone());
     *handler_state
         .push_device_reader
         .lock()
@@ -775,6 +788,7 @@ struct FedModuleHandlerState {
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
+    account_credential_path: std::sync::Mutex<Option<PathBuf>>,
     push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
     device_keypair: std::sync::Mutex<Option<Arc<DeviceKeypair>>>,
     /// The runtime that owns the one accessor for peer names and keys, set
@@ -822,6 +836,19 @@ impl ModuleHandler for FedModuleHandler {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
                 handle_local_identity_read(keypair.as_deref())
+            }
+            ACCOUNT_READ_OPERATION => {
+                let path = self
+                    .state
+                    .account_credential_path
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                tokio::task::spawn_blocking(move || {
+                    handle_local_account_read_value(&request.value, path.as_deref())
+                })
+                .await
+                .expect("account credential read task panicked")
             }
             PEER_KEYS_READ_OPERATION => {
                 let runtime = self
@@ -1089,6 +1116,39 @@ fn handle_local_identity_read(keypair: Option<&DeviceKeypair>) -> HandlerOutcome
     )
 }
 
+fn handle_local_account_read_value(
+    value: &Value,
+    credential_path: Option<&Path>,
+) -> HandlerOutcome {
+    if let Err(message) = validate_local_account_read(value) {
+        return HandlerOutcome::Error {
+            code: "fed_bad_request".to_string(),
+            message,
+        };
+    }
+    let Some(credential_path) = credential_path else {
+        return local_account_not_enrolled();
+    };
+    match fed_module::rdv_control::account_id_from_credential_file(credential_path) {
+        Ok(Some(account_id)) => HandlerOutcome::Response(
+            serde_json::to_vec(&serde_json::json!({ "account_id": account_id }))
+                .expect("account read response serialization cannot fail"),
+        ),
+        Ok(None) => local_account_not_enrolled(),
+        Err(error) => HandlerOutcome::Error {
+            code: "credential_invalid".to_string(),
+            message: format!("could not read the local rendezvous credential: {error}"),
+        },
+    }
+}
+
+fn local_account_not_enrolled() -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: "not_enrolled".to_string(),
+        message: "this device has no enrolled account credential".to_string(),
+    }
+}
+
 fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOutcome {
     let Some(runtime) = runtime else {
         return HandlerOutcome::Error {
@@ -1185,6 +1245,20 @@ fn local_management_method(value: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| "request body must carry a string 'method'".to_string())
+}
+
+fn validate_local_account_read(value: &Value) -> Result<(), String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request body must be an object".to_string())?;
+    if object.get("method").and_then(Value::as_str) != Some(ACCOUNT_READ_OPERATION) {
+        return Err(format!("method must be {ACCOUNT_READ_OPERATION}"));
+    }
+    match object.get("params").and_then(Value::as_object) {
+        None => Err("params must be an object".to_string()),
+        Some(params) if !params.is_empty() => Err("params must be empty".to_string()),
+        Some(_) => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1654,6 +1728,17 @@ mod tests {
         assert_eq!(operation["kind"], "query");
     }
 
+    #[test]
+    fn account_read_manifest_is_query() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        let operation = operations
+            .iter()
+            .find(|op| op["name"] == ACCOUNT_READ_OPERATION)
+            .unwrap();
+        assert_eq!(operation["kind"], "query");
+    }
+
     #[tokio::test]
     async fn push_submit_bind_principal_is_retained_by_epoch_and_removed() {
         let handler = test_handler();
@@ -1689,6 +1774,7 @@ mod tests {
                 storage_tx: std::sync::Mutex::new(None),
                 store: std::sync::Mutex::new(None),
                 push_device_reader: std::sync::Mutex::new(None),
+                account_credential_path: std::sync::Mutex::new(None),
                 push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),
@@ -2135,6 +2221,13 @@ mod tests {
         }
     }
 
+    fn error_code(outcome: HandlerOutcome) -> String {
+        match outcome {
+            HandlerOutcome::Error { code, .. } => code,
+            other => panic!("expected a handler error, got {other:?}"),
+        }
+    }
+
     fn test_identity_keypair(root: &Path) -> DeviceKeypair {
         let path = root.join("device.key");
         std::fs::create_dir_all(root).unwrap();
@@ -2179,6 +2272,126 @@ mod tests {
             HandlerOutcome::Error { code, .. } => assert_eq!(code, "fed_not_ready"),
             other => panic!("missing device key must be an execution error: {other:?}"),
         }
+    }
+
+    fn account_read_request(params: Value) -> Value {
+        json!({"method": ACCOUNT_READ_OPERATION, "params": params})
+    }
+
+    fn account_token(account_id: &str, expires_at_ms: &str) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let claims = json!({
+            "account_id": account_id,
+            "x25519_pubkey_hex": "ab".repeat(32),
+            "token_id": "token-id",
+            "token_version": "1",
+            "expires_at_ms": expires_at_ms,
+        });
+        format!(
+            "{}.test-signature",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        )
+    }
+
+    fn write_account_credential(path: &Path, device_token: &str) {
+        fed_module::rdv_control::write_credential(
+            path,
+            &fed_module::rdv_control::RendezvousCredential {
+                device_token: device_token.to_string(),
+                account_signing_key: fed_core::rdv::AccountSigningKeyPin {
+                    key_id: "test-key".to_string(),
+                    ed25519_pubkey_hex: "cd".repeat(32),
+                },
+                device_joined: Vec::new(),
+                acked_device_fingerprints: Vec::new(),
+                tombstones: Vec::new(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn local_account_read_returns_verbatim_expired_account_id_and_exact_fields() {
+        let root = temp_dir("account-read-expired-token");
+        let path = root.join("fed-device-token.json");
+        let account_id = "acct:Verbatim/é";
+        write_account_credential(&path, &account_token(account_id, "0"));
+
+        let response = response_value(handle_local_account_read_value(
+            &account_read_request(json!({})),
+            Some(&path),
+        ));
+        assert_eq!(response, json!({"account_id": account_id}));
+        assert_eq!(response.as_object().unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_account_read_without_credential_is_not_enrolled() {
+        let root = temp_dir("account-read-missing-credential");
+        let missing_path = root.join("missing.json");
+        assert_eq!(
+            error_code(handle_local_account_read_value(
+                &account_read_request(json!({})),
+                Some(&missing_path),
+            )),
+            "not_enrolled"
+        );
+
+        let empty_token_path = root.join("empty-token.json");
+        write_account_credential(&empty_token_path, "");
+        assert_eq!(
+            error_code(handle_local_account_read_value(
+                &account_read_request(json!({})),
+                Some(&empty_token_path),
+            )),
+            "not_enrolled"
+        );
+        assert_eq!(
+            error_code(handle_local_account_read_value(
+                &account_read_request(json!({})),
+                None,
+            )),
+            "not_enrolled"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_account_read_corrupt_credential_is_distinct_from_not_enrolled() {
+        let root = temp_dir("account-read-corrupt-credential");
+        let path = root.join("credential.json");
+        std::fs::write(&path, b"not json").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            error_code(handle_local_account_read_value(
+                &account_read_request(json!({})),
+                Some(&path),
+            )),
+            "credential_invalid"
+        );
+
+        write_account_credential(&path, "not-a-device-token");
+        assert_eq!(
+            error_code(handle_local_account_read_value(
+                &account_read_request(json!({})),
+                Some(&path),
+            )),
+            "credential_invalid"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_account_read_refuses_unknown_params() {
+        let error =
+            handle_local_account_read_value(&account_read_request(json!({"unknown": true})), None);
+        assert_eq!(error_code(error), "fed_bad_request");
     }
 
     #[tokio::test]

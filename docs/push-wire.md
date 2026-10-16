@@ -1119,6 +1119,16 @@ proof's message space.
    platform's payload limit, precisely so this surface does not become an
    Apple-shaped hole. Confirm rather than assume when a second platform lands.
 
+## Local account lookup: `callosum.account_read`
+
+A local consumer can request `{"method":"callosum.account_read","params":{}}`
+to read the account id from this Mac's rendezvous device credential. Callosum
+reloads the credential on every request and returns exactly `{"account_id":"…"}`;
+an expired bearer token still identifies the account. A missing credential or
+empty device token returns the typed `not_enrolled` refusal, while an unreadable
+or invalid credential returns `credential_invalid`. The query is local-only and
+is refused to federation peers even if an expose list names it.
+
 ## Local target discovery: `callosum.push_targets_read`
 
 Before each send, prefrontal-core requests

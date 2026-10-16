@@ -50,12 +50,14 @@ pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
 
 /// Locally-served operations that are never callable through federation.
 /// `identity_read` returns public values, but has no legitimate remote caller;
+/// `account_read` reveals which account this machine is enrolled in;
 /// `push_device_read` can expose account-scoped state; `peer_keys_read` would
 /// let a remote peer ask for another machine's sealing keys. The peer expose
 /// list is not trusted for any of them, so accidental entries cannot widen
 /// access.
 const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::IDENTITY_READ_OPERATION,
+    crate::ACCOUNT_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
     crate::PUSH_TARGETS_READ_OPERATION,
     crate::PUSH_SUBMIT_OPERATION,
@@ -7200,6 +7202,28 @@ mod tests {
         fwd.on_call(
             peer,
             management_call_with_boot_snapshot(peer, 1, "callosum", crate::IDENTITY_READ_OPERATION),
+        )
+        .await;
+
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn federated_account_read_is_refused_even_when_exposed() {
+        let profile = profile_with_expose(&format!(
+            r#"{{ "module": "callosum", "operation": "{}" }}"#,
+            crate::ACCOUNT_READ_OPERATION
+        ));
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("never-federate-account-read");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(
+            peer,
+            management_call_with_boot_snapshot(peer, 1, "callosum", crate::ACCOUNT_READ_OPERATION),
         )
         .await;
 

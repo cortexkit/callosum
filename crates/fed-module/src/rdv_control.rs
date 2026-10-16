@@ -3697,10 +3697,53 @@ fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Contro
     ControlError::Protocol(format!("websocket connect: {error}"))
 }
 
-pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
-    check_secret_file_permissions(path)?;
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("could not read rendezvous token '{}': {e}", path.display()))?;
+enum CredentialFileError {
+    NotFound(String),
+    Invalid(String),
+}
+
+impl CredentialFileError {
+    fn into_string(self) -> String {
+        match self {
+            Self::NotFound(message) | Self::Invalid(message) => message,
+        }
+    }
+}
+
+fn load_credential_file(path: &Path) -> Result<RendezvousCredential, CredentialFileError> {
+    match fs::metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CredentialFileError::NotFound(format!(
+                "could not stat rendezvous token '{}': {error}",
+                path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(CredentialFileError::Invalid(format!(
+                "could not stat rendezvous token '{}': {error}",
+                path.display()
+            )));
+        }
+    }
+    check_secret_file_permissions(path).map_err(CredentialFileError::Invalid)?;
+    let raw = fs::read_to_string(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            CredentialFileError::NotFound(format!(
+                "could not read rendezvous token '{}': {error}",
+                path.display()
+            ))
+        } else {
+            CredentialFileError::Invalid(format!(
+                "could not read rendezvous token '{}': {error}",
+                path.display()
+            ))
+        }
+    })?;
+    parse_credential_file(path, &raw).map_err(CredentialFileError::Invalid)
+}
+
+fn parse_credential_file(path: &Path, raw: &str) -> Result<RendezvousCredential, String> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
         serde_json::from_str(trimmed).map_err(|e| {
@@ -3715,6 +3758,25 @@ pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
             path.display()
         ))
     }
+}
+
+pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
+    load_credential_file(path).map_err(CredentialFileError::into_string)
+}
+
+/// Read the enrolled account id without treating token expiry as account loss.
+/// The bearer credential is reloaded for each call, so re-enrollment takes
+/// effect without restarting the module.
+pub fn account_id_from_credential_file(path: &Path) -> Result<Option<String>, String> {
+    let credential = match load_credential_file(path) {
+        Ok(credential) => credential,
+        Err(CredentialFileError::NotFound(_)) => return Ok(None),
+        Err(CredentialFileError::Invalid(error)) => return Err(error),
+    };
+    if credential.device_token.trim().is_empty() {
+        return Ok(None);
+    }
+    decode_device_token_account_id(&credential.device_token).map(Some)
 }
 
 pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
@@ -3857,15 +3919,28 @@ fn protect_credential_file(path: &Path) -> Result<(), String> {
     })
 }
 
-fn decode_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
+fn parse_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
     let (body, _) = token
         .split_once('.')
         .ok_or_else(|| ControlError::Protocol("invalid device token shape".to_string()))?;
     let bytes = URL_SAFE_NO_PAD
         .decode(body.as_bytes())
         .map_err(|e| ControlError::Protocol(format!("invalid device token body: {e}")))?;
-    let claims: DeviceTokenClaims = serde_json::from_slice(&bytes)
-        .map_err(|e| ControlError::Protocol(format!("invalid device token claims: {e}")))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ControlError::Protocol(format!("invalid device token claims: {e}")))
+}
+
+/// Decode the account claim with the same schema as rendezvous control. Token
+/// expiry is intentionally not checked because it ends cloud access, not the
+/// identity of the account this device was enrolled into.
+pub fn decode_device_token_account_id(token: &str) -> Result<String, String> {
+    parse_device_token_claims(token)
+        .map(|claims| claims.account_id)
+        .map_err(|error| format!("{error}"))
+}
+
+fn decode_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
+    let claims = parse_device_token_claims(token)?;
     if decimal_u64(claims.expires_at_ms.as_str())? <= unix_now_ms() {
         return Err(ControlError::CredentialExpired);
     }

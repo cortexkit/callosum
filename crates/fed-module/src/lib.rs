@@ -7,6 +7,9 @@
 /// Local management operation that reads this device's public federation identity.
 pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";
 
+/// Local management operation that reads the enrolled CortexKit account id.
+pub const ACCOUNT_READ_OPERATION: &str = "callosum.account_read";
+
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
