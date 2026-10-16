@@ -9,6 +9,7 @@ pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";
 
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
+pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
 
 /// Local management operation that submits a sealed push through rendezvous.
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";

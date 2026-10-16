@@ -173,6 +173,21 @@ fn caller_name(caller: Option<&Principal>) -> String {
         None => "unknown".into(),
     }
 }
+
+pub(super) fn authorize_caller(
+    caller: Option<&Principal>,
+    operation: &str,
+) -> Result<(), HandlerOutcome> {
+    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == PUSH_SUBMIT_CALLER)
+    {
+        Err(HandlerOutcome::Error {
+            code: "fed_not_authorized".into(),
+            message: format!("{operation} refuses caller {}", caller_name(caller)),
+        })
+    } else {
+        Ok(())
+    }
+}
 #[cfg(test)]
 pub(super) async fn handle(
     reader: Option<&PushDeviceReader>,
@@ -209,15 +224,8 @@ pub(super) async fn handle_value(
     let target = request["x25519_pubkey_hex"].as_str().unwrap();
     use sha2::Digest;
     let fingerprint = hex::encode(sha2::Sha256::digest(hex::decode(target).unwrap()));
-    let result = if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == PUSH_SUBMIT_CALLER)
-    {
-        HandlerOutcome::Error {
-            code: "fed_not_authorized".into(),
-            message: format!(
-                "callosum.push_submit refuses caller {}",
-                caller_name(caller)
-            ),
-        }
+    let result = if let Err(refusal) = authorize_caller(caller, PUSH_SUBMIT_OPERATION) {
+        refusal
     } else if let Some(reader) = reader {
         match load_push_credential(reader.credential_path.clone()).await {
             Err(_) => unavailable(),

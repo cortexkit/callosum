@@ -1119,6 +1119,32 @@ proof's message space.
    platform's payload limit, precisely so this surface does not become an
    Apple-shaped hole. Confirm rather than assume when a second platform lands.
 
+## Local target discovery: `callosum.push_targets_read`
+
+Before each send, prefrontal-core requests
+`{"method":"callosum.push_targets_read","params":{}}`. This local-only query
+accepts only the daemon-stamped `reserved:prefrontal-core` caller; other callers
+receive `fed_not_authorized`, and non-empty or non-object params receive
+`fed_bad_request`. It is never federated, even when exposed.
+
+The reply is `{"targets":[...]}`, ordered by fingerprint. Each entry contains
+`fingerprint` (32 lowercase hex), the operator profile `name` (or fingerprint
+when absent), `device_class: "phone"`, and `target_x25519_pubkey_hex` (64
+lowercase hex). Only effectively verified, non-tombstoned roster phones appear;
+simulators, Macs, unclassified, pending and revoked peers do not.
+
+Each entry's `push` is the validated hosted reply returned by
+`callosum.push_device_read` (`GET /v1/push/device/{target}` with the device
+credential), embedded unchanged. A failed lookup instead supplies
+`"error":{"code":"fed_target_unavailable","message":"could not read push device state"}`
+on that entry without failing other targets. Callosum reloads the roster and
+reads the worker on every call, with at most four concurrent lookups and the
+same validation and timeout as `callosum.push_device_read`. Nothing is cached.
+
+The transport key only names the target: the payload is sealed to
+`push.push_seal_pubkey`, **not** `target_x25519_pubkey_hex`. Generated discovery
+and refusal vectors live in `test-vectors/push-targets/`.
+
 ## Local producer operation: `callosum.push_submit`
 
 The producer path is **prefrontal-core → `callosum.push_submit` → hosted

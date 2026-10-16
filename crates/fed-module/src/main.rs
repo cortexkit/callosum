@@ -33,8 +33,12 @@ use fed_module::runtime::{
 };
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
-use fed_module::{cli, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION};
+use fed_module::{
+    cli, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
+    PUSH_TARGETS_READ_OPERATION,
+};
 mod push_submit;
+mod push_targets;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
@@ -367,6 +371,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: PUSH_DEVICE_READ_OPERATION.to_string(),
                     description: Some("Queries push-device state for a target public key through rendezvous access, exposing that device's state without changing federation state.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: PUSH_TARGETS_READ_OPERATION.to_string(),
+                    description: Some("Returns verified roster phones and their fresh hosted push state to prefrontal-core; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
             ],
@@ -825,7 +834,7 @@ impl ModuleHandler for FedModuleHandler {
                     .await
                     .expect("peer keys lookup task panicked")
             }
-            PUSH_SUBMIT_OPERATION => {
+            PUSH_SUBMIT_OPERATION | PUSH_TARGETS_READ_OPERATION => {
                 let handle = ctx.route_handle();
                 let caller = self
                     .state
@@ -840,7 +849,24 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                push_submit::handle_value(reader.as_ref(), caller.as_ref(), &request.value).await
+                if request.method == PUSH_TARGETS_READ_OPERATION {
+                    let runtime = self
+                        .state
+                        .peer_keys
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    push_targets::handle_value(
+                        reader.as_ref(),
+                        runtime.as_ref(),
+                        caller.as_ref(),
+                        &request.value,
+                    )
+                    .await
+                } else {
+                    push_submit::handle_value(reader.as_ref(), caller.as_ref(), &request.value)
+                        .await
+                }
             }
             PUSH_DEVICE_READ_OPERATION => {
                 let reader = self
@@ -1128,16 +1154,28 @@ async fn handle_local_push_device_read_value(
             };
         }
     };
-    match reader.read(&target_x25519_pubkey_hex).await {
+    match read_push_device(Some(reader), &target_x25519_pubkey_hex).await {
         Ok(body) => HandlerOutcome::Response(body),
-        Err(error) => {
-            tracing::warn!(target: "callosum", "callosum.push_device_read failed: {error}");
-            HandlerOutcome::Error {
-                code: "fed_target_unavailable".to_string(),
-                message: "could not read push device state".to_string(),
+        Err(error) => error,
+    }
+}
+
+async fn read_push_device(
+    reader: Option<&PushDeviceReader>,
+    target: &str,
+) -> Result<Vec<u8>, HandlerOutcome> {
+    if let Some(reader) = reader {
+        match reader.read(target).await {
+            Ok(body) => return Ok(body),
+            Err(error) => {
+                tracing::warn!(target: "callosum", "callosum.push_device_read failed: {error}");
             }
         }
     }
+    Err(HandlerOutcome::Error {
+        code: "fed_target_unavailable".to_string(),
+        message: "could not read push device state".to_string(),
+    })
 }
 
 fn local_management_method(value: &Value) -> Result<String, String> {
@@ -1603,6 +1641,17 @@ mod tests {
             .find(|op| op["name"] == PUSH_SUBMIT_OPERATION)
             .unwrap();
         assert_eq!(operation["kind"], "mutate");
+    }
+
+    #[test]
+    fn push_targets_manifest_is_query() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        let operation = operations
+            .iter()
+            .find(|op| op["name"] == PUSH_TARGETS_READ_OPERATION)
+            .unwrap();
+        assert_eq!(operation["kind"], "query");
     }
 
     #[tokio::test]

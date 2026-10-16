@@ -1,0 +1,387 @@
+use super::{push_submit, read_push_device, HandlerOutcome, PushDeviceReader, Value};
+use fed_module::runtime::{PushTarget, RendezvousRuntime};
+use fed_module::PUSH_TARGETS_READ_OPERATION;
+use futures_util::{stream, StreamExt};
+use subc_protocol::Principal;
+
+const LOOKUP_CONCURRENCY: usize = 4;
+
+fn validate_request(value: &Value) -> Result<(), HandlerOutcome> {
+    let error = if value["method"] != PUSH_TARGETS_READ_OPERATION {
+        Some("method must be callosum.push_targets_read")
+    } else {
+        match value["params"].as_object() {
+            None => Some("params must be an object"),
+            Some(params) if !params.is_empty() => Some("params must be empty"),
+            Some(_) => None,
+        }
+    };
+    match error {
+        Some(message) => Err(HandlerOutcome::Error {
+            code: "fed_bad_request".into(),
+            message: message.into(),
+        }),
+        None => Ok(()),
+    }
+}
+
+pub(super) async fn handle_value(
+    reader: Option<&PushDeviceReader>,
+    runtime: Option<&std::sync::Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    if let Err(refusal) = validate_request(value) {
+        return refusal;
+    }
+    if let Err(refusal) = push_submit::authorize_caller(caller, PUSH_TARGETS_READ_OPERATION) {
+        return refusal;
+    }
+    let Some(runtime) = runtime.cloned() else {
+        return HandlerOutcome::Error {
+            code: "fed_not_ready".into(),
+            message: "peer runtimes are not ready yet".into(),
+        };
+    };
+    let targets = tokio::task::spawn_blocking(move || runtime.push_targets_read())
+        .await
+        .expect("push targets roster lookup task panicked");
+    match targets {
+        Ok(targets) => lookup_targets(reader, targets).await,
+        Err(_) => HandlerOutcome::Error {
+            code: "fed_target_unavailable".into(),
+            message: "could not read push target roster".into(),
+        },
+    }
+}
+
+async fn lookup_targets(
+    reader: Option<&PushDeviceReader>,
+    targets: Vec<PushTarget>,
+) -> HandlerOutcome {
+    let replies = stream::iter(targets)
+        .map(|target| async move {
+            let reply = read_push_device(reader, &target.public_key.to_hex()).await;
+            (target, reply)
+        })
+        .buffered(LOOKUP_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    build_reply(replies)
+}
+
+fn build_reply(replies: Vec<(PushTarget, Result<Vec<u8>, HandlerOutcome>)>) -> HandlerOutcome {
+    let mut body = b"{\"targets\":[".to_vec();
+    for (index, (target, reply)) in replies.into_iter().enumerate() {
+        if index != 0 {
+            body.push(b',');
+        }
+        let mut entry = serde_json::json!({
+            "fingerprint": target.public_key.fingerprint(),
+            "name": target.name,
+            "device_class": "phone",
+            "target_x25519_pubkey_hex": target.public_key.to_hex(),
+        });
+        match reply {
+            Ok(push) => {
+                let mut bytes = serde_json::to_vec(&entry).unwrap();
+                bytes.pop();
+                body.extend_from_slice(&bytes);
+                // Preserve the validated worker JSON, including unknown fields and spacing.
+                body.extend_from_slice(b",\"push\":");
+                body.extend_from_slice(&push);
+                body.push(b'}');
+            }
+            Err(HandlerOutcome::Error { code, message }) => {
+                entry["error"] = serde_json::json!({"code": code, "message": message});
+                body.extend_from_slice(&serde_json::to_vec(&entry).unwrap());
+            }
+            Err(_) => unreachable!("push device lookup only returns typed errors"),
+        }
+    }
+    body.extend_from_slice(b"]}");
+    HandlerOutcome::Response(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{response_value, temp_dir, test_push_device_reader};
+    use fed_core::identity::PublicKey;
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::{mpsc, Semaphore},
+    };
+
+    fn request() -> Value {
+        json!({"method": PUSH_TARGETS_READ_OPERATION, "params": {}})
+    }
+
+    fn caller() -> Principal {
+        Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }
+    }
+
+    fn target(byte: u8, name: &str) -> PushTarget {
+        PushTarget {
+            public_key: PublicKey::from_hex(&hex::encode([byte; 32])).unwrap(),
+            name: name.into(),
+        }
+    }
+
+    fn ready() -> Vec<u8> {
+        format!(r#"{{ "state": "ready", "push_seal_pubkey": "{}", "routes": [{{"environment":"sandbox","platform_token":"{}"}}] }}"#, "e1".repeat(32), "d2".repeat(32)).into_bytes()
+    }
+
+    fn refusal(outcome: HandlerOutcome) -> Value {
+        match outcome {
+            HandlerOutcome::Error { code, message } => json!({"code":code,"message":message}),
+            other => panic!("expected typed refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn push_targets_refuses_nonempty_params_and_non_core_callers() {
+        for params in [
+            json!({"extra":1}),
+            json!({"target_x25519_pubkey_hex":"12".repeat(32)}),
+            json!(null),
+            json!([]),
+        ] {
+            let value = json!({"method":PUSH_TARGETS_READ_OPERATION,"params":params});
+            assert_eq!(
+                refusal(handle_value(None, None, Some(&caller()), &value).await)["code"],
+                "fed_bad_request"
+            );
+        }
+        for principal in [
+            None,
+            Some(Principal::Direct),
+            Some(Principal::Unverified),
+            Some(Principal::Reserved {
+                module_id: "insula".into(),
+            }),
+        ] {
+            let mut value = request();
+            value["principal"] = json!({"reserved":"prefrontal-core"});
+            assert_eq!(
+                refusal(handle_value(None, None, principal.as_ref(), &value).await)["code"],
+                "fed_not_authorized",
+                "only prefrontal-core may discover push targets"
+            );
+        }
+        assert_eq!(
+            refusal(handle_value(None, None, Some(&caller()), &request()).await)["code"],
+            "fed_not_ready"
+        );
+    }
+
+    async fn worker(
+        replies: Vec<(PushTarget, &'static str, Vec<u8>)>,
+        gate: Option<Arc<Semaphore>>,
+    ) -> (
+        String,
+        mpsc::UnboundedReceiver<String>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let maximum_task = Arc::clone(&maximum);
+        let task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            let replies = Arc::new(replies);
+            for _ in 0..replies.len() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let replies = Arc::clone(&replies);
+                let active = Arc::clone(&active);
+                let maximum = Arc::clone(&maximum_task);
+                let tx = tx.clone();
+                let gate = gate.clone();
+                tasks.spawn(async move {
+                    let mut headers = Vec::new();
+                    while !headers.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut chunk = [0;1024];
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        headers.extend_from_slice(&chunk[..n]);
+                    }
+                    let headers = String::from_utf8(headers).unwrap();
+                    assert!(headers.to_ascii_lowercase().contains("authorization: bearer test-device-bearer\r\n"));
+                    let (_, status, body) = replies.iter().find(|(target, _, _)| headers.starts_with(&format!("GET /v1/push/device/{} HTTP/1.1\r\n", target.public_key.to_hex()))).expect("worker received expected target");
+                    maximum.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tx.send(headers).unwrap();
+                    if let Some(gate) = gate {
+                        gate.acquire().await.unwrap().forget();
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap();
+            }
+        });
+        (format!("ws://{address}"), rx, maximum, task)
+    }
+
+    #[tokio::test]
+    async fn push_targets_worker_failure_is_isolated_and_success_is_verbatim() {
+        let root = temp_dir("push-targets-isolation");
+        let failed = target(0x21, "offline handset");
+        let good = target(0x32, "ready handset");
+        let raw = ready();
+        let (url, _events, _, task) = worker(
+            vec![
+                (failed.clone(), "503 Unavailable", b"ignored".to_vec()),
+                (good.clone(), "200 OK", raw.clone()),
+            ],
+            None,
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        let outcome = lookup_targets(Some(&reader), vec![failed.clone(), good.clone()]).await;
+        let HandlerOutcome::Response(bytes) = outcome else {
+            panic!("one worker failure must not fail the whole reply: {outcome:?}")
+        };
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["targets"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            value["targets"][0]["fingerprint"],
+            failed.public_key.fingerprint()
+        );
+        assert_eq!(
+            value["targets"][0]["error"],
+            json!({"code":"fed_target_unavailable","message":"could not read push device state"})
+        );
+        assert!(value["targets"][0].get("push").is_none());
+        assert_eq!(
+            value["targets"][1]["target_x25519_pubkey_hex"],
+            good.public_key.to_hex()
+        );
+        assert_eq!(
+            value["targets"][1]["push"],
+            serde_json::from_slice::<Value>(&raw).unwrap()
+        );
+        assert!(bytes.windows(raw.len()).any(|window| window == raw));
+        task.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_lookups_are_concurrent_bounded_and_ordered() {
+        let root = temp_dir("push-targets-concurrency");
+        let mut targets: Vec<_> = (1..=9).map(|n| target(n, &format!("phone-{n}"))).collect();
+        targets.sort_by_key(|t| t.public_key.fingerprint());
+        let gate = Arc::new(Semaphore::new(0));
+        let (url, mut events, maximum, task) = worker(
+            targets
+                .iter()
+                .map(|t| (t.clone(), "200 OK", b"{\"state\":\"no_route\"}".to_vec()))
+                .collect(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        let expected: Vec<_> = targets.iter().map(|t| t.public_key.fingerprint()).collect();
+        let lookup = tokio::spawn(async move { lookup_targets(Some(&reader), targets).await });
+        for _ in 0..4 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("four lookups must run concurrently")
+                .unwrap();
+        }
+        assert!(events.try_recv().is_err());
+        gate.add_permits(9);
+        let value = response_value(lookup.await.unwrap());
+        assert_eq!(maximum.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            value["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["fingerprint"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        task.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_worker_is_read_on_every_call() {
+        let root = temp_dir("push-targets-no-cache");
+        let phone = target(0x64, "fresh lookup handset");
+        let (url, mut events, _, task) = worker(
+            vec![
+                (phone.clone(), "200 OK", ready()),
+                (phone.clone(), "200 OK", ready()),
+            ],
+            None,
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        for _ in 0..2 {
+            let value = response_value(lookup_targets(Some(&reader), vec![phone.clone()]).await);
+            assert_eq!(value["targets"][0]["push"]["state"], "ready");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("each discovery call must read the worker")
+            .unwrap();
+        assert!(events.recv().await.is_some());
+        assert!(events.recv().await.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_generated_vectors_match() {
+        let raw = ready();
+        crate::validate_push_device_reply(&raw).unwrap();
+        let mut replies = vec![
+            (target(0x31, "fixture-ready-phone"), Ok(raw)),
+            (
+                target(0x42, "fixture-no-route-phone"),
+                Ok(b"{\"state\":\"no_route\"}".to_vec()),
+            ),
+            (
+                target(0x53, "fixture-unavailable-phone"),
+                read_push_device(None, &"53".repeat(32)).await,
+            ),
+        ];
+        replies.sort_by_key(|(target, _)| target.public_key.fingerprint());
+        let mixed = build_reply(replies);
+        let mut bad_params = request();
+        bad_params["params"] = json!({"unexpected":true});
+        let other = Principal::Direct;
+        let value = json!({
+            "cases":[
+                {"name":"ready-no-route-and-error", "request":request(), "caller":"reserved:prefrontal-core", "reply":response_value(mixed)},
+                {"name":"empty-roster", "request":request(), "caller":"reserved:prefrontal-core", "reply":response_value(build_reply(vec![]))},
+                {"name":"nonempty-params", "request":bad_params, "caller":"reserved:prefrontal-core", "refusal":refusal(handle_value(None, None, Some(&caller()), &bad_params).await)},
+                {"name":"wrong-caller", "request":request(), "caller":"direct", "refusal":refusal(handle_value(None, None, Some(&other), &request()).await)},
+            ]
+        });
+        let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/push-targets");
+        if std::env::var_os("UPDATE_PUSH_TARGETS_VECTORS").is_some() {
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("cases.json"), &generated).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("cases.json")).unwrap(),
+            generated
+        );
+    }
+}
