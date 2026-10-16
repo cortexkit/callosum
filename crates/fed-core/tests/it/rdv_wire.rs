@@ -362,6 +362,7 @@ fn registry_row() -> RegistryRow {
         ed25519_pubkey_hex: "22".repeat(32),
         name: "laptop".into(),
         platform: "macos".into(),
+        capabilities: Vec::new(),
         candidates: vec![
             public_candidate("203.0.120.10:7841"),
             lan_candidate("192.168.1.44:7841"),

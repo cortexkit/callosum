@@ -216,6 +216,9 @@ pub struct RegistryRow {
     pub ed25519_pubkey_hex: String,
     pub name: String,
     pub platform: String,
+    /// Worker-attested routing hints, never admission or trust gates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     pub candidates: Vec<Candidate>,
     pub last_seen_ms: DecimalString,
     pub online: bool,
@@ -243,6 +246,28 @@ impl RegistryRow {
     }
 
     fn validate_structure(&self) -> Result<(), MessageError> {
+        if self.capabilities.len() > 8 {
+            return Err(MessageError::Validation(
+                "registry row capabilities allows at most 8 tokens".into(),
+            ));
+        }
+        for token in &self.capabilities {
+            if !(1..=32).contains(&token.len())
+                || !token.as_bytes()[0].is_ascii_lowercase()
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(MessageError::Validation(
+                    "registry row capability token must match ^[a-z][a-z0-9-]{0,31}$".into(),
+                ));
+            }
+        }
+        if self.capabilities.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(MessageError::Validation(
+                "registry row capabilities must be sorted and unique".into(),
+            ));
+        }
         for candidate in &self.candidates {
             candidate.validate()?;
         }
@@ -1004,6 +1029,7 @@ impl ServerMessage {
 
 /// Decode and validate a signed payload after its raw envelope is authenticated.
 pub fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, MessageError> {
+    validate_registry_capability_shapes(&value)?;
     let payload: SignedPayload = serde_json::from_value(value)
         .map_err(|e| MessageError::Serde(format!("decode signed payload: {e}")))?;
     payload.validate()?;
@@ -1017,6 +1043,7 @@ pub fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, Message
 pub fn parse_signed_payload_value_tolerating_oversized_snapshot_rows(
     value: Value,
 ) -> Result<(SignedPayload, Vec<RegistryRow>), MessageError> {
+    validate_registry_capability_shapes(&value)?;
     if value.get("type").and_then(Value::as_str) == Some("registry_snapshot")
         && value
             .get("devices")
@@ -1051,6 +1078,40 @@ pub fn parse_signed_payload_value_tolerating_oversized_snapshot_rows(
     let payload = SignedPayload::RegistrySnapshot(snapshot);
     payload.validate()?;
     Ok((payload, dropped))
+}
+
+// Check the raw field before serde so malformed list shapes use the same typed
+// validation refusal as malformed tokens. Signature verification precedes this.
+fn validate_registry_capability_shapes(value: &Value) -> Result<(), MessageError> {
+    let validate_row = |row: &Value| {
+        if let Some(capabilities) = row.get("capabilities") {
+            if !capabilities
+                .as_array()
+                .is_some_and(|tokens| tokens.iter().all(Value::is_string))
+            {
+                return Err(MessageError::Validation(
+                    "registry row capabilities must be an array of strings".into(),
+                ));
+            }
+        }
+        Ok(())
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("registry_snapshot") => {
+            if let Some(rows) = value.get("devices").and_then(Value::as_array) {
+                for row in rows {
+                    validate_row(row)?;
+                }
+            }
+        }
+        Some("registry_delta" | "device_joined") => {
+            if let Some(row) = value.get("device") {
+                validate_row(row)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn deserialize_optional_u64_decimal<'de, D>(
@@ -1491,12 +1552,268 @@ mod tests {
             ed25519_pubkey_hex: "22".repeat(32),
             name: "device".to_string(),
             platform: "test".to_string(),
+            capabilities: Vec::new(),
             candidates,
             last_seen_ms: DecimalString::from(1),
             online: true,
             reenrolled_after_tombstone: false,
             enrollment_id: String::new(),
             supersession_generation: None,
+        }
+    }
+
+    struct CapabilityCase {
+        name: &'static str,
+        capabilities: Option<Value>,
+        validation_message: Option<&'static str>,
+    }
+
+    fn capability_cases() -> Vec<CapabilityCase> {
+        let charset = "registry row capability token must match ^[a-z][a-z0-9-]{0,31}$";
+        let order = "registry row capabilities must be sorted and unique";
+        let shape = "registry row capabilities must be an array of strings";
+        [
+            ("absent", None, None),
+            ("empty-list", Some(serde_json::json!([])), None),
+            ("fed-serve", Some(serde_json::json!(["fed-serve"])), None),
+            (
+                "eight-valid-tokens",
+                Some(serde_json::json!([
+                    "a",
+                    "a-",
+                    "a0",
+                    "b",
+                    "c",
+                    "d",
+                    "fed-serve",
+                    "z".repeat(32)
+                ])),
+                None,
+            ),
+            (
+                "unknown-well-formed",
+                Some(serde_json::json!(["future-route-v2"])),
+                None,
+            ),
+            (
+                "unsorted",
+                Some(serde_json::json!(["z", "fed-serve"])),
+                Some(order),
+            ),
+            (
+                "duplicate",
+                Some(serde_json::json!(["fed-serve", "fed-serve"])),
+                Some(order),
+            ),
+            (
+                "nine-tokens",
+                Some(serde_json::json!([
+                    "a", "b", "c", "d", "e", "f", "g", "h", "i"
+                ])),
+                Some("registry row capabilities allows at most 8 tokens"),
+            ),
+            (
+                "uppercase",
+                Some(serde_json::json!(["Fed-serve"])),
+                Some(charset),
+            ),
+            (
+                "bad-charset",
+                Some(serde_json::json!(["fed_serve"])),
+                Some(charset),
+            ),
+            (
+                "bad-first-character",
+                Some(serde_json::json!(["0fed"])),
+                Some(charset),
+            ),
+            (
+                "thirty-three-characters",
+                Some(serde_json::json!(["a".repeat(33)])),
+                Some(charset),
+            ),
+            ("empty-token", Some(serde_json::json!([""])), Some(charset)),
+            (
+                "non-array",
+                Some(serde_json::json!("fed-serve")),
+                Some(shape),
+            ),
+            ("null", Some(Value::Null), Some(shape)),
+            (
+                "non-string-token",
+                Some(serde_json::json!([true])),
+                Some(shape),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, capabilities, validation_message)| CapabilityCase {
+            name,
+            capabilities,
+            validation_message,
+        })
+        .collect()
+    }
+
+    fn capability_payload(case: &CapabilityCase, kind: &str) -> Value {
+        let mut row = serde_json::to_value(registry_row(Vec::new())).unwrap();
+        if let Some(capabilities) = &case.capabilities {
+            row["capabilities"] = capabilities.clone();
+        }
+        match kind {
+            "registry_snapshot" => serde_json::json!({
+                "type": kind, "server_seq": "1", "devices": [row]
+            }),
+            "registry_delta" => serde_json::json!({
+                "type": kind, "server_seq": "1", "change": "updated", "device": row
+            }),
+            "device_joined" => serde_json::json!({
+                "type": kind, "server_seq": "1", "issued_at_ms": "1", "device": row
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    fn check_capability_result(
+        case: &CapabilityCase,
+        result: Result<SignedPayload, MessageError>,
+    ) -> Option<String> {
+        if let Some(expected) = case.validation_message {
+            match result {
+                Err(MessageError::Validation(message)) => {
+                    assert_eq!(message, expected, "{}: wrong validation message", case.name);
+                    Some(message)
+                }
+                other => panic!(
+                    "{}: expected Validation({expected}), got {other:?}",
+                    case.name
+                ),
+            }
+        } else {
+            let payload = result.unwrap_or_else(|error| {
+                panic!(
+                    "{}: well-formed capabilities must be accepted: {error}",
+                    case.name
+                )
+            });
+            let row = match payload {
+                SignedPayload::RegistrySnapshot(snapshot) => {
+                    snapshot.devices.into_iter().next().unwrap()
+                }
+                SignedPayload::RegistryDelta(delta) => delta.device,
+                SignedPayload::DeviceJoined(joined) => joined.device,
+                _ => unreachable!(),
+            };
+            let expected: Vec<String> = case
+                .capabilities
+                .clone()
+                .map(|value| serde_json::from_value(value).unwrap())
+                .unwrap_or_default();
+            assert_eq!(
+                row.capabilities, expected,
+                "{}: decoded capabilities",
+                case.name
+            );
+            None
+        }
+    }
+
+    fn check_capability_case(name: &str) {
+        let case = capability_cases()
+            .into_iter()
+            .find(|case| case.name == name)
+            .unwrap();
+        check_capability_result(
+            &case,
+            parse_signed_payload_value(capability_payload(&case, "registry_snapshot")),
+        );
+    }
+
+    #[test]
+    fn registry_capabilities_reject_unsorted() {
+        check_capability_case("unsorted");
+    }
+
+    #[test]
+    fn registry_capabilities_reject_nine_tokens() {
+        check_capability_case("nine-tokens");
+    }
+
+    #[test]
+    fn registry_capabilities_reject_bad_charset() {
+        check_capability_case("bad-charset");
+    }
+
+    #[test]
+    fn registry_capabilities_accept_unknown_well_formed() {
+        check_capability_case("unknown-well-formed");
+    }
+
+    #[test]
+    fn registry_capabilities_generated_vectors_match() {
+        let mut generated = String::new();
+        for case in capability_cases() {
+            let payload = capability_payload(&case, "registry_snapshot");
+            let raw = canonical_json(&payload).unwrap();
+            let message = check_capability_result(
+                &case,
+                parse_signed_payload_value(json::parse(raw.as_bytes()).unwrap()),
+            );
+            generated.push_str(
+                &serde_json::to_string(&serde_json::json!({
+                    "name": case.name,
+                    "raw": raw,
+                    "outcome": if message.is_some() { "refuse" } else { "accept" },
+                    "validation_message": message,
+                }))
+                .unwrap(),
+            );
+            generated.push('\n');
+            for kind in ["registry_snapshot", "registry_delta", "device_joined"] {
+                let value = capability_payload(&case, kind);
+                check_capability_result(&case, parse_signed_payload_value(value.clone()));
+                check_capability_result(
+                    &case,
+                    parse_signed_payload_value_tolerating_oversized_snapshot_rows(value).map(
+                        |(payload, dropped)| {
+                            assert!(dropped.is_empty());
+                            payload
+                        },
+                    ),
+                );
+            }
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/rdv-wire/registry-capabilities.jsonl");
+        if std::env::var_os("UPDATE_REGISTRY_CAPABILITIES_VECTORS").is_some() {
+            std::fs::write(&path, &generated).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+    }
+
+    #[test]
+    fn registry_capabilities_verify_before_defaulting_or_omitting_empty() {
+        let key = AccountSigningKeyPair::from_seed("test-key", [0x33; 32]);
+        for case in capability_cases()
+            .into_iter()
+            .filter(|case| case.validation_message.is_none())
+        {
+            let payload = capability_payload(&case, "registry_snapshot");
+            let envelope = RawSignedEnvelope {
+                sig_hex: key.sign_value(&payload).unwrap(),
+                key_id: key.key_id().to_string(),
+                payload,
+            };
+            let raw = canonical_json(&ServerMessage::Signed(envelope)).unwrap();
+            let ServerMessage::Signed(envelope) = parse_server_message(raw.as_bytes()).unwrap()
+            else {
+                panic!("expected signed envelope");
+            };
+            let verified = envelope.verify(&key.pin()).unwrap();
+            check_capability_result(&case, Ok(verified.payload.clone()));
+            if case.name == "absent" || case.name == "empty-list" {
+                let serialized = serde_json::to_value(verified.payload).unwrap();
+                assert!(serialized["devices"][0].get("capabilities").is_none());
+            }
         }
     }
 
