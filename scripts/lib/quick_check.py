@@ -14,6 +14,7 @@ import sys
 E2E_PATHS = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/*",
     "crates/fed-core/src/session.rs", "crates/fed-core/src/transport.rs",
+    "crates/fed-core/src/frame.rs",
     "crates/fed-module/src/runtime.rs", "crates/fed-module/src/forwarder.rs",
     "crates/fed-module/src/store.rs", "crates/fed-module/src/subc.rs",
     "crates/fed-module/src/main.rs", "crates/*/migrations/*",

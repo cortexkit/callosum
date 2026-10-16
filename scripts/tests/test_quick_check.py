@@ -19,7 +19,8 @@ spec.loader.exec_module(quick)
 
 class SelectionTests(unittest.TestCase):
     def test_critical_paths_require_daemons(self):
-        for path in ("crates/fed-core/src/session.rs", "crates/fed-module/src/runtime.rs",
+        for path in ("crates/fed-core/src/session.rs", "crates/fed-core/src/frame.rs",
+                     "crates/fed-module/src/runtime.rs",
                      "crates/fed-module/src/forwarder.rs", "crates/fed-module/src/store.rs",
                      "crates/fed-module/migrations/008.sql", "crates/fed-module/tests/common/mod.rs",
                      "scripts/e2e-gates.sh", "Cargo.lock"):
