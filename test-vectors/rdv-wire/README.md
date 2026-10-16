@@ -61,6 +61,17 @@ agree on behaviour.
   candidate limits. Rust asserts its exported wire constants match this file;
   the worker conformance runner pins the same values and its socket tests
   prove the worker accepts the public boundary and refuses one more.
+- `registry-capabilities.jsonl` — Rust-generated parser cases, each
+  `{name, raw, outcome, validation_message}`. `raw` is a canonical unsigned
+  registry-snapshot payload to decode AFTER envelope verification; `outcome`
+  is `accept` or `refuse`, and `validation_message` is null on acceptance or
+  the exact typed validation refusal. Covers legacy absence, empty and populated
+  lists, token/count/order boundaries, and forward-compatible unknown tokens.
+  Rust also checks the same rows in deltas and join notifications, including
+  the tolerant snapshot parser. Regenerate with
+  `UPDATE_REGISTRY_CAPABILITIES_VECTORS=1 cargo test --locked -p fed-core --lib
+  rdv::message::tests::registry_capabilities_generated_vectors_match`; without
+  the environment variable the test byte-compares the committed output.
 - `device-record.jsonl` — device-record assertions, authored in TypeScript:
   the rendezvous worker's signed statement of a device's enrolled keys and
   device epoch, signed with the worker's cloud signing key. The lines cover
@@ -80,6 +91,7 @@ the loop is bidirectional (TS verifies Rust-signed, Rust verifies TS-signed).
 The fixed keypair lives in `signing-key.json` (test-only, never a real
 device or account key).
 
-These files are hand-authored and normative. Regenerating `canonical`
+Except for the explicitly producer-generated and Rust-generated files above,
+these files are hand-authored and normative. Regenerating `canonical`
 strings from an implementation would let a buggy canonicalizer define its
 own truth; edits here are reviewed as a spec change.

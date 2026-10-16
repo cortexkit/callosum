@@ -100,8 +100,12 @@ All rdv-wire JSON (HTTP bodies, WS text messages, signed payloads):
   wherever it appears) and `tombstone`.** These carry the lineage and
   revocation state that decides admission (§13a "Lineage fields travel
   together", and `.cortexkit/internal-docs/designs/t1-tombstone-supersession.md` §9), so a change to them
-  must never be silently ignored by an older client. It goes through an
-  explicit capability gate and a worker-first rollout instead.
+  must never be silently ignored by an older client. Changes to admission or
+  revocation go through an explicit capability gate and a worker-first rollout.
+  The `capabilities` routing-hint
+  member (§5.2) requires readers to deploy before the worker emits it because
+  older row readers refuse the new field. It does not relax either shape's
+  unknown-field refusal or change admission semantics.
 - **Producer rule for every other signed payload type:** a field added
   to an existing type MUST be one an older client can safely ignore, so
   its absence means exactly what an older client does. Anything that
@@ -195,14 +199,22 @@ x25519_proof = HMAC-SHA256(
     msg = context_hash )
 ```
 
-Contexts per surface (all strings; all fields required unless marked optional):
+Contexts per surface (strings except the `capabilities` array; all fields
+required unless marked optional):
 
 - `enroll` — `{domain:"rdv-v1/enroll", account_id, challenge_id, nonce,
   server_eph_x25519_pubkey, x25519_pubkey_hex, ed25519_pubkey_hex,
   device_name, platform}`, plus `push_seal_pubkey_hex` **when and only when the
-  device supplied one on the challenge**.
+  device supplied one on the challenge**, and `capabilities` **when and only
+  when the device supplied that member on the challenge**. `capabilities` is
+  a member of this same context object, not a nested metadata object or a
+  suffix outside the hash. Its value is the exact validated array (§5.2);
+  canonical key sorting places it immediately after `account_id` and before
+  `challenge_id`. An explicit `[]` is included in both proofs. When absent,
+  the member is omitted entirely, not defaulted into the context, so the
+  transcript is byte-identical to enrollment without this extension.
   Canonicalization is over PRESENT keys sorted by UTF-8 byte order and the key
-  names are inside the hashed bytes, so the optional member needs no position
+  names are inside the hashed bytes, so optional members need no fixed position
   and a name mismatch fails at the first enrollment rather than at first use.
   Two rules that are not derivable from the field list:
   1. **The server builds this context from the STORED CHALLENGE, never from the
@@ -251,6 +263,12 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 
 1. `challenge` request: `{account_jwt}` (header), body
    `{x25519_pubkey_hex, ed25519_pubkey_hex, device_name, platform}`.
+   The client MAY also supply `capabilities`, with the format and limits of
+   §5.2. The DO validates and stores the list and its presence with the
+   challenge, alongside `device_name` and `platform`. The DO includes these
+   stored values in the context signed and MACed by the §2.3 proofs.
+   A malformed list is refused with HTTP 400. Absence leaves the legacy
+   proof transcript unchanged and enrolls a row with no advertised capabilities.
    The Worker verifies the JWT via the AccountVerifier (CKCRED JWKS in
    production; §1 R7 governs dev), resolves `account_id`, and forwards
    to that account's DO, which stores a challenge row (§2.4) binding
@@ -384,6 +402,18 @@ device's live control-WS (`4001 revoked`), invalidates unconsumed relay
 grants, and **pushes a revoke RPC to every RelayDO holding a live pipe
 for the device** (§7.5); pipes MUST close within 5 s of the push.
 There is no two-valid-token window (design [#10]).
+
+### 3.5 Updating capabilities
+
+`PUT /v1/device/capabilities` with `Authorization: Bearer <device_token>`
+and body `{capabilities:[<token>, …]}` replaces the caller's OWN registry
+row's entire list. The caller is resolved from the authenticated device
+token; the request cannot name another device. The list is required and
+MUST satisfy §5.2, including sorted order and uniqueness; `[]` clears it.
+A missing or malformed list is refused with HTTP 400 without changing the
+row. The worker fans out the full updated row in a signed `registry_delta`
+with `change:"updated"`, under the §5.2 coalescing rules. This metadata-only
+update grants no admission or trust authority.
 
 ## 4. Control WebSocket
 
@@ -600,9 +630,28 @@ own PoP; a forged grant fails at the relay), `refusal`, pongs.
 
 Entry per design §5.2 (pubkey, name, platform, candidates with
 kind/addr/generation/observed_at_ms/expires_at_ms, last_seen_ms,
-online) plus `ed25519_pubkey_hex` and `reenrolled_after_tombstone`.
+online) plus `ed25519_pubkey_hex`, `reenrolled_after_tombstone`, and
+`capabilities`.
 Rules:
 
+- `capabilities` is an optional array of at most 8 strings. Every token
+  MUST match `^[a-z][a-z0-9-]{0,31}$` (1–32 ASCII bytes). Tokens MUST be
+  unique and sorted ascending by byte order. Receivers MUST refuse a
+  non-array, non-string element, malformed token, duplicate, unsorted list,
+  or list over the limit; they MUST NOT sort, deduplicate, or normalize it.
+  Absence means `[]`. Readers MUST accept unknown well-formed tokens and
+  ignore their meaning rather than refuse the row.
+- `fed-serve` means the device runs a fed-wire listener that accepts paired
+  dials. Like `platform`, capabilities are advisory, worker-attested routing
+  hints, NEVER admission or trust gates. They do not prove reachability or
+  a peer's identity. A dialing phone still pins the serving peer's static
+  X25519 transport key at pairing and authenticates the transport against
+  that pin; a capability cannot replace pairing or widen trust.
+- **Deployment order:** deploy readers (callosum and the iOS SDK) before
+  the worker emits `capabilities` in any row, including snapshots, deltas,
+  and join notifications. Older strict row readers refuse the new field.
+  Clients send capabilities at enrollment or via §3.5 only after the worker
+  supports them. Absence remains valid throughout the rollout.
 - The `public` candidate is server-stamped from the control-WS's
   observed source IP + the device's advertised listen port (§5.6); a
   device-supplied `public` is overwritten unconditionally (design #9).
@@ -996,10 +1045,11 @@ one:
   behind carrier NAT has no dialable endpoint to offer and is not expected to
   acquire one.
 
-**Consumers MAY therefore treat candidate-emptiness as the serving/dial-only
-discriminator, and MUST NOT use the `platform` or `name` fields for it.** Those
-are enrollment-bound strings the enroller chose; nothing validates their values,
-so they carry a convention rather than a property.
+**Consumers use `fed-serve` in `capabilities` (§5.2) to identify devices
+advertising acceptance of paired fed-wire dials, and MUST NOT infer that from
+`platform` or `name`.** Candidate presence describes available routes, not
+an advertised listener capability. An absent capabilities field advertises
+no such capability; it is not an admission or trust failure.
 
 ### 6.6 `relay_open` → `relay_grant`
 
@@ -1325,7 +1375,7 @@ challenges), and HTTP-response payloads are outside the server_seq
 domain (§4 scope rule).
 
 Shared **registry row**: `{x25519_pubkey_hex, ed25519_pubkey_hex, name,
-platform, candidates:[<candidate>], last_seen_ms, online,
+platform, capabilities?:[<token>], candidates:[<candidate>], last_seen_ms, online,
 reenrolled_after_tombstone}`. **Candidate**: `{kind, provenance,
 addr?, generation, observed_at_ms, expires_at_ms}` — `provenance` is
 mandatory on every kind (`"observed"|"self_reported"`); `addr` stays

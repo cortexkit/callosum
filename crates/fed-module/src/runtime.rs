@@ -21843,6 +21843,7 @@ mod tests {
             ed25519_pubkey_hex: "22".repeat(32),
             name: "peer".to_string(),
             platform: "test".to_string(),
+            capabilities: Vec::new(),
             candidates: Vec::new(),
             last_seen_ms: DecimalString::from(1),
             online: true,

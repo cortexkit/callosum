@@ -5438,6 +5438,7 @@ mod tests {
             ed25519_pubkey_hex: "22".repeat(32),
             name: "peer".to_string(),
             platform: "test".to_string(),
+            capabilities: Vec::new(),
             candidates,
             last_seen_ms: DecimalString::new("4102444700000").unwrap(),
             online: true,
