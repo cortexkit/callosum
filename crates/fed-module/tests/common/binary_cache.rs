@@ -196,10 +196,17 @@ mod tests {
         // Cargo's output directly fails here. Testing the shared helper alone
         // with a fixture binary would not catch that.
         let program = super::super::ckdev_callosum();
-        // Unix publication deliberately uses /tmp rather than TMPDIR to avoid
-        // per-user execution assessment delays. Windows uses its native temp root.
-        #[cfg(unix)]
+        // macOS publication uses /tmp rather than the per-user TMPDIR, which
+        // would add execution assessment delays. Other Unix hosts publish under
+        // an absolute TMPDIR when one is set (a build server gives each job its
+        // own), else /tmp. Windows uses its native temp root.
+        #[cfg(target_os = "macos")]
         let temp_root = PathBuf::from("/tmp");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let temp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         #[cfg(windows)]
         let temp_root = std::env::temp_dir();
         assert!(
