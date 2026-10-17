@@ -281,6 +281,34 @@ federation. The record contains the listener details and a truncated transport-k
 fingerprint, never the raw key, but turn the flag off when that participation
 disclosure is inappropriate for the LAN.
 
+### Enrolling a computer in the account
+
+A computer joins the account's rendezvous registry with `ck callosum enroll`,
+which needs a fresh human sign-in by the account holder. The rendezvous refuses
+machine-key tokens here on purpose: adding a device to the account's dialable
+roster must not be possible with a stolen machine key. The sign-in token lives
+15 minutes, so enroll straight after signing in. Pass it in an owner-only file
+(`--account-file`), never on the command line, where other local users could
+read it with `ps`.
+
+```sh
+# 1. Sign in (add --no-browser on a headless machine; approve on any device).
+ck account human-token --output ~/.local/state/cortexkit/account/enroll.jwt
+#    Older ck-account builds without human-token: ck-account login --method github
+#    writes ~/.local/state/cortexkit/account/account.jwt instead.
+
+# 2. Enroll within 15 minutes.
+ck callosum enroll <device-token-path> --key <device-key-path> \
+  --control-url https://rdv.cortexkit.io \
+  --account-file ~/.local/state/cortexkit/account/enroll.jwt \
+  --device-name "<name the phone shows>" --platform macos
+```
+
+The profile's `rendezvous` block must point `device_token_path` at the same
+file the enroll writes. After the next control connection, the log shows
+`rendezvous lists this device's capabilities: ["fed-serve"]`, which is what
+makes the computer appear in the phone's "Add a computer" list.
+
 ## 4. Daemon config
 
 Both machines run the fed-module supervised, with managed storage and the
