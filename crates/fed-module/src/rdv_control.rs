@@ -57,6 +57,8 @@ use crate::{
 };
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
+const FED_SERVE_CAPABILITY: &str = "fed-serve";
 
 /// The advertiser and dialers share one observed interface view. An empty
 /// snapshot keeps LAN dialing closed until an enumeration succeeds.
@@ -188,6 +190,9 @@ struct SessionState {
     /// nothing to dial, and no code path errors. Tracking it lets the snapshot
     /// boundary say so out loud.
     saw_self_row: bool,
+    /// At most one capability update attempt per connection, including when the
+    /// token already exists or the eight-token limit leaves no room to add it.
+    capability_update_checked: bool,
     requested: HashMap<PublicKey, RequestedConnect>,
     inflight_seq: HashMap<u64, PublicKey>,
     connect_retries: VecDeque<PublicKey>,
@@ -250,6 +255,7 @@ impl SessionState {
             seq: 0,
             local_candidates: Vec::new(),
             saw_self_row: false,
+            capability_update_checked: false,
             requested: HashMap::new(),
             inflight_seq: HashMap::new(),
             connect_retries: VecDeque::new(),
@@ -1505,6 +1511,13 @@ where
                 is_snapshot,
             } = authenticated;
             log_dropped_registry_rows(&dropped_registry_rows, context.shared.keypair.public());
+            let local_pubkey = context.shared.keypair.public();
+            let self_row_capabilities = match &payload {
+                SignedPayload::RegistrySnapshot(snapshot) => {
+                    registry_self_row_capabilities(&snapshot.devices, local_pubkey)
+                }
+                _ => None,
+            };
             handle_signed_payload(
                 ws,
                 context.shared,
@@ -1514,6 +1527,14 @@ where
                 join_event_id.as_deref(),
             )
             .await?;
+            if let Some(capabilities) = self_row_capabilities {
+                maybe_announce_capabilities(
+                    state,
+                    &capabilities,
+                    &context.config.control_url,
+                    &context.credential.device_token,
+                );
+            }
             if is_snapshot {
                 drain_ack_outbox(ws, context.shared, state).await?;
             }
@@ -1865,6 +1886,113 @@ where
         state.clear_connect_state(peer);
     }
     Ok(())
+}
+
+fn needs_fed_serve_capability_update(capabilities: &[String]) -> bool {
+    !capabilities
+        .iter()
+        .any(|capability| capability == FED_SERVE_CAPABILITY)
+}
+
+fn registry_self_row_capabilities(
+    rows: &[RegistryRow],
+    local_pubkey: PublicKey,
+) -> Option<Vec<String>> {
+    rows.iter().find_map(|row| {
+        (PublicKey::from_hex(&row.x25519_pubkey_hex).ok() == Some(local_pubkey))
+            .then(|| row.capabilities.clone())
+    })
+}
+
+fn capabilities_update_url(control_url: &str) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(control_url).map_err(|error| error.to_string())?;
+    let scheme = match url.scheme() {
+        "wss" | "https" => "https",
+        "ws" | "http" => "http",
+        other => return Err(format!("unsupported control URL scheme {other}")),
+    };
+    url.set_scheme(scheme)
+        .map_err(|_| "could not set HTTP scheme".to_string())?;
+    url.set_path("/v1/device/capabilities");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn maybe_announce_capabilities(
+    state: &mut SessionState,
+    current: &[String],
+    control_url: &str,
+    device_token: &str,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if state.capability_update_checked {
+        return None;
+    }
+    state.capability_update_checked = true;
+    if !needs_fed_serve_capability_update(current) {
+        return None;
+    }
+
+    let mut capabilities = current.to_vec();
+    capabilities.push(FED_SERVE_CAPABILITY.to_string());
+    capabilities.sort_unstable();
+    capabilities.dedup();
+    if capabilities.len() > 8 {
+        tracing::warn!(target: "rdv-control",
+            "cannot add fed-serve to rendezvous capabilities: the self-row already has eight other tokens"
+        );
+        return None;
+    }
+    let url = match capabilities_update_url(control_url) {
+        Ok(url) => url,
+        Err(error) => {
+            tracing::warn!(target: "rdv-control", "could not build capabilities update URL: {error}");
+            return None;
+        }
+    };
+    let device_token = device_token.to_string();
+
+    // This detached request is deliberately bounded so an HTTP refusal or a
+    // stalled endpoint cannot interrupt the authenticated control websocket.
+    Some(tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(CAPABILITIES_UPDATE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(target: "rdv-control", "could not build capabilities update client: {error}");
+                return;
+            }
+        };
+        let request = client
+            .put(url)
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({"capabilities": capabilities}))
+            .send();
+        let response = match tokio::time::timeout(CAPABILITIES_UPDATE_TIMEOUT, request).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "rdv-control", "rendezvous capabilities update failed: {error}");
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(target: "rdv-control", "rendezvous capabilities update timed out");
+                return;
+            }
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            tracing::info!(target: "rdv-control",
+                "rendezvous does not support capability updates yet (404); will retry on the next control connection"
+            );
+        } else if !status.is_success() {
+            tracing::warn!(target: "rdv-control",
+                "rendezvous refused capabilities update with HTTP {status}; will retry on the next control connection"
+            );
+        }
+    }))
 }
 
 async fn handle_signed_payload<W>(
@@ -4257,6 +4385,143 @@ mod tests {
         },
         subc::{CatalogClient, ConsumerDispatchShared},
     };
+
+    async fn mock_capabilities_server(
+        status: u16,
+    ) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 2048];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0, "client closed before sending the request");
+                bytes.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= header_end + 4 + content_length {
+                    break header_end;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let body_start = header_end + 4;
+            let body = serde_json::from_slice(&bytes[body_start..body_start + content_length])
+                .expect("capabilities request must contain JSON");
+            let (reason, response_body) = if status == 404 {
+                ("Not Found", "")
+            } else {
+                ("OK", r#"{"ok":true}"#)
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            (headers, body)
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn missing_fed_serve_capability_is_announced_with_sorted_union() {
+        let (base, server) = mock_capabilities_server(200).await;
+        let mut state = SessionState::new();
+        let local_pubkey = DeviceKeypair::generate().unwrap().public();
+        let mut peer_row = registry_row(DeviceKeypair::generate().unwrap().public(), Vec::new());
+        peer_row.capabilities = vec![FED_SERVE_CAPABILITY.to_string()];
+        let mut self_row = registry_row(local_pubkey, Vec::new());
+        self_row.capabilities = vec!["alpha".to_string(), "z-other".to_string()];
+        let rows = [peer_row, self_row];
+        let current = registry_self_row_capabilities(&rows, local_pubkey)
+            .expect("snapshot must locate this device's row");
+        let request = maybe_announce_capabilities(
+            &mut state,
+            &current,
+            &format!("ws://{}/v1/ws", base.trim_start_matches("http://")),
+            "device-token-test",
+        )
+        .expect("missing fed-serve must schedule a PUT");
+        assert!(
+            maybe_announce_capabilities(
+                &mut state,
+                &current,
+                &format!("ws://{}/v1/ws", base.trim_start_matches("http://")),
+                "device-token-test",
+            )
+            .is_none(),
+            "a session must schedule at most one PUT"
+        );
+
+        let (headers, body) = server.await.unwrap();
+        request.await.unwrap();
+        let lower_headers = headers.to_ascii_lowercase();
+        assert!(lower_headers.starts_with("put /v1/device/capabilities http/1.1"));
+        assert!(lower_headers.contains("authorization: bearer device-token-test"));
+        assert_eq!(
+            body["capabilities"],
+            serde_json::json!(["alpha", "fed-serve", "z-other"])
+        );
+    }
+
+    #[test]
+    fn existing_fed_serve_capability_needs_no_announcement() {
+        let mut state = SessionState::new();
+        let local_pubkey = DeviceKeypair::generate().unwrap().public();
+        let mut peer_row = registry_row(DeviceKeypair::generate().unwrap().public(), Vec::new());
+        peer_row.capabilities = vec!["alpha".to_string()];
+        let mut self_row = registry_row(local_pubkey, Vec::new());
+        self_row.capabilities = vec![FED_SERVE_CAPABILITY.to_string()];
+        let rows = [peer_row, self_row];
+        let current = registry_self_row_capabilities(&rows, local_pubkey)
+            .expect("snapshot must locate this device's row");
+        assert!(maybe_announce_capabilities(
+            &mut state,
+            &current,
+            "https://control.example/v1/ws",
+            "device-token-test",
+        )
+        .is_none());
+        assert!(state.capability_update_checked);
+    }
+
+    #[tokio::test]
+    async fn capabilities_404_is_harmless_to_the_control_session() {
+        let (base, server) = mock_capabilities_server(404).await;
+        let mut state = SessionState::new();
+        let request = maybe_announce_capabilities(
+            &mut state,
+            &[],
+            &format!("ws://{}/v1/ws", base.trim_start_matches("http://")),
+            "device-token-test",
+        )
+        .expect("missing fed-serve must schedule a PUT");
+        server.await.unwrap();
+        request.await.unwrap();
+        assert_eq!(state.next_seq().unwrap().as_str(), "1");
+    }
 
     /// Replays the reconnect loop's backoff arithmetic (minus jitter) over a
     /// series of session lengths, returning the base wait before each redial.

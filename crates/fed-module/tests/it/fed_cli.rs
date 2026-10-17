@@ -3120,6 +3120,7 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
     assert_eq!(persisted_push_seal.public().to_hex(), push_seal_pubkey_hex);
     assert_eq!(challenge_request.device_name, "Alice Laptop");
     assert_eq!(challenge_request.platform, "macos");
+    assert_eq!(challenge_request.capabilities, ["fed-serve"]);
 
     assert_eq!(requests[1].method, "POST");
     assert_eq!(requests[1].path, "/v1/device/enroll");
