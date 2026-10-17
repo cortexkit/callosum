@@ -335,6 +335,8 @@ pub struct EnrollChallengeRequest {
     pub push_seal_pubkey_hex: Option<String>,
     pub device_name: String,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

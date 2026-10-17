@@ -652,6 +652,7 @@ Rules:
   and join notifications. Older strict row readers refuse the new field.
   Clients send capabilities at enrollment or via §3.5 only after the worker
   supports them. Absence remains valid throughout the rollout.
+  Callosum announces `fed-serve` at enrollment and reconciles it on each control-WS connect.
 - The `public` candidate is server-stamped from the control-WS's
   observed source IP + the device's advertised listen port (§5.6); a
   device-supplied `public` is overwritten unconditionally (design #9).

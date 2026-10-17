@@ -673,6 +673,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
         push_seal_pubkey_hex: Some(push_seal_pubkey_hex.clone()),
         device_name: device_name.clone(),
         platform: platform.clone(),
+        capabilities: vec!["fed-serve".to_string()],
     };
     let challenge: ChallengeBody = send_rendezvous_request(
         &client,

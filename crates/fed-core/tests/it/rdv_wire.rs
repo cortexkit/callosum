@@ -450,6 +450,7 @@ fn sample_enroll_challenge_request(push_seal_pubkey_hex: Option<String>) -> Enro
         push_seal_pubkey_hex,
         device_name: "test device".into(),
         platform: "macos".into(),
+        capabilities: Vec::new(),
     }
 }
 
@@ -726,6 +727,7 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
         push_seal_pubkey_hex: None,
         device_name: "macbook".into(),
         platform: "macos".into(),
+        capabilities: Vec::new(),
     };
     let enroll_request = EnrollRequest {
         challenge_id: challenge.challenge_id.clone(),
