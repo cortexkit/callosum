@@ -894,6 +894,36 @@ fn enroll_challenge_request_round_trips_push_seal_key_presence() {
 }
 
 #[test]
+fn enroll_context_binds_sent_capabilities_after_account_id() {
+    // rdv-wire §2.3: the member is present exactly when the device sent it,
+    // sorts directly after account_id, and an explicit [] is still bound.
+    let device = fixed_pop_device();
+    let challenge = sample_challenge();
+    let base = || {
+        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos", None).unwrap()
+    };
+    let with = canonical_json(&base().with_capabilities(vec!["fed-serve".into()])).unwrap();
+    assert!(
+        with.starts_with(
+            r#"{"account_id":"acct-demo","capabilities":["fed-serve"],"challenge_id":"#
+        ),
+        "{with}"
+    );
+    let empty = canonical_json(&base().with_capabilities(Vec::new())).unwrap();
+    assert!(empty.contains(r#","capabilities":[],"#), "{empty}");
+    let absent = canonical_json(&base()).unwrap();
+    assert!(!absent.contains("capabilities"), "{absent}");
+    assert_ne!(
+        prove_enroll_context(&device, &base())
+            .unwrap()
+            .context_hash_hex,
+        prove_enroll_context(&device, &base().with_capabilities(vec!["fed-serve".into()]))
+            .unwrap()
+            .context_hash_hex
+    );
+}
+
+#[test]
 fn dual_pop_known_answer_vectors_match_expected_bytes() {
     let device = fixed_pop_device();
     let challenge = sample_challenge();

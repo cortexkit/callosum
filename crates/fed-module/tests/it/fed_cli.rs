@@ -3272,15 +3272,22 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
     assert_eq!(enroll_request.x25519_proof_hex.len(), 64);
     assert!(is_lower_hex(&enroll_request.x25519_proof_hex));
 
+    // Build the context the way the server does: from the challenge request it
+    // stored, so every member the device sent there must be bound in the proof.
     let context = EnrollPopContext::new(
         &device,
         "acct-example",
         &challenge,
-        "Alice Laptop",
-        "macos",
-        Some(push_seal_pubkey_hex),
+        &challenge_request.device_name,
+        &challenge_request.platform,
+        challenge_request.push_seal_pubkey_hex.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_capabilities(challenge_request.capabilities.clone());
+    assert!(
+        context.capabilities.as_deref() == Some(&["fed-serve".to_string()][..]),
+        "the server-side context must carry the sent capabilities"
+    );
     let expected_pop = prove_enroll_context(&device, &context).unwrap();
     assert_eq!(enroll_request.ed25519_sig_hex, expected_pop.ed25519_sig_hex);
     assert_eq!(

@@ -724,13 +724,14 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     })?;
     let push_seal_pubkey_hex = push_seal.public().to_hex();
 
+    let capabilities = vec!["fed-serve".to_string()];
     let challenge_request = EnrollChallengeRequest {
         x25519_pubkey_hex: device.public().to_hex(),
         ed25519_pubkey_hex: cloud_signing.public_key_hex(),
         push_seal_pubkey_hex: Some(push_seal_pubkey_hex.clone()),
         device_name: device_name.clone(),
         platform: platform.clone(),
-        capabilities: vec!["fed-serve".to_string()],
+        capabilities: capabilities.clone(),
     };
     let challenge: ChallengeBody = send_rendezvous_request(
         &client,
@@ -756,7 +757,10 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             EXIT_FAILURE,
             format!("could not build enrollment proof: {e}"),
         )
-    })?;
+    })?
+    // The server binds the capabilities it stored from the challenge, so the
+    // proof must cover exactly the list this request sent.
+    .with_capabilities(capabilities);
     let pop = prove_enroll_context(&device, &proof_context)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not prove enrollment: {e}")))?;
     let enroll_request = EnrollRequest {

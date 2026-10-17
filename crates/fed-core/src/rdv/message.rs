@@ -1203,6 +1203,12 @@ pub struct EnrollPopContext {
     pub platform: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push_seal_pubkey_hex: Option<String>,
+    /// Present exactly when the device sent `capabilities` on the challenge
+    /// (rdv-wire §2.3). The server builds its copy of this context from the
+    /// stored challenge, so a client that sends the member but leaves it out
+    /// here signs different bytes and every enrollment is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1253,7 +1259,15 @@ impl EnrollPopContext {
             device_name: device_name.into(),
             platform: platform.into(),
             push_seal_pubkey_hex,
+            capabilities: None,
         })
+    }
+
+    /// Binds the capabilities the device sent on the challenge. Pass the value
+    /// from the request this client built, never one echoed back by the server.
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = Some(capabilities);
+        self
     }
 }
 
