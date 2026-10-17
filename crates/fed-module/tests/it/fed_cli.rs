@@ -2194,6 +2194,7 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
         &profile_path,
         &serde_json::json!({
             "device_key_path": local_key, "listen_addr": "127.0.0.1:0", "peers": [],
+            "mdns_advertise": false,
             "expose_profiles": {"reader": {"expose": []}}
         }),
     );

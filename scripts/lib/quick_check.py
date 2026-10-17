@@ -22,6 +22,13 @@ E2E_PATHS = (
     "scripts/e2e-gates.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
 )
 CRATES = ("fed-core", "fed-module")
+# These integration tests scan fed-module's whole source and test trees, so a
+# change to any file there can break them, not only a change to the guard
+# itself. They take seconds, so every fed-module change runs all of them.
+FED_MODULE_SOURCE_GUARDS = (
+    "ckdev_binary_guard::", "launch_nonce_readers::", "n1_structural_guards::",
+    "r2_structural_guards::", "rig_profile_guard::",
+)
 
 
 def changed_files(base):
@@ -65,6 +72,9 @@ def plan(paths, root):
                 if "/" not in target and (root / path).is_file():
                     selection = ("--test", target)
             selections[crate].add(selection)
+    if selections["fed-module"]:
+        for guard in FED_MODULE_SOURCE_GUARDS:
+            selections["fed-module"].add(("--test", "it", guard))
     commands = []
     for crate, selected in selections.items():
         if () in selected:

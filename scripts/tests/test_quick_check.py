@@ -42,8 +42,31 @@ class SelectionTests(unittest.TestCase):
 
     def test_test_target_and_multiple_crates(self):
         _, commands = quick.plan(["crates/fed-module/tests/it/rig_ports.rs", "crates/fed-core/src/catalog.rs"], ROOT)
-        self.assertEqual(commands[-1], ["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", "rig_ports::"])
-        self.assertEqual(len(commands), 2)
+        self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", "rig_ports::"], commands)
+        self.assertIn(["cargo", "test", "--locked", "-p", "fed-core", "--lib", "catalog::"], commands)
+        self.assertEqual(len(commands), 2 + len(quick.FED_MODULE_SOURCE_GUARDS))
+
+    def test_any_fed_module_change_runs_every_source_guard(self):
+        # A guard scans every source or test file, so a change to an unrelated
+        # test (here a CLI test) must still run it.
+        _, commands = quick.plan(["crates/fed-module/tests/it/fed_cli.rs"], ROOT)
+        for guard in quick.FED_MODULE_SOURCE_GUARDS:
+            with self.subTest(guard=guard):
+                self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", guard], commands)
+
+    def test_listed_source_guards_exist(self):
+        # A renamed or deleted guard would make its filter select zero tests and
+        # pass silently, so every listed module must exist in the it binary.
+        main = (ROOT / "crates/fed-module/tests/it/main.rs").read_text()
+        for guard in quick.FED_MODULE_SOURCE_GUARDS:
+            module = guard.removesuffix("::")
+            with self.subTest(guard=guard):
+                self.assertTrue((ROOT / "crates/fed-module/tests/it" / (module + ".rs")).is_file())
+                self.assertRegex(main, r"\bmod\s+" + module + r"\s*;")
+
+    def test_fed_core_only_change_runs_no_fed_module_guards(self):
+        _, commands = quick.plan(["crates/fed-core/src/catalog.rs"], ROOT)
+        self.assertEqual(len(commands), 1)
 
     def test_docs_do_not_select_rust_or_daemon_tests(self):
         self.assertEqual(quick.plan(["docs/runbook.md"], ROOT), (False, []))
