@@ -575,16 +575,57 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Reads an account sign-in token from a file. Passing the token through a
+/// file keeps it out of the process argument list, where any local user can
+/// read it with `ps` for as long as the enroll runs. A file other users may
+/// read would expose it the same way, so one is refused.
+fn read_account_file(path: &Path) -> Result<String, CliError> {
+    let unreadable = |error: std::io::Error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "could not read --account-file '{}': {error}",
+                path.display()
+            ),
+        )
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).map_err(unreadable)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                format!(
+                    "--account-file '{}' is readable by other users (mode {:o}); make it owner-only (chmod 600)",
+                    path.display(),
+                    mode & 0o777
+                ),
+            ));
+        }
+    }
+    let token = fs::read_to_string(path).map_err(unreadable)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!("--account-file '{}' is empty", path.display()),
+        ));
+    }
+    Ok(token.to_string())
+}
+
 fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let Some(credential_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
+            "usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
         ));
     };
     let credential_path = Path::new(credential_path);
     let mut device_key_path = None;
     let mut control_url = None;
     let mut account = None;
+    let mut account_file = None;
     let mut device_name = None;
     let mut platform = None;
     let mut dev_secret = None;
@@ -597,6 +638,9 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
                 control_url = Some(parse_string_flag(args, &mut i, "--control-url")?)
             }
             "--account" => account = Some(parse_string_flag(args, &mut i, "--account")?),
+            "--account-file" => {
+                account_file = Some(parse_path_flag(args, &mut i, "--account-file")?)
+            }
             "--device-name" => {
                 device_name = Some(parse_string_flag(args, &mut i, "--device-name")?)
             }
@@ -610,7 +654,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
+                    "unexpected argument '{other}' (usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
                 )));
             }
         }
@@ -618,7 +662,20 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
 
     let device_key_path = require_flag(device_key_path, "--key")?;
     let control_url = require_flag(control_url, "--control-url")?;
-    let account = require_flag(account, "--account")?;
+    let account = match (account, account_file) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::usage(
+                "give either --account or --account-file, not both",
+            ))
+        }
+        (Some(account), None) => account,
+        (None, Some(path)) => read_account_file(&path)?,
+        (None, None) => {
+            return Err(CliError::usage(
+                "missing required --account or --account-file",
+            ))
+        }
+    };
     let device_name = match device_name {
         Some(name) => name,
         None => default_enroll_device_name()?,
@@ -2220,6 +2277,34 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn account_file_must_be_owner_only_and_non_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("account-file-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("account.jwt");
+
+        fs::write(&path, "header.payload.sig\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_account_file(&path).unwrap(), "header.payload.sig");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let error = read_account_file(&path).unwrap_err();
+        assert!(
+            error.message.contains("readable by other users"),
+            "{}",
+            error.message
+        );
+
+        fs::write(&path, "  \n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let error = read_account_file(&path).unwrap_err();
+        assert!(error.message.contains("is empty"), "{}", error.message);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn confirmed_enrollment_prunes_older_attempts_and_replays_switch() {
