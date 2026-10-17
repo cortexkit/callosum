@@ -1528,6 +1528,12 @@ where
             )
             .await?;
             if let Some(capabilities) = self_row_capabilities {
+                // Callosum stores no copy of its own registry row, so this one
+                // line per connection is the operator's only view of what the
+                // rendezvous currently lists for this device.
+                tracing::info!(target: "rdv-control",
+                    "rendezvous lists this device's capabilities: {capabilities:?}"
+                );
                 maybe_announce_capabilities(
                     state,
                     &capabilities,
@@ -1990,6 +1996,10 @@ fn maybe_announce_capabilities(
         } else if !status.is_success() {
             tracing::warn!(target: "rdv-control",
                 "rendezvous refused capabilities update with HTTP {status}; will retry on the next control connection"
+            );
+        } else {
+            tracing::info!(target: "rdv-control",
+                "rendezvous accepted capabilities update: {capabilities:?}"
             );
         }
     }))
