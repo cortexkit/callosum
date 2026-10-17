@@ -2281,9 +2281,12 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
         .output()
         .unwrap();
     assert!(opened.status.success());
+    let explicit_profile = temp.path.join("override-profile.json");
+    std::fs::rename(&profile_path, &explicit_profile).unwrap();
     let confirmed = command()
-        .env("FED_PROFILE", &profile_path)
+        .env("FED_PROFILE", &explicit_profile)
         .env("FED_STORE_PATH", &store_path)
+        .env("XDG_DATA_HOME", temp.path.join("absent-data-home"))
         .args([
             "pair",
             "--device",
@@ -2302,7 +2305,7 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
         String::from_utf8_lossy(&confirmed.stdout),
         "Paired My phone.\n"
     );
-    assert_eq!(load_profile(&profile_path).peers[0].public_key, phone);
+    assert_eq!(load_profile(&explicit_profile).peers[0].public_key, phone);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     assert_eq!(
         store.roster_entry(phone).unwrap().unwrap().provenance,
