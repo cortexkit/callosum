@@ -62,6 +62,51 @@ public key, so a new key means re-exchanging profiles.
 `ck callosum` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
 
+### Pair an account device (recommended)
+
+On the phone, open **Add a computer** and select the computer running the pairing
+command. On that computer, run in a terminal:
+
+```sh
+ck callosum pair
+```
+
+The computer lists this account's unpaired registry devices by number, device
+name, platform and short fingerprint. Revoked/tombstoned devices, existing peers
+and this computer are hidden. Choose the phone's number, explicitly choose its
+type (`phone`, `sim` or `mac`), and choose one of the profile's permission groups
+(`expose_profiles`). The platform is only a display hint, never a type choice.
+Compare the six groups of five digits on both screens and type the code shown
+on the phone into the computer. Whitespace, hyphens and letter case are ignored;
+different characters are never substituted. A registry row only suggests a key:
+no peer is added or trusted by the interactive flow before the code matches.
+On a mismatch it prints `That code doesn't match. Nothing was paired.` without
+leaving a peer, roster grant or pairing window behind.
+
+For scripts, compare the pairing codes in two steps (no terminal needed):
+
+```sh
+ck callosum pair --device <fingerprint> --class phone --expose-profile <name>
+# Compare the printed code with the other device, then type its code:
+ck callosum pair --device <fingerprint> --confirm-code <code>
+```
+
+Use the full fingerprint, available from `ck callosum fingerprint` on the other
+device. The first step adds an **unverified** peer and opens a ten-minute window;
+only a matching typed code confirms it. A mismatch closes the window and removes
+the entry this command added. The registry name becomes the peer name, with
+`-2`, `-3`, etc. appended when needed. Profile replacement preserves its file mode.
+
+Both forms use `FED_PROFILE`, else `~/.config/cortexkit/fed-profile.json`.
+The store uses `--store` or `FED_STORE_PATH`, else the daemon's data-home path
+`cortexkit/callosum/store.db`. Start the daemon once to migrate the store and sync
+the account registry (including device names). The CLI never migrates a store.
+Registry rows carry no machine ids, so these forms use the existing v1 fallback,
+including for phones. Selecting `mac` declares its type but does **not** bind its
+machine id; use the explicit v2 ceremony below when that binding is needed.
+
+### Pair a manually configured peer (existing `--peer` form)
+
 1. Create the serving profile on the serving machine. The first `add-peer` on a
    missing profile needs `--device-key`; when `--address` is omitted, the CLI
    seeds `listen_addr: 0.0.0.0:7841` so this side can accept inbound sessions.

@@ -23,6 +23,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::MachineId;
 
+mod registry_pair;
+
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
@@ -45,7 +47,9 @@ pub fn run_from_env() -> ExitCode {
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("ck-callosum: {}", err.message);
+            if !err.message.is_empty() {
+                eprintln!("ck-callosum: {}", err.message);
+            }
             ExitCode::from(err.exit_code)
         }
     }
@@ -1345,6 +1349,9 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
+    if args.is_empty() || args[0].to_string_lossy().starts_with('-') {
+        return registry_pair::run(args);
+    }
     let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|mac] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(usage));

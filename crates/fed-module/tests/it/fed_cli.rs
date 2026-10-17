@@ -2183,6 +2183,134 @@ fn trust_import_refuses_malformed_roster_retirement_journal_line_by_number() {
 }
 
 #[test]
+fn registry_pair_command_resolves_default_paths_and_confirmation() {
+    let temp = TempDir::new("registry-pair-command");
+    let profile_path = temp.path.join(".config/cortexkit/fed-profile.json");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    let local_key = temp.path.join("local.key");
+    let (local_hex, _) = keygen(&local_key);
+    let (phone_hex, phone_fingerprint) = keygen(&temp.path.join("phone.key"));
+    write_document(
+        &profile_path,
+        &serde_json::json!({
+            "device_key_path": local_key, "listen_addr": "127.0.0.1:0", "peers": [],
+            "expose_profiles": {"reader": {"expose": []}}
+        }),
+    );
+    let store_path = temp.path.join("data/cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let phone = PublicKey::from_hex(&phone_hex).unwrap();
+    {
+        let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+        store
+            .rdv_apply_authoritative_registry_row_with_name(
+                (phone, &[], Some(1), Some("phone-enrollment"), false),
+                1,
+                Some("ios"),
+                Some("My phone"),
+            )
+            .unwrap();
+    }
+    let command = || {
+        let mut command = cli_command();
+        command
+            .env("HOME", &temp.path)
+            .env("XDG_DATA_HOME", temp.path.join("data"))
+            .env_remove("FED_PROFILE")
+            .env_remove("FED_STORE_PATH");
+        command
+    };
+    let no_terminal = command()
+        .arg("pair")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!no_terminal.status.success());
+    assert!(String::from_utf8_lossy(&no_terminal.stderr).contains("--device <fingerprint>"));
+    let opened = command()
+        .args([
+            "pair",
+            "--device",
+            &phone_fingerprint,
+            "--class",
+            "phone",
+            "--expose-profile",
+            "reader",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        opened.status.success(),
+        "{}",
+        String::from_utf8_lossy(&opened.stderr)
+    );
+    let code =
+        fed_core::identity::verification_code(PublicKey::from_hex(&local_hex).unwrap(), phone);
+    assert_eq!(
+        String::from_utf8_lossy(&opened.stdout).lines().next(),
+        Some(code.as_str())
+    );
+    let mismatch = command()
+        .args([
+            "pair",
+            "--device",
+            &phone_fingerprint,
+            "--confirm-code",
+            "wrong",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&mismatch.stdout),
+        "That code doesn't match. Nothing was paired.\n"
+    );
+    assert!(mismatch.stderr.is_empty());
+    assert!(load_profile(&profile_path).peers.is_empty());
+    assert!(!pairing_window_open(&store_path, &phone_hex));
+    let opened = command()
+        .args([
+            "pair",
+            "--device",
+            &phone_fingerprint,
+            "--class",
+            "phone",
+            "--expose-profile",
+            "reader",
+        ])
+        .output()
+        .unwrap();
+    assert!(opened.status.success());
+    let confirmed = command()
+        .env("FED_PROFILE", &profile_path)
+        .env("FED_STORE_PATH", &store_path)
+        .args([
+            "pair",
+            "--device",
+            &phone_fingerprint,
+            "--confirm-code",
+            &code.replace('-', " "),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        confirmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&confirmed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&confirmed.stdout),
+        "Paired My phone.\n"
+    );
+    assert_eq!(load_profile(&profile_path).peers[0].public_key, phone);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert_eq!(
+        store.roster_entry(phone).unwrap().unwrap().provenance,
+        Provenance::Local(LocalTrust::Verified)
+    );
+}
+
+#[test]
 fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     let temp = TempDir::new("pair");
     let a_key = temp.path.join("a.key");

@@ -1263,6 +1263,12 @@ const MIGRATIONS: &[Migration] = &[
             CREATE INDEX account_standing_exposure_id ON account_standing (exposure_id);
         ",
     },
+    Migration {
+        version: 42,
+        statements: "
+            ALTER TABLE rdv_registry_platform ADD COLUMN registry_name TEXT NULL;
+        ",
+    },
 ];
 
 fn upsert_registry_platform_tx(
@@ -3275,6 +3281,97 @@ pub fn rdv_cli_join_notices(path: &Path) -> Result<Vec<DeviceJoinedNoticeRow>, S
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
     Ok(rows)
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistryPairingDevice {
+    pub public_key: PublicKey,
+    pub name: String,
+    pub platform: String,
+    pub unavailable: bool,
+}
+
+/// A withdrawal removes display hints but must not erase the reason pairing
+/// was refused. Consult durable bans before reporting an unknown fingerprint.
+pub fn rdv_cli_pairing_fingerprint_unavailable(
+    path: &Path,
+    fingerprint: &str,
+) -> Result<bool, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    let mut statement = conn.prepare(
+        "SELECT peer_pubkey_hex FROM roster WHERE provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved')
+         UNION SELECT x25519_pubkey_hex FROM rdv_tombstones",
+    ).map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?;
+    let keys = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?;
+    for hex in keys {
+        let key = PublicKey::from_hex(&hex)
+            .map_err(|error| StoreError::Backend(format!("invalid banned key: {error}")))?;
+        if key.fingerprint() != fingerprint {
+            continue;
+        }
+        let revoked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1 AND provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved'))",
+            [&hex], |row| row.get(0),
+        ).map_err(|error| StoreError::Backend(format!("read pairing ban: {error}")))?;
+        return Ok(revoked
+            || rdv_is_tombstoned_conn(&conn, &hex).map_err(|error| {
+                StoreError::Backend(format!("read pairing tombstone: {error}"))
+            })?);
+    }
+    Ok(false)
+}
+
+/// Registry labels select a key to compare, not a key to trust. Only names
+/// present in the latest verified registry snapshot or delta are listed.
+pub fn rdv_cli_registry_pairing_devices(
+    path: &Path,
+) -> Result<Vec<RegistryPairingDevice>, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    if !table_has_column(&conn, "rdv_registry_platform", "registry_name")? {
+        return Err(StoreError::Backend(
+            "registry names are unavailable; start the daemon once so it migrates and syncs the store, then re-run pairing".into(),
+        ));
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT p.peer_pubkey_hex, p.registry_name, p.platform,
+                COALESCE(r.provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved'), 0)
+         FROM rdv_registry_platform p LEFT JOIN roster r USING (peer_pubkey_hex)
+         WHERE p.registry_name IS NOT NULL ORDER BY p.registry_name, p.peer_pubkey_hex",
+        )
+        .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?;
+    rows.into_iter()
+        .map(|(hex, name, platform, revoked)| {
+            let public_key = PublicKey::from_hex(&hex)
+                .map_err(|error| StoreError::Backend(format!("invalid registry key: {error}")))?;
+            let unavailable = revoked
+                || rdv_is_tombstoned_conn(&conn, &hex).map_err(|error| {
+                    StoreError::Backend(format!("read registry tombstone: {error}"))
+                })?;
+            Ok(RegistryPairingDevice {
+                public_key,
+                name,
+                platform,
+                unavailable,
+            })
+        })
+        .collect()
 }
 
 /// Request all unacknowledged join events for a fingerprint from a separate
@@ -6322,6 +6419,23 @@ impl FedStore {
         authoritative_server_seq: u64,
         platforms: &[(PublicKey, &str)],
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_snapshot_with_names(
+            rows,
+            authoritative_server_seq,
+            platforms,
+            &[],
+        )
+    }
+
+    /// Persist display labels with the authoritative membership update so an
+    /// absent device cannot remain selectable from an older label.
+    pub fn rdv_apply_authoritative_registry_snapshot_with_names(
+        &self,
+        rows: &[RdvAuthoritativeRegistryRow<'_>],
+        authoritative_server_seq: u64,
+        platforms: &[(PublicKey, &str)],
+        names: &[(PublicKey, &str)],
+    ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if self
             .fault_hooks
@@ -6354,8 +6468,12 @@ impl FedStore {
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_write_transaction(self, |tx| {
             purge_candidates_absent_from(tx, &present)?;
+            tx.execute("UPDATE rdv_registry_platform SET registry_name = NULL", [])?;
             for (peer, platform) in platforms {
                 upsert_registry_platform_tx(tx, *peer, platform)?;
+            }
+            for (peer, name) in names {
+                tx.execute("UPDATE rdv_registry_platform SET registry_name = ?2 WHERE peer_pubkey_hex = ?1", rusqlite::params![peer.to_hex(), name])?;
             }
             let mut reconciliations = Vec::new();
             for (pubkey, candidate_row, generation, enrollment_id, reenrolled_after_tombstone) in
@@ -6418,6 +6536,23 @@ impl FedStore {
         authoritative_server_seq: u64,
         platform: Option<&str>,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_row_with_name(
+            row,
+            authoritative_server_seq,
+            platform,
+            None,
+        )
+    }
+
+    /// The name remains a display hint even when committed beside a verified
+    /// registry row; pairing still requires an out-of-band code comparison.
+    pub fn rdv_apply_authoritative_registry_row_with_name(
+        &self,
+        row: RdvAuthoritativeRegistryRow<'_>,
+        authoritative_server_seq: u64,
+        platform: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
         let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
             row;
         #[cfg(any(test, feature = "fault-hooks"))]
@@ -6436,6 +6571,9 @@ impl FedStore {
             replace_candidate_row(tx, &candidate_row)?;
             if let Some(platform) = platform {
                 upsert_registry_platform_tx(tx, peer, platform)?;
+            }
+            if let Some(name) = name {
+                tx.execute("UPDATE rdv_registry_platform SET registry_name = ?2 WHERE peer_pubkey_hex = ?1", rusqlite::params![peer.to_hex(), name])?;
             }
             let Some(generation) = supersession_generation else {
                 return Ok(None);

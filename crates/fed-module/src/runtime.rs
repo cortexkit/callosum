@@ -3830,7 +3830,7 @@ impl RendezvousRuntime {
             let reconciliation = runtime
                 .shared
                 .store
-                .rdv_apply_authoritative_registry_row_with_platform(
+                .rdv_apply_authoritative_registry_row_with_name(
                     (
                         pubkey,
                         &row.candidates,
@@ -3840,6 +3840,7 @@ impl RendezvousRuntime {
                     ),
                     authoritative_server_seq,
                     Some(&row.platform),
+                    Some(&row.name),
                 )?;
             if let Some(reconciliation) = reconciliation {
                 runtime.apply_supersession_reconciliation(reconciliation);
@@ -4060,6 +4061,10 @@ impl RendezvousRuntime {
             .filter(|(pubkey, _)| *pubkey != self.shared.keypair.public())
             .map(|(pubkey, row)| (*pubkey, row.platform.clone()))
             .collect::<Vec<_>>();
+        let names = parsed
+            .iter()
+            .map(|(pubkey, row)| (*pubkey, row.name.clone()))
+            .collect::<Vec<_>>();
         let runtime = self.clone();
         let (persisted, withdrawals, _lifecycle) = tokio::task::spawn_blocking(move || {
         let _lifecycle = lifecycle;
@@ -4069,13 +4074,15 @@ impl RendezvousRuntime {
                     (*key, candidates.as_slice(), *generation, enrollment.as_deref(), *sticky)
                 }).collect::<Vec<_>>();
                 let platforms = platforms.iter().map(|(key, platform)| (*key, platform.as_str())).collect::<Vec<_>>();
+                let names = names.iter().map(|(key, name)| (*key, name.as_str())).collect::<Vec<_>>();
                 match runtime
                     .shared
                     .store
-                    .rdv_apply_authoritative_registry_snapshot_with_platforms(
+                    .rdv_apply_authoritative_registry_snapshot_with_names(
                         &authoritative_rows,
                         authoritative_server_seq,
                         &platforms,
+                        &names,
                     ) {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {
