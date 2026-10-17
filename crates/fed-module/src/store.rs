@@ -2024,6 +2024,127 @@ fn parse_journal_line(line_num: usize, line: &str) -> Result<RosterJournalEntry,
     }
 }
 
+const ENGRAM_CATALOG: &str = "engram-catalog.json";
+
+/// Engram's backup catalog for this module: which files it backs up and how.
+/// The store is copied whole through SQLite's online backup API while the
+/// daemon runs. The retirement journal goes with it, because a restored store
+/// replays it on trust import, so it must never be older than the store.
+/// Logs, lease files and staged deploy copies are rebuildable and left out.
+/// Device keys and tokens live under ~/.config, not in this folder.
+/// The bytes must stay identical between runs; engram validates the shape.
+const ENGRAM_CATALOG_BYTES: &str = r#"{
+ "schema_version": 1,
+ "module_id": "callosum",
+ "entries": [
+  {
+   "entry_id": "callosum/store",
+   "class": "portable",
+   "mechanism": "whole-db",
+   "path": "store.db",
+   "writer_interaction": "backup-api-live"
+  },
+  {
+   "entry_id": "callosum/roster-retirements",
+   "class": "portable",
+   "mechanism": "filetree",
+   "path": "roster-retirements.jsonl",
+   "writer_interaction": "none"
+  }
+ ]
+}
+"#;
+
+/// Writes engram's backup catalog beside the store, so every machine callosum
+/// runs on is backed up without a manual step. It's skipped when the file
+/// already holds these exact bytes, and otherwise replaced atomically through
+/// a temporary file in the same folder, owner-only like the rest of it.
+pub fn ensure_engram_catalog(store_dir: &Path) -> std::io::Result<bool> {
+    let path = store_dir.join(ENGRAM_CATALOG);
+    match fs::read(&path) {
+        Ok(current) if current == ENGRAM_CATALOG_BYTES.as_bytes() => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let temp = store_dir.join(format!(".{ENGRAM_CATALOG}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        std::io::Write::write_all(&mut file, ENGRAM_CATALOG_BYTES.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map(|()| true)
+}
+
+#[cfg(test)]
+mod engram_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_is_written_once_owner_only_and_rewritten_when_changed() {
+        let dir = std::env::temp_dir().join(format!("engram-catalog-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(ENGRAM_CATALOG);
+
+        assert!(
+            ensure_engram_catalog(&dir).unwrap(),
+            "first run writes the file"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), ENGRAM_CATALOG_BYTES);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(
+            !ensure_engram_catalog(&dir).unwrap(),
+            "identical bytes are left alone"
+        );
+
+        fs::write(&path, "{}").unwrap();
+        assert!(
+            ensure_engram_catalog(&dir).unwrap(),
+            "a changed file is replaced"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), ENGRAM_CATALOG_BYTES);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file is left behind"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn catalog_names_every_portable_file_the_store_creates() {
+        let catalog: serde_json::Value = serde_json::from_str(ENGRAM_CATALOG_BYTES).unwrap();
+        assert_eq!(catalog["module_id"], "callosum");
+        let paths: Vec<&str> = catalog["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        // Engram refuses a portable path that is missing at capture time, so
+        // each one must be a file the store guarantees to exist.
+        assert_eq!(paths, ["store.db", ROSTER_RETIREMENTS_JOURNAL]);
+    }
+}
+
 fn read_roster_retirement_journal(store_dir: &Path) -> Result<Vec<RosterJournalEntry>, StoreError> {
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
     let raw = match fs::read_to_string(&journal_path) {

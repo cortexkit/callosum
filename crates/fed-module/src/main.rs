@@ -489,6 +489,22 @@ async fn run_module() -> Result<Stop, String> {
     if let Err(error) = record_daemon_machine_id(&store, handle.machine_id()) {
         tracing::warn!(target: "callosum", "{error}; continuing without it");
     }
+    // The backup catalog only tells engram what to copy, so failing to write
+    // it is logged rather than fatal: federation keeps running unbacked.
+    if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+        let store_dir = std::path::Path::new(path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        match fed_module::store::ensure_engram_catalog(store_dir) {
+            Ok(true) => {
+                tracing::info!(target: "callosum", "wrote engram backup catalog in {}", store_dir.display())
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "callosum", "could not write engram backup catalog in {}: {error}", store_dir.display())
+            }
+        }
+    }
     *handler_state
         .store
         .lock()
