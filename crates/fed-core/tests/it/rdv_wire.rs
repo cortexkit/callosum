@@ -410,7 +410,11 @@ fn relay_candidate() -> Candidate {
 }
 
 fn fixed_pop_device() -> DeviceKeypair {
-    let dir = std::env::temp_dir().join(format!("rdv-pop-kat-{}", std::process::id()));
+    // Each call gets its own folder: tests run in parallel in one process, and a
+    // shared folder lets one test delete the key file another is about to load.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rdv-pop-kat-{}-{call}", std::process::id()));
     let path = dir.join("device.key");
     let public = MontgomeryPoint::mul_base_clamped(POP_X25519_PRIVATE).to_bytes();
     fs::create_dir_all(&dir).unwrap();
