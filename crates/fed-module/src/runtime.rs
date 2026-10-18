@@ -131,11 +131,81 @@ use crate::{
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
 
-trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteEndpoint {
+    Inbound(SocketAddr),
+    Outbound(SocketAddr),
+    Relay,
+    Unknown,
+}
 
-impl<T> SessionStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+impl std::fmt::Display for RemoteEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inbound(addr) => write!(f, "from {addr}"),
+            Self::Outbound(addr) => write!(f, "to {addr}"),
+            Self::Relay => f.write_str("via relay"),
+            Self::Unknown => f.write_str("from unknown"),
+        }
+    }
+}
+
+trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {
+    fn remote_endpoint(&self) -> RemoteEndpoint;
+}
+
+impl<T> SessionStream for T
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn remote_endpoint(&self) -> RemoteEndpoint {
+        (self as &dyn std::any::Any)
+            .downcast_ref::<RemoteEndpointStream>()
+            .map(|stream| stream.remote_endpoint)
+            .unwrap_or(RemoteEndpoint::Unknown)
+    }
+}
 
 type BoxedSessionStream = Box<dyn SessionStream>;
+
+struct RemoteEndpointStream {
+    stream: BoxedSessionStream,
+    remote_endpoint: RemoteEndpoint,
+}
+
+impl AsyncRead for RemoteEndpointStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for RemoteEndpointStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
 
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
@@ -3019,6 +3089,10 @@ impl AcceptRouter {
         session: NoiseSession,
         local_addr: Result<SocketAddr, String>,
     ) {
+        let remote_endpoint = stream
+            .peer_addr()
+            .map(RemoteEndpoint::Inbound)
+            .unwrap_or(RemoteEndpoint::Unknown);
         let peer_static = session.peer_static();
         let _local_barrier = self
             .inner
@@ -3123,7 +3197,13 @@ impl AcceptRouter {
             // Keep this handoff bounded so a stalled peer runtime cannot build
             // an unbounded backlog of authenticated sockets. The dropped socket
             // is logged because it had already completed Noise authentication.
-            match tx.try_send((Box::new(stream), session)) {
+            match tx.try_send((
+                Box::new(RemoteEndpointStream {
+                    stream: Box::new(stream),
+                    remote_endpoint,
+                }),
+                session,
+            )) {
                 Ok(()) => {}
                 Err(error) => {
                     let reason = match error {
@@ -6450,6 +6530,21 @@ struct RawConnection {
     local_attempt_id: Option<String>,
     source: CandidateSource,
     carrier: CarrierKind,
+    remote_endpoint: RemoteEndpoint,
+}
+
+impl RawConnection {
+    fn accepted_tcp(stream: BoxedSessionStream, noise: NoiseSession) -> Self {
+        let remote_endpoint = stream.as_ref().remote_endpoint();
+        Self {
+            stream,
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+            remote_endpoint,
+        }
+    }
 }
 
 enum DialAttempt {
@@ -11958,13 +12053,7 @@ impl ConnectionManager {
                     }
                 }
                 ActiveEvent::Accepted(stream, noise) => {
-                    self.start_preparation(RawConnection {
-                        stream,
-                        noise,
-                        local_attempt_id: None,
-                        source: CandidateSource::StaticProfile,
-                        carrier: CarrierKind::Tcp,
-                    });
+                    self.start_preparation(RawConnection::accepted_tcp(stream, noise));
                 }
                 ActiveEvent::AcceptedClosed => {
                     self.cancel_preparations().await;
@@ -12206,13 +12295,7 @@ impl ConnectionManager {
             },
             DialWait::Dialed(Some(raw)) => raw,
             DialWait::Dialed(None) => return self.sleep_dormant_after_failed_dial(dormant).await,
-            DialWait::Accepted(Some((stream, noise))) => RawConnection {
-                stream,
-                noise,
-                local_attempt_id: None,
-                source: CandidateSource::StaticProfile,
-                carrier: CarrierKind::Tcp,
-            },
+            DialWait::Accepted(Some((stream, noise))) => RawConnection::accepted_tcp(stream, noise),
             DialWait::Accepted(None) | DialWait::Control(None) => {
                 return DormantTransition::Remain(dormant)
             }
@@ -12250,13 +12333,7 @@ impl ConnectionManager {
             accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                 match accepted {
                     Some((stream, noise)) => {
-                        let raw = RawConnection {
-                            stream,
-                            noise,
-                            local_attempt_id: None,
-                            source: CandidateSource::StaticProfile,
-                            carrier: CarrierKind::Tcp,
-                        };
+                        let raw = RawConnection::accepted_tcp(stream, noise);
                         self.start_dormant_preparation(dormant, raw).await
                     }
                     None => DormantTransition::Remain(dormant),
@@ -12305,13 +12382,7 @@ impl ConnectionManager {
             accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                 match accepted {
                     Some((stream, noise)) => {
-                        let raw = RawConnection {
-                            stream,
-                            noise,
-                            local_attempt_id: None,
-                            source: CandidateSource::StaticProfile,
-                            carrier: CarrierKind::Tcp,
-                        };
+                        let raw = RawConnection::accepted_tcp(stream, noise);
                         self.start_dormant_preparation(dormant, raw).await
                     }
                     None => DormantTransition::Remain(dormant),
@@ -12519,13 +12590,9 @@ impl ConnectionManager {
                         let Some((stream, noise)) = accepted else {
                             continue;
                         };
-                        return DialAttempt::Connected(Box::new(RawConnection {
-                            stream,
-                            noise,
-                            local_attempt_id: None,
-                            source: CandidateSource::StaticProfile,
-                            carrier: CarrierKind::Tcp,
-                        }));
+                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(
+                            stream, noise,
+                        )));
                     }
                     command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                         let Some(command) = command else {
@@ -12574,13 +12641,9 @@ impl ConnectionManager {
             }
             accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                 match accepted {
-                    Some((stream, noise)) => DialAttempt::Connected(Box::new(RawConnection {
-                        stream,
-                        noise,
-                        local_attempt_id: None,
-                        source: CandidateSource::StaticProfile,
-                        carrier: CarrierKind::Tcp,
-                    })),
+                    Some((stream, noise)) => DialAttempt::Connected(Box::new(
+                        RawConnection::accepted_tcp(stream, noise),
+                    )),
                     None => DialAttempt::Retry,
                 }
             }
@@ -12702,12 +12765,17 @@ impl ConnectionManager {
                         candidate.kind,
                         addr
                     );
+                    let remote_endpoint = stream
+                        .peer_addr()
+                        .map(RemoteEndpoint::Outbound)
+                        .unwrap_or(RemoteEndpoint::Unknown);
                     return Some(RawConnection {
                         stream: Box::new(stream),
                         noise,
                         local_attempt_id: Some(attempt_id),
                         source: candidate.source,
                         carrier: CarrierKind::Tcp,
+                        remote_endpoint,
                     });
                 }
                 Ok(Err(e)) => {
@@ -12806,6 +12874,7 @@ impl ConnectionManager {
                     local_attempt_id,
                     source,
                     carrier: CarrierKind::RelayWs,
+                    remote_endpoint: RemoteEndpoint::Relay,
                 })
             }
             Err(error) => {
@@ -13104,10 +13173,11 @@ impl SessionPreparation {
         // settled. The features are the ones the runtime acts on, not the raw
         // lists either hello carried.
         tracing::info!(target: "runtime",
-            "hello with {} ({}) settled features [{}]; attempt ours={} theirs={}",
+            "hello with {} ({}) settled features [{}]; {}; attempt ours={} theirs={}",
             peer.name,
             &peer.public_key.fingerprint()[..8],
             settled_features(&negotiated).join(", "),
+            raw.remote_endpoint,
             raw.local_attempt_id.as_deref().unwrap_or("-"),
             negotiated.peer_connection_attempt_id.as_deref().unwrap_or("-"),
         );
@@ -14036,8 +14106,7 @@ impl ConnectionManager {
                 }
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                     if let Some((stream, noise)) = accepted {
-                        return Some(RawConnection { stream, noise, local_attempt_id: None,
-                            source: CandidateSource::StaticProfile, carrier: CarrierKind::Tcp });
+                        return Some(RawConnection::accepted_tcp(stream, noise));
                     }
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
@@ -27515,6 +27584,21 @@ mod tests {
     }
 
     #[test]
+    fn remote_endpoint_displays_direction_and_relay() {
+        let address = "192.168.1.44:52311".parse().unwrap();
+        assert_eq!(
+            RemoteEndpoint::Inbound(address).to_string(),
+            "from 192.168.1.44:52311"
+        );
+        assert_eq!(
+            RemoteEndpoint::Outbound(address).to_string(),
+            "to 192.168.1.44:52311"
+        );
+        assert_eq!(RemoteEndpoint::Relay.to_string(), "via relay");
+        assert_eq!(RemoteEndpoint::Unknown.to_string(), "from unknown");
+    }
+
+    #[test]
     fn settled_features_lists_v2_only_alongside_v1() {
         let with = |features: &[&str]| {
             let mut negotiated = negotiated_for_incarnation(INC_B);
@@ -28782,6 +28866,95 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepted_hello_logs_remote_peer_address() {
+        let mut fixture = dormant_relay_test_manager("hello-remote-endpoint");
+        let peer_public = fixture.peer_key.public();
+        let peer_fingerprint = peer_public.fingerprint();
+        let peer_name = format!("hello-remote-endpoint-{peer_fingerprint}");
+        fixture.manager.runtime.peer = Arc::new(Peer {
+            name: peer_name.clone(),
+            ..(*fixture.manager.runtime.peer).clone()
+        });
+        fixture
+            .shared
+            .store
+            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        let router = AcceptRouter::new(Arc::clone(&fixture.shared.store));
+        router.register(peer_public, fixture.accepted_tx.clone());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let local_key = Arc::clone(&fixture.shared.keypair);
+        let local_public = local_key.public();
+        let accept_router = router.clone();
+        let accept_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let noise = respond(&mut stream, &local_key, &[peer_public])
+                .await
+                .unwrap();
+            accept_router.route_task(stream, noise).await.unwrap();
+        });
+        let peer_key = fixture.peer_key;
+        let peer_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let remote_addr = stream.local_addr().unwrap();
+            let mut noise = initiate(&mut stream, &peer_key, local_public)
+                .await
+                .unwrap();
+            let peer_hello = params("remote-endpoint-test", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+            exchange_hello(&mut stream, &mut noise, &peer_hello)
+                .await
+                .unwrap();
+            remote_addr
+        });
+
+        let raw = match timeout(
+            Duration::from_secs(2),
+            fixture.manager.next_connection(&CandidateSet::default()),
+        )
+        .await
+        .expect("accepted socket did not reach the connection manager")
+        {
+            DialAttempt::Connected(raw) => *raw,
+            _ => panic!("expected accepted connection"),
+        };
+        let mark = crate::rdv_control::install_test_logger();
+        let prepared = timeout(Duration::from_secs(2), fixture.manager.prepare_session(raw))
+            .await
+            .expect("inbound hello did not complete")
+            .expect("inbound hello was refused");
+        drop(prepared);
+        let remote_addr = timeout(Duration::from_secs(2), peer_task)
+            .await
+            .expect("peer hello task did not complete")
+            .unwrap();
+        timeout(Duration::from_secs(2), accept_task)
+            .await
+            .expect("accept route task did not complete")
+            .unwrap();
+
+        let hello_line = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .find(|record| {
+                record.target == "runtime"
+                    && record.level == tracing::Level::INFO
+                    && record.message.starts_with("hello with ")
+                    && record.message.contains(&peer_name)
+            })
+            .expect("completed inbound hello was not logged");
+        assert!(
+            hello_line.message.contains(&format!("from {remote_addr}")),
+            "inbound hello log did not contain the accepted socket address: {}",
+            hello_line.message
+        );
+
+        fixture.shared.shutdown.cancel();
+        drop(router);
+        std::fs::remove_dir_all(fixture.root).ok();
+    }
+
     fn dormant_relay_state(manager: &ConnectionManager, deadline: Instant) -> DormantPeerState {
         manager
             .runtime
@@ -28958,6 +29131,7 @@ mod tests {
                 local_attempt_id: None,
                 source: CandidateSource::LiveOffer,
                 carrier: CarrierKind::RelayWs,
+                remote_endpoint: RemoteEndpoint::Unknown,
             },
             peer_task,
         )
@@ -29402,6 +29576,7 @@ mod tests {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         };
 
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -29580,6 +29755,7 @@ mod tests {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         };
         let (entered_tx, entered_rx) = oneshot::channel();
         let (_release_tx, release_rx) = oneshot::channel();
@@ -37519,7 +37695,8 @@ mod tests {
                 noise: local_noise.unwrap(),
                 local_attempt_id: None,
                 source: CandidateSource::LiveOffer,
-                carrier: CarrierKind::Tcp
+                carrier: CarrierKind::Tcp,
+                remote_endpoint: RemoteEndpoint::Unknown,
             })
             .await
             .is_none());
@@ -43121,6 +43298,7 @@ mod n1_identity_tests {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         };
         let mut remote_noise = remote_noise.unwrap();
         let remote_side = async move {
@@ -43286,6 +43464,7 @@ mod n1_identity_tests {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         };
         (raw, b, remote_noise.unwrap())
     }
@@ -44134,6 +44313,7 @@ mod n1_identity_tests {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         };
         let (prepared_a, prepared_b) = tokio::join!(
             manager_a.prepare_session(raw(stream_a, noise_a.unwrap())),

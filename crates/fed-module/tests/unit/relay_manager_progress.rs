@@ -529,6 +529,7 @@ mod relay_manager_progress {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         });
         assert!(matches!(wire.frame().await.header, FedHeader::Hello { .. }));
         manager.partition_dormant("reconnect grace elapsed").await;
@@ -565,6 +566,7 @@ mod relay_manager_progress {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         });
         let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
         let (joined, hello) = timeout(PROMPT, async {
@@ -657,6 +659,7 @@ mod relay_manager_progress {
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
         });
         assert!(matches!(
             stalled.frame().await.header,
