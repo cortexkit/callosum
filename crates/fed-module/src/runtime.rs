@@ -2392,6 +2392,10 @@ fn is_unpaired_discovered_peer(
         && is_pending_or_absent(admission_entry)
 }
 
+/// How long a live profile reload waits for a retiring peer's sessions to
+/// close before it gives up; the next reload retries.
+const PROFILE_WITHDRAW_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
 const INBOUND_SUBNET_HISTORY_CAPACITY: usize = 64;
 
 /// The prefix is deliberately coarser than a socket address: IPv4 uses /24
@@ -3329,13 +3333,19 @@ impl RendezvousRuntime {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&key);
             let (done, finished) = oneshot::channel();
-            if control
+            // This runs under the peer-lifecycle lock, which registry snapshots
+            // also take, so a peer task that never acknowledges must not stall
+            // discovery. On timeout the reload fails and the next one retries.
+            let acknowledged = control
                 .tx
                 .send(PeerControl::ProfileWithdrawn(done))
                 .await
-                .is_err()
-                || finished.await.is_err()
-            {
+                .is_ok()
+                && matches!(
+                    tokio::time::timeout(PROFILE_WITHDRAW_ACK_TIMEOUT, finished).await,
+                    Ok(Ok(()))
+                );
+            if !acknowledged {
                 return Err((vec![key.fingerprint()], false));
             }
             self.retire_peer_runtime(key, &admission);
