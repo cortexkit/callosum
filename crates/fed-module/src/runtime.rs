@@ -43942,43 +43942,35 @@ mod n1_identity_tests {
     /// that the vault read worked at all.
     #[tokio::test]
     async fn announcing_the_own_key_record_is_logged_once_per_start() {
-        use std::io::Write;
-        #[derive(Clone)]
-        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for LogWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer = LogWriter(Arc::clone(&output));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .without_time()
-            .with_ansi(false)
-            .finish();
-        let _scope = tracing::subscriber::set_default(subscriber);
+        // Use the binary's shared global log sink. A thread-scoped subscriber
+        // here lost lines intermittently when parallel tests installed or
+        // registered against the global dispatcher at the same moment.
+        // Other tests share the sink, so match only lines carrying this
+        // test's own version number.
+        const VERSION: u64 = 7_441_903;
+        let mark = crate::rdv_control::install_test_logger();
         let first_start = "read this machine's msgsig_ed25519 key from the vault";
         let recovery = "readable from the vault again";
 
         let source = VaultOwnKeyRecord::default();
-        let vault = FakeVault::serving("abcd", serde_json::json!(7));
+        let vault = FakeVault::serving("abcd", serde_json::json!(VERSION));
         source.refresh(&vault).await;
         source.refresh(&vault).await;
         vault.set(None);
         source.refresh(&vault).await;
-        vault.set(Some(("abcd", serde_json::json!(7))));
+        vault.set(Some(("abcd", serde_json::json!(VERSION))));
         source.refresh(&vault).await;
         source.refresh(&vault).await;
 
-        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        assert_eq!(logs.matches(first_start).count(), 1, "{logs}");
-        assert_eq!(logs.matches(recovery).count(), 1, "{logs}");
-        assert!(logs.contains("(version Some(7))"), "{logs}");
+        let tag = format!("(version Some({VERSION}))");
+        let ours: Vec<String> = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .map(|record| record.message)
+            .filter(|message| message.contains(&tag))
+            .collect();
+        let count = |phrase: &str| ours.iter().filter(|m| m.contains(phrase)).count();
+        assert_eq!(count(first_start), 1, "{ours:?}");
+        assert_eq!(count(recovery), 1, "{ours:?}");
     }
 
     // -----------------------------------------------------------------------
