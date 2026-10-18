@@ -178,7 +178,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             let peer = handshake.initiator_static;
             let failed_trials = previous_trials.ok_or("missing trial reservation")?;
             let claim = store.clone();
-            if !blocking(move || {
+            let outcome = blocking(move || {
                 claim.qr_claim_with_failed_trials(
                     id,
                     peer,
@@ -187,11 +187,25 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
                     failed_trials,
                 )
             })
-            .await?
-            {
+            .await?;
+            if !outcome.claimed {
+                if outcome.foreign_attempt_recorded {
+                    tracing::warn!(target: "runtime",
+                        "QR pairing window {id}: refused a device that isn't on this account (fp {}) from {}; the window stays open",
+                        &peer.fingerprint()[..8],
+                        source.ip(),
+                    );
+                }
                 limits.allowed(source.ip(), true);
                 return Err("pairing claim refused".into());
             }
+            let device_name = outcome
+                .device_name
+                .expect("successful QR pairing claim includes the account device name");
+            tracing::info!(target: "runtime",
+                "QR pairing window {id} claimed by {device_name} (fp {}) from {source}; waiting up to 120 s for the operator to type the words",
+                &peer.fingerprint()[..8],
+            );
             let completed = handshake.finish().map_err(|e| e.to_string())?;
             let digest =
                 typed_words_audit_hash(&confirmation_words(&completed.handshake_hash).join(" "));
@@ -261,5 +275,19 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     };
-    let _ = send_pairing_result_bounded(&mut stream, &mut noise, result).await;
+    let outcome = match &result {
+        PairingResult::Granted => "granted",
+        PairingResult::Declined => "declined",
+        PairingResult::Expired => "expired",
+    };
+    match send_pairing_result_bounded(&mut stream, &mut noise, result).await {
+        Ok(()) => tracing::info!(target: "runtime",
+            "QR pairing window {} ended: {outcome}; result sent to the phone",
+            pending.id,
+        ),
+        Err(error) => tracing::warn!(target: "runtime",
+            "QR pairing window {} ended: {outcome}; result frame not delivered: {error}",
+            pending.id,
+        ),
+    }
 }

@@ -113,6 +113,21 @@ impl Fixture {
         .unwrap()
     }
 
+    fn open_with_distinct_log_id(&self) -> i64 {
+        self.open();
+        let sequence = 1_000_000 + (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
+        let conn = rusqlite::Connection::open(&self.path).unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'qr_pairing_windows'",
+                [sequence],
+            )
+            .unwrap(),
+            1
+        );
+        self.open()
+    }
+
     pub fn row(&self, id: i64) -> QrWindow {
         qr_cli_window(&self.path, id, now_ms()).unwrap().unwrap()
     }
@@ -321,8 +336,9 @@ async fn responder_vectors_refuse_through_real_listener() {
 
 #[tokio::test]
 async fn foreign_then_legitimate_preserves_window() {
+    let log_mark = crate::rdv_control::install_test_logger();
     let fixture = Fixture::new();
-    let id = fixture.open();
+    let id = fixture.open_with_distinct_log_id();
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
         "../../../test-vectors/fed-pairing-v1/responder.json"
@@ -338,6 +354,28 @@ async fn foreign_then_legitimate_preserves_window() {
         .unwrap(),
     )
     .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.row(id).failed_trials < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first foreign attempt was recorded");
+    let refusal_prefix = format!(
+        "QR pairing window {id}: refused a device that isn't on this account (fp "
+    );
+    let refusal_records = || {
+        crate::rdv_control::test_records_since(log_mark)
+            .into_iter()
+            .filter(|record| record.target == "runtime" && record.message.starts_with(&refusal_prefix))
+            .collect::<Vec<_>>()
+    };
+    let first_refusal = refusal_records();
+    assert_eq!(first_refusal.len(), 1, "first foreign attempt logs once");
+    assert_eq!(first_refusal[0].level, tracing::Level::WARN);
+    assert!(first_refusal[0]
+        .message
+        .ends_with("from 127.0.0.1; the window stays open"));
     zero_bytes(
         addr,
         &hex::decode(
@@ -348,6 +386,18 @@ async fn foreign_then_legitimate_preserves_window() {
         .unwrap(),
     )
     .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.row(id).failed_trials < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second foreign attempt was processed");
+    assert_eq!(
+        refusal_records().len(),
+        1,
+        "a repeated foreign attempt from the same IP does not log again"
+    );
     assert_eq!(
         fixture.row(id).state,
         "open",
@@ -361,6 +411,9 @@ async fn foreign_then_legitimate_preserves_window() {
     fixture.pending(id).await;
     assert!(qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap());
     phone.result(&fed_core::pairing::granted_frame()).await;
+    assert!(crate::rdv_control::test_records_since(log_mark)
+        .iter()
+        .all(|record| !record.message.contains(&phone.words)));
     assert_eq!(qr_cli_foreign_sources(&fixture.path, id).unwrap().len(), 1);
     assert_eq!(
         fixture.store.verify_audit_chain().unwrap(),
@@ -401,8 +454,9 @@ async fn atomic_claim_precedes_message2_for_two_racing_dialers() {
 
 #[tokio::test]
 async fn granted_requires_committed_roster() {
+    let log_mark = crate::rdv_control::install_test_logger();
     let fixture = Fixture::new();
-    let id = fixture.open();
+    let id = fixture.open_with_distinct_log_id();
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
     let mut phone = Phone::dial(&fixture, addr).await;
     fixture.pending(id).await;
@@ -438,6 +492,40 @@ async fn granted_requires_committed_roster() {
     );
     shutdown.cancel();
     task.await.unwrap();
+    let records = crate::rdv_control::test_records_since(log_mark);
+    let claim_prefix = format!(
+        "QR pairing window {id} claimed by Test phone (fp {}) from ",
+        &fixture.phone.fingerprint()[..8]
+    );
+    let claim_suffix = "; waiting up to 120 s for the operator to type the words";
+    let claim_lines = records
+        .iter()
+        .filter(|record| {
+            record.target == "runtime"
+                && record.level == tracing::Level::INFO
+                && record.message.starts_with(&claim_prefix)
+                && record.message.ends_with(claim_suffix)
+        })
+        .count();
+    assert_eq!(claim_lines, 1, "a claimed window has exactly one INFO line");
+    let ended_line = format!(
+        "QR pairing window {id} ended: granted; result sent to the phone"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| {
+                record.target == "runtime"
+                    && record.level == tracing::Level::INFO
+                    && record.message == ended_line
+            })
+            .count(),
+        1,
+        "a granted window has exactly one result line"
+    );
+    assert!(records
+        .iter()
+        .all(|record| !record.message.contains(&phone.words)));
 }
 
 #[tokio::test]
@@ -1148,7 +1236,8 @@ fn delayed_refusal_counter_does_not_double_count_a_claim_flush() {
     assert!(!fixture
         .store
         .qr_claim_with_failed_trials(id, foreign, "192.0.2.1:3", now_ms(), 5)
-        .unwrap());
+        .unwrap()
+        .claimed);
     assert_eq!(fixture.row(id).failed_trials, 6);
     fixture.store.qr_failed_trial(id, 2).unwrap();
     fixture.store.qr_failed_trial(id, 5).unwrap();
