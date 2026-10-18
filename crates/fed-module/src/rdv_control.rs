@@ -182,6 +182,7 @@ fn is_dial_only_row(candidates: &[Candidate]) -> bool {
 }
 
 struct SessionState {
+    qr_binding: Option<String>,
     seq: u64,
     local_candidates: Vec<Candidate>,
     /// Whether any registry row in this session matched this device's own key.
@@ -252,6 +253,7 @@ enum CursorAction {
 impl SessionState {
     fn new() -> Self {
         Self {
+            qr_binding: None,
             seq: 0,
             local_candidates: Vec::new(),
             saw_self_row: false,
@@ -1511,6 +1513,10 @@ where
                 is_snapshot,
             } = authenticated;
             log_dropped_registry_rows(&dropped_registry_rows, context.shared.keypair.public());
+            state.qr_binding = Some(qr_binding_for_account(
+                context.credential,
+                &context.claims.account_id,
+            ));
             let local_pubkey = context.shared.keypair.public();
             let self_row_capabilities = match &payload {
                 SignedPayload::RegistrySnapshot(snapshot) => {
@@ -2021,7 +2027,11 @@ where
         SignedPayload::RegistrySnapshot(snapshot) => {
             let server_seq = decimal_u64(snapshot.server_seq.as_str())?;
             if !runtime
-                .apply_registry_snapshot(&snapshot.devices, server_seq)
+                .apply_registry_snapshot_bound(
+                    &snapshot.devices,
+                    server_seq,
+                    state.qr_binding.clone(),
+                )
                 .await
             {
                 return Err(ControlError::RegistrySnapshotNotDurable);
@@ -2073,24 +2083,26 @@ where
                     !matches!(delta.change, fed_core::rdv::RegistryChange::Removed),
                 );
             }
+            if removed {
+                let store = Arc::clone(&shared.store);
+                blocking_control_unit(move || store.rdv_withdraw_registry_peer(peer))
+                    .await?
+                    .map_err(|_| ControlError::RegistryDeltaNotDurable)?;
+            }
             apply_registry_row(
                 ws,
                 shared,
                 runtime,
                 state,
                 delta.device,
-                RegistryRowPersistence::PerRow,
+                if removed {
+                    RegistryRowPersistence::SnapshotCommitted
+                } else {
+                    RegistryRowPersistence::PerRow
+                },
                 server_seq,
             )
             .await?;
-            if removed && peer != shared.keypair.public() {
-                let store = Arc::clone(&shared.store);
-                blocking_control_unit(move || store.rdv_withdraw_registry_peer(peer)).await?
-                    .map_err(|error| {
-                        tracing::warn!(target: "rdv-control", "could not persist registry withdrawal: {error}");
-                        ControlError::RegistryDeltaNotDurable
-                    })?;
-            }
         }
         SignedPayload::ConnectOffer(offer) => {
             let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
@@ -2331,7 +2343,7 @@ where
     match persistence {
         RegistryRowPersistence::PerRow => {
             if let Err(error) = runtime
-                .apply_registry_row(&row, authoritative_server_seq)
+                .apply_registry_row_bound(&row, authoritative_server_seq, state.qr_binding.clone())
                 .await
             {
                 tracing::warn!(target: "rdv-control",
@@ -3077,6 +3089,22 @@ fn local_candidate_advertisement(
     let mut candidates = candidate_advertisement_from_listen_addr(listen_addr, || Ok(table))?;
     retain_listener_families(&mut candidates, listener_families);
     Ok(candidates)
+}
+
+/// QR hints use the same interface and endpoint filters as rendezvous LAN
+/// publication, but are transient IPv4 dial hints rather than saved addresses.
+pub(crate) fn qr_lan_hints(
+    listen_addr: Option<&str>,
+) -> Result<Vec<std::net::SocketAddrV4>, String> {
+    let candidates =
+        candidate_advertisement_from_listen_addr(listen_addr, enumerate_interface_table)
+            .map_err(|e| e.to_string())?;
+    Ok(candidates
+        .lan_candidates
+        .iter()
+        .filter_map(|candidate| candidate.addr.parse().ok())
+        .take(4)
+        .collect())
 }
 
 fn publish_private_subnets(updates: &watch::Sender<Vec<PrivateSubnet>>, table: &InterfaceTable) {
@@ -3900,6 +3928,21 @@ fn parse_credential_file(path: &Path, raw: &str) -> Result<RendezvousCredential,
 
 pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
     load_credential_file(path).map_err(CredentialFileError::into_string)
+}
+
+pub(crate) fn qr_credential_binding(path: &Path) -> Result<String, String> {
+    qr_binding(&load_credential(path)?)
+}
+
+fn qr_binding(credential: &RendezvousCredential) -> Result<String, String> {
+    let account = decode_device_token_account_id(&credential.device_token)?;
+    Ok(qr_binding_for_account(credential, &account))
+}
+
+fn qr_binding_for_account(credential: &RendezvousCredential, account: &str) -> String {
+    let identity = serde_json::to_vec(&(account, &credential.account_signing_key))
+        .expect("string tuple serializes");
+    blake3::hash(&identity).to_hex().to_string()
 }
 
 /// Read the enrolled account id without treating token expiry as account loss.

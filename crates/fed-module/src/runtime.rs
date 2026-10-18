@@ -3924,6 +3924,16 @@ impl RendezvousRuntime {
         row: &RegistryRow,
         authoritative_server_seq: u64,
     ) -> Result<(), StoreError> {
+        self.apply_registry_row_bound(row, authoritative_server_seq, None)
+            .await
+    }
+
+    pub(crate) async fn apply_registry_row_bound(
+        &self,
+        row: &RegistryRow,
+        authoritative_server_seq: u64,
+        binding: Option<String>,
+    ) -> Result<(), StoreError> {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             tracing::warn!(target: "runtime",
                 "rendezvous registry row with invalid X25519 key ignored: {}",
@@ -3975,7 +3985,7 @@ impl RendezvousRuntime {
             let reconciliation = runtime
                 .shared
                 .store
-                .rdv_apply_authoritative_registry_row_with_name(
+                .rdv_apply_authoritative_registry_row_bound(
                     (
                         pubkey,
                         &row.candidates,
@@ -3986,6 +3996,7 @@ impl RendezvousRuntime {
                     authoritative_server_seq,
                     Some(&row.platform),
                     Some(&row.name),
+                    binding.as_deref(),
                 )?;
             if let Some(reconciliation) = reconciliation {
                 runtime.apply_supersession_reconciliation(reconciliation);
@@ -4115,6 +4126,16 @@ impl RendezvousRuntime {
         rows: &[RegistryRow],
         authoritative_server_seq: u64,
     ) -> bool {
+        self.apply_registry_snapshot_bound(rows, authoritative_server_seq, None)
+            .await
+    }
+
+    pub(crate) async fn apply_registry_snapshot_bound(
+        &self,
+        rows: &[RegistryRow],
+        authoritative_server_seq: u64,
+        binding: Option<String>,
+    ) -> bool {
         let lifecycle = Arc::clone(&self.peer_lifecycle).lock_owned().await;
         let parsed = rows
             .iter()
@@ -4235,11 +4256,12 @@ impl RendezvousRuntime {
                 match runtime
                     .shared
                     .store
-                    .rdv_apply_authoritative_registry_snapshot_with_names(
+                    .rdv_apply_authoritative_registry_snapshot_bound(
                         &authoritative_rows,
                         authoritative_server_seq,
                         &platforms,
                         &names,
+                        binding.as_deref(),
                     ) {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {
@@ -5958,6 +5980,7 @@ pub(crate) enum ListenerHandshakeError {
     /// The source has spent its msg1 tokens; the connection is closed unanswered.
     RateLimited,
     Transport(fed_core::transport::TransportError),
+    Pairing(String),
 }
 
 pub(crate) async fn inspect_listener_stream(
@@ -5966,7 +5989,9 @@ pub(crate) async fn inspect_listener_stream(
     pins: &[PublicKey],
     probe_watch: &ProbeWatch,
     source_slot: &SourceSlot,
-) -> Result<Option<(PrefixedStream<TcpStream>, NoiseSession)>, ListenerHandshakeError> {
+    pairing: Option<(Arc<FedStore>, &crate::qr_pairing::TrialLimits, SocketAddr)>,
+) -> Result<Option<(PrefixedStream<TcpStream>, crate::qr_pairing::Accepted)>, ListenerHandshakeError>
+{
     let mut preface = [0u8; PROBE_PREFACE_BYTES];
     stream
         .read_exact(&mut preface)
@@ -5985,9 +6010,26 @@ pub(crate) async fn inspect_listener_stream(
         return Err(ListenerHandshakeError::RateLimited);
     }
     let mut stream = PrefixedStream::new(preface, stream);
-    let session = respond(&mut stream, keypair, pins)
-        .await
-        .map_err(ListenerHandshakeError::Transport)?;
+    let session = if let Some((store, limits, source)) = pairing {
+        crate::qr_pairing::accept(&mut stream, keypair, pins, store, source, limits)
+            .await
+            .map_err(|error| match error {
+                crate::qr_pairing::AcceptError::Unknown(key) => ListenerHandshakeError::Transport(
+                    fed_core::transport::TransportError::UnknownInitiator { key },
+                ),
+                crate::qr_pairing::AcceptError::Other(error) => {
+                    ListenerHandshakeError::Pairing(error)
+                }
+            })?
+    } else {
+        let noise = respond(&mut stream, keypair, pins)
+            .await
+            .map_err(ListenerHandshakeError::Transport)?;
+        crate::qr_pairing::Accepted {
+            noise,
+            pending: None,
+        }
+    };
     Ok(Some((stream, session)))
 }
 
@@ -6057,7 +6099,44 @@ pub async fn run_listener(
     probe_watch: ProbeWatch,
     shutdown: CancellationToken,
 ) {
+    run_listener_with_pairing_limits(
+        listener,
+        keypair,
+        pinned,
+        router,
+        probe_watch,
+        shutdown,
+        Arc::new(crate::qr_pairing::TrialLimits::default()),
+    )
+    .await;
+}
+
+async fn run_listener_with_pairing_limits(
+    listener: TcpListener,
+    keypair: Arc<DeviceKeypair>,
+    pinned: Vec<PublicKey>,
+    router: Arc<AcceptRouter>,
+    probe_watch: ProbeWatch,
+    shutdown: CancellationToken,
+    pairing_limits: Arc<crate::qr_pairing::TrialLimits>,
+) {
     let half_open = Arc::new(tokio::sync::Semaphore::new(LISTENER_HALF_OPEN_CAP));
+    let qr_store = router.inner.store.clone();
+    let qr_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                _ = qr_shutdown.cancelled() => return,
+                _ = tick.tick() => {
+                    let store = qr_store.clone();
+                    if let Err(error) = tokio::task::spawn_blocking(move || store.qr_validate_binding(crate::qr_pairing::now_ms())).await {
+                        tracing::warn!(target: "runtime", "QR credential monitor failed: {error}");
+                    }
+                }
+            }
+        }
+    });
     let source_limits = SourceLimits::new(
         LISTENER_SOURCE_HALF_OPEN_CAP,
         MSG1_RATE_PER_MINUTE,
@@ -6086,6 +6165,7 @@ pub async fn run_listener(
         let static_pins = pinned.clone();
         let router = Arc::clone(&router);
         let probe_watch = probe_watch.clone();
+        let pairing_limits = pairing_limits.clone();
         tokio::spawn(async move {
             // The process-wide permit and `source_slot` are both released when
             // this task ends: routed, failed, timed out or closed.
@@ -6098,14 +6178,33 @@ pub async fn run_listener(
             }
             let result = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
-                inspect_listener_stream(stream, &keypair, &all_pins, &probe_watch, &source_slot),
+                inspect_listener_stream(
+                    stream,
+                    &keypair,
+                    &all_pins,
+                    &probe_watch,
+                    &source_slot,
+                    Some((router.inner.store.clone(), &pairing_limits, addr)),
+                ),
             )
             .await;
             // PIN-layer refusals and attributed probes intentionally send no wire
             // response, but may still be logged locally. Recognized authorization
             // failures are conspicuous; malformed traffic remains debug-only.
             match result {
-                Ok(Ok(Some((stream, session)))) => router.route(stream.into_inner(), session),
+                Ok(Ok(Some((stream, session)))) => {
+                    if let Some(pending) = session.pending {
+                        let store = router.inner.store.clone();
+                        tokio::spawn(crate::qr_pairing::quarantine(
+                            stream,
+                            session.noise,
+                            pending,
+                            store,
+                        ));
+                    } else {
+                        router.route(stream.into_inner(), session.noise);
+                    }
+                }
                 Ok(Ok(None)) => {
                     tracing::debug!(target: "runtime", "accepted attributed WAN reachability probe from {addr}");
                 }
@@ -6123,6 +6222,9 @@ pub async fn run_listener(
                 }
                 Ok(Err(ListenerHandshakeError::Preface(error))) => {
                     tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: {error}");
+                }
+                Ok(Err(ListenerHandshakeError::Pairing(error))) => {
+                    tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: pairing: {error}");
                 }
                 // Silent like the half-open caps: a line per refusal would let
                 // a flooding source write to the log at its own rate.
@@ -18262,6 +18364,10 @@ fn rand_f64() -> f64 {
     use rand::Rng;
     rand::rng().random()
 }
+
+#[cfg(test)]
+#[path = "qr_pairing_tests.rs"]
+pub(crate) mod qr_pairing_tests;
 
 #[cfg(test)]
 mod tests {

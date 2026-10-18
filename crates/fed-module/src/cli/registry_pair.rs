@@ -75,7 +75,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     )
 }
 
-fn default_profile_path() -> Result<PathBuf, CliError> {
+pub(super) fn default_profile_path() -> Result<PathBuf, CliError> {
     std::env::var_os(FED_PROFILE_ENV)
         .map(PathBuf::from)
         .or_else(|| {
@@ -282,7 +282,7 @@ fn check_code(typed: &str, expected: &str, writer: &mut impl Write) -> Result<()
     Ok(())
 }
 
-fn ensure_available(
+pub(super) fn ensure_available(
     device: &RegistryPairingDevice,
     loaded: &LoadedProfile,
 ) -> Result<(), CliError> {
@@ -307,7 +307,7 @@ fn ensure_available(
     Ok(())
 }
 
-fn validate_exposure(loaded: &LoadedProfile, exposure: &str) -> Result<(), CliError> {
+pub(super) fn validate_exposure(loaded: &LoadedProfile, exposure: &str) -> Result<(), CliError> {
     if !loaded.profile.expose_profiles.contains_key(exposure) {
         return Err(CliError::usage(format!(
             "unknown expose profile {exposure:?}"
@@ -323,6 +323,17 @@ fn add_pending(
     class: &str,
     exposure: &str,
 ) -> Result<String, CliError> {
+    add_pending_with_marker(path, loaded, device, class, exposure, PENDING)
+}
+
+pub(super) fn add_pending_with_marker(
+    path: &Path,
+    loaded: &mut LoadedProfile,
+    device: &RegistryPairingDevice,
+    class: &str,
+    exposure: &str,
+    marker: &str,
+) -> Result<String, CliError> {
     declared_class(class)?;
     validate_exposure(loaded, exposure)?;
     let mut name = device.name.clone();
@@ -335,7 +346,7 @@ fn add_pending(
     peer["expose_profile"] = Value::String(exposure.to_string());
     // This marker identifies exactly the entry this two-step command owns, so
     // a failed comparison cannot remove a manually configured peer.
-    peer[PENDING] = serde_json::json!({"class": class});
+    peer[marker] = serde_json::json!({"class": class});
     peers_array_mut(&mut loaded.document)?.push(peer);
     write_validated_profile(path, &loaded.document, loaded.own_public_key)?;
     Ok(name)

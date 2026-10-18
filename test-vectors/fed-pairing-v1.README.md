@@ -29,3 +29,14 @@ plain-IK encrypted records, including the post-hello nonce-1 case. The seven
 phone-side strict-decoder violation cases are intentionally not interpreted by
 callosum. The `stray_phone_then_granted` quarantine/drop behavior remains an
 accept-path integration obligation rather than a pure codec claim.
+
+`fed-module` now drives the responder state-machine cases through its TCP
+listener in `runtime::qr_pairing_tests`, including foreign-then-legitimate
+admission, barrier-synchronized competing claims, and quarantined stray traffic.
+Those tests also check committed roster visibility, the three terminal frames,
+window replacement, account rebinding, and fail-closed tombstone reads. The
+ignored `qr_pairing::seeded_account_phone_pairs_through_daemon_accept_path` test
+uses a real daemon with a seeded, account-key-bound verified device projection;
+it does not depend on a live rendezvous server. Byte-exact deterministic response
+transcripts remain the fed-core tests' responsibility; the live listener uses
+fresh responder ephemeral keys.

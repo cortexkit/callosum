@@ -24,6 +24,7 @@ pub mod forwarder;
 pub mod ledger;
 mod listener_rate;
 mod profile_health;
+mod qr_pairing;
 pub mod rdv_control;
 pub mod rdv_relay;
 pub mod rdv_renew;

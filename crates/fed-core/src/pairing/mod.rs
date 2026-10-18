@@ -4,7 +4,10 @@
 mod handshake;
 mod qr;
 
-pub use handshake::{responder_trial, CompletedHandshake, ResponderHandshake, TrialOutcome};
+pub use handshake::{
+    responder_trial, responder_trial_diagnosed, CompletedHandshake, ResponderHandshake,
+    TrialOutcome,
+};
 pub use qr::{QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
 
 use snow::{

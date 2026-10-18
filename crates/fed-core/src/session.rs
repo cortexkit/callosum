@@ -683,6 +683,32 @@ pub async fn send_bye_bounded<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// The only terminal outcomes permitted on a quarantined QR session.
+pub enum PairingResult {
+    Granted,
+    Declined,
+    Expired,
+}
+
+/// Pairing has no driver or hello, so its sole terminal frame uses the same
+/// bounded pre-driver writer as a refusal, without an ordinary bye's message.
+pub async fn send_pairing_result_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    result: PairingResult,
+) -> Result<(), ByeSendError> {
+    let frame = match result {
+        PairingResult::Granted => crate::pairing::granted_frame(),
+        PairingResult::Declined => crate::pairing::declined_frame(),
+        PairingResult::Expired => crate::pairing::expired_frame(),
+    };
+    match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(ByeSendError::Transport(error)),
+        Err(_) => Err(ByeSendError::Timeout),
+    }
+}
+
 /// Tell the peer why its hello was refused (fed-wire §6) before the caller
 /// closes the session.
 ///
@@ -2039,6 +2065,9 @@ mod tests {
             "advance_write: .write(".to_string(),
             "exchange_hello_announcing: send_plaintext(".to_string(),
             "send_bye_bounded: send_plaintext(".to_string(),
+            // Pairing never starts a driver; its single result has the
+            // same fixed write timeout as a pre-driver refusal.
+            "send_pairing_result_bounded: send_plaintext(".to_string(),
         ];
         assert_eq!(
             sites, expected,

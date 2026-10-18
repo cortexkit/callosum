@@ -595,7 +595,7 @@ fn builder() -> Builder<'static> {
 
 // docs/fed-wire.md §3 (no handshake payload): every shipped iOS client sends
 // a 96-byte msg1 and requires a 48-byte msg2. Sizes exclude outer record framing.
-async fn read_handshake_record<const N: usize>(
+pub async fn read_handshake_record<const N: usize>(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<[u8; N], TransportError> {
     let mut prefix = [0; 4];
@@ -643,6 +643,30 @@ fn finish(
         messages_sent: 0,
         rekey_after: REKEY_AFTER_MESSAGES,
     })
+}
+
+impl crate::pairing::CompletedHandshake {
+    /// Send the admitted responder message using the ordinary outer-record
+    /// writer. The listener's accept deadline also bounds the preceding gates.
+    pub async fn send_message2<S: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        stream: &mut S,
+    ) -> Result<NoiseSession, TransportError> {
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            write_outer_record(stream, &self.message2),
+        )
+        .await
+        .map_err(|_| TransportError::HandshakeTimeout)??;
+        Ok(NoiseSession {
+            hello_deadline: None,
+            transport: self.transport,
+            peer_static: self.initiator_static,
+            initiator: false,
+            messages_sent: 0,
+            rekey_after: REKEY_AFTER_MESSAGES,
+        })
+    }
 }
 
 /// Write one outer record: u32 LE length || payload (§2).

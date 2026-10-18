@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::MachineId;
 
+mod qr_pair;
 mod registry_pair;
 
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
@@ -1411,6 +1412,9 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
+    if args.iter().any(|arg| arg == "--qr") {
+        return qr_pair::run(args);
+    }
     if args.is_empty() || args[0].to_string_lossy().starts_with('-') {
         return registry_pair::run(args);
     }

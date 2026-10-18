@@ -77,24 +77,45 @@ pub fn responder_trial(
     trial_with(message1, local.private_bytes(), pinned, window_psk, builder)
 }
 
+/// Preserve the ordinary listener's local unknown-key diagnostic without
+/// repeating cryptographic work or making any response possible on refusal.
+pub fn responder_trial_diagnosed(
+    message1: &[u8],
+    local: &DeviceKeypair,
+    pinned: &[PublicKey],
+    window_psk: Option<&[u8; 32]>,
+) -> Result<(TrialOutcome, Option<PublicKey>), snow::Error> {
+    trial_diagnosed(message1, local.private_bytes(), pinned, window_psk, builder)
+}
+
 pub(super) fn trial_with<'a>(
     message1: &[u8],
     private: &'a [u8; 32],
     pinned: &[PublicKey],
     window_psk: Option<&'a [u8; 32]>,
-    mut make_builder: impl FnMut(bool) -> Builder<'a>,
+    make_builder: impl FnMut(bool) -> Builder<'a>,
 ) -> Result<TrialOutcome, snow::Error> {
+    Ok(trial_diagnosed(message1, private, pinned, window_psk, make_builder)?.0)
+}
+
+fn trial_diagnosed<'a>(
+    message1: &[u8],
+    private: &'a [u8; 32],
+    pinned: &[PublicKey],
+    window_psk: Option<&'a [u8; 32]>,
+    mut make_builder: impl FnMut(bool) -> Builder<'a>,
+) -> Result<(TrialOutcome, Option<PublicKey>), snow::Error> {
     if message1.len() != 96 {
-        return Ok(TrialOutcome::Refused);
+        return Ok((TrialOutcome::Refused, None));
     }
     let plain = make_builder(false)
         .local_private_key(private)?
         .build_responder()?;
     if let Some(hs) = read_first(plain, message1) {
         return Ok(if pinned.contains(&hs.initiator_static) {
-            TrialOutcome::PlainIk(hs)
+            (TrialOutcome::PlainIk(hs), None)
         } else {
-            TrialOutcome::Refused
+            (TrialOutcome::Refused, Some(hs.initiator_static))
         });
     }
     let pairing = make_builder(true)
@@ -104,10 +125,13 @@ pub(super) fn trial_with<'a>(
     let candidate = read_first(pairing, message1);
     // The dummy key is public and can authenticate a crafted message. Its
     // success must never create a candidate when there is no usable window.
-    Ok(match (window_psk, candidate) {
-        (Some(_), Some(hs)) => TrialOutcome::PairingCandidate(hs),
-        _ => TrialOutcome::Refused,
-    })
+    Ok((
+        match (window_psk, candidate) {
+            (Some(_), Some(hs)) => TrialOutcome::PairingCandidate(hs),
+            _ => TrialOutcome::Refused,
+        },
+        None,
+    ))
 }
 
 pub(super) fn read_first(mut state: HandshakeState, message1: &[u8]) -> Option<ResponderHandshake> {

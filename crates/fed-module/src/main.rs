@@ -552,6 +552,23 @@ async fn run_module() -> Result<Stop, String> {
         None => Vec::new(),
     };
     let shutdown = CancellationToken::new();
+    let qr_store = store.clone();
+    let qr_credential_path = profile
+        .rendezvous
+        .as_ref()
+        .map(|config| config.device_token_path.clone());
+    tokio::task::spawn_blocking(move || {
+        qr_store.qr_select_credential(
+            qr_credential_path.as_deref(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     let (relay_control, relay_requests) = relay_control_channel();
     let relay_control = if profile.rendezvous.is_some() {
         Some(relay_control)

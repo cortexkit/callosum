@@ -32,6 +32,14 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(e2e)
         self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "fed-core", "--lib", "catalog::"]])
 
+    def test_qr_pairing_paths_require_daemons(self):
+        for path in ("crates/fed-core/src/pairing/handshake.rs",
+                     "crates/fed-module/src/qr_pairing.rs", "crates/fed-module/src/store_pairing.rs",
+                     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-module/src/qr_pairing_tests.rs",
+                     "crates/fed-module/src/rdv_control.rs"):
+            with self.subTest(path=path):
+                self.assertTrue(quick.plan([path], ROOT)[0])
+
     def test_shared_roots_and_deleted_files_fall_back_to_package(self):
         for path in ("crates/fed-core/src/lib.rs", "crates/fed-core/src/deleted.rs"):
             self.assertEqual(quick.plan([path], ROOT)[1], [["cargo", "test", "--locked", "-p", "fed-core"]])
@@ -132,7 +140,8 @@ if name == "bash" and (args[0] == "-c" or args[0] == "scripts/e2e-gates.sh"):
         result = self.run_gate("local-gates.sh", "--e2e", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
-        self.assertEqual(len(calls), 15)
+        self.assertEqual(len(calls), 16)
+        self.assertIn("qr_pairing::", [call[-1] for call in calls])
         self.assertEqual([call[-1] for call in calls[-4:]], ["fed_wire_conformance_origin_" + suffix + "::"
                                                           for suffix in ("smoke", "14", "14b", "14c")])
 
@@ -168,6 +177,16 @@ if name == "bash" and (args[0] == "-c" or args[0] == "scripts/e2e-gates.sh"):
         result = self.run_gate("quick-check.sh", "missing-base")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(call[0] == "cargo" for call in self.calls()))
+
+    def test_quick_qr_path_selects_pairing_daemon_suite(self):
+        self.init_git()
+        source = self.root / "crates/fed-module/src/qr_pairing.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text("// QR responder\n")
+        result = self.run_gate("quick-check.sh", "HEAD", fail="--ignored qr_pairing::")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("gates FAILED: e2e", result.stdout)
+        self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", "--", "--ignored", "qr_pairing::"], self.calls())
 
     def test_rename_from_session_keeps_e2e_selection(self):
         path = self.root / "crates/fed-core/src/session.rs"

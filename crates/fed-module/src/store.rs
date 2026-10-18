@@ -46,6 +46,10 @@ use fed_core::{
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use subc_protocol::MachineId;
 
+#[path = "store_pairing.rs"]
+mod pairing;
+pub use pairing::*;
+
 impl rusqlite::types::FromSql for DeviceClass {
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
         match value.as_str()? {
@@ -323,6 +327,11 @@ const DERIVED_TABLES: &[&str] = &[
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
+    "qr_foreign_attempts",
+    "qr_pairing_windows",
+    "qr_account_devices",
+    "qr_account_snapshot",
+    "qr_credential_selector",
     "rdv_candidates",
     "rdv_registry_platform",
     "rdv_join_notices",
@@ -1267,6 +1276,32 @@ const MIGRATIONS: &[Migration] = &[
         version: 42,
         statements: "
             ALTER TABLE rdv_registry_platform ADD COLUMN registry_name TEXT NULL;
+        ",
+    },
+    Migration {
+        version: 43,
+        statements: "
+            CREATE TABLE qr_account_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), binding TEXT NOT NULL);
+            CREATE TABLE qr_credential_selector (id INTEGER PRIMARY KEY CHECK (id = 1), path TEXT);
+            CREATE TABLE qr_account_devices (peer_pubkey_hex TEXT PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE qr_pairing_windows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                psk BLOB NOT NULL CHECK (length(psk) = 32),
+                device_class TEXT NOT NULL CHECK (device_class IN ('phone', 'sim')),
+                expose_group TEXT NOT NULL,
+                opened_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('open','claimed','pending','granted','declined','expired')),
+                peer_pubkey_hex TEXT, source TEXT, device_name TEXT,
+                claimed_at_ms INTEGER, words_hash BLOB,
+                expected_roster_version INTEGER, expected_enrollment_id TEXT,
+                failed_trials INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX qr_one_active_window ON qr_pairing_windows ((1))
+                WHERE state IN ('open','claimed','pending');
+            CREATE TABLE qr_foreign_attempts (
+                window_id INTEGER NOT NULL REFERENCES qr_pairing_windows(id),
+                source TEXT NOT NULL, PRIMARY KEY (window_id, source)
+            );
         ",
     },
 ];
@@ -4037,28 +4072,37 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     // Repair append makes the next trust import retire this peer again. That's
     // the safe direction, and pairing again fixes it.
     if outcome == RdvPairingConfirmationOutcome::Granted {
-        // Windows byte-range locks are mandatory: a second handle cannot read
-        // the range this journal handle owns. Read through this locked handle;
-        // append mode still places any Repair record at EOF after the read.
-        #[cfg(windows)]
-        let entries = read_locked_roster_retirement_journal(&mut journal, store_dir)?;
-        // Preserve Unix's append-only access flags and advisory-lock read path.
-        #[cfg(not(windows))]
-        let entries = read_roster_retirement_journal(store_dir)?;
-        if entries
-            .iter()
-            .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
-        {
-            append_locked_roster_retirement_journal(
-                &mut journal,
-                &RosterJournalEntry::Repair {
-                    peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                    at_ms: now_ms as u64,
-                },
-            )?;
-        }
+        pairing_roster_repair(&mut journal, store_dir, peer_pubkey_hex, now_ms as u64)?;
     }
     Ok(outcome)
+}
+
+fn pairing_roster_repair(
+    journal: &mut File,
+    store_dir: &Path,
+    peer_pubkey_hex: &str,
+    now: u64,
+) -> Result<(), StoreError> {
+    // Windows byte-range locks are mandatory: a second handle cannot read
+    // the range this journal handle owns. Read through this locked handle;
+    // append mode still places any Repair record at EOF after the read.
+    #[cfg(windows)]
+    let entries = read_locked_roster_retirement_journal(journal, store_dir)?;
+    #[cfg(not(windows))]
+    let entries = read_roster_retirement_journal(store_dir)?;
+    if entries
+        .iter()
+        .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
+    {
+        append_locked_roster_retirement_journal(
+            journal,
+            &RosterJournalEntry::Repair {
+                peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                at_ms: now,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Refuse a ceremony that would bind a machine id another roster row holds.
@@ -4248,9 +4292,9 @@ fn consume_pairing_ceremony_tx(
 /// [`roster_cli_compare_and_grant_tx`] without a pairing window, so it can
 /// grant permanent trust with no live window and no ceremony to consume --
 /// exactly what the window exists to prevent. Production grants go through
-/// [`rdv_cli_confirm_pairing_ceremony`], which checks the window exists, is
-/// still live at the transaction's own clock reading, and matches the pinned
-/// ceremony coordinates, all in one transaction.
+/// typed-code confirmation or [`qr_cli_confirm`]. Both check a live ceremony
+/// and its pinned roster coordinates in the grant transaction; QR additionally
+/// requires the locally typed words to match the completed Noise transcript.
 ///
 /// It survives only because the coordinate cases below (modern, legacy, moved,
 /// present) are properties of the conditional update itself, and driving them
@@ -6471,7 +6515,11 @@ impl FedStore {
 
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
-            for table in ["rdv_candidates", "rdv_registry_platform"] {
+            for table in [
+                "rdv_candidates",
+                "rdv_registry_platform",
+                "qr_account_devices",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
                     [peer.to_hex()],
@@ -6557,6 +6605,23 @@ impl FedStore {
         platforms: &[(PublicKey, &str)],
         names: &[(PublicKey, &str)],
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_snapshot_bound(
+            rows,
+            authoritative_server_seq,
+            platforms,
+            names,
+            None,
+        )
+    }
+
+    pub fn rdv_apply_authoritative_registry_snapshot_bound(
+        &self,
+        rows: &[RdvAuthoritativeRegistryRow<'_>],
+        authoritative_server_seq: u64,
+        platforms: &[(PublicKey, &str)],
+        names: &[(PublicKey, &str)],
+        binding: Option<&str>,
+    ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if self
             .fault_hooks
@@ -6588,6 +6653,7 @@ impl FedStore {
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_write_transaction(self, |tx| {
+            pairing::snapshot(tx, rows, names, binding)?;
             purge_candidates_absent_from(tx, &present)?;
             tx.execute("UPDATE rdv_registry_platform SET registry_name = NULL", [])?;
             for (peer, platform) in platforms {
@@ -6674,6 +6740,23 @@ impl FedStore {
         platform: Option<&str>,
         name: Option<&str>,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_row_bound(
+            row,
+            authoritative_server_seq,
+            platform,
+            name,
+            None,
+        )
+    }
+
+    pub fn rdv_apply_authoritative_registry_row_bound(
+        &self,
+        row: RdvAuthoritativeRegistryRow<'_>,
+        authoritative_server_seq: u64,
+        platform: Option<&str>,
+        name: Option<&str>,
+        binding: Option<&str>,
+    ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
         let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
             row;
         #[cfg(any(test, feature = "fault-hooks"))]
@@ -6690,6 +6773,7 @@ impl FedStore {
         )?;
         with_write_transaction(self, |tx| {
             replace_candidate_row(tx, &candidate_row)?;
+            pairing::registry_row(tx, peer, name, binding)?;
             if let Some(platform) = platform {
                 upsert_registry_platform_tx(tx, peer, platform)?;
             }

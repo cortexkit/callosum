@@ -11,7 +11,7 @@ run_gate two-daemon cargo test --locked -p fed-module --test it -- --ignored two
 run_gate identity-read cargo test --locked -p fed-module --test identity_read_e2e -- --ignored || :
 for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
     fed_wire_conformance_surface fed_wire_conformance_dedup \
-    fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class rig_ports \
+    fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class rig_ports qr_pairing \
     fed_wire_conformance_origin_smoke fed_wire_conformance_origin_14 \
     fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c; do
     run_gate "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::" || :

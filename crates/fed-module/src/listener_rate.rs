@@ -540,7 +540,7 @@ mod tests {
         preface[8..].copy_from_slice(&nonce);
         client.write_all(&preface).await.unwrap();
         let slot = limits.try_open(source, now).unwrap();
-        let result = inspect_listener_stream(server, &keypair, &[], &watch, &slot).await;
+        let result = inspect_listener_stream(server, &keypair, &[], &watch, &slot, None).await;
         assert!(
             matches!(result, Ok(None)),
             "armed probe must bypass exhausted msg1 budget"
@@ -557,7 +557,7 @@ mod tests {
         let slot = limits.try_open(source, now).unwrap();
         assert!(
             matches!(
-                inspect_listener_stream(server, &keypair, &[], &watch, &slot).await,
+                inspect_listener_stream(server, &keypair, &[], &watch, &slot, None).await,
                 Err(ListenerHandshakeError::RateLimited)
             ),
             "unmatched preface remains rate-limited"
@@ -612,7 +612,7 @@ mod tests {
             async move {
                 tokio::time::timeout(
                     Duration::from_secs(5),
-                    inspect_listener_stream(stream, keypair, &[], watch, &slot),
+                    inspect_listener_stream(stream, keypair, &[], watch, &slot, None),
                 )
                 .await
                 .expect("inspection finishes")
@@ -706,17 +706,26 @@ mod tests {
         drop(held);
     }
 
-    /// `run_listener`'s body in `source`: whether it admits through
-    /// `admit_inbound`, and whether it takes a half-open permit on its own.
+    /// Follow the public listener's explicit delegate as well as its own body:
+    /// neither may acquire a half-open permit outside source admission.
     fn run_listener_admission(source: &str) -> (bool, bool) {
         let start = source
             .find("pub async fn run_listener(")
             .expect("run_listener is defined in runtime.rs");
         let body = &source[start..];
         let body = &body[..body.find("\n}\n").expect("run_listener body ends")];
+        let helper = if body.contains("run_listener_with_pairing_limits(") {
+            let start = source
+                .find("async fn run_listener_with_pairing_limits(")
+                .expect("listener delegate exists");
+            let rest = &source[start..];
+            &rest[..rest.find("\n}\n").expect("listener delegate ends")]
+        } else {
+            ""
+        };
         (
-            body.contains("admit_inbound("),
-            body.contains("try_acquire"),
+            body.contains("admit_inbound(") || helper.contains("admit_inbound("),
+            body.contains("try_acquire") || helper.contains("try_acquire"),
         )
     }
 
@@ -731,6 +740,8 @@ mod tests {
         // the following function to `run_listener`.
         let planted = "pub async fn run_listener() {\n    let permit = limits.try_acquire();\n}\nfn next() {\n    admit_inbound();\n}\n";
         assert_eq!(run_listener_admission(planted), (false, true));
+        let delegated = "pub async fn run_listener() {\n    let permit = limits.try_acquire();\n    run_listener_with_pairing_limits();\n}\nasync fn run_listener_with_pairing_limits() {\n    admit_inbound();\n}\n";
+        assert_eq!(run_listener_admission(delegated), (true, true));
 
         let (admits, takes_own_permit) = run_listener_admission(include_str!("runtime.rs"));
         assert!(
