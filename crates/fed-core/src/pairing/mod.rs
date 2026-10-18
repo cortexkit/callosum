@@ -1,0 +1,84 @@
+//! Pure QR codec, secret proof and transcript confirmation for federation pairing.
+//! No wire I/O, account lookup, window claim or enrollment is performed here.
+
+mod handshake;
+mod qr;
+
+pub use handshake::{responder_trial, CompletedHandshake, ResponderHandshake, TrialOutcome};
+pub use qr::{QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
+
+use snow::{
+    params::HashChoice,
+    resolvers::{CryptoResolver, DefaultResolver},
+    types::Hash,
+};
+use std::sync::LazyLock;
+
+use crate::identity::PublicKey;
+
+pub const PAIRING_PATTERN: &str = "Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s";
+const PLAIN_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+const PROLOGUE: &[u8] = b"subc-fed/1";
+const PSK_LABEL: &[u8] = b"ck-fed-pair-v1";
+const WORDS_LABEL: &[u8] = b"ck-fed-pair-words-v1";
+const AUDIT_LABEL: &[u8] = b"ck-fed-pair-words-audit-v1";
+const DUMMY_PSK: [u8; 32] = [0xd0; 32];
+const WORDLIST_BYTES: &str =
+    include_str!("../../../../test-vectors/fed-pairing-v1/bip39-english.txt");
+static WORDLIST: LazyLock<Vec<&'static str>> = LazyLock::new(|| WORDLIST_BYTES.lines().collect());
+
+fn blake2s() -> Box<dyn Hash> {
+    DefaultResolver
+        .resolve_hash(&HashChoice::Blake2s)
+        .expect("transport enables BLAKE2s")
+}
+
+/// RFC 5869 extract/expand using Snow's HMAC-BLAKE2s-256, the same hash/HMAC
+/// family as the Noise transport (not keyed BLAKE2s). Noise's info-less HKDF
+/// cannot directly encode the application label, so expansion supplies it here.
+pub fn derive_psk(computer_key: PublicKey, secret: &[u8; 32]) -> [u8; 32] {
+    let mut hash = blake2s();
+    let mut prk = [0; 32];
+    hash.hmac(&computer_key.0, secret, &mut prk);
+    let mut info = PSK_LABEL.to_vec();
+    info.push(1);
+    let mut psk = [0; 32];
+    hash.hmac(&prk, &info, &mut psk);
+    psk
+}
+
+fn labeled_hash(label: &[u8], input: &[u8]) -> [u8; 32] {
+    let mut hash = blake2s();
+    hash.input(label);
+    hash.input(input);
+    let mut digest = [0; 32];
+    hash.result(&mut digest);
+    digest
+}
+
+fn word_indices(digest: [u8; 32]) -> [usize; 4] {
+    let bits = u64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) >> 20;
+    [33, 22, 11, 0].map(|shift| ((bits >> shift) & 2047) as usize)
+}
+
+/// Four words bind both peers and ephemerals to the verified secret. Use only
+/// the final hash after message 2, never the intermediate message-1 hash.
+pub fn confirmation_words(final_handshake_hash: &[u8; 32]) -> [&'static str; 4] {
+    word_indices(labeled_hash(WORDS_LABEL, final_handshake_hash)).map(|index| WORDLIST[index])
+}
+
+/// Audit only this domain-separated digest, never the words. Unicode whitespace
+/// is collapsed and case is normalized before hashing; no storage occurs here.
+pub fn typed_words_audit_hash(typed: &str) -> [u8; 32] {
+    let normalized = typed
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    labeled_hash(AUDIT_LABEL, normalized.as_bytes())
+}
+
+#[cfg(test)]
+mod counting;
+#[cfg(test)]
+mod tests;

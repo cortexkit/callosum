@@ -14,6 +14,7 @@ pub mod authority_digest;
 pub mod catalog;
 pub mod frame;
 pub mod identity;
+pub mod pairing;
 pub mod profile;
 pub mod rdv;
 pub mod session;

@@ -140,6 +140,51 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/fed-pairing-v1/README.md": {
+        "sha256": "a9840a5402aada909285dad6e537c276365aa477897245849cc28bc7774cb114",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/README.md",
+    },
+    "test-vectors/fed-pairing-v1/SHA256SUMS": {
+        "sha256": "1f942b76ff2af30e75d3a59b333a98ce85a9d7d4c91d8c552c12eba57e0424d7",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/SHA256SUMS",
+    },
+    "test-vectors/fed-pairing-v1/bip39-english.txt": {
+        "sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/bip39-english.txt",
+    },
+    "test-vectors/fed-pairing-v1/generate.py": {
+        "sha256": "a70461dafa7ec6258b466b79718d6d08719898fded7d4d47ca5519159b2ac047",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/generate.py",
+    },
+    "test-vectors/fed-pairing-v1/handshakes.json": {
+        "sha256": "06d2664cbc291fd68ac95ea5c6921497d05184f9e98d8a81ff4d673f8adc37d0",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/handshakes.json",
+    },
+    "test-vectors/fed-pairing-v1/qr.json": {
+        "sha256": "6aad7d5799198e29b92c8572ed73df22fd511ace2d0498f26217c28e18f23739",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/qr.json",
+    },
+    "test-vectors/fed-pairing-v1/requirements.txt": {
+        "sha256": "94e8b10886a5f0c4d73c5890b6b35def0a04966217f147bc1d2528819c80bf1e",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/requirements.txt",
+    },
+    "test-vectors/fed-pairing-v1/responder.json": {
+        "sha256": "6a5e7d4f1c2bb5e17ca3c2b28aabe4cc280ddcca2b528cc9ca42a5353d01154f",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/responder.json",
+    },
+    "test-vectors/fed-pairing-v1/words.json": {
+        "sha256": "371b0e22161820f041a9779e25be48057f2c179c9ee34868374fe410bb9bf6e8",
+        "source_repo": "subconscious@baac12268c006b51ca483db9fbc040b76d4bf311 (fed-pairing-v1)",
+        "source_path": "vectors/fed-pairing-v1/words.json",
+    },
     "test-vectors/rendezvous-renewal/renewal.json": {
         "sha256": "db64c094b196eff84e75b1b411cf6b86b8e3c8c356baf0d1e877fe6773356edf",
         "source_repo": "cortexkit-cloud@35212bd0db6647fd805f26f4ef76e2269931452b (renewal-vectors-v1)",
