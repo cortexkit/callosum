@@ -148,7 +148,8 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
         PeerOrigin::RendezvousDiscovered
     );
     assert!(discovered.authority_snapshot().static_expose.is_empty());
-    // Pairing commits trust before the profile reconciler observes the new peer.
+    // Verification alone leaves the discovered peer unconfigured; the later
+    // file reload must also replace its identity and exposure.
     assert!(
         runtime
             .apply_roster_change(key, RosterEntry::local(LocalTrust::Verified, 1))

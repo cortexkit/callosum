@@ -3134,8 +3134,9 @@ pub(crate) trait ExposureApplier: Send + Sync {
 impl ExposureApplier for RendezvousRuntime {
     fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
         if self.profile_peers_changed(profile) {
-            // The profile reconciler owns a blocking thread. Session teardown
-            // must finish before a replacement can admit the same public key.
+            // ProfileHealthGauge calls this on its dedicated blocking thread.
+            // Wait for old session teardown before a replacement runtime can
+            // admit the same public key.
             let Some(executor) = &self.executor else {
                 return Err((vec!["peer lifecycle executor unavailable".into()], false));
             };
