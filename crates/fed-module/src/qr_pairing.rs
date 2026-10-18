@@ -199,9 +199,12 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
                 limits.allowed(source.ip(), true);
                 return Err("pairing claim refused".into());
             }
-            let device_name = outcome
-                .device_name
-                .expect("successful QR pairing claim includes the account device name");
+            // The name comes from the account's device list; filter it like any
+            // displayed name so a control character or newline in it can't
+            // forge a log line.
+            let device_name = fed_core::pairing::display_safe(
+                outcome.device_name.as_deref().unwrap_or("Unnamed device"),
+            );
             tracing::info!(target: "runtime",
                 "QR pairing window {id} claimed by {device_name} (fp {}) from {source}; waiting up to 120 s for the operator to type the words",
                 &peer.fingerprint()[..8],

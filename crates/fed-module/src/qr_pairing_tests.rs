@@ -361,13 +361,14 @@ async fn foreign_then_legitimate_preserves_window() {
     })
     .await
     .expect("first foreign attempt was recorded");
-    let refusal_prefix = format!(
-        "QR pairing window {id}: refused a device that isn't on this account (fp "
-    );
+    let refusal_prefix =
+        format!("QR pairing window {id}: refused a device that isn't on this account (fp ");
     let refusal_records = || {
         crate::rdv_control::test_records_since(log_mark)
             .into_iter()
-            .filter(|record| record.target == "runtime" && record.message.starts_with(&refusal_prefix))
+            .filter(|record| {
+                record.target == "runtime" && record.message.starts_with(&refusal_prefix)
+            })
             .collect::<Vec<_>>()
     };
     let first_refusal = refusal_records();
@@ -508,9 +509,7 @@ async fn granted_requires_committed_roster() {
         })
         .count();
     assert_eq!(claim_lines, 1, "a claimed window has exactly one INFO line");
-    let ended_line = format!(
-        "QR pairing window {id} ended: granted; result sent to the phone"
-    );
+    let ended_line = format!("QR pairing window {id} ended: granted; result sent to the phone");
     assert_eq!(
         records
             .iter()
@@ -1233,11 +1232,13 @@ fn delayed_refusal_counter_does_not_double_count_a_claim_flush() {
     let foreign =
         PublicKey::from_hex("d3337e4d4ee503a66976feb1fadf5bd21ba96fc2b1571b3e980d87cf49797510")
             .unwrap();
-    assert!(!fixture
-        .store
-        .qr_claim_with_failed_trials(id, foreign, "192.0.2.1:3", now_ms(), 5)
-        .unwrap()
-        .claimed);
+    assert!(
+        !fixture
+            .store
+            .qr_claim_with_failed_trials(id, foreign, "192.0.2.1:3", now_ms(), 5)
+            .unwrap()
+            .claimed
+    );
     assert_eq!(fixture.row(id).failed_trials, 6);
     fixture.store.qr_failed_trial(id, 2).unwrap();
     fixture.store.qr_failed_trial(id, 5).unwrap();
