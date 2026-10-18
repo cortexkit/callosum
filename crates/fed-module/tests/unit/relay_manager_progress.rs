@@ -78,7 +78,7 @@ mod relay_manager_progress {
         shared: Arc<Shared>,
         peer_key: Arc<DeviceKeypair>,
         admission: Arc<PeerAdmission>,
-        accepted_tx: mpsc::Sender<(BoxedSessionStream, NoiseSession)>,
+        accepted_tx: mpsc::Sender<AcceptedConnection>,
         control_tx: mpsc::Sender<PeerControl>,
     }
 
@@ -120,7 +120,7 @@ mod relay_manager_progress {
             .unwrap();
             fixture
                 .accepted_tx
-                .send((Box::new(stream), noise))
+                .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
                 .await
                 .unwrap();
         };
@@ -396,7 +396,7 @@ mod relay_manager_progress {
             .unwrap();
             fixture
                 .accepted_tx
-                .send((Box::new(stream), noise))
+                .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
                 .await
                 .unwrap();
         }
@@ -522,7 +522,7 @@ mod relay_manager_progress {
             admission: Arc::clone(&manager.runtime.admission),
         };
         let mut wire = unanswered_hello(&fixture, false).await;
-        let (stream, noise) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
             stream,
             noise,
@@ -559,7 +559,7 @@ mod relay_manager_progress {
             admission: Arc::clone(&manager.runtime.admission),
         };
         let mut wire = unanswered_hello(&fixture, false).await;
-        let (stream, noise) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
             stream,
             noise,
@@ -652,7 +652,7 @@ mod relay_manager_progress {
     async fn accepted_hello_does_not_block_outbound_activation() {
         let (fixture, mut manager) = idle_fixture();
         let mut stalled = unanswered_hello(&fixture, false).await;
-        let (stream, noise) = manager.runtime.accepted_rx.recv().await.unwrap();
+        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
             stream,
             noise,

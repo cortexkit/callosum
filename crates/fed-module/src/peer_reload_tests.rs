@@ -36,7 +36,11 @@ async fn connect_peer(runtime: &RendezvousRuntime, phone: &DeviceKeypair) -> Act
     );
     let accepted = runtime.router.inner.senders.lock().unwrap()[&phone.public()].clone();
     accepted
-        .send((Box::new(local), local_noise.unwrap()))
+        .send((
+            Box::new(local),
+            local_noise.unwrap(),
+            RemoteEndpoint::Unknown,
+        ))
         .await
         .unwrap();
     let mut noise = remote_noise.unwrap();

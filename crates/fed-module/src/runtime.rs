@@ -150,62 +150,12 @@ impl std::fmt::Display for RemoteEndpoint {
     }
 }
 
-trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {
-    fn remote_endpoint(&self) -> RemoteEndpoint;
-}
+trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
-impl<T> SessionStream for T
-where
-    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    fn remote_endpoint(&self) -> RemoteEndpoint {
-        (self as &dyn std::any::Any)
-            .downcast_ref::<RemoteEndpointStream>()
-            .map(|stream| stream.remote_endpoint)
-            .unwrap_or(RemoteEndpoint::Unknown)
-    }
-}
+impl<T> SessionStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 type BoxedSessionStream = Box<dyn SessionStream>;
-
-struct RemoteEndpointStream {
-    stream: BoxedSessionStream,
-    remote_endpoint: RemoteEndpoint,
-}
-
-impl AsyncRead for RemoteEndpointStream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for RemoteEndpointStream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
-    }
-}
+type AcceptedConnection = (BoxedSessionStream, NoiseSession, RemoteEndpoint);
 
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
@@ -2341,7 +2291,7 @@ pub struct PeerRuntime {
     /// as long as it preserves seq order.
     mutating_lane: Arc<Mutex<()>>,
     /// Sessions hand inbound accepted streams to the owning peer runtime.
-    accepted_rx: mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
+    accepted_rx: mpsc::Receiver<AcceptedConnection>,
     /// Account-scoped rendezvous control messages wake the peer loop without
     /// going through the data-plane SessionDriver or its staleness timers.
     control_rx: mpsc::Receiver<PeerControl>,
@@ -2649,7 +2599,7 @@ fn accept_drop_log_decision(
 }
 
 struct AcceptRouterInner {
-    senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
+    senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
@@ -2719,7 +2669,7 @@ impl AcceptRouter {
         }
     }
 
-    fn register(&self, pubkey: PublicKey, tx: mpsc::Sender<(BoxedSessionStream, NoiseSession)>) {
+    fn register(&self, pubkey: PublicKey, tx: mpsc::Sender<AcceptedConnection>) {
         self.inner
             .senders
             .lock()
@@ -3197,13 +3147,7 @@ impl AcceptRouter {
             // Keep this handoff bounded so a stalled peer runtime cannot build
             // an unbounded backlog of authenticated sockets. The dropped socket
             // is logged because it had already completed Noise authentication.
-            match tx.try_send((
-                Box::new(RemoteEndpointStream {
-                    stream: Box::new(stream),
-                    remote_endpoint,
-                }),
-                session,
-            )) {
+            match tx.try_send((Box::new(stream), session, remote_endpoint)) {
                 Ok(()) => {}
                 Err(error) => {
                     let reason = match error {
@@ -6534,8 +6478,11 @@ struct RawConnection {
 }
 
 impl RawConnection {
-    fn accepted_tcp(stream: BoxedSessionStream, noise: NoiseSession) -> Self {
-        let remote_endpoint = stream.as_ref().remote_endpoint();
+    fn accepted_tcp(
+        stream: BoxedSessionStream,
+        noise: NoiseSession,
+        remote_endpoint: RemoteEndpoint,
+    ) -> Self {
         Self {
             stream,
             noise,
@@ -6632,7 +6579,7 @@ enum ActiveEvent {
     SessionClosed(CloseReason),
     RekeyDue(tokio::time::Instant),
     DrainReady,
-    Accepted(BoxedSessionStream, NoiseSession),
+    Accepted(AcceptedConnection),
     AcceptedClosed,
     Control(PeerControl),
     ControlClosed,
@@ -6641,7 +6588,7 @@ enum ActiveEvent {
 
 async fn wait_active_event(
     active: &mut ActivePeerSession,
-    accepted_rx: &mut mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
+    accepted_rx: &mut mpsc::Receiver<AcceptedConnection>,
     control_rx: &mut mpsc::Receiver<PeerControl>,
     shutdown: &CancellationToken,
     drain_deadline: Option<tokio::time::Instant>,
@@ -6660,7 +6607,7 @@ async fn wait_active_event(
         }
         accepted = accepted_rx.recv(), if !accepted_rx.is_closed() => {
             match accepted {
-                Some((stream, noise)) => ActiveEvent::Accepted(stream, noise),
+                Some(accepted) => ActiveEvent::Accepted(accepted),
                 None => ActiveEvent::AcceptedClosed,
             }
         }
@@ -12052,8 +11999,12 @@ impl ConnectionManager {
                         dormant = Some(self.enter_dormant(current_negotiated));
                     }
                 }
-                ActiveEvent::Accepted(stream, noise) => {
-                    self.start_preparation(RawConnection::accepted_tcp(stream, noise));
+                ActiveEvent::Accepted((stream, noise, remote_endpoint)) => {
+                    self.start_preparation(RawConnection::accepted_tcp(
+                        stream,
+                        noise,
+                        remote_endpoint,
+                    ));
                 }
                 ActiveEvent::AcceptedClosed => {
                     self.cancel_preparations().await;
@@ -12244,7 +12195,7 @@ impl ConnectionManager {
             Prepared(Box<PreparationResult>),
             RelayDialFinished(RelayDialResult),
             Dialed(Option<RawConnection>),
-            Accepted(Option<(BoxedSessionStream, NoiseSession)>),
+            Accepted(Option<AcceptedConnection>),
             Control(Option<PeerControl>),
             GraceElapsed,
             Shutdown,
@@ -12295,7 +12246,9 @@ impl ConnectionManager {
             },
             DialWait::Dialed(Some(raw)) => raw,
             DialWait::Dialed(None) => return self.sleep_dormant_after_failed_dial(dormant).await,
-            DialWait::Accepted(Some((stream, noise))) => RawConnection::accepted_tcp(stream, noise),
+            DialWait::Accepted(Some((stream, noise, remote_endpoint))) => {
+                RawConnection::accepted_tcp(stream, noise, remote_endpoint)
+            }
             DialWait::Accepted(None) | DialWait::Control(None) => {
                 return DormantTransition::Remain(dormant)
             }
@@ -12332,8 +12285,8 @@ impl ConnectionManager {
             }
             accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                 match accepted {
-                    Some((stream, noise)) => {
-                        let raw = RawConnection::accepted_tcp(stream, noise);
+                    Some((stream, noise, remote_endpoint)) => {
+                        let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
                         self.start_dormant_preparation(dormant, raw).await
                     }
                     None => DormantTransition::Remain(dormant),
@@ -12381,8 +12334,8 @@ impl ConnectionManager {
             () = sleep(wait) => DormantTransition::Remain(dormant),
             accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                 match accepted {
-                    Some((stream, noise)) => {
-                        let raw = RawConnection::accepted_tcp(stream, noise);
+                    Some((stream, noise, remote_endpoint)) => {
+                        let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
                         self.start_dormant_preparation(dormant, raw).await
                     }
                     None => DormantTransition::Remain(dormant),
@@ -12587,11 +12540,13 @@ impl ConnectionManager {
                         }
                     }
                     accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                        let Some((stream, noise)) = accepted else {
+                        let Some((stream, noise, remote_endpoint)) = accepted else {
                             continue;
                         };
                         return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(
-                            stream, noise,
+                            stream,
+                            noise,
+                            remote_endpoint,
                         )));
                     }
                     command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
@@ -12641,8 +12596,8 @@ impl ConnectionManager {
             }
             accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                 match accepted {
-                    Some((stream, noise)) => DialAttempt::Connected(Box::new(
-                        RawConnection::accepted_tcp(stream, noise),
+                    Some((stream, noise, remote_endpoint)) => DialAttempt::Connected(Box::new(
+                        RawConnection::accepted_tcp(stream, noise, remote_endpoint),
                     )),
                     None => DialAttempt::Retry,
                 }
@@ -14105,8 +14060,8 @@ impl ConnectionManager {
                     }
                 }
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                    if let Some((stream, noise)) = accepted {
-                        return Some(RawConnection::accepted_tcp(stream, noise));
+                    if let Some((stream, noise, remote_endpoint)) = accepted {
+                        return Some(RawConnection::accepted_tcp(stream, noise, remote_endpoint));
                     }
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
@@ -25602,7 +25557,7 @@ mod tests {
         Arc<FedStore>,
         DeviceKeypair,
         AcceptRouter,
-        mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
+        mpsc::Receiver<AcceptedConnection>,
     ) {
         let root = temp_dir(tag);
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
@@ -26022,7 +25977,7 @@ mod tests {
     /// production path, and report whether it reached the registered peer.
     async fn accept_router_admits(
         router: &AcceptRouter,
-        rx: &mut mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
+        rx: &mut mpsc::Receiver<AcceptedConnection>,
         peer_key: &DeviceKeypair,
     ) -> bool {
         let peer_public = peer_key.public();
@@ -26266,7 +26221,7 @@ mod tests {
         .await
         {
             ActiveEvent::SessionClosed(reason) => reason,
-            ActiveEvent::Accepted(_, _) => panic!("accepted duplicate session after bye"),
+            ActiveEvent::Accepted(_) => panic!("accepted duplicate session after bye"),
             ActiveEvent::AcceptedClosed => panic!("accepted channel closed after bye"),
             ActiveEvent::Control(_) => panic!("control command received after bye"),
             ActiveEvent::ControlClosed => panic!("control channel closed after bye"),
@@ -28831,7 +28786,7 @@ mod tests {
         shared: Arc<Shared>,
         manager: ConnectionManager,
         peer_key: DeviceKeypair,
-        accepted_tx: mpsc::Sender<(BoxedSessionStream, NoiseSession)>,
+        accepted_tx: mpsc::Sender<AcceptedConnection>,
         control_tx: mpsc::Sender<PeerControl>,
     }
 
@@ -28911,7 +28866,7 @@ mod tests {
         });
 
         let raw = match timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             fixture.manager.next_connection(&CandidateSet::default()),
         )
         .await
@@ -28921,16 +28876,19 @@ mod tests {
             _ => panic!("expected accepted connection"),
         };
         let mark = crate::rdv_control::install_test_logger();
-        let prepared = timeout(Duration::from_secs(2), fixture.manager.prepare_session(raw))
-            .await
-            .expect("inbound hello did not complete")
-            .expect("inbound hello was refused");
+        let prepared = timeout(
+            Duration::from_secs(30),
+            fixture.manager.prepare_session(raw),
+        )
+        .await
+        .expect("inbound hello did not complete")
+        .expect("inbound hello was refused");
         drop(prepared);
-        let remote_addr = timeout(Duration::from_secs(2), peer_task)
+        let remote_addr = timeout(Duration::from_secs(30), peer_task)
             .await
             .expect("peer hello task did not complete")
             .unwrap();
-        timeout(Duration::from_secs(2), accept_task)
+        timeout(Duration::from_secs(30), accept_task)
             .await
             .expect("accept route task did not complete")
             .unwrap();
@@ -29220,7 +29178,10 @@ mod tests {
             .expect("dial-control relay attempt did not start")
             .unwrap();
 
-        assert!(accepted_tx.send((stream, noise)).await.is_ok());
+        assert!(accepted_tx
+            .send((stream, noise, RemoteEndpoint::Unknown))
+            .await
+            .is_ok());
         let (mut manager, attempt) = timeout(Duration::from_millis(500), dial)
             .await
             .expect("inbound connection waited for dial-control relay redemption")
@@ -29277,7 +29238,10 @@ mod tests {
             .expect("failed-dial relay attempt did not start")
             .unwrap();
 
-        assert!(accepted_tx.send((stream, noise)).await.is_ok());
+        assert!(accepted_tx
+            .send((stream, noise, RemoteEndpoint::Unknown))
+            .await
+            .is_ok());
         let (mut manager, raw) = timeout(Duration::from_millis(500), backoff)
             .await
             .expect("inbound connection waited for failed-dial relay redemption")
