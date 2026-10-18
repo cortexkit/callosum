@@ -6011,16 +6011,34 @@ pub(crate) async fn inspect_listener_stream(
     }
     let mut stream = PrefixedStream::new(preface, stream);
     let session = if let Some((store, limits, source)) = pairing {
-        crate::qr_pairing::accept(&mut stream, keypair, pins, store, source, limits)
+        match crate::qr_pairing::accept(&mut stream, keypair, pins, store.clone(), source, limits)
             .await
-            .map_err(|error| match error {
-                crate::qr_pairing::AcceptError::Unknown(key) => ListenerHandshakeError::Transport(
-                    fed_core::transport::TransportError::UnknownInitiator { key },
-                ),
-                crate::qr_pairing::AcceptError::Other(error) => {
-                    ListenerHandshakeError::Pairing(error)
+        {
+            Ok(session) => session,
+            Err(crate::qr_pairing::AcceptError::Refused { counter }) => {
+                // Closing the socket precedes even scheduling the durable
+                // counter, so a slow write cannot reveal an open window.
+                drop(stream);
+                if let Some((id, failed_trials)) = counter {
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(error) = store.qr_failed_trial(id, failed_trials) {
+                            tracing::debug!(target: "runtime", "QR refusal counter write failed: {error}");
+                        }
+                    });
                 }
-            })?
+                return Err(ListenerHandshakeError::Pairing(
+                    "first message refused".into(),
+                ));
+            }
+            Err(crate::qr_pairing::AcceptError::Unknown(key)) => {
+                return Err(ListenerHandshakeError::Transport(
+                    fed_core::transport::TransportError::UnknownInitiator { key },
+                ))
+            }
+            Err(crate::qr_pairing::AcceptError::Other(error)) => {
+                return Err(ListenerHandshakeError::Pairing(error))
+            }
+        }
     } else {
         let noise = respond(&mut stream, keypair, pins)
             .await
@@ -6121,22 +6139,6 @@ async fn run_listener_with_pairing_limits(
     pairing_limits: Arc<crate::qr_pairing::TrialLimits>,
 ) {
     let half_open = Arc::new(tokio::sync::Semaphore::new(LISTENER_HALF_OPEN_CAP));
-    let qr_store = router.inner.store.clone();
-    let qr_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
-        loop {
-            tokio::select! {
-                _ = qr_shutdown.cancelled() => return,
-                _ = tick.tick() => {
-                    let store = qr_store.clone();
-                    if let Err(error) = tokio::task::spawn_blocking(move || store.qr_validate_binding(crate::qr_pairing::now_ms())).await {
-                        tracing::warn!(target: "runtime", "QR credential monitor failed: {error}");
-                    }
-                }
-            }
-        }
-    });
     let source_limits = SourceLimits::new(
         LISTENER_SOURCE_HALF_OPEN_CAP,
         MSG1_RATE_PER_MINUTE,

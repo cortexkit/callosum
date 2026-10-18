@@ -5,8 +5,8 @@ mod handshake;
 mod qr;
 
 pub use handshake::{
-    responder_trial, responder_trial_diagnosed, CompletedHandshake, ResponderHandshake,
-    TrialOutcome,
+    pairing_trial, plain_ik_trial, responder_trial, responder_trial_diagnosed, CompletedHandshake,
+    PlainIkTrial, ResponderHandshake, TrialOutcome,
 };
 pub use qr::{QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
 

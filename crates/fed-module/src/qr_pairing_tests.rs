@@ -7,6 +7,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::pairing::{confirmation_words, derive_psk, PAIRING_PATTERN};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Condvar,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
@@ -735,4 +739,422 @@ async fn failed_trial_caps_refuse_without_consuming_window() {
     assert_eq!(fixture.row(id).state, "open");
     shutdown.cancel();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn pinned_plain_dial_uses_zero_store_statements() {
+    let fixture = Fixture::new();
+    fixture.open();
+    let accesses = Arc::new(AtomicUsize::new(0));
+    let observed = accesses.clone();
+    fixture
+        .store
+        .observe_sql_for_test(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            rusqlite::hooks::Authorization::Allow
+        })
+        .unwrap();
+    fixture.store.qr_trial_window(now_ms()).unwrap();
+    assert!(
+        accesses.swap(0, Ordering::SeqCst) > 0,
+        "observer must see real store reads"
+    );
+    let private: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let mut initiator = snow::Builder::new(fed_core::transport::NOISE_PATTERN.parse().unwrap())
+        .prologue(b"subc-fed/1")
+        .unwrap()
+        .local_private_key(&private)
+        .unwrap()
+        .remote_public_key(&fixture.local.public().0)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut msg1 = [0; 96];
+    initiator.write_message(&[], &mut msg1).unwrap();
+    let (mut phone, mut responder) = tokio::io::duplex(4096);
+    send_record(&mut phone, &msg1).await;
+    let accepted = crate::qr_pairing::accept(
+        &mut responder,
+        &fixture.local,
+        &[fixture.phone],
+        fixture.store.clone(),
+        "192.0.2.1:3".parse().unwrap(),
+        &TrialLimits::default(),
+    )
+    .await
+    .unwrap();
+    initiator
+        .read_message(&record(&mut phone).await.unwrap(), &mut [])
+        .unwrap();
+    assert!(accepted.pending.is_none());
+    assert_eq!(
+        accesses.load(Ordering::SeqCst),
+        0,
+        "pinned reconnect must not access the store"
+    );
+}
+
+#[test]
+fn trial_lookup_is_read_only_and_checks_expiry_and_binding() {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    fixture
+        .store
+        .observe_sql_for_test(move |context| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "qr_pairing_windows",
+                    ..
+                }
+            ) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            match context.action {
+                AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } => {
+                    Authorization::Allow
+                }
+                _ => Authorization::Deny,
+            }
+        })
+        .unwrap();
+    assert!(
+        fixture.store.qr_failed_trial(id, 1).is_err(),
+        "read-only observer must reject a real write"
+    );
+    reads.store(0, Ordering::SeqCst);
+    assert!(fixture.store.qr_trial_window(now_ms()).unwrap().is_some());
+    let open_reads = reads.swap(0, Ordering::SeqCst);
+    assert!(open_reads > 0);
+    assert!(fixture
+        .store
+        .qr_trial_window(now_ms() + QR_WINDOW_MS + 1)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        reads.swap(0, Ordering::SeqCst),
+        open_reads,
+        "expired trial must issue the same read"
+    );
+    fixture.change_account("account-b", "22");
+    assert!(fixture.store.qr_trial_window(now_ms()).unwrap().is_none());
+    assert_eq!(
+        reads.swap(0, Ordering::SeqCst),
+        open_reads,
+        "unbound trial must still read the window"
+    );
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM qr_pairing_windows WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "open", "trial lookup must not retire a window");
+    conn.execute("DELETE FROM qr_pairing_windows WHERE id = ?1", [id])
+        .unwrap();
+    assert!(fixture.store.qr_trial_window(now_ms()).unwrap().is_none());
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        open_reads,
+        "absent window must issue the same read"
+    );
+}
+
+struct WriteGate {
+    open: StdMutex<bool>,
+    changed: Condvar,
+}
+
+impl WriteGate {
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+    fn wait(&self) {
+        drop(
+            self.changed
+                .wait_while(self.open.lock().unwrap(), |open| !*open)
+                .unwrap(),
+        );
+    }
+}
+
+struct ReleaseWriteGate(Arc<WriteGate>);
+impl Drop for ReleaseWriteGate {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[tokio::test]
+async fn refusal_closes_before_failed_trial_store_write() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let gate = Arc::new(WriteGate {
+        open: StdMutex::new(false),
+        changed: Condvar::new(),
+    });
+    let release = ReleaseWriteGate(gate.clone());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let reached = started.clone();
+    fixture
+        .store
+        .observe_sql_for_test(move |context| {
+            if matches!(
+                context.action,
+                rusqlite::hooks::AuthAction::Update {
+                    table_name: "qr_pairing_windows",
+                    ..
+                }
+            ) {
+                reached.notify_one();
+                gate.wait();
+            }
+            rusqlite::hooks::Authorization::Allow
+        })
+        .unwrap();
+    let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    let corpus: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/fed-pairing-v1/responder.json"
+    ))
+    .unwrap();
+    let msg = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
+    zero_bytes(addr, &msg).await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("detached counter write reached the gate");
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            tick.tick().await;
+            if fixture.row(id).failed_trials == 1 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("counter persists after the socket is closed");
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_listener_has_no_background_store_work() {
+    let fixture = Fixture::new();
+    fixture.open();
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let signal = observed.clone();
+    fixture
+        .store
+        .observe_sql_for_test(move |_| {
+            signal.notify_one();
+            rusqlite::hooks::Authorization::Allow
+        })
+        .unwrap();
+    let (_, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), observed.notified())
+            .await
+            .is_err(),
+        "idle listener must not poll the store"
+    );
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn quarantine_retries_store_errors_and_still_sends_committed_grant() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    let mut phone = Phone::dial(&fixture, addr).await;
+    fixture.pending(id).await;
+    let fail = Arc::new(AtomicBool::new(true));
+    let deny = fail.clone();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let notify = reached.clone();
+    fixture
+        .store
+        .observe_sql_for_test(move |context| {
+            if deny.load(Ordering::SeqCst)
+                && matches!(context.action, rusqlite::hooks::AuthAction::Select)
+            {
+                notify.notify_one();
+                rusqlite::hooks::Authorization::Deny
+            } else {
+                rusqlite::hooks::Authorization::Allow
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("quarantine read failed");
+    assert!(qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), record(&mut phone.stream))
+            .await
+            .is_err(),
+        "store error must not silently close a granted session"
+    );
+    fail.store(false, Ordering::SeqCst);
+    phone.result(&fed_core::pairing::granted_frame()).await;
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantine_store_error_at_deadline_sends_expired_frame() {
+    let fixture = Fixture::new();
+    fixture.open();
+    let (mut phone, mut responder) = tokio::io::duplex(4096);
+    let (mut state, msg) = first(&fixture);
+    send_record(&mut phone, &msg).await;
+    let accepted = crate::qr_pairing::accept(
+        &mut responder,
+        &fixture.local,
+        &[],
+        fixture.store.clone(),
+        "192.0.2.1:3".parse().unwrap(),
+        &TrialLimits::default(),
+    )
+    .await
+    .unwrap();
+    state
+        .read_message(&record(&mut phone).await.unwrap(), &mut [])
+        .unwrap();
+    let mut transport = state.into_transport_mode().unwrap();
+    fixture
+        .store
+        .observe_sql_for_test(|_| rusqlite::hooks::Authorization::Deny)
+        .unwrap();
+    let task = tokio::spawn(crate::qr_pairing::quarantine(
+        responder,
+        accepted.noise,
+        accepted.pending.unwrap(),
+        fixture.store.clone(),
+    ));
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let cipher = record(&mut phone).await.unwrap();
+    let mut plain = vec![0; cipher.len()];
+    let n = transport.read_message(&cipher, &mut plain).unwrap();
+    assert_eq!(
+        &plain[..n],
+        fed_core::pairing::expired_frame(),
+        "unknown store outcome must send a terminal expiry"
+    );
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn quarantine_missing_window_sends_expired_frame() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    let mut phone = Phone::dial(&fixture, addr).await;
+    fixture.pending(id).await;
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute("DELETE FROM qr_pairing_windows WHERE id = ?1", [id])
+        .unwrap();
+    phone.result(&fed_core::pairing::expired_frame()).await;
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn window_trial_cap_holds_while_refusal_writes_are_deferred() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let limits = TrialLimits::default();
+    let corpus: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/fed-pairing-v1/responder.json"
+    ))
+    .unwrap();
+    let wrong = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
+    for source in 0..64 {
+        let (mut phone, mut responder) = tokio::io::duplex(4096);
+        send_record(&mut phone, &wrong).await;
+        let outcome = crate::qr_pairing::accept(
+            &mut responder,
+            &fixture.local,
+            &[],
+            fixture.store.clone(),
+            format!("192.0.2.{source}:3").parse().unwrap(),
+            &limits,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(crate::qr_pairing::AcceptError::Refused { counter: Some(_) })
+        ));
+    }
+    assert_eq!(
+        fixture.row(id).failed_trials,
+        0,
+        "counter persistence is deliberately deferred"
+    );
+    let (mut phone, mut responder) = tokio::io::duplex(4096);
+    let (_, msg) = first(&fixture);
+    send_record(&mut phone, &msg).await;
+    let outcome = crate::qr_pairing::accept(
+        &mut responder,
+        &fixture.local,
+        &[],
+        fixture.store.clone(),
+        "192.0.2.100:3".parse().unwrap(),
+        &limits,
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(crate::qr_pairing::AcceptError::Refused { counter: None })
+        ),
+        "in-memory trial budget must enforce the window cap without queuing more counter writes"
+    );
+    let next = fixture.open();
+    let (mut phone, mut responder) = tokio::io::duplex(4096);
+    send_record(&mut phone, &msg).await;
+    let accepted = crate::qr_pairing::accept(
+        &mut responder,
+        &fixture.local,
+        &[],
+        fixture.store.clone(),
+        "192.0.2.101:3".parse().unwrap(),
+        &limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        accepted.pending.unwrap().id,
+        next,
+        "new window gets its own budget"
+    );
+}
+
+#[test]
+fn delayed_refusal_counter_does_not_double_count_a_claim_flush() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let foreign =
+        PublicKey::from_hex("d3337e4d4ee503a66976feb1fadf5bd21ba96fc2b1571b3e980d87cf49797510")
+            .unwrap();
+    assert!(!fixture
+        .store
+        .qr_claim_with_failed_trials(id, foreign, "192.0.2.1:3", now_ms(), 5)
+        .unwrap());
+    assert_eq!(fixture.row(id).failed_trials, 6);
+    fixture.store.qr_failed_trial(id, 2).unwrap();
+    fixture.store.qr_failed_trial(id, 5).unwrap();
+    assert_eq!(
+        fixture.row(id).failed_trials,
+        6,
+        "late counter writes cannot double count the flushed budget"
+    );
 }

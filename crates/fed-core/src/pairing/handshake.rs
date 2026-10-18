@@ -20,6 +20,15 @@ pub enum TrialOutcome {
     Refused,
 }
 
+// Keep the successful Noise state inline to avoid another allocation on every
+// ordinary pinned reconnect, as with the combined responder trial outcome.
+#[allow(clippy::large_enum_variant)]
+pub enum PlainIkTrial {
+    Pinned(ResponderHandshake),
+    Unknown(PublicKey),
+    Failed,
+}
+
 pub struct CompletedHandshake {
     pub initiator_static: PublicKey,
     pub message2: [u8; 48],
@@ -88,6 +97,26 @@ pub fn responder_trial_diagnosed(
     trial_diagnosed(message1, local.private_bytes(), pinned, window_psk, builder)
 }
 
+/// Perform only the ordinary IK step, so a pinned reconnect need not consult
+/// pairing storage. An authenticated but unpinned plain peer is not a PSK proof.
+pub fn plain_ik_trial(
+    message1: &[u8],
+    local: &DeviceKeypair,
+    pinned: &[PublicKey],
+) -> Result<PlainIkTrial, snow::Error> {
+    plain_trial_with(message1, local.private_bytes(), pinned, builder(false))
+}
+
+/// Continue after a failed plain-IK step from a fresh Noise state. A dummy-PSK
+/// success never returns a candidate when no usable window was supplied.
+pub fn pairing_trial(
+    message1: &[u8],
+    local: &DeviceKeypair,
+    window_psk: Option<&[u8; 32]>,
+) -> Result<Option<ResponderHandshake>, snow::Error> {
+    pairing_trial_with(message1, local.private_bytes(), window_psk, builder(true))
+}
+
 pub(super) fn trial_with<'a>(
     message1: &[u8],
     private: &'a [u8; 32],
@@ -108,30 +137,57 @@ fn trial_diagnosed<'a>(
     if message1.len() != 96 {
         return Ok((TrialOutcome::Refused, None));
     }
-    let plain = make_builder(false)
-        .local_private_key(private)?
-        .build_responder()?;
-    if let Some(hs) = read_first(plain, message1) {
-        return Ok(if pinned.contains(&hs.initiator_static) {
-            (TrialOutcome::PlainIk(hs), None)
-        } else {
-            (TrialOutcome::Refused, Some(hs.initiator_static))
-        });
+    match plain_trial_with(message1, private, pinned, make_builder(false))? {
+        PlainIkTrial::Pinned(hs) => return Ok((TrialOutcome::PlainIk(hs), None)),
+        PlainIkTrial::Unknown(key) => return Ok((TrialOutcome::Refused, Some(key))),
+        PlainIkTrial::Failed => {}
     }
-    let pairing = make_builder(true)
+    let candidate = pairing_trial_with(message1, private, window_psk, make_builder(true))?;
+    Ok((
+        candidate
+            .map(TrialOutcome::PairingCandidate)
+            .unwrap_or(TrialOutcome::Refused),
+        None,
+    ))
+}
+
+fn plain_trial_with<'a>(
+    message1: &[u8],
+    private: &'a [u8; 32],
+    pinned: &[PublicKey],
+    builder: Builder<'a>,
+) -> Result<PlainIkTrial, snow::Error> {
+    if message1.len() != 96 {
+        return Ok(PlainIkTrial::Failed);
+    }
+    let plain = builder.local_private_key(private)?.build_responder()?;
+    Ok(match read_first(plain, message1) {
+        Some(hs) if pinned.contains(&hs.initiator_static) => PlainIkTrial::Pinned(hs),
+        Some(hs) => PlainIkTrial::Unknown(hs.initiator_static),
+        None => PlainIkTrial::Failed,
+    })
+}
+
+fn pairing_trial_with<'a>(
+    message1: &[u8],
+    private: &'a [u8; 32],
+    window_psk: Option<&'a [u8; 32]>,
+    builder: Builder<'a>,
+) -> Result<Option<ResponderHandshake>, snow::Error> {
+    if message1.len() != 96 {
+        return Ok(None);
+    }
+    let pairing = builder
         .local_private_key(private)?
         .psk(1, window_psk.unwrap_or(&DUMMY_PSK))?
         .build_responder()?;
     let candidate = read_first(pairing, message1);
     // The dummy key is public and can authenticate a crafted message. Its
     // success must never create a candidate when there is no usable window.
-    Ok((
-        match (window_psk, candidate) {
-            (Some(_), Some(hs)) => TrialOutcome::PairingCandidate(hs),
-            _ => TrialOutcome::Refused,
-        },
-        None,
-    ))
+    Ok(match (window_psk, candidate) {
+        (Some(_), Some(hs)) => Some(hs),
+        _ => None,
+    })
 }
 
 pub(super) fn read_first(mut state: HandshakeState, message1: &[u8]) -> Option<ResponderHandshake> {

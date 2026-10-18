@@ -105,11 +105,21 @@ fn sql_error(error: StoreError) -> rusqlite::Error {
 }
 
 fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Option<QrWindow>> {
+    query_window(conn, id, None)
+}
+
+fn query_window(
+    conn: &rusqlite::Connection,
+    id: Option<i64>,
+    usable_after: Option<u64>,
+) -> rusqlite::Result<Option<QrWindow>> {
     conn.query_row(
         "SELECT id, psk, device_class, expose_group, expires_at_ms, state,
                 peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials
-         FROM qr_pairing_windows WHERE (?1 IS NULL OR id = ?1) ORDER BY id DESC LIMIT 1",
-        [id],
+         FROM qr_pairing_windows WHERE id = COALESCE(?1, (SELECT MAX(id) FROM qr_pairing_windows))
+             AND (?2 IS NULL OR (state = 'open' AND expires_at_ms > ?2))
+         ORDER BY id DESC LIMIT 1",
+        rusqlite::params![id, usable_after],
         |row| {
             let hex: Option<String> = row.get(6)?;
             let peer = hex
@@ -333,12 +343,6 @@ pub fn qr_cli_confirm(path: &Path, id: i64, typed: &str, now: u64) -> Result<boo
 }
 
 impl FedStore {
-    pub fn qr_validate_binding(&self, now: u64) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
-            invalidate(tx, now)?;
-            expire(tx, now, false)
-        })
-    }
     pub fn qr_expire_session(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
         with_write_transaction(self, |tx| {
             if let Some(row) = window(tx, Some(id))? {
@@ -354,16 +358,20 @@ impl FedStore {
         })
     }
     /// Always issue the same window lookup, including when no window is open.
+    /// Admission only reads: expired or rebound windows are retired by their
+    /// claim, CLI owner, or quarantined session, never by a failed probe.
     pub fn qr_trial_window(&self, now: u64) -> Result<Option<QrWindow>, StoreError> {
-        with_write_transaction(self, |tx| {
-            invalidate(tx, now)?;
-            Ok(window(tx, None)?.filter(|row| row.state == "open" && row.expires_at_ms > now))
+        self.store.with_conn(|conn| {
+            let row = query_window(conn, None, Some(now))?;
+            Ok(if bound(conn)? { row } else { None })
         })
     }
 
-    pub fn qr_failed_trial(&self, id: i64) -> Result<(), StoreError> {
+    pub fn qr_failed_trial(&self, id: i64, failed_trials: i64) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
-            conn.execute("UPDATE qr_pairing_windows SET failed_trials = failed_trials + 1 WHERE id = ?1 AND state = 'open'", [id])?;
+            // Absolute budgets are idempotent when detached writes arrive out
+            // of order or after a claim already flushed a newer reservation.
+            conn.execute("UPDATE qr_pairing_windows SET failed_trials = MAX(failed_trials, ?2) WHERE id = ?1 AND state = 'open'", rusqlite::params![id, failed_trials])?;
             Ok(())
         })
     }
@@ -377,6 +385,19 @@ impl FedStore {
         source: &str,
         now: u64,
     ) -> Result<bool, StoreError> {
+        self.qr_claim_with_failed_trials(id, peer, source, now, 0)
+    }
+
+    /// Carry the listener's reserved trial budget into the claim transaction so
+    /// delayed refusal-counter writes cannot make an exhausted window usable.
+    pub fn qr_claim_with_failed_trials(
+        &self,
+        id: i64,
+        peer: PublicKey,
+        source: &str,
+        now: u64,
+        failed_trials: i64,
+    ) -> Result<bool, StoreError> {
         with_write_transaction(self, |tx| {
             let now = now.max(crate::qr_pairing::now_ms());
             invalidate(tx, now)?;
@@ -387,6 +408,7 @@ impl FedStore {
             if row.state != "open" {
                 return Ok(false);
             }
+            tx.execute("UPDATE qr_pairing_windows SET failed_trials = MAX(failed_trials, ?2) WHERE id = ?1", rusqlite::params![id, failed_trials])?;
             let Some(name) = live_device(tx, peer)? else {
                 row.peer = Some(peer);
                 row.source = Some(source.into());
@@ -438,6 +460,19 @@ impl FedStore {
 
     pub fn qr_select_credential(&self, path: Option<&Path>, now: u64) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| select_credential(tx, path, now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_sql_for_test<F>(&self, observer: F) -> Result<(), StoreError>
+    where
+        F: for<'r> FnMut(rusqlite::hooks::AuthContext<'r>) -> rusqlite::hooks::Authorization
+            + Send
+            + 'static,
+    {
+        self.store.with_conn(|conn| {
+            conn.authorizer(Some(observer));
+            Ok(())
+        })
     }
 }
 

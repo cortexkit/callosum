@@ -10,7 +10,7 @@ use std::{
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     pairing::{
-        confirmation_words, responder_trial_diagnosed, typed_words_audit_hash, TrialOutcome,
+        confirmation_words, pairing_trial, plain_ik_trial, typed_words_audit_hash, PlainIkTrial,
     },
     transport::{read_handshake_record, NoiseSession},
 };
@@ -32,9 +32,29 @@ pub(crate) struct TrialLimits {
 struct FailedTrials {
     sources: HashMap<IpAddr, (Instant, u32)>,
     global: Option<(Instant, u32)>,
+    window: Option<(i64, i64)>,
 }
 
 impl TrialLimits {
+    fn reserve_window_trial(&self, row: &QrWindow) -> Option<i64> {
+        let mut limits = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if limits.window.as_ref().is_none_or(|(id, _)| *id < row.id) {
+            limits.window = Some((row.id, row.failed_trials));
+        }
+        let (id, used) = limits.window.as_mut().expect("window budget initialized");
+        if *id != row.id {
+            return None;
+        }
+        *used = (*used).max(row.failed_trials);
+        if *used >= QR_FAILED_TRIAL_CAP {
+            return None;
+        }
+        // Reserve before doing cryptographic work, including concurrent trials.
+        // The successful trial consumes the window, so no slot needs returning.
+        let previous = *used;
+        *used += 1;
+        Some(previous)
+    }
     #[cfg(test)]
     pub(crate) fn with_barrier(barrier: Arc<tokio::sync::Barrier>) -> Self {
         Self {
@@ -82,6 +102,7 @@ pub(crate) struct Pending {
 pub(crate) enum AcceptError {
     Unknown(PublicKey),
     Other(String),
+    Refused { counter: Option<(i64, i64)> },
 }
 impl From<String> for AcceptError {
     fn from(value: String) -> Self {
@@ -121,29 +142,31 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     let message1 = read_handshake_record::<96>(stream)
         .await
         .map_err(|e| e.to_string())?;
-    let lookup = store.clone();
-    let window = blocking(move || lookup.qr_trial_window(now_ms())).await?;
-    let usable = limits.allowed(source.ip(), false)
-        && window
-            .as_ref()
-            .is_some_and(|row| row.failed_trials < QR_FAILED_TRIAL_CAP);
-    let psk = window.as_ref().filter(|_| usable).map(|row| &row.psk);
-    let (trial, unknown) =
-        responder_trial_diagnosed(&message1, local, pins, psk).map_err(|e| e.to_string())?;
-    match trial {
-        TrialOutcome::PlainIk(handshake) => {
+    match plain_ik_trial(&message1, local, pins).map_err(|e| e.to_string())? {
+        PlainIkTrial::Pinned(handshake) => {
             let noise = handshake
                 .finish()
                 .map_err(|e| e.to_string())?
                 .send_message2(stream)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(Accepted {
+            return Ok(Accepted {
                 noise,
                 pending: None,
-            })
+            });
         }
-        TrialOutcome::PairingCandidate(handshake) => {
+        PlainIkTrial::Unknown(key) => return Err(AcceptError::Unknown(key)),
+        PlainIkTrial::Failed => {}
+    }
+    let lookup = store.clone();
+    let window = blocking(move || lookup.qr_trial_window(now_ms())).await?;
+    let previous_trials = window
+        .as_ref()
+        .and_then(|row| limits.reserve_window_trial(row));
+    let usable = limits.allowed(source.ip(), false) && previous_trials.is_some();
+    let psk = window.as_ref().filter(|_| usable).map(|row| &row.psk);
+    match pairing_trial(&message1, local, psk).map_err(|e| e.to_string())? {
+        Some(handshake) => {
             #[cfg(test)]
             if let Some(barrier) = &limits.before_claim {
                 barrier.wait().await;
@@ -153,8 +176,19 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             // neither disk latency nor inbound traffic can extend it.
             let deadline = Instant::now() + Duration::from_millis(QR_PENDING_MS);
             let peer = handshake.initiator_static;
+            let failed_trials = previous_trials.ok_or("missing trial reservation")?;
             let claim = store.clone();
-            if !blocking(move || claim.qr_claim(id, peer, &source.to_string(), now_ms())).await? {
+            if !blocking(move || {
+                claim.qr_claim_with_failed_trials(
+                    id,
+                    peer,
+                    &source.to_string(),
+                    now_ms(),
+                    failed_trials,
+                )
+            })
+            .await?
+            {
                 limits.allowed(source.ip(), true);
                 return Err("pairing claim refused".into());
             }
@@ -174,14 +208,14 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
                 pending: Some(Pending { id, deadline }),
             })
         }
-        TrialOutcome::Refused => {
+        None => {
             limits.allowed(source.ip(), true);
-            if let Some(QrWindow { id, .. }) = window {
-                blocking(move || store.qr_failed_trial(id)).await?;
-            }
-            Err(unknown
-                .map(AcceptError::Unknown)
-                .unwrap_or_else(|| AcceptError::Other("first message refused".into())))
+            // Persist only reserved trials: once the window budget is exhausted,
+            // further dummy trials must not queue unbounded background writes.
+            Err(AcceptError::Refused {
+                counter: window
+                    .and_then(|row| previous_trials.map(|previous| (row.id, previous + 1))),
+            })
         }
     }
 }
@@ -216,8 +250,8 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(Ok(Some(row))) if row.state == "granted" => break PairingResult::Granted,
                     Ok(Ok(Some(row))) if row.state == "declined" => break PairingResult::Declined,
                     Ok(Ok(Some(row))) if row.state == "expired" => break PairingResult::Expired,
-                    Ok(Ok(Some(_))) | Err(_) => {},
-                    _ => return,
+                    Ok(Ok(None)) => break PairingResult::Expired,
+                    Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => {},
                 }
             }
             read = stream.read(&mut discard), if !eof => {
