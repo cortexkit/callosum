@@ -8,7 +8,7 @@ pub use handshake::{
     pairing_trial, plain_ik_trial, responder_trial, responder_trial_diagnosed, CompletedHandshake,
     PlainIkTrial, ResponderHandshake, TrialOutcome,
 };
-pub use qr::{QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
+pub use qr::{display_safe, QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
 
 use snow::{
     params::HashChoice,

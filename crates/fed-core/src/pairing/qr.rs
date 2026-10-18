@@ -160,18 +160,38 @@ impl QrPayload {
         Ok(format!("{QR_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
     }
 
-    /// Return plain display text without Unicode Cc or Bidi_Control characters.
-    /// Keep the original UTF-8 label intact for byte-for-byte re-encoding.
+    /// Return plain display text; see [`display_safe`]. Keep the original
+    /// UTF-8 label intact for byte-for-byte re-encoding.
     pub fn display_name(&self) -> String {
-        self.name
-            .chars()
-            .filter(|c| {
-                !c.is_control()
-                    && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' |
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
-            .collect()
+        display_safe(&self.name)
     }
+}
+
+/// Strip characters that can disguise a device or computer name on screen:
+/// controls (including terminal escapes), bidirectional overrides and isolates,
+/// invisible format characters (zero-width spaces and joiners, word joiner,
+/// soft hyphen, byte-order mark, invisible operators, tag characters), and line
+/// or paragraph separators. Without them, "iPhone" and "iPh\u{200B}one" would
+/// look identical in a pairing prompt.
+pub fn display_safe(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{e0000}'..='\u{e007f}'
+                )
+        })
+        .collect()
 }
 
 // Network byte order is part of the QR contract, not the host's endianness.

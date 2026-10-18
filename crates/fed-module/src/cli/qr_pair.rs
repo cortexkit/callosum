@@ -200,8 +200,10 @@ fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Resul
     }
 }
 
+// Device and computer names come from the account registry or the hostname;
+// show them through the same filter the QR codec uses.
 fn safe_label(label: &str) -> String {
-    label.chars().filter(|ch| !ch.is_control() && !matches!(*ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
+    fed_core::pairing::display_safe(label)
 }
 
 fn computer_name() -> String {

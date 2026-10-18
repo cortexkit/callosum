@@ -128,6 +128,19 @@ fn qr_empty_name_and_uncovered_bounds() {
 }
 
 #[test]
+fn display_safe_strips_invisible_format_and_separator_characters() {
+    // Each of these renders as nothing (or a line break) and could make one
+    // name pass for another in a pairing prompt.
+    let disguised = "i\u{200b}P\u{200c}h\u{200d}o\u{2060}n\u{feff}e\u{00ad}\u{2028}\u{2029}\u{180e}\u{fff9}\u{e0041}\u{e007f}\u{1b}[31m";
+    assert_eq!(super::qr::display_safe(disguised), "iPhone[31m");
+    // Ordinary non-ASCII letters, spaces and emoji stay.
+    assert_eq!(
+        super::qr::display_safe("Alex's Mac é 😀"),
+        "Alex's Mac é 😀"
+    );
+}
+
+#[test]
 fn psk_and_three_output_hkdf_vectors() {
     for case in parse(HANDSHAKES)["positive_cases"].as_array().unwrap() {
         let derivation = &case["psk_derivation"];
