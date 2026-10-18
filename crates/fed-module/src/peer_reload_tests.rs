@@ -1,0 +1,293 @@
+use super::*;
+use crate::profile_health::{ProfileHealthGauge, ProfileHealthStatus};
+
+const BOOT: &str = r#"{"device_key_path":"/tmp/fed-catalog-hub-test.key","peers":[]}"#;
+
+fn paired_profile(key: PublicKey) -> String {
+    serde_json::json!({
+        "device_key_path": "/tmp/fed-catalog-hub-test.key",
+        "expose_profiles": {"sim": {"expose": [{"module": "remote", "tool": "read"}]}},
+        "peers": [{
+            "name": "iPhone", "public_key_hex": key.to_hex(), "expose_profile": "sim",
+            "bind_identity": {"project_root": "/paired-project", "session": "paired-phone"}
+        }]
+    })
+    .to_string()
+}
+
+async fn reload(gauge: Arc<ProfileHealthGauge>, path: PathBuf, raw: String) {
+    let report = tokio::task::spawn_blocking(move || {
+        std::fs::write(path, raw).unwrap();
+        gauge.reconcile_now();
+        gauge.check()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.status, ProfileHealthStatus::Current, "{report:?}");
+    assert!(!report.restart_required, "{report:?}");
+}
+
+async fn connect_peer(runtime: &RendezvousRuntime, phone: &DeviceKeypair) -> ActivationPeer {
+    let (mut local, mut remote) = tokio::io::duplex(1 << 20);
+    let pinned = [phone.public()];
+    let (local_noise, remote_noise) = tokio::join!(
+        respond(&mut local, &runtime.shared.keypair, &pinned),
+        initiate(&mut remote, phone, runtime.shared.keypair.public()),
+    );
+    let accepted = runtime.router.inner.senders.lock().unwrap()[&phone.public()].clone();
+    accepted
+        .send((Box::new(local), local_noise.unwrap()))
+        .await
+        .unwrap();
+    let mut noise = remote_noise.unwrap();
+    let negotiated = exchange_hello(
+        &mut remote,
+        &mut noise,
+        &params("phone", INC_B, &[FEATURE_EFFECTS_V1], 60_000),
+    )
+    .await
+    .unwrap();
+    ActivationPeer {
+        stream: remote,
+        noise,
+        records: RecordReader::new(),
+        assembler: FrameAssembler::new(negotiated.peer_max_body_bytes as usize),
+        pending: VecDeque::new(),
+    }
+}
+
+async fn next_frame(peer: &mut ActivationPeer) -> FedFrame {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = peer.next_frame(Duration::from_secs(5)).await;
+            if !matches!(frame.header, FedHeader::Keepalive { .. }) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("reload peer did not receive a frame")
+}
+
+fn assert_configured(runtime: &RendezvousRuntime, key: PublicKey) -> Arc<PeerAdmission> {
+    let admission = {
+        let peers = runtime.peers.lock().unwrap();
+        assert_eq!(
+            peers[&key].origin,
+            PeerOrigin::StaticProfile,
+            "discovered peer must become configured"
+        );
+        assert!(!peers[&key].withdrawing);
+        Arc::clone(&peers[&key].admission)
+    };
+    assert_eq!(
+        admission.authority_snapshot().static_expose.as_ref(),
+        &[exposure_entry("remote", "read")]
+    );
+    let health = runtime.shared.health.peers.lock().unwrap();
+    assert!(health.contains_key("iPhone"));
+    assert!(!health.contains_key("rdv-iPhone"));
+    admission
+}
+
+async fn discover(runtime: &RendezvousRuntime, key: PublicKey) {
+    let mut row = snapshot_registry_row(key);
+    row.name = "iPhone".into();
+    assert!(runtime.apply_registry_snapshot(&[row.clone()], 1).await);
+    runtime.notify_registry_row(&row).await;
+}
+
+async fn stop_peers(runtime: &RendezvousRuntime) {
+    let peers = runtime
+        .peers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, entry)| (*key, Arc::clone(&entry.admission), entry.control.clone()))
+        .collect::<Vec<_>>();
+    for (key, admission, control) in peers {
+        let (done, finished) = oneshot::channel();
+        control
+            .tx
+            .send(PeerControl::ProfileWithdrawn(done))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), finished)
+            .await
+            .unwrap()
+            .unwrap();
+        runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .withdrawing = true;
+        runtime.retire_peer_runtime(key, &admission);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identity() {
+    let (root, shared) = catalog_test_shared("discovered-profile-reload", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let path = root.join("profile.json");
+    std::fs::write(&path, BOOT).unwrap();
+    let gauge = Arc::new(ProfileHealthGauge::new(
+        path.clone(),
+        BOOT.as_bytes(),
+        shared.keypair.public(),
+    ));
+    gauge.install_applier(runtime.clone());
+    let phone = DeviceKeypair::generate().unwrap();
+    let key = phone.public();
+    discover(&runtime, key).await;
+    let discovered = Arc::clone(&runtime.peers.lock().unwrap()[&key].admission);
+    assert_eq!(
+        runtime.peers.lock().unwrap()[&key].origin,
+        PeerOrigin::RendezvousDiscovered
+    );
+    assert!(discovered.authority_snapshot().static_expose.is_empty());
+    // Verification alone leaves the discovered peer unconfigured; the later
+    // file reload must also replace its identity and exposure.
+    assert!(
+        runtime
+            .apply_roster_change(key, RosterEntry::local(LocalTrust::Verified, 1))
+            .await
+    );
+    shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(sender_local_catalog(
+            7,
+            vec![sender_local_module(
+                "remote".into(),
+                vec!["read".into(), "hidden".into()],
+                Vec::new(),
+            )],
+        )))));
+    let mut old_wire = connect_peer(&runtime, &phone).await;
+    let (_, empty) = catalog_frame(next_frame(&mut old_wire).await);
+    assert!(empty["modules"].as_array().unwrap().is_empty());
+
+    reload(gauge.clone(), path.clone(), paired_profile(key)).await;
+    let configured = assert_configured(&runtime, key);
+    assert!(!Arc::ptr_eq(&discovered, &configured));
+    assert!(
+        discovered.pure_facts().is_none(),
+        "old session admission must be fenced"
+    );
+    assert!(
+        matches!(next_frame(&mut old_wire).await.header, FedHeader::Bye { code, .. } if code == SNAPSHOT_ABSENT_BYE)
+    );
+    let mut wire = connect_peer(&runtime, &phone).await;
+    let (_, catalog) = catalog_frame(next_frame(&mut wire).await);
+    assert_eq!(catalog["modules"][0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["modules"][0]["tools"][0]["name"], "read");
+
+    shared
+        .dispatch
+        .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response(b"ok".to_vec()));
+    let header = call_header(
+        INC_B,
+        1,
+        "remote",
+        Some(&CallSurface::Tool),
+        Some(false),
+        None,
+        30_000,
+    );
+    wire.noise
+        .send_all(
+            &mut wire.stream,
+            &encode_frame(&header, &call_body("read")).unwrap(),
+        )
+        .await
+        .unwrap();
+    let response = next_frame(&mut wire).await;
+    assert!(
+        matches!(response.header, FedHeader::CallFrame { .. }),
+        "{response:?}"
+    );
+    assert_eq!(response.body, b"ok");
+    let identities = shared.dispatch.dispatched_identities();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].project_root, Path::new("/paired-project"));
+    assert_eq!(identities[0].session, "paired-phone");
+
+    let mut widened: serde_json::Value = serde_json::from_str(&paired_profile(key)).unwrap();
+    widened["expose_profiles"]["sim"]["expose"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"module": "remote", "tool": "hidden"}));
+    reload(gauge.clone(), path.clone(), widened.to_string()).await;
+    let (_, widened_catalog) = catalog_frame(next_frame(&mut wire).await);
+    assert_eq!(
+        widened_catalog["modules"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(Arc::ptr_eq(
+        &configured,
+        &runtime.peers.lock().unwrap()[&key].admission
+    ));
+
+    let trust = shared.store.roster_entry(key).unwrap();
+    reload(gauge, path, BOOT.into()).await;
+    assert!(
+        matches!(next_frame(&mut wire).await.header, FedHeader::Bye { code, .. } if code == SNAPSHOT_ABSENT_BYE)
+    );
+    let fallback = Arc::clone(&runtime.peers.lock().unwrap()[&key].admission);
+    assert_eq!(
+        runtime.peers.lock().unwrap()[&key].origin,
+        PeerOrigin::RendezvousDiscovered
+    );
+    assert!(fallback.authority_snapshot().static_expose.is_empty());
+    assert!(configured.pure_facts().is_none());
+    let mut unconfigured_wire = connect_peer(&runtime, &phone).await;
+    let (_, empty) = catalog_frame(next_frame(&mut unconfigured_wire).await);
+    assert!(empty["modules"].as_array().unwrap().is_empty());
+    assert_eq!(shared.store.roster_entry(key).unwrap(), trust);
+    assert!(!shared.store.rdv_is_tombstoned(key).unwrap());
+    assert_eq!(shared.dispatch.dispatched_calls(), 1);
+    stop_peers(&runtime).await;
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_peer_reload_before_discovery_keeps_owner_and_removes_without_revoking() {
+    let (root, shared) = catalog_test_shared("configured-profile-reload", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let path = root.join("profile.json");
+    std::fs::write(&path, BOOT).unwrap();
+    let gauge = Arc::new(ProfileHealthGauge::new(
+        path.clone(),
+        BOOT.as_bytes(),
+        shared.keypair.public(),
+    ));
+    gauge.install_applier(runtime.clone());
+    let key = DeviceKeypair::generate().unwrap().public();
+    reload(gauge.clone(), path.clone(), paired_profile(key)).await;
+    let configured = assert_configured(&runtime, key);
+    assert!(
+        runtime
+            .apply_roster_change(key, RosterEntry::local(LocalTrust::Verified, 1))
+            .await
+    );
+    discover(&runtime, key).await;
+    assert!(Arc::ptr_eq(&configured, &assert_configured(&runtime, key)));
+    assert_eq!(runtime.peer_count(), 1);
+    assert!(runtime.apply_registry_snapshot(&[], 2).await);
+    let trust = shared.store.roster_entry(key).unwrap();
+    reload(gauge, path, BOOT.into()).await;
+    assert_eq!(runtime.peer_count(), 0);
+    assert!(!runtime.router.pinned_keys().contains(&key));
+    assert!(!shared.health.peers.lock().unwrap().contains_key("iPhone"));
+    assert_eq!(shared.store.roster_entry(key).unwrap(), trust);
+    assert!(!shared.store.rdv_is_tombstoned(key).unwrap());
+    stop_peers(&runtime).await;
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}

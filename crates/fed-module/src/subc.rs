@@ -494,6 +494,8 @@ pub struct ConsumerDispatchShared {
     #[cfg(test)]
     dispatched_calls: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
+    dispatched_identities: std::sync::Mutex<Vec<BindIdentity>>,
+    #[cfg(test)]
     scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
     #[cfg(test)]
     dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -672,6 +674,8 @@ impl ConsumerDispatchShared {
             #[cfg(test)]
             dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
+            dispatched_identities: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
             scripted_outcome: std::sync::Mutex::new(None),
             #[cfg(test)]
             dispatch_gate: std::sync::Mutex::new(None),
@@ -685,6 +689,7 @@ impl ConsumerDispatchShared {
         Arc::new(Self {
             consumer: None,
             dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dispatched_identities: std::sync::Mutex::new(Vec::new()),
             scripted_outcome: std::sync::Mutex::new(None),
             dispatch_gate: std::sync::Mutex::new(None),
         })
@@ -709,6 +714,10 @@ impl ConsumerDispatchShared {
     pub(crate) fn dispatched_calls(&self) -> usize {
         self.dispatched_calls
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dispatched_identities(&self) -> Vec<BindIdentity> {
+        self.dispatched_identities.lock().unwrap().clone()
     }
 }
 
@@ -990,6 +999,13 @@ pub(crate) fn host_refusal_hint(body: &subc_protocol::ErrorBody) -> Option<HostR
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
     async fn call(&self, module: &str, surface: CallSurfaceKind, body: Vec<u8>) -> DispatchOutcome {
+        let identity = (self.identity)();
+        #[cfg(test)]
+        self.inner
+            .dispatched_identities
+            .lock()
+            .unwrap()
+            .push(identity.clone());
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -1037,7 +1053,7 @@ impl LocalDispatch for PeerDispatch {
         };
         #[cfg(not(test))]
         let consumer = &self.inner.consumer;
-        match consumer.call(target, (self.identity)(), body, opts).await {
+        match consumer.call(target, identity, body, opts).await {
             Ok(bytes) => DispatchOutcome::Response(bytes),
             Err(error) => classify_call_error(error),
         }
