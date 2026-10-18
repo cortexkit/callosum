@@ -96,6 +96,12 @@ pub struct QrWindow {
     pub failed_trials: i64,
 }
 
+pub struct QrClaimOutcome {
+    pub claimed: bool,
+    pub foreign_attempt_recorded: bool,
+    pub device_name: Option<String>,
+}
+
 fn db<T>(value: rusqlite::Result<T>) -> Result<T, StoreError> {
     value.map_err(|error| StoreError::Backend(format!("QR pairing: {error}")))
 }
@@ -385,7 +391,9 @@ impl FedStore {
         source: &str,
         now: u64,
     ) -> Result<bool, StoreError> {
-        self.qr_claim_with_failed_trials(id, peer, source, now, 0)
+        Ok(self
+            .qr_claim_with_failed_trials(id, peer, source, now, 0)?
+            .claimed)
     }
 
     /// Carry the listener's reserved trial budget into the claim transaction so
@@ -397,16 +405,24 @@ impl FedStore {
         source: &str,
         now: u64,
         failed_trials: i64,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<QrClaimOutcome, StoreError> {
         with_write_transaction(self, |tx| {
             let now = now.max(crate::qr_pairing::now_ms());
             invalidate(tx, now)?;
             expire(tx, now, false)?;
             let Some(mut row) = window(tx, Some(id))? else {
-                return Ok(false);
+                return Ok(QrClaimOutcome {
+                    claimed: false,
+                    foreign_attempt_recorded: false,
+                    device_name: None,
+                });
             };
             if row.state != "open" {
-                return Ok(false);
+                return Ok(QrClaimOutcome {
+                    claimed: false,
+                    foreign_attempt_recorded: false,
+                    device_name: None,
+                });
             }
             tx.execute("UPDATE qr_pairing_windows SET failed_trials = MAX(failed_trials, ?2) WHERE id = ?1", rusqlite::params![id, failed_trials])?;
             let Some(name) = live_device(tx, peer)? else {
@@ -416,7 +432,7 @@ impl FedStore {
                     .parse::<std::net::SocketAddr>()
                     .map(|address| address.ip().to_string())
                     .unwrap_or_else(|_| source.to_string());
-                tx.execute(
+                let inserted = tx.execute(
                     "INSERT OR IGNORE INTO qr_foreign_attempts VALUES (?1, ?2)",
                     rusqlite::params![id, source_ip],
                 )?;
@@ -425,7 +441,11 @@ impl FedStore {
                     [id],
                 )?;
                 audit(tx, &row, "foreign_device", &typed_words_audit_hash(""), now)?;
-                return Ok(false);
+                return Ok(QrClaimOutcome {
+                    claimed: false,
+                    foreign_attempt_recorded: inserted == 1,
+                    device_name: None,
+                });
             };
             let version: u64 = tx
                 .query_row(
@@ -436,13 +456,18 @@ impl FedStore {
                 .optional()?
                 .unwrap_or(0);
             let enrollment: Option<String> = tx.query_row("SELECT reenrollment_enrollment_id FROM rdv_supersession WHERE peer_pubkey_hex = ?1", [peer.to_hex()], |r| r.get(0)).optional()?;
-            Ok(tx.execute(
+            let claimed = tx.execute(
                 "UPDATE qr_pairing_windows SET state = 'claimed', psk = zeroblob(32),
                 peer_pubkey_hex = ?2, source = ?3, device_name = ?4, claimed_at_ms = ?5,
                 expected_roster_version = ?6, expected_enrollment_id = ?7
                 WHERE id = ?1 AND state = 'open' AND expires_at_ms > ?5 AND failed_trials < 64",
                 rusqlite::params![id, peer.to_hex(), source, name, now, version, enrollment],
-            )? == 1)
+            )? == 1;
+            Ok(QrClaimOutcome {
+                claimed,
+                foreign_attempt_recorded: false,
+                device_name: claimed.then_some(name),
+            })
         })
     }
 
