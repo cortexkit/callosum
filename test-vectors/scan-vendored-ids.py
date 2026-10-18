@@ -141,53 +141,53 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fed-pairing-v1/README.md": {
-        "sha256": "efac4da14deb4bfded45e4372e8e3fd3b1ab53e3688bcadbea5374383af3a5a0",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "sha256": "7ddef7289b1940c7929b3c1b6b5c3490a4399a048374502e50ebcbdd53820726",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/README.md",
     },
     "test-vectors/fed-pairing-v1/SHA256SUMS": {
-        "sha256": "c158b9db12d39aab1ade7869774e430da8302feb3db2a7f70a0e41645c82889c",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "sha256": "537138af3bced55bd32e8c1dd3ab70d365fdcf03b44dbef8bba9b419062be2b6",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/SHA256SUMS",
     },
     "test-vectors/fed-pairing-v1/bip39-english.txt": {
         "sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/bip39-english.txt",
     },
     "test-vectors/fed-pairing-v1/frames.json": {
         "sha256": "5cb0d3347d15b3cf4f258d73be82a70c28436f3b824a9183048f01c4c5db2c45",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/frames.json",
     },
     "test-vectors/fed-pairing-v1/generate.py": {
-        "sha256": "b2b785ea6fd74d0e970fb854cc0b04c974c4467b4493b662e8a2868e981e2d81",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "sha256": "18a8473fbe805ded06401698b366acab17547dcd76f0653810bfb48142cc492f",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/generate.py",
     },
     "test-vectors/fed-pairing-v1/handshakes.json": {
         "sha256": "06d2664cbc291fd68ac95ea5c6921497d05184f9e98d8a81ff4d673f8adc37d0",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/handshakes.json",
     },
     "test-vectors/fed-pairing-v1/qr.json": {
-        "sha256": "6aad7d5799198e29b92c8572ed73df22fd511ace2d0498f26217c28e18f23739",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "sha256": "5c961109dd18ed571f4aeaa6e4ad0892c1fd0eb2ff90e73ce7900daa8605ab73",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/qr.json",
     },
     "test-vectors/fed-pairing-v1/requirements.txt": {
         "sha256": "94e8b10886a5f0c4d73c5890b6b35def0a04966217f147bc1d2528819c80bf1e",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/requirements.txt",
     },
     "test-vectors/fed-pairing-v1/responder.json": {
         "sha256": "6a5e7d4f1c2bb5e17ca3c2b28aabe4cc280ddcca2b528cc9ca42a5353d01154f",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/responder.json",
     },
     "test-vectors/fed-pairing-v1/words.json": {
         "sha256": "371b0e22161820f041a9779e25be48057f2c179c9ee34868374fe410bb9bf6e8",
-        "source_repo": "subconscious@49f80d6abbd360837853b4e4d13246bb5e8d195b (fed-pairing-v1.1)",
+        "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/words.json",
     },
     "test-vectors/rendezvous-renewal/renewal.json": {

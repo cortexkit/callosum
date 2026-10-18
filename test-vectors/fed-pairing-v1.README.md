@@ -1,8 +1,8 @@
 # Federation QR pairing corpus provenance
 
 `fed-pairing-v1/` is copied byte-for-byte from subconscious,
-tag **`fed-pairing-v1.1`**, commit
-**`49f80d6abbd360837853b4e4d13246bb5e8d195b`**, path
+tag **`fed-pairing-v1.2`**, commit
+**`a71aae3996241b0ad1912f4902990b31da6fb64d`**, path
 `vectors/fed-pairing-v1/`. Its original README and SHA256SUMS are preserved.
 `scan-vendored-ids.py` pins all ten files, including the manifest itself.
 

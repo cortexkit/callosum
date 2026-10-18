@@ -38,7 +38,7 @@ fn canonical_wordlist_digest_and_shape() {
 fn qr_vectors_every_accept_and_typed_refusal() {
     let vectors = parse(QR);
     let now = vectors["now_unix"].as_u64().unwrap();
-    assert_eq!(vectors["cases"].as_array().unwrap().len(), 31);
+    assert_eq!(vectors["cases"].as_array().unwrap().len(), 38);
     for case in vectors["cases"].as_array().unwrap() {
         let result = if case["entry"] == "decoded_payload" {
             QrPayload::decode(&bytes(&case["decoded_hex"]), now)
