@@ -1930,16 +1930,18 @@ impl HealthState {
 
     /// Overall status is derived from per-peer tunnel, rendezvous,
     /// candidate-publication, and profile health. Peer tunnels are classified three ways:
-    /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial`), and
-    /// DOWN (everything else: `dialing`, `closed:<reason>`).
+    /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial` | `unpaired`), and
+    /// DOWN (all other states, including `dialing`, `fed_suspended`, `closed:<reason>`).
     ///
     /// - Failing (first bool): every configured peer is non-available AND at
     ///   least one is genuinely DOWN. With no configured peers, a refused
     ///   rendezvous also makes the status Failing. Peers parked in
-    ///   `awaiting_dial` are NEUTRAL, not down: an accept-only peer (e.g. a
-    ///   phone that dials in) sits there forever by design while it waits for
-    ///   the remote to dial. Reporting Failing for that idle listener would
-    ///   misclassify an intentional wait as a failure. `dialing` and
+    ///   `awaiting_dial` and `unpaired` peers are NEUTRAL, not down: an
+    ///   accept-only peer (e.g. a phone that dials in) sits in `awaiting_dial`
+    ///   while it waits for the remote to dial, and a rendezvous-discovered
+    ///   account device with no local pairing is not expected to connect yet.
+    ///   Reporting a failure for either state would confuse normal waiting with
+    ///   a broken connection. `dialing` and
     ///   `closed:<reason>` DO count as down, so neutrality here does not mask
     ///   an unreachable dial-capable peer. Note that `dialing` means an attempt
     ///   is in progress, not that one failed: a peer whose candidate will not
@@ -1952,9 +1954,9 @@ impl HealthState {
     ///   is deliberately first-class degraded), a refused rendezvous, candidate
     ///   publication that cannot enumerate local interfaces, or a profile that
     ///   drifted or became unreadable after boot.
-    ///   `awaiting_dial` peers do not count toward degraded: an idle listener
-    ///   with no failed or dormant tunnels reports Ok, with the per-peer tunnel
-    ///   detail still visible in the metrics snapshot emitted by `snapshot()`.
+    ///   `awaiting_dial` and `unpaired` peers do not count toward degraded: an
+    ///   idle listener or unpaired account device with no failed or dormant
+    ///   tunnels reports Ok, with each tunnel state visible in the metrics.
     pub fn status(&self) -> (bool, bool) {
         let profile_down = self.profile_snapshot().is_some_and(|profile| {
             matches!(
@@ -1988,7 +1990,10 @@ impl HealthState {
         let down = peers
             .values()
             .filter(|p| {
-                p.tunnel != "established" && p.tunnel != "dormant" && p.tunnel != "awaiting_dial"
+                p.tunnel != "established"
+                    && p.tunnel != "dormant"
+                    && p.tunnel != "awaiting_dial"
+                    && p.tunnel != "unpaired"
             })
             .count();
         let dormant = peers.values().any(|p| p.tunnel == "dormant");
@@ -2356,6 +2361,30 @@ pub struct RendezvousRuntime {
 enum PeerOrigin {
     StaticProfile,
     RendezvousDiscovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerMembershipStatus {
+    Allowed,
+    Unpaired,
+    Refused,
+}
+
+fn is_unpaired_discovered_peer(
+    origin: PeerOrigin,
+    stored_entry: Option<&RosterEntry>,
+    admission_entry: Option<&RosterEntry>,
+) -> bool {
+    fn is_pending_or_absent(entry: Option<&RosterEntry>) -> bool {
+        entry.is_none_or(|entry| matches!(entry.provenance, Provenance::Local(LocalTrust::Pending)))
+    }
+
+    // Only a registry-discovered device with no local pairing authority is an
+    // expected offline account sibling. Revoked peers and org-suspended peers
+    // retain distinct roster states and must continue to count as down.
+    origin == PeerOrigin::RendezvousDiscovered
+        && is_pending_or_absent(stored_entry)
+        && is_pending_or_absent(admission_entry)
 }
 
 const INBOUND_SUBNET_HISTORY_CAPACITY: usize = 64;
@@ -8547,38 +8576,57 @@ impl PeerAdmission {
         self.lock_state().inbound_dispatches
     }
 
-    async fn membership_refused_with_store_async(
+    async fn membership_status_with_store_async(
         store: &Arc<FedStore>,
         peer: &Peer,
         admission: &Arc<Self>,
-    ) -> bool {
+        origin: PeerOrigin,
+    ) -> PeerMembershipStatus {
         let store = Arc::clone(store);
         let peer = peer.clone();
         let admission = Arc::clone(admission);
         tokio::task::spawn_blocking(move || {
-            Self::membership_refused_with_store(&store, &peer, &admission)
+            Self::membership_status_with_store(&store, &peer, &admission, origin)
         })
         .await
         .expect("manager roster lookup task panicked")
     }
 
-    fn membership_refused_with_store(
+    fn membership_status_with_store(
         store: &FedStore,
         peer: &Peer,
         admission: &PeerAdmission,
-    ) -> bool {
-        if admission.membership_refused() {
-            return true;
-        }
+        origin: PeerOrigin,
+    ) -> PeerMembershipStatus {
+        let admission_refused = admission.membership_refused();
+        let admission_entry = admission.roster_entry();
         match store.roster_entry(peer.public_key) {
-            Ok(Some(entry)) => !entry.effective_verified(),
-            Ok(None) => true,
+            Ok(Some(entry)) => {
+                if !admission_refused && entry.effective_verified() {
+                    PeerMembershipStatus::Allowed
+                } else if is_unpaired_discovered_peer(
+                    origin,
+                    Some(&entry),
+                    admission_entry.as_ref(),
+                ) {
+                    PeerMembershipStatus::Unpaired
+                } else {
+                    PeerMembershipStatus::Refused
+                }
+            }
+            Ok(None) => {
+                if is_unpaired_discovered_peer(origin, None, admission_entry.as_ref()) {
+                    PeerMembershipStatus::Unpaired
+                } else {
+                    PeerMembershipStatus::Refused
+                }
+            }
             Err(error) => {
                 tracing::error!(target: "runtime",
                     "membership lookup for {} failed; refusing reach: {error}",
                     peer.name
                 );
-                true
+                PeerMembershipStatus::Refused
             }
         }
     }
@@ -11491,20 +11539,23 @@ impl ConnectionManager {
                 continue;
             }
 
-            if PeerAdmission::membership_refused_with_store_async(
+            let membership_status = PeerAdmission::membership_status_with_store_async(
                 &self.runtime.shared.store,
                 peer,
                 &self.runtime.admission,
+                self.runtime.origin,
             )
-            .await
-            {
+            .await;
+            if membership_status != PeerMembershipStatus::Allowed {
                 self.cancel_relay_dials().await;
                 self.close_active_for_roster(&mut active, &mut dormant)
                     .await;
-                self.runtime
-                    .shared
-                    .health
-                    .set(&peer_name, FED_SUSPENDED_BYE);
+                let tunnel = match membership_status {
+                    PeerMembershipStatus::Allowed => unreachable!("allowed status handled above"),
+                    PeerMembershipStatus::Unpaired => "unpaired",
+                    PeerMembershipStatus::Refused => FED_SUSPENDED_BYE,
+                };
+                self.runtime.shared.health.set(&peer_name, tunnel);
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {}
                     () = self.runtime.shared.shutdown.cancelled() => {
@@ -11778,7 +11829,7 @@ impl ConnectionManager {
         //
         // It is also the only disposition here that reaches a wait.
         // `new_session_allowed` is strictly stronger than the caller loop's
-        // `membership_refused_with_store` -- it additionally requires assertion
+        // `membership_status_with_store` -- it additionally requires assertion
         // freshness and determinate exposure -- so a peer refused here can pass
         // that outer check. Returning Remain handed the same state back to a
         // loop that would call this again with nothing to wait on, and this
@@ -27495,6 +27546,133 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unpaired_discovered_peer_is_neutral_when_alone() {
+        let health = HealthState::default();
+        health.set("rdv-phone", "unpaired");
+
+        assert_eq!(
+            health.status(),
+            (false, false),
+            "an unpaired discovered peer alone is neutral"
+        );
+        assert_eq!(
+            health.snapshot()["peers"]["rdv-phone"]["tunnel"],
+            "unpaired"
+        );
+    }
+
+    #[test]
+    fn established_and_unpaired_discovered_peers_are_ok() {
+        let health = HealthState::default();
+        health.set_established("paired-mac", CarrierKind::Tcp);
+        health.set("rdv-phone", "unpaired");
+
+        assert_eq!(
+            health.status(),
+            (false, false),
+            "an unpaired peer must not degrade an established tunnel"
+        );
+    }
+
+    #[test]
+    fn roster_suspended_paired_peer_still_degrades_health() {
+        let suspended = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+            ..RosterEntry::local(LocalTrust::Pending, 1)
+        };
+        let revoked = RosterEntry::local(LocalTrust::Revoked, 1);
+        assert!(!is_unpaired_discovered_peer(
+            PeerOrigin::RendezvousDiscovered,
+            Some(&suspended),
+            Some(&suspended),
+        ));
+        assert!(!is_unpaired_discovered_peer(
+            PeerOrigin::RendezvousDiscovered,
+            Some(&revoked),
+            Some(&revoked),
+        ));
+
+        let health = HealthState::default();
+        health.set_established("healthy-peer", CarrierKind::Tcp);
+        health.set("paired-peer", FED_SUSPENDED_BYE);
+        assert_eq!(
+            health.status(),
+            (false, true),
+            "a roster-suspended paired peer remains down"
+        );
+    }
+
+    #[test]
+    fn only_discovered_pending_or_missing_roster_is_unpaired() {
+        let pending = RosterEntry::local(LocalTrust::Pending, 1);
+        let verified = RosterEntry::local(LocalTrust::Verified, 1);
+
+        assert!(is_unpaired_discovered_peer(
+            PeerOrigin::RendezvousDiscovered,
+            None,
+            None,
+        ));
+        assert!(is_unpaired_discovered_peer(
+            PeerOrigin::RendezvousDiscovered,
+            Some(&pending),
+            Some(&pending),
+        ));
+        assert!(!is_unpaired_discovered_peer(
+            PeerOrigin::StaticProfile,
+            None,
+            None,
+        ));
+        assert!(!is_unpaired_discovered_peer(
+            PeerOrigin::RendezvousDiscovered,
+            Some(&pending),
+            Some(&verified),
+        ));
+    }
+
+    #[tokio::test]
+    async fn discovered_unpaired_membership_is_neutral_but_suspension_is_refused() {
+        let (root, shared) = catalog_test_shared("unpaired-membership-health", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+
+        let unpaired = runtime.add_peer_runtime(
+            peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public()),
+            PeerOrigin::RendezvousDiscovered,
+        );
+        assert_eq!(
+            PeerAdmission::membership_status_with_store(
+                &shared.store,
+                &unpaired.peer,
+                &unpaired.admission,
+                unpaired.origin,
+            ),
+            PeerMembershipStatus::Unpaired,
+        );
+
+        let suspended_peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let suspended_entry = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+            ..RosterEntry::local(LocalTrust::Pending, 1)
+        };
+        shared
+            .store
+            .roster_upsert(suspended_peer.public_key, suspended_entry)
+            .unwrap();
+        let suspended = runtime.add_peer_runtime(suspended_peer, PeerOrigin::RendezvousDiscovered);
+        assert_eq!(
+            PeerAdmission::membership_status_with_store(
+                &shared.store,
+                &suspended.peer,
+                &suspended.admission,
+                suspended.origin,
+            ),
+            PeerMembershipStatus::Refused,
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
     /// A configured peer must appear in the health map from the moment its
     /// runtime is DECLARED, not from its first report.
     ///
@@ -37149,11 +37327,15 @@ mod tests {
             .unwrap();
         manager.runtime.shared.roster.publish(peer, entry.clone());
         manager.runtime.admission.publish_roster_entry(entry);
-        assert!(!PeerAdmission::membership_refused_with_store(
-            &manager.runtime.shared.store,
-            manager.peer(),
-            &manager.runtime.admission,
-        ));
+        assert_eq!(
+            PeerAdmission::membership_status_with_store(
+                &manager.runtime.shared.store,
+                manager.peer(),
+                &manager.runtime.admission,
+                manager.runtime.origin,
+            ),
+            PeerMembershipStatus::Allowed,
+        );
     }
 
     #[tokio::test]

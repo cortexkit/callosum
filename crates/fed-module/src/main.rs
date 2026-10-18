@@ -982,11 +982,13 @@ impl ModuleHandler for FedModuleHandler {
 
     async fn health(&self) -> subc_protocol::session::HealthReport {
         // Health is reported from per-peer tunnel state, classified three ways:
-        // AVAILABLE (established | dormant), NEUTRAL (awaiting_dial), and DOWN
-        // (dialing, closed:<reason>). Failing requires every peer non-available
-        // AND at least one genuinely down; awaiting_dial is neutral because an
-        // accept-only peer parks there forever by design waiting for the remote
-        // to dial, and a Failing self-report risks a reap that drops the listener.
+        // AVAILABLE (established | dormant), NEUTRAL (awaiting_dial | unpaired), and DOWN
+        // (other states, including dialing, fed_suspended and closed:<reason>).
+        // Failing requires every peer non-available AND at least one genuinely down;
+        // `awaiting_dial` is neutral because an accept-only peer waits there for
+        // the remote by design. An unpaired rendezvous-discovered account device
+        // is also a normal offline state. A Failing self-report risks a reap that
+        // drops the listener.
         let ((all_down, some_down), mut metrics) = self.state.health.report_async().await;
         metrics["listen_addr"] =
             serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
