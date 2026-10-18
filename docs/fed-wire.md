@@ -1,6 +1,6 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** r6.3 — GATED (five adversarial review rounds, findings 13→8→5→1→1 strictly descending; final fix reviewer-prescribed and applied verbatim). (r6.3 reserves `fed_` for fed-layer errors and wraps a module's squatting error; r6.2 adds audit retention; r5 plus two hardening amendments from the batch-4 audit loop: §8.7 restates `max_in_flight` as a serving-EXECUTION-concurrency bound, ledgered-background-inclusive; §7.2 adds per-peer catalog cardinality caps — normative Class-A wire caps with sender suppression, plus receiver-local Class-B resource guards. ENCODING-identical to r5 (no frame reshape, no new field) but NOT unconditionally additive in accepted behavior: an r5 peer that sends a catalog exceeding a Class-A cap — legal under r5's negotiated body cap alone — is closed by an r6 receiver as a protocol violator. r5↔r6 interoperability is therefore conditional on the r5 catalog already satisfying the r6 limits; real catalogs are KiB-scale, so this is a deliberate safety incompatibility affecting only degenerate legacy senders. r3 message ENCODING is unchanged on TCP; the sole behavioral exception is the §7.2 Class-A catalog tightening noted above, tracked as the one declared v1 exception in §11.)
+**Status:** r6.4 adds §3.6, QR pairing sessions: a separate, strict mini-protocol behind an open pairing window. Ordinary sessions are unchanged. Earlier: r6.3, final after five adversarial review rounds. (r6.3 reserves `fed_` for fed-layer errors and wraps a module's squatting error; r6.2 adds audit retention; r5 plus two hardening amendments from the batch-4 audit loop: §8.7 restates `max_in_flight` as a serving-EXECUTION-concurrency bound, ledgered-background-inclusive; §7.2 adds per-peer catalog cardinality caps — normative Class-A wire caps with sender suppression, plus receiver-local Class-B resource guards. ENCODING-identical to r5 (no frame reshape, no new field) but NOT unconditionally additive in accepted behavior: an r5 peer that sends a catalog exceeding a Class-A cap — legal under r5's negotiated body cap alone — is closed by an r6 receiver as a protocol violator. r5↔r6 interoperability is therefore conditional on the r5 catalog already satisfying the r6 limits; real catalogs are KiB-scale, so this is a deliberate safety incompatibility affecting only degenerate legacy senders. r3 message ENCODING is unchanged on TCP; the sole behavioral exception is the §7.2 Class-A catalog tightening noted above, tracked as the one declared v1 exception in §11.)
 **Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), plus callosum's internal charter and phase-2 plan (not published).
 **Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding (tool + management surfaces), the at-most-once effect ledger, keepalive/partition.
 
@@ -61,6 +61,7 @@ Binds the outer protocol identity + version into the handshake hash: a peer spea
 - The responder learns the initiator's static key while processing msg1. If that key is not in the profile's peer set: **close the TCP connection without sending msg2** (I2). No "unknown peer" error exists on the wire.
 - The initiator verifies the responder's static key by IK construction (the handshake cannot complete against a different static). A completed handshake IS mutual authentication against the profile's pinned keys.
 - Phase 1 (profile v0, manual key exchange) has **no unknown-key acceptance path at all**: both statics are explicit in both profiles before first contact. The TOFU/verification-code ceremony (design §5.3) belongs to the cloud-introduction tier and is out of scope here; manual pairing is structurally immune to key substitution because the profile file is the out-of-band channel.
+- **The one exception is an open QR pairing window (§3.6).** An unpinned initiator gets message 2 only if its message 1 proves the window's secret and every §3.6 check passes; otherwise this section's rule holds unchanged, and the initiator gets zero bytes.
 
 ### 3.4 Handshake hardening
 
@@ -82,6 +83,28 @@ Binds the outer protocol identity + version into the handshake hash: a peer spea
   A call that has been handed to a session (a mutating call's transmit token, or a pure call accepted by the session's send queue) is not parked; §9 governs it.
 - A responder MUST tolerate **2** concurrent established sessions per pinned peer key for simultaneous dial or a successor arriving while a rotation-byed session is still closing. A session that has sent or received a rotation bye no longer counts as established for this cap or duplicate-session arbitration. A third concurrent established session from the same key is refused (close after handshake, `bye {code:"fed_duplicate_session"}`).
 - Hard backstop: a session whose send nonce would exceed 2^48 is closed immediately (never approached if rekey works; fail-loud if it doesn't).
+
+### 3.6 Pairing sessions (QR pairing, v1)
+
+A computer pairs a new phone by showing a QR code. The QR carries the computer's static key and a one-time 32-byte **window secret**; its byte layout, the parser's refusals and every derivation below are pinned by the `fed-pairing-v1` vectors (subconscious `vectors/fed-pairing-v1/`, tag `fed-pairing-v1`), which are normative for bytes. A pairing session exists only to pin keys: it carries no `hello`, no catalog and no calls.
+
+- **Pattern:** `Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s`, prologue `subc-fed/1` (§3.2), with empty payloads. Message 1 is exactly 96 bytes and message 2 exactly 48, as for §3.1. The PSK is HKDF-BLAKE2s over the window secret, salted with the computer's static public key, under the label `ck-fed-pair-v1`.
+- **The window.** At most one window per computer. It has a single use and expires 5 minutes after it opens. The operator sets the device class and permission group when opening it, so nothing the phone sends chooses them. Opening a new window ends any session pending on the old one with `bye {code:"fed_pairing_expired"}`. A computer without a signed account device list (not enrolled with the rendezvous service) MUST NOT open a window.
+- **Responder order (normative).** For every message 1, the computer:
+  1. tries plain IK (§3.1) from a fresh Noise state; if that succeeds, the session is an ordinary session and nothing below applies;
+  2. otherwise tries IKpsk1 from a fresh Noise state, using the open window's PSK, or a fixed dummy PSK when no window is open, so a failed dial does the same DH, HKDF and AEAD work whether or not a window is open; a dummy-PSK success is treated as a failure;
+  3. if the tag verified, checks that the initiator's static key is a live, non-tombstoned device in the account's signed device list; if not, it sends nothing, leaves the window open, and records the attempt;
+  4. claims the window atomically (in one durable transaction), so exactly one initiator can pass this step;
+  5. only then sends message 2.
+  Any failure before step 5 sends zero bytes, as in §3.3. Each failed pairing trial also counts against a per-source cap and a per-window cap; a trial over either cap is refused with the same dummy work.
+- **Timeouts.** §3.4's 10 s handshake timeout runs from accept and ends at message 2. §3.5 (rotation, session age, message counts) does not apply to pairing sessions.
+- **Pending.** After message 2, the session waits for the operator to type the four confirmation words for at most **120 s** from the claim. The words are derived from BLAKE2s-256 over the ASCII label `ck-fed-pair-words-v1` followed by the 32-byte final handshake hash: the digest's first 44 bits, read big-endian, are four 11-bit indices, most significant first, into the BIP-39 English word list (`bip39-english.txt` in the vectors, SHA-256 `2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`). Both sides compute them; the phone shows them and the operator types them on the computer. Neither side sends keepalives. The phone MUST NOT send any frame; the computer drops any frame it does receive, dispatches nothing for it, and never extends the deadline because of it. The phone MUST NOT apply its normal staleness timeout here: it waits at least **130 s** after message 2 before treating silence as no answer.
+- **Result.** The computer's only frame on a pairing session is the result:
+  - `{"type":"pairing_result","outcome":"granted"}`, with no body, sent only after the phone is durably rostered under the window's class and group. The computer then closes the transport; the phone sends no `bye`. Later sessions are ordinary §3.1 dials.
+  - `bye {code:"fed_pairing_declined"}`: the operator declined, or typed words that didn't match.
+  - `bye {code:"fed_pairing_expired"}`: no decision within 120 s, or a newer window replaced this one.
+  Both byes have no body and no `message`. With no frame at all, the phone treats the attempt as no answer: a wrong, expired or used secret and an unreachable computer look the same by design.
+- **Strictness (exception to §5's additive rule).** On a pairing session, any frame from the computer other than those three, unknown fields on `pairing_result`, an `outcome` other than `granted`, or a nonzero `body_len` is a protocol violation, and the phone closes without pinning. So is a `bye` whose `code` is not `fed_pairing_declined` or `fed_pairing_expired`, or that carries any field besides `type` and `code`; that includes `fed_goodbye` and `fed_rekey`, because a session that never exchanged `hello` has no ordinary close codes. A `pairing_result` on an ordinary session is a protocol violation (§12). New pairing vocabulary comes with a new QR version, never as an additive field.
 
 ## 4. Peer identity and fingerprints
 
@@ -139,6 +162,7 @@ All JSON integers in fed headers/bodies MUST be non-negative integers < 2^53 (sa
 | `effect_status_result` | serving → origin | opaque¹ | recorded outcome / not-found / expired / confirmed (§8.8; requires `effects-v1`; `confirmed` requires `effects-v2`) |
 | `effect_status_list` | origin → serving | none | ledger query for 1–32 effects (§8.8; requires `effects-v2`) |
 | `effect_status_list_result` | serving → origin | opaque¹ | ordered ledger answers (§8.8; requires `effects-v2`) |
+| `pairing_result` | computer → phone, pairing sessions only | none | the grant that ends a QR pairing (§3.6); a protocol violation on any other session |
 
 ¹ `effect_status_result` carries a body only when `status:"recorded"` and `body_omitted` is false (the recorded terminal's body, verbatim); otherwise `body_len` MUST be 0. `effect_status_list_result` carries the concatenation of included recorded bodies in item order. Its frame `body_len` MUST equal Σ included item `body_len` EXACTLY (0 when nothing is included); any mismatch is a §12 protocol violation.
 
@@ -593,6 +617,7 @@ Post-auth resource protection is primarily per-peer and typed (`fed_busy`, `fed_
 
 - **Outer** (framing, Noise pattern, prologue): breaking change = new prologue string (`subc-fed/2`); old and new cannot complete a handshake, failing closed and early.
 - **Inner:** additive-only in ENCODING. New header fields on existing types → ignored by old peers. New types → gated by a `features` entry, so a peer never receives a type it didn't advertise support for; the ignore-unknown-types rule is the backstop, not the mechanism. Breaking body reshape = new type name, never an in-place change. **One declared exception (r6):** the §7.2 Class-A catalog validation tightening is the sole v1 safety exception to additive-only — the encoding is unchanged, but a formerly-legal (r3–r5) catalog that exceeds an r6 Class-A cap is now rejected. Interoperability with an r3–r5 sender is therefore CONDITIONAL on its catalogs satisfying the r6 Class-A limits (real catalogs are KiB-scale, so this bites only a degenerate sender). This is a deliberate resource-safety incompatibility, not an accidental reshape.
+- A QR pairing session (§3.6) is not an ordinary session: it negotiates nothing, carries only the computer's single result frame, and is strict about unknown fields. Pairing vocabulary evolves by QR version, not by `hello` feature.
 - r4 is the first exercise of this section: `mgmt-v1` and `effects-v1` arrived as features + new fields/types with zero changes to any r3 message. An r3 peer receiving an r4 hello sees two unknown feature strings (ignored); an r4 peer receiving an r3 hello simply never emits r4 vocabulary. **Companion conformance vector:** an r3-shaped `call` (no `surface` field) MUST be accepted by an r4 serving side as `surface:"tool"`; a `call` with an UNKNOWN `surface` value MUST produce the typed `fed_bad_call` refusal — never a deserialization failure, never a session close.
 
 ## 12. Protocol violations (post-auth)
@@ -741,6 +766,18 @@ Vectors 4–9 require deterministic fault-injection hooks in the fed-module (tes
 19. **Pre-commit permit bound (r6 §8.7):** an admitted-row fsync that never returns does NOT hold the execution permit forever — the receipt-anchored `deadline_ms` (or a cancel/session-loss) releases it exactly once and permanently suppresses dispatch; a write later proven committed stays an admitted orphan and never revives dispatch.
 20. **Budget resize across rotation (r6 §8.7):** drain the old session, send its rotation bye, then establish the successor with no overlapping primary. A successor hello advertising a SMALLER `max_in_flight` grandfathers old dispatch permits (never revoked) and blocks new acquisition until usage falls below the new capacity; a larger value applies only to future acquisitions; capacities are never summed.
 21. **Multi-peer catalog parse bound (r6 §7.2):** N configured peers each sending a 1 MiB catalog at once do not stack N × 1 MiB of concurrent DOM parses — the process-wide catalog-parse bound transport-backpressures the excess; no peer is charged a protocol violation for it.
+
+## 14d. Conformance checklist (QR pairing, §3.6)
+
+The `fed-pairing-v1` vectors drive these, through each implementation's real responder or initiator path.
+
+1. **Bytes:** the QR codec and every refusal, the PSK, the three-output HKDF, messages 1 and 2 with fixed keys and ephemerals, the handshake hash, and the four confirmation words, all byte-identical to the vectors.
+2. **Zero bytes on every refusal:** a wrong secret, an expired or used window, no window, a plain IK message 1 from an unpinned key, and a replayed message 1 each get no response byte.
+3. **Foreign key:** the right secret from a key not on the account's device list gets zero bytes, shows no prompt and leaves the window open; a legitimate dial afterwards succeeds.
+4. **Equal work:** with a window open and a wrong secret, and with no window, the responder runs the same DH, HKDF and AEAD sequence. This is counted, never timed.
+5. **Atomic claim:** of two initiators proving the same secret, exactly one gets message 2.
+6. **Quarantine:** a stray frame from the phone while pending is dropped, dispatches nothing and doesn't extend the 120 s deadline; the session can still end granted.
+7. **Result frames:** `pairing_result` granted is sent only after the roster write; `bye {code:"fed_pairing_declined"}` follows a decline or mismatched words, and `bye {code:"fed_pairing_expired"}` follows the 120 s limit or a replacing window, each with no body; strict parsing of `pairing_result`; `pairing_result` on an ordinary session is a protocol violation.
 
 ## 15. Wire examples (non-normative)
 
