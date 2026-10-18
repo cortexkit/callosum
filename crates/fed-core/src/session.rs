@@ -1355,6 +1355,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             FedHeader::Bye { code, .. } => {
                 Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
             }
+            FedHeader::Unknown { type_name } if type_name == "pairing_result" => {
+                // A pairing grant has no meaning on an ordinary session. Unlike
+                // additive unknown types, it must not be silently discarded.
+                Dispatch::Close(CloseReason::Violation {
+                    what: "pairing_result on ordinary session".into(),
+                })
+            }
             FedHeader::Unknown { .. } => {
                 // Unknown types are ignored entirely (§5) — capability gating
                 // means we never receive one that needed an answer.
@@ -5466,6 +5473,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_result_after_hello_gets_protocol_violation_bye_and_close() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (driver, _handle, mut events) =
+                SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            let task = tokio::spawn(driver.run());
+            let frame =
+                encode_frame(br#"{"type":"pairing_result","outcome":"granted"}"#, &[]).unwrap();
+            send_plaintext(&mut sa, &mut na, &frame).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("pairing_result after hello must close as protocol violation")
+                .unwrap();
+            assert!(
+                matches!(event, SessionEvent::Closed(CloseReason::Violation { .. })),
+                "pairing_result after hello must close as protocol violation: {event:?}"
+            );
+            let mut plaintext = Vec::new();
+            noise_recv(&mut sa, &mut na, &mut plaintext).await.unwrap();
+            let frames = FrameAssembler::new(4096).feed(&plaintext).unwrap();
+            assert!(
+                matches!(&frames[0].header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")
+            );
+            task.await.unwrap();
+            let mut byte = [0];
+            let closed = tokio::io::AsyncReadExt::read(&mut sa, &mut byte).await;
+            match closed {
+                Ok(0) => {}
+                // The existing violation path drops the transport, without a
+                // WebSocket close exchange; WsCarrier reports that as a reset.
+                Err(error)
+                    if matches!(carrier, CarrierKind::Ws)
+                        && error
+                            .to_string()
+                            .contains("Connection reset without closing handshake") => {}
+                other => panic!("violation bye must be followed by transport close: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn another_unknown_type_after_hello_is_still_ignored() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (driver, _handle, mut events) =
+                SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            let task = tokio::spawn(driver.run());
+            let frame = encode_frame(
+                br#"{"type":"future_additive_type","anything":true}"#,
+                b"opaque",
+            )
+            .unwrap();
+            send_plaintext(&mut sa, &mut na, &frame).await.unwrap();
+            // A following bye is an ordered sentinel: the unknown frame must
+            // neither reach composition nor close the session before that bye.
+            let bye = encode_frame(&bye_header("fed_goodbye", ""), &[]).unwrap();
+            send_plaintext(&mut sa, &mut na, &bye).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(event, SessionEvent::Closed(CloseReason::PeerBye { ref code }) if code == "fed_goodbye"),
+                "unknown type must remain ignored: {event:?}"
+            );
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_confirmation_ranges_use_existing_violation_bye() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
@@ -5922,6 +5999,55 @@ mod tests {
         assert!(
             matches!(result, Ok(Err(HelloError::Protocol(_)))),
             "known non-hello header must fail before receiving its body: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_result_before_hello_gets_protocol_violation_bye_and_close() {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut a, &alice, bob.public()),
+            respond(&mut b, &bob, &pinned)
+        );
+        let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+        let task = tokio::spawn(async move {
+            let error = exchange_hello(&mut a, &mut na, &params("alice", INC_A))
+                .await
+                .expect_err("pairing_result before hello must be refused");
+            assert!(matches!(error, HelloError::Protocol(_)));
+            assert!(send_hello_refusal_bye(&mut a, &mut na, &error)
+                .await
+                .unwrap());
+            // The ordinary accept path drops this transport after the refusal.
+        });
+        let frame = encode_frame(br#"{"type":"pairing_result","outcome":"granted"}"#, &[]).unwrap();
+        send_plaintext(&mut b, &mut nb, &frame).await.unwrap();
+        let mut plaintext = Vec::new();
+        noise_recv(&mut b, &mut nb, &mut plaintext).await.unwrap();
+        let hello = FrameAssembler::new(4096).feed(&plaintext).unwrap();
+        assert!(matches!(&hello[0].header, FedHeader::Hello(_)));
+        plaintext.clear();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            noise_recv(&mut b, &mut nb, &mut plaintext),
+        )
+        .await
+        .expect("pairing_result before hello must receive a violation bye")
+        .unwrap();
+        let frames = FrameAssembler::new(4096).feed(&plaintext).unwrap();
+        assert!(
+            matches!(&frames[0].header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")
+        );
+        task.await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::io::AsyncReadExt::read(&mut b, &mut byte)
+                .await
+                .unwrap(),
+            0
         );
     }
 

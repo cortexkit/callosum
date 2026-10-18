@@ -1247,6 +1247,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_session_pairing_frame_vectors() {
+        use crate::{
+            frame::{FedHeader, FrameAssembler},
+            session::{
+                exchange_hello, send_hello_refusal_bye, CloseReason, HelloError, HelloParams,
+                SessionDriver, SessionEvent,
+            },
+        };
+        use serde_json::Value;
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../test-vectors/fed-pairing-v1/frames.json"
+        ))
+        .unwrap();
+        let handshakes: Value = serde_json::from_str(include_str!(
+            "../../../test-vectors/fed-pairing-v1/handshakes.json"
+        ))
+        .unwrap();
+        let hs = &handshakes["plain_ik_control"];
+        let hex_bytes = |value: &Value| hex::decode(value.as_str().unwrap()).unwrap();
+        let after = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["id"] == "pairing_result_after_plain_ik_hello")
+            .unwrap();
+        let header = &after["records"][1]["header"];
+        let params = HelloParams {
+            max_body_bytes: header["max_body_bytes"].as_u64().unwrap(),
+            max_in_flight: header["max_in_flight"].as_u64().unwrap(),
+            keepalive_interval_ms: header["keepalive_interval_ms"].as_u64().unwrap(),
+            incarnation: header["incarnation"].as_str().unwrap().into(),
+            ledger_epoch: header["ledger_epoch"].as_str().unwrap().into(),
+            device_name: header["device_name"].as_str().unwrap().into(),
+            features: vec![],
+            connection_attempt_id: None,
+        };
+        for id in [
+            "pairing_result_on_plain_ik",
+            "pairing_result_after_plain_ik_hello",
+        ] {
+            let case = vectors["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| case["id"] == id)
+                .unwrap();
+            assert_eq!(case["expected"]["phone_outcome"], "protocol_violation");
+            let si = hex_bytes(&hs["initiator_static"]["private"]);
+            let sr = hex_bytes(&hs["responder_static"]["private"]);
+            let ei = hex_bytes(&hs["initiator_ephemeral"]["private"]);
+            let er = hex_bytes(&hs["responder_ephemeral"]["private"]);
+            let remote = hex_bytes(&hs["responder_static"]["public"]);
+            let mut initiator = Builder::new(NOISE_PATTERN.parse().unwrap())
+                .prologue(PROLOGUE)
+                .unwrap()
+                .local_private_key(&si)
+                .unwrap()
+                .remote_public_key(&remote)
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(&ei)
+                .build_initiator()
+                .unwrap();
+            let mut responder = Builder::new(NOISE_PATTERN.parse().unwrap())
+                .prologue(PROLOGUE)
+                .unwrap()
+                .local_private_key(&sr)
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(&er)
+                .build_responder()
+                .unwrap();
+            let mut msg1 = [0; 96];
+            initiator.write_message(&[], &mut msg1).unwrap();
+            assert_eq!(msg1.as_slice(), hex_bytes(&hs["message1"]));
+            responder.read_message(&msg1, &mut []).unwrap();
+            let mut msg2 = [0; 48];
+            responder.write_message(&[], &mut msg2).unwrap();
+            assert_eq!(msg2.as_slice(), hex_bytes(&hs["message2"]));
+            initiator.read_message(&msg2, &mut []).unwrap();
+            let remote_key = PublicKey(remote.try_into().unwrap());
+            let phone_key = PublicKey(
+                hex_bytes(&hs["initiator_static"]["public"])
+                    .try_into()
+                    .unwrap(),
+            );
+            let mut phone = finish(initiator, remote_key, true).unwrap();
+            let mut computer = finish(responder, phone_key, false).unwrap();
+            let (mut stream, mut peer) = tokio::io::duplex(1 << 20);
+            peer.write_all(&hex_bytes(&case["records"][0]["transport_record_hex"]))
+                .await
+                .unwrap();
+            let negotiation = exchange_hello(&mut stream, &mut phone, &params).await;
+            let task = if id == "pairing_result_on_plain_ik" {
+                let error = negotiation.expect_err("a pairing result cannot replace hello");
+                assert!(matches!(error, HelloError::Protocol(_)));
+                assert!(send_hello_refusal_bye(&mut stream, &mut phone, &error)
+                    .await
+                    .unwrap());
+                drop(stream);
+                None
+            } else {
+                let (driver, _handle, mut events) =
+                    SessionDriver::new(stream, phone, negotiation.unwrap(), params.clone());
+                let task = tokio::spawn(driver.run());
+                peer.write_all(&hex_bytes(&case["records"][2]["transport_record_hex"]))
+                    .await
+                    .unwrap();
+                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                    .await
+                    .expect("pairing_result after hello must close as protocol violation")
+                    .unwrap();
+                assert!(
+                    matches!(event, SessionEvent::Closed(CloseReason::Violation { .. })),
+                    "{id}: {event:?}"
+                );
+                Some(task)
+            };
+            // The local hello consumes nonce 0; the violation bye consumes
+            // nonce 1. Both directions remain independent transport counters.
+            let hello_ciphertext = read_outer_record(&mut peer).await.unwrap();
+            assert_eq!(
+                hello_ciphertext,
+                hex_bytes(&after["records"][1]["ciphertext_hex"])
+            );
+            let hello_plaintext = computer.decrypt_message(&hello_ciphertext).unwrap();
+            assert_eq!(
+                hello_plaintext,
+                hex_bytes(&after["records"][1]["plaintext_frame_hex"])
+            );
+            let mut bye = Vec::new();
+            computer.recv_chunk(&mut peer, &mut bye).await.unwrap();
+            let frames = FrameAssembler::new(4096).feed(&bye).unwrap();
+            assert!(
+                matches!(&frames[0].header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")
+            );
+            if let Some(task) = task {
+                task.await.unwrap();
+            }
+            let mut byte = [0];
+            assert_eq!(
+                tokio::io::AsyncReadExt::read(&mut peer, &mut byte)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn handshake_completes_between_pinned_peers_and_carries_data() {
         let alice = DeviceKeypair::generate().unwrap();
         let bob = DeviceKeypair::generate().unwrap();

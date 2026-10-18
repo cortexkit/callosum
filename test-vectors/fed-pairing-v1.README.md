@@ -1,10 +1,10 @@
 # Federation QR pairing corpus provenance
 
 `fed-pairing-v1/` is copied byte-for-byte from subconscious,
-tag **`fed-pairing-v1`**, commit
-**`baac12268c006b51ca483db9fbc040b76d4bf311`**, path
+tag **`fed-pairing-v1.1`**, commit
+**`49f80d6abbd360837853b4e4d13246bb5e8d195b`**, path
 `vectors/fed-pairing-v1/`. Its original README and SHA256SUMS are preserved.
-`scan-vendored-ids.py` pins all nine files, including the manifest itself.
+`scan-vendored-ids.py` pins all ten files, including the manifest itself.
 
 The canonical BIP-39 English wordlist was also fetched from
 <https://raw.githubusercontent.com/bitcoin/bips/master/bip-0039/english.txt>.
@@ -21,3 +21,11 @@ rejection, and the normal-IK-then-pairing outcome. A verified foreign or removed
 key is only a **candidate** here: account checks, window transitions, atomic
 claims, the foreign-then-legitimate admission sequence, prompts and wire writes
 must be tested by the store/accept integration, not simulated by this pure core.
+
+The v1.1 frame tests also pin the three computer result builders (`granted`,
+`declined`, `expired`) through the existing frame encoder and outer-record
+writer. Both ordinary-session `pairing_result` refusal cases consume the exact
+plain-IK encrypted records, including the post-hello nonce-1 case. The seven
+phone-side strict-decoder violation cases are intentionally not interpreted by
+callosum. The `stray_phone_then_granted` quarantine/drop behavior remains an
+accept-path integration obligation rather than a pure codec claim.

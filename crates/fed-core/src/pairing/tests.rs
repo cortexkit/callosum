@@ -357,8 +357,8 @@ fn responder_vectors_pure_trials_and_per_path_operations() {
         let sr = key(&state["static"]["private"]);
         let psk = key(&state["trial_psk"]);
         let message1 = bytes(&case["message1"]);
-        // Exercise each primitive trial independently, including the deliberately
-        // pairing-only plain IK fixture. Store/account outcomes are not modeled.
+        // Exercise each primitive trial independently, including rejection of a
+        // plain IK message by the pairing trial. Store/account outcomes are not modeled.
         for (pairing, field) in [(false, "plain_ik_trial"), (true, "pairing_trial")] {
             let counts = Counts::default();
             let mut b = counted_builder(pairing, counts.clone())
@@ -542,4 +542,74 @@ fn public_trial_with_device_keypair_stays_wire_free() {
         confirmation_words(&completed.handshake_hash),
         confirmation_words(&initiator.get_handshake_hash().try_into().unwrap())
     );
+}
+
+#[tokio::test]
+async fn computer_result_frame_vectors_match_plaintext_and_records() {
+    let frames: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/fed-pairing-v1/frames.json"
+    ))
+    .unwrap();
+    let handshakes = parse(HANDSHAKES);
+    for (id, build) in [
+        ("granted", granted_frame as fn() -> Vec<u8>),
+        ("declined", declined_frame),
+        ("expired", expired_frame),
+    ] {
+        let case = frames["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["id"] == id)
+            .unwrap();
+        let record = &case["records"][0];
+        let handshake = handshakes["positive_cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hs| hs["id"] == case["handshake_id"])
+            .unwrap();
+        let sr = key(&handshake["responder_static"]["private"]);
+        let er = key(&handshake["responder_ephemeral"]["private"]);
+        let psk = key(&handshake["psk_derivation"]["psk"]);
+        let TrialOutcome::PairingCandidate(candidate) = trial_with(
+            &bytes(&handshake["message1"]),
+            &sr,
+            &[],
+            Some(&psk),
+            |pair| builder(pair).fixed_ephemeral_key_for_testing_only(&er),
+        )
+        .unwrap() else {
+            panic!("expected verified candidate");
+        };
+        let mut completed = candidate.finish().unwrap();
+        let plaintext = build();
+        assert_eq!(plaintext, bytes(&record["plaintext_frame_hex"]), "{id}");
+        let mut ciphertext = vec![0; plaintext.len() + 16];
+        let n = completed
+            .transport
+            .write_message(&plaintext, &mut ciphertext)
+            .unwrap();
+        ciphertext.truncate(n);
+        assert_eq!(ciphertext, bytes(&record["ciphertext_hex"]), "{id}");
+        let mut cipher = DefaultResolver
+            .resolve_cipher(&snow::params::CipherChoice::ChaChaPoly)
+            .unwrap();
+        cipher.set(&key(
+            &handshake["split"][record["split_key"].as_str().unwrap()]
+        ));
+        let mut direct = vec![0; ciphertext.len()];
+        cipher.encrypt(
+            record["nonce"].as_u64().unwrap(),
+            &[],
+            &plaintext,
+            &mut direct,
+        );
+        assert_eq!(direct, ciphertext, "{id}: pinned split key");
+        let mut wire = Vec::new();
+        crate::transport::write_outer_record(&mut wire, &ciphertext)
+            .await
+            .unwrap();
+        assert_eq!(wire, bytes(&record["transport_record_hex"]), "{id}");
+    }
 }

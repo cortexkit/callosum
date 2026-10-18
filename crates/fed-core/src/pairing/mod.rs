@@ -78,6 +78,30 @@ pub fn typed_words_audit_hash(typed: &str) -> [u8; 32] {
     labeled_hash(AUDIT_LABEL, normalized.as_bytes())
 }
 
+/// The computer's sole success frame, generated only after durable enrollment.
+/// Pairing has no hello or additive fields, so the builder fixes the full schema.
+pub fn granted_frame() -> Vec<u8> {
+    result_frame(serde_json::json!({"type": "pairing_result", "outcome": "granted"}))
+}
+
+/// Refuse a verified pairing session without an ordinary bye's message field.
+pub fn declined_frame() -> Vec<u8> {
+    result_frame(serde_json::json!({"type": "bye", "code": "fed_pairing_declined"}))
+}
+
+/// End a verified pairing session whose confirmation deadline or window expired.
+pub fn expired_frame() -> Vec<u8> {
+    result_frame(serde_json::json!({"type": "bye", "code": "fed_pairing_expired"}))
+}
+
+fn result_frame(header: serde_json::Value) -> Vec<u8> {
+    crate::frame::encode_frame(
+        &serde_json::to_vec(&header).expect("fixed JSON header"),
+        &[],
+    )
+    .expect("fixed, bodyless pairing frame")
+}
+
 #[cfg(test)]
 mod counting;
 #[cfg(test)]
