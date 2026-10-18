@@ -98,7 +98,7 @@ fn log_unused(profile: &Profile) {
             .any(|peer| peer.expose_profile.as_deref() == Some(name))
             && logged.insert(name.clone())
         {
-            tracing::info!(target: "runtime", profile = %name, "unused exposure profile");
+            tracing::info!(target: "runtime", "unused exposure profile {name}");
         }
     }
 }
@@ -360,26 +360,12 @@ mod tests {
 
     #[test]
     fn unused_exposure_names_log_once_including_names_first_seen_on_reload() {
-        use std::io::Write;
-        #[derive(Clone)]
-        struct LogWriter(Arc<Mutex<Vec<u8>>>);
-        impl Write for LogWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let writer = LogWriter(Arc::clone(&output));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .without_time()
-            .with_ansi(false)
-            .finish();
-        let _scope = tracing::subscriber::set_default(subscriber);
+        // Read the binary's shared global log sink. A thread-scoped subscriber
+        // here once captured nothing at all, when parallel tests installed or
+        // registered against the global dispatcher at the same moment. The
+        // profile names are unique to this test, so other tests' lines can't
+        // match.
+        let mark = crate::rdv_control::install_test_logger();
         let boot = br#"{"device_key_path":"key","expose_profiles":{"unique_boot_unused_profile":{"expose":[]}},"peers":[]}"#;
         let edited = br#"{"device_key_path":"key","expose_profiles":{"unique_boot_unused_profile":{"expose":[]},"unique_reload_unused_profile":{"expose":[]}},"peers":[]}"#;
         let (path, now) = temp_profile("unused-logs", boot);
@@ -393,17 +379,17 @@ mod tests {
         gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 2);
         std::fs::write(&path, edited).unwrap();
         gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 3);
-        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        assert_eq!(
-            logs.matches("profile=unique_boot_unused_profile").count(),
-            1,
-            "{logs}"
-        );
-        assert_eq!(
-            logs.matches("profile=unique_reload_unused_profile").count(),
-            1,
-            "{logs}"
-        );
+        let logs: Vec<String> = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .map(|record| record.message)
+            .collect();
+        let count = |name: &str| {
+            logs.iter()
+                .filter(|m| *m == &format!("unused exposure profile {name}"))
+                .count()
+        };
+        assert_eq!(count("unique_boot_unused_profile"), 1, "{logs:?}");
+        assert_eq!(count("unique_reload_unused_profile"), 1, "{logs:?}");
         std::fs::remove_file(path).unwrap();
     }
 
