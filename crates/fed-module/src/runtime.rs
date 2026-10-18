@@ -2314,6 +2314,9 @@ enum PeerControl {
     /// An authoritative registry snapshot withdrew rendezvous state for this
     /// peer. Static profile configuration remains, but live sessions must close.
     SnapshotWithdrawn,
+    /// Close sessions and providers that retain the old peer's bind identity;
+    /// acknowledge only after they can no longer admit calls for a replacement.
+    ProfileWithdrawn(oneshot::Sender<()>),
     RosterChanged(RosterEntry),
     LocalMembershipChanged {
         hard_fence: bool,
@@ -2338,6 +2341,8 @@ pub struct RendezvousRuntime {
     router: AcceptRouter,
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
     peer_lifecycle: Arc<Mutex<()>>,
+    executor: Option<tokio::runtime::Handle>,
+    registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -3128,6 +3133,14 @@ pub(crate) trait ExposureApplier: Send + Sync {
 
 impl ExposureApplier for RendezvousRuntime {
     fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+        if self.profile_peers_changed(profile) {
+            // The profile reconciler owns a blocking thread. Session teardown
+            // must finish before a replacement can admit the same public key.
+            let Some(executor) = &self.executor else {
+                return Err((vec!["peer lifecycle executor unavailable".into()], false));
+            };
+            executor.block_on(self.reconcile_profile_peers(profile))?;
+        }
         // Copy admission handles before locking any admission; concurrent peer-map
         // updates must never wait for the gauge's authority locks.
         let peers = {
@@ -3225,6 +3238,8 @@ impl RendezvousRuntime {
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
             peer_lifecycle: Arc::new(Mutex::new(())),
+            executor: tokio::runtime::Handle::try_current().ok(),
+            registry_rows: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -3238,6 +3253,96 @@ impl RendezvousRuntime {
             #[cfg(test)]
             before_peer_retire: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    fn profile_peers_changed(&self, profile: &Profile) -> bool {
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        profile.peers.iter().any(|peer| {
+            peers
+                .get(&peer.public_key)
+                .is_none_or(|entry| entry.origin != PeerOrigin::StaticProfile)
+        }) || peers.iter().any(|(key, entry)| {
+            entry.origin == PeerOrigin::StaticProfile
+                && !profile.peers.iter().any(|p| p.public_key == *key)
+        })
+    }
+
+    async fn reconcile_profile_peers(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+        // Serialize topology changes with discovery and snapshot withdrawal, but
+        // release the peer-map and admission locks before waiting for teardown.
+        let _lifecycle = self.peer_lifecycle.lock().await;
+        let retire = {
+            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            peers
+                .iter_mut()
+                .filter_map(|(key, entry)| {
+                    let configured = profile.peers.iter().any(|p| p.public_key == *key);
+                    let promote = entry.origin == PeerOrigin::RendezvousDiscovered && configured;
+                    let remove = entry.origin == PeerOrigin::StaticProfile && !configured;
+                    if !promote && !remove {
+                        return None;
+                    }
+                    entry.withdrawing = true;
+                    Some((*key, Arc::clone(&entry.admission), entry.control.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (key, admission, control) in retire {
+            admission.close_session_admission(SNAPSHOT_ABSENT_BYE);
+            // Keep the accept channel alive until the retirement command wins;
+            // closing it first would race the clean BYE with transport teardown.
+            let accepted = self
+                .router
+                .inner
+                .senders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+            let (done, finished) = oneshot::channel();
+            if control
+                .tx
+                .send(PeerControl::ProfileWithdrawn(done))
+                .await
+                .is_err()
+                || finished.await.is_err()
+            {
+                return Err((vec![key.fingerprint()], false));
+            }
+            self.retire_peer_runtime(key, &admission);
+            drop(accepted);
+            if !profile.peers.iter().any(|p| p.public_key == key) {
+                let row = self
+                    .registry_rows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&key)
+                    .cloned();
+                if let Some(row) = row {
+                    let registry = self.clone();
+                    tokio::task::spawn_blocking(move || registry.start_discovered_peer(key, &row))
+                        .await
+                        .expect("discovered fallback task panicked");
+                }
+            }
+        }
+        for peer in &profile.peers {
+            if self
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&peer.public_key)
+            {
+                continue;
+            }
+            let registry = self.clone();
+            let peer = clone_profile_peer(peer);
+            tokio::task::spawn_blocking(move || {
+                registry.start_peer(peer, PeerOrigin::StaticProfile)
+            })
+            .await
+            .expect("configured peer creation task panicked");
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -3889,6 +3994,10 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get(&pubkey)
             .map(|entry| entry.control.clone());
+        self.registry_rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pubkey, row.clone());
         if let Some(control) = existing_control {
             // The peer already has a runtime (a static profile peer, or one
             // discovered earlier). Wake it so it re-reads the candidates we just
@@ -3911,7 +4020,12 @@ impl RendezvousRuntime {
 
     fn start_discovered_peer(&self, pubkey: PublicKey, row: &RegistryRow) {
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
-        let runtime = self.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
+        self.start_peer(peer, PeerOrigin::RendezvousDiscovered);
+    }
+
+    fn start_peer(&self, peer: Peer, origin: PeerOrigin) {
+        let pubkey = peer.public_key;
+        let runtime = self.add_peer_runtime(peer, origin);
         let registry = self.clone();
         let admission = Arc::clone(&runtime.admission);
         tokio::spawn(async move {
@@ -3924,17 +4038,15 @@ impl RendezvousRuntime {
                     let _ = wait.release.await;
                 }
             }
-            registry.retire_discovered_peer(pubkey, &admission);
+            registry.retire_peer_runtime(pubkey, &admission);
         });
     }
 
-    fn retire_discovered_peer(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
+    fn retire_peer_runtime(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let retiring = peers.get(&pubkey).is_some_and(|entry| {
-            entry.withdrawing
-                && entry.origin == PeerOrigin::RendezvousDiscovered
-                && Arc::ptr_eq(&entry.admission, owner)
-        });
+        let retiring = peers
+            .get(&pubkey)
+            .is_some_and(|entry| entry.withdrawing && Arc::ptr_eq(&entry.admission, owner));
         if !retiring {
             return;
         }
@@ -4065,6 +4177,11 @@ impl RendezvousRuntime {
             .iter()
             .map(|(pubkey, row)| (*pubkey, row.name.clone()))
             .collect::<Vec<_>>();
+        let registry_rows = parsed
+            .iter()
+            .filter(|(key, _)| *key != self.shared.keypair.public())
+            .map(|(key, row)| (*key, (*row).clone()))
+            .collect();
         let runtime = self.clone();
         let (persisted, withdrawals, _lifecycle) = tokio::task::spawn_blocking(move || {
         let _lifecycle = lifecycle;
@@ -4105,6 +4222,7 @@ impl RendezvousRuntime {
             if !persisted {
                 return (false, Vec::new(), _lifecycle);
             }
+            *runtime.registry_rows.lock().unwrap_or_else(|p| p.into_inner()) = registry_rows;
             let mut peers = runtime.peers.lock().unwrap_or_else(|p| p.into_inner());
             peers
                 .iter_mut()
@@ -11483,6 +11601,9 @@ impl ConnectionManager {
                     .set(&peer_name, "closed:tombstoned");
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {},
+                    Some(command) = self.runtime.control_rx.recv() => {
+                        self.apply_control(command, &mut active, &mut dormant).await;
+                    }
                     () = self.runtime.shared.shutdown.cancelled() => {
                         self.close_active_for_shutdown(active, dormant).await;
                         return;
@@ -11507,6 +11628,9 @@ impl ConnectionManager {
                     .set(&peer_name, FED_SUSPENDED_BYE);
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {}
+                    Some(command) = self.runtime.control_rx.recv() => {
+                        self.apply_control(command, &mut active, &mut dormant).await;
+                    }
                     () = self.runtime.shared.shutdown.cancelled() => {
                         self.close_active_for_shutdown(active, dormant).await;
                         return;
@@ -13464,7 +13588,10 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
-        while let Ok(command) = self.runtime.control_rx.try_recv() {
+        while !self.withdrawn {
+            let Ok(command) = self.runtime.control_rx.try_recv() else {
+                break;
+            };
             self.apply_control(command, active, dormant).await;
         }
     }
@@ -13499,6 +13626,15 @@ impl ConnectionManager {
                 if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
                     self.withdrawn = true;
                 }
+            }
+            PeerControl::ProfileWithdrawn(done) => {
+                self.cancel_preparations().await;
+                self.cancel_relay_dials().await;
+                self.close_active_for_snapshot_withdrawal(active, dormant)
+                    .await;
+                self.link.teardown_reachable_close().await;
+                self.withdrawn = true;
+                let _ = done.send(());
             }
             PeerControl::RosterChanged(entry) => {
                 if !entry.effective_verified() {
@@ -18328,6 +18464,9 @@ mod tests {
     mod exposure_conformance {
         include!("exposure_conformance.rs");
     }
+    mod peer_reload {
+        include!("peer_reload_tests.rs");
+    }
     use std::{
         collections::VecDeque,
         path::{Path, PathBuf},
@@ -18934,7 +19073,7 @@ mod tests {
         readd.await.unwrap();
         let replacement = Arc::clone(&registry.peers.lock().unwrap().get(&peer).unwrap().admission);
         assert!(!Arc::ptr_eq(&old, &replacement));
-        registry.retire_discovered_peer(peer, &old);
+        registry.retire_peer_runtime(peer, &old);
         assert!(registry.router.pinned_keys().contains(&peer));
         assert!(Arc::ptr_eq(
             &replacement,

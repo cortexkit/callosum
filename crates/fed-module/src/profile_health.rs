@@ -103,11 +103,23 @@ fn log_unused(profile: &Profile) {
     }
 }
 
-// Compare every field except the named exposure definitions and the resolved
-// peer sets. Sorting by identity makes peer order a formatting-only change.
+// Peer additions and removals can be reconciled live. For identities present in
+// both profiles, only exposure may change: sessions capture the other settings.
 fn same_non_exposure(baseline: &Profile, candidate: &Profile) -> bool {
     let mut left = baseline.clone();
     let mut right = candidate.clone();
+    left.peers.retain(|peer| {
+        candidate
+            .peers
+            .iter()
+            .any(|p| p.public_key == peer.public_key)
+    });
+    right.peers.retain(|peer| {
+        baseline
+            .peers
+            .iter()
+            .any(|p| p.public_key == peer.public_key)
+    });
     for profile in [&mut left, &mut right] {
         profile.expose_profiles.clear();
         for peer in &mut profile.peers {
@@ -544,6 +556,26 @@ mod tests {
         assert!(report.restart_required);
         assert_eq!(applier.0.load(Ordering::SeqCst), 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn peer_topology_is_live_but_existing_peer_identity_edits_require_restart() {
+        let empty = r#"{"device_key_path":"key","peers":[]}"#;
+        let configured = format!(
+            r#"{{"device_key_path":"key","peers":[{{"name":"phone","public_key_hex":"{}","bind_identity":{{"project_root":".","session":"paired"}}}}]}}"#,
+            "22".repeat(32)
+        );
+        let parse = |raw: &str| Profile::parse(raw, PublicKey([0; 32])).unwrap();
+        assert!(same_non_exposure(&parse(empty), &parse(&configured)));
+        assert!(same_non_exposure(&parse(&configured), &parse(empty)));
+        assert!(!same_non_exposure(
+            &parse(&configured),
+            &parse(&configured.replace("phone", "renamed"))
+        ));
+        assert!(!same_non_exposure(
+            &parse(&configured),
+            &parse(&configured.replace("paired", "different"))
+        ));
     }
 
     #[test]
