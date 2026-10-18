@@ -11384,6 +11384,9 @@ struct ConnectionManager {
     relay_dials: tokio::task::JoinSet<Option<RawConnection>>,
     relay_pipes: HashMap<tokio::task::Id, String>,
     relay_cancel: CancellationToken,
+    /// Set after the first refused grant from a non-admitted device is logged
+    /// at WARN; later refusals from it log at debug.
+    relay_refusal_logged: bool,
     preparations: tokio::task::JoinSet<Option<PreparedSession>>,
     outbound_preparations: HashSet<tokio::task::Id>,
     #[cfg(test)]
@@ -11535,6 +11538,20 @@ impl ConnectionManager {
         )
         .await
         {
+            // An account device this computer doesn't trust (unpaired, revoked
+            // or tombstoned) still gets relay grants from the rendezvous when
+            // it asks for a pipe. Record the refusal so the attempt row doesn't
+            // read as abandoned mid-dial, and say so once per peer: the device
+            // keeps asking every minute or two until it drops this computer.
+            if !self.relay_refusal_logged {
+                self.relay_refusal_logged = true;
+                tracing::warn!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
+                    "refusing relay grant: this device isn't paired here, or is revoked; later grants from it are refused quietly");
+            } else {
+                tracing::debug!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
+                    "refusing relay grant: device not admitted");
+            }
+            Self::record_relay_cancelled(&self.runtime.shared.store, &ticket, "not_admitted").await;
             return;
         }
         // A grant describes the other side's need to connect, not proof that
@@ -11640,6 +11657,7 @@ impl ConnectionManager {
             relay_dials: tokio::task::JoinSet::new(),
             relay_pipes: HashMap::new(),
             relay_cancel: CancellationToken::new(),
+            relay_refusal_logged: false,
             preparations: tokio::task::JoinSet::new(),
             outbound_preparations: HashSet::new(),
             #[cfg(test)]
@@ -37710,6 +37728,49 @@ mod tests {
             shared.shutdown.cancel();
             std::fs::remove_dir_all(root).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn refused_relay_grant_records_not_admitted_outcome() {
+        // A grant for a device this computer won't dial (here tombstoned) must
+        // close its attempt row as a refusal, not leave it looking abandoned.
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            ..
+        } = dormant_relay_test_manager("relay-not-admitted-outcome");
+        let peer = peer_key.public();
+        shared
+            .store
+            .rdv_append_tombstone(&supersession_tombstone_for_retry_test(
+                peer,
+                "enrollment",
+                1,
+                1,
+            ))
+            .unwrap();
+        for _ in 0..2 {
+            let mut ticket = dormant_relay_ticket(peer);
+            capture_relay_attempt_receipt(&shared.store, &mut ticket);
+            manager
+                .apply_control(
+                    PeerControl::RelayGrant(Box::new(ticket)),
+                    &mut None,
+                    &mut None,
+                )
+                .await;
+        }
+        let rows = shared.store.rdv_relay_attempts().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.outcome.as_deref(), Some("failure"));
+            assert_eq!(row.failure_class.as_deref(), Some("not_admitted"));
+        }
+        assert!(manager.relay_refusal_logged);
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
