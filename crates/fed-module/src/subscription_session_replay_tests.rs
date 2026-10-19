@@ -125,7 +125,7 @@ enum Kind {
 /// What the peer's static exposure names.
 #[derive(Clone, Copy, Debug, Default)]
 enum Exposure {
-    /// The watch, and the unary tool.
+    /// The watch operation `agent.watch`, and the unary tool `remote/pure`.
     #[default]
     Watch,
     /// Only a unary operation of the watch's module.
@@ -944,8 +944,10 @@ impl Replay {
                     );
                     *index
                 }
-                // Still pending: the module accepts only now, after the
-                // session is gone, and the relay must let it go at once.
+                // The module had not answered this subscribe yet. Its held
+                // acceptance is released only now, after the session is
+                // gone, and the relay must unsubscribe the module side at
+                // once instead of opening the subscription.
                 None => {
                     let routes = Arc::clone(&self.routes);
                     timeout(ANTI_HANG, async move {

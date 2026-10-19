@@ -2587,8 +2587,10 @@ impl HealthState {
         }
     }
 
-    /// Count the end of an open subscription of `peer_name`, and the end
-    /// reasons that tell an operator the phone or a module is struggling.
+    /// Count the end of an open subscription of `peer_name`. `lagged` ends
+    /// (the peer reads notices too slowly) and `module_restarted` ends (the
+    /// local module lost the subscription) are also counted, so an operator
+    /// can see which side struggles.
     pub(crate) fn subscription_ended(&self, peer_name: &str, reason: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(peer_name) {
