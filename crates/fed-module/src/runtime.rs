@@ -15900,16 +15900,24 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
 
     fn changed(&self) -> futures_util::future::BoxFuture<'_, ()> {
         // Exposure and roster changes announce themselves on
-        // `catalog_authority_changed`; a local membership downgrade only on
-        // the gate's `changed`.
+        // `catalog_authority_changed`. A local membership downgrade is only
+        // announced on the gate's `changed`, which also wakes for every
+        // dispatch guard, so a gate wake counts only when membership flipped.
         let mut authority = Box::pin(self.admission.catalog_authority_changed.notified());
         authority.as_mut().enable();
-        let mut gate = Box::pin(self.admission.changed.notified());
-        gate.as_mut().enable();
+        let refused = self.admission.membership_refused();
         Box::pin(async move {
-            tokio::select! {
-                () = authority => {}
-                () = gate => {}
+            loop {
+                let gate = self.admission.changed.notified();
+                tokio::pin!(gate);
+                gate.as_mut().enable();
+                if self.admission.membership_refused() != refused {
+                    return;
+                }
+                tokio::select! {
+                    () = &mut authority => return,
+                    () = gate => {}
+                }
             }
         })
     }

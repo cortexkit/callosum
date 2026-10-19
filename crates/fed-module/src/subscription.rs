@@ -1310,6 +1310,14 @@ impl SubscriptionRelay {
     /// exposure or stopped being a watch. A session that is gone is left to
     /// [`SubscriptionRelay::close_session`].
     pub(crate) async fn reevaluate(&self) {
+        // Nothing to recheck; skip reading the authority at all.
+        if !self
+            .entries()
+            .values()
+            .any(|entry| matches!(entry, Entry::Open(_)))
+        {
+            return;
+        }
         if self.authority.session_gone() {
             return;
         }
