@@ -425,6 +425,15 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         // `None` means an older daemon predates the module-version field.
         "unversioned".to_string()
     });
+    // Keep every declared delivery string, including values this build doesn't
+    // know. `LocalModule::is_watch_operation` treats only "watch" on a query
+    // operation as subscribable. A daemon too old to project the field sends
+    // none, so every operation stays unary.
+    let operation_delivery = entry
+        .operation_delivery
+        .iter()
+        .map(|(op, delivery)| (op.clone(), delivery.wire_name().to_string()))
+        .collect();
     let mut concurrency = None;
     let mut tools = Vec::new();
     let mut management = None;
@@ -484,9 +493,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         tools,
         management,
         management_concurrency,
-        // The current catalog protocol has no operation-delivery field. Keep
-        // its source here so a typed catalog marker can replace this default.
-        operation_delivery: Default::default(),
+        operation_delivery,
     })
 }
 
@@ -1991,6 +1998,47 @@ mod tests {
         assert_eq!(module.tools.len(), 1);
         assert_eq!(module.tools[0].name, "read");
         assert!(module.management.is_some());
+    }
+
+    #[test]
+    fn catalog_entry_carries_operation_delivery_from_catalog_list() {
+        let mut entry = serde_json::to_value(CatalogEntry::new(
+            "quota",
+            vec![management_role(Concurrency::ModuleManaged)],
+            vec![],
+        ))
+        .unwrap();
+        entry["operation_delivery"] = json!({"usage.get": "watch", "usage.later": "future"});
+        let body = serde_json::to_vec(
+            &json!({"op": "catalog.list", "generation": 1, "modules": [entry], "subc_ops": []}),
+        )
+        .unwrap();
+        let ClientControlResponse::CatalogList { mut modules, .. } =
+            decode_catalog_response(&body).unwrap()
+        else {
+            panic!("catalog.list response expected");
+        };
+        let module = local_module_from_catalog_entry(modules.remove(0)).unwrap();
+        assert!(module.is_watch_operation("usage.get"));
+        // An unknown delivery value is kept but isn't subscribable.
+        assert_eq!(
+            module
+                .operation_delivery
+                .get("usage.later")
+                .map(String::as_str),
+            Some("future")
+        );
+        assert!(!module.is_watch_operation("usage.later"));
+
+        // A daemon that doesn't project the field leaves every op unary.
+        let plain = local_module_from_catalog_entry(CatalogEntry::new(
+            "quota",
+            vec![management_role(Concurrency::ModuleManaged)],
+            vec![],
+        ))
+        .unwrap();
+        assert!(plain.operation_delivery.is_empty());
+        assert!(!plain.is_watch_operation("usage.get"));
     }
 
     #[test]
