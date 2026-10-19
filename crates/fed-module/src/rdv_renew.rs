@@ -1114,36 +1114,34 @@ pub(crate) mod tests {
         let renewal = Arc::clone(&harness.renewal);
         let cancel = shutdown.clone();
         let task = tokio::spawn(async move { renewal.run(&cancel).await });
-        // The spawned startup check records the token while holding the renewal
-        // state mutex through file IO and HTTP. A single yield doesn't guarantee
-        // the task has taken the mutex yet on a loaded host, so wait until the
-        // recorded token is visible, bounded so a check that never runs fails
-        // here instead of hanging.
-        let mut observed = false;
-        for _ in 0..1000 {
-            if harness.renewal.state.lock().await.observed_token.is_some() {
-                observed = true;
-                break;
-            }
+        // The spawned startup check reads and writes the credential file on the
+        // blocking pool. Yielding doesn't wait for that thread, so on a loaded
+        // host any fixed number of yields can run out first. Wait on the
+        // outcome instead, with a real-time bound so a check that never runs
+        // fails here rather than hanging.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while harness.renewal.state.lock().await.observed_token.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup check must read the credential"
+            );
             tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(observed, "startup check must read the credential");
         assert_eq!(harness.http.count(), 0);
         tokio::time::advance(CHECK_INTERVAL - Duration::from_secs(1)).await;
         assert_eq!(harness.http.count(), 0);
         let replacement = harness.success();
         tokio::time::advance(Duration::from_secs(1)).await;
-        for _ in 0..1000 {
-            if load_credential(&harness.path).unwrap().device_token == replacement {
-                break;
-            }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while load_credential(&harness.path).unwrap().device_token != replacement {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "six-hour check must renew at the threshold"
+            );
             tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(
-            load_credential(&harness.path).unwrap().device_token,
-            replacement,
-            "six-hour check must renew at the threshold"
-        );
         tokio::time::advance(CHECK_INTERVAL).await;
         let guard = harness.renewal.state.lock().await;
         drop(guard);
