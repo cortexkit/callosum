@@ -26,7 +26,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore},
     time::{sleep_until, Instant},
 };
 
@@ -401,6 +401,7 @@ impl SessionFence {
 pub struct SessionHandle {
     peer_max_body_bytes: u64,
     tx: mpsc::Sender<SessionCommand>,
+    notices: mpsc::Sender<QueuedNotice>,
     fence: Arc<SessionFence>,
     _lifetime: Arc<HandleLifetime>,
 }
@@ -433,6 +434,13 @@ impl SessionHandle {
     /// Queue a frame after checking the peer's body cap and the fixed header cap.
     /// Fails before admission if oversized, closed, or synchronously fenced.
     pub async fn send(&self, frame: OutboundFrame) -> Result<(), SessionSendError> {
+        self.check_frame(&frame)?;
+        self.enqueue(SessionCommand::Send(frame))
+            .await
+            .map_err(|_| SessionSendError::Closed)
+    }
+
+    fn check_frame(&self, frame: &OutboundFrame) -> Result<(), SessionSendError> {
         if frame.body.len() as u64 > self.peer_max_body_bytes {
             return Err(SessionSendError::BodyTooLarge {
                 actual: frame.body.len(),
@@ -447,9 +455,18 @@ impl SessionHandle {
         }
         checked_frame_lengths(frame.header_json.len(), frame.body.len())
             .map_err(SessionSendError::WireLength)?;
-        self.enqueue(SessionCommand::Send(frame))
-            .await
-            .map_err(|_| SessionSendError::Closed)
+        Ok(())
+    }
+
+    /// Create the notice producer for one subscription. Keep and clone this
+    /// producer for the lifetime of the id; all clones share its ended flag.
+    /// All subscriptions compete for the same eight session-wide queue slots.
+    pub fn notice_lane(&self, id: u64) -> SubscriptionNoticeLane {
+        SubscriptionNoticeLane {
+            session: self.clone(),
+            id,
+            ended: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
@@ -511,6 +528,95 @@ impl std::fmt::Display for SessionSendError {
     }
 }
 impl std::error::Error for SessionSendError {}
+
+/// A subscription's access to the session's low-priority notice queue.
+#[derive(Clone)]
+pub struct SubscriptionNoticeLane {
+    session: SessionHandle,
+    id: u64,
+    ended: Arc<AtomicBool>,
+}
+
+impl SubscriptionNoticeLane {
+    /// Try once, without awaiting a queue slot. On failure the body is returned
+    /// for the relay to retain. The receipt resolves only after the whole frame
+    /// is written and flushed; cancellation means it was discarded or closed.
+    /// For a completed/module-error end, await all receipts before sending end.
+    pub fn try_send(&self, body: Vec<u8>) -> Result<oneshot::Receiver<()>, NoticeSendError> {
+        if self.ended.load(Ordering::Acquire) {
+            return Err(NoticeSendError::Ended(body));
+        }
+        let frame = OutboundFrame {
+            header_json: format!(r#"{{"type":"notice","id":{}}}"#, self.id).into_bytes(),
+            body,
+        };
+        if let Err(error) = self.session.check_frame(&frame) {
+            return Err(NoticeSendError::Send {
+                error,
+                body: frame.body,
+            });
+        }
+        if self.session.fence.is_fenced() {
+            return Err(NoticeSendError::Send {
+                error: SessionSendError::Closed,
+                body: frame.body,
+            });
+        }
+        let permit = match self.session.notices.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(NoticeSendError::Full(frame.body))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(NoticeSendError::Send {
+                    error: SessionSendError::Closed,
+                    body: frame.body,
+                })
+            }
+        };
+        let (written, receipt) = oneshot::channel();
+        permit.send(QueuedNotice {
+            frame,
+            ended: Arc::clone(&self.ended),
+            written,
+        });
+        Ok(receipt)
+    }
+
+    /// Mark this id ended before enqueueing a non-draining end on the main
+    /// path. The driver discards queued notices; an already-started frame may
+    /// finish before that end. Future sends through any clone are refused.
+    pub fn discard(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+pub enum NoticeSendError {
+    Full(Vec<u8>),
+    Ended(Vec<u8>),
+    Send {
+        error: SessionSendError,
+        body: Vec<u8>,
+    },
+}
+
+impl std::fmt::Display for NoticeSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full(_) => f.write_str("session notice lane full"),
+            Self::Ended(_) => f.write_str("subscription ended"),
+            Self::Send { error, .. } => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for NoticeSendError {}
+
+struct QueuedNotice {
+    frame: OutboundFrame,
+    ended: Arc<AtomicBool>,
+    written: oneshot::Sender<()>,
+}
 
 /// Wall-clock budget for the whole hello exchange: sending ours and reading
 /// theirs.
@@ -790,6 +896,7 @@ pub struct SessionDriver<S> {
     subscription_high_water: Option<u64>,
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
+    notices: mpsc::Receiver<QueuedNotice>,
     fence: Arc<SessionFence>,
     shutdown: Arc<Notify>,
     terminal_events: VecDeque<SessionEvent>,
@@ -810,6 +917,7 @@ pub struct SessionDriver<S> {
 /// Channel capacities: outbound commands and inbound events. Bounded so a
 /// stalled composition layer applies backpressure instead of growing queues.
 const CHANNEL_DEPTH: usize = 256;
+const NOTICE_LANE_DEPTH: usize = 8;
 const FRAME_SEGMENT_COUNT: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -919,6 +1027,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         catalog_credits: CatalogCreditPool,
     ) -> (Self, SessionHandle, mpsc::Receiver<SessionEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (notice_tx, notice_rx) = mpsc::channel(NOTICE_LANE_DEPTH);
         let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_DEPTH);
         let fence = Arc::new(SessionFence::new());
         let shutdown = Arc::new(Notify::new());
@@ -933,6 +1042,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 subscription_high_water: None,
                 events: evt_tx,
                 commands: cmd_rx,
+                notices: notice_rx,
                 fence: Arc::clone(&fence),
                 shutdown: Arc::clone(&shutdown),
                 terminal_events: VecDeque::new(),
@@ -950,6 +1060,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             SessionHandle {
                 peer_max_body_bytes,
                 tx: cmd_tx,
+                notices: notice_tx,
                 fence,
                 _lifetime: Arc::new(HandleLifetime { shutdown }),
             },
@@ -1214,6 +1325,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     flushing = false;
                     write_deadline.get_or_insert_with(|| Instant::now() + window);
                 } else {
+                    if let Some(written) = outbound.as_mut().unwrap().written.take() {
+                        let _ = written.send(());
+                    }
                     outbound = queued_frame.take();
                     write_deadline = None;
                     if let Some(reason) = closing.take() {
@@ -1306,7 +1420,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     // a chance while the outer biased select preserves deadlines.
                     tokio::select! {
                         result = advance_write(&mut writer, &self.outbound_record_scratch, &mut write_offset, &mut flushing), if !self.outbound_record_scratch.is_empty() => PumpTurn::Write(result),
-                        cmd = self.commands.recv(), if queued_frame.is_none() && closing.is_none() && (outbound.is_none() || credit_waiting) => PumpTurn::Command(cmd),
+                        turn = async {
+                            // Never prefetch a notice while a frame is in flight.
+                            // Main-path commands win whenever both queues are ready.
+                            tokio::select! {
+                                biased;
+                                cmd = self.commands.recv() => PumpTurn::Command(cmd),
+                                notice = self.notices.recv(), if outbound.is_none() => PumpTurn::Notice(notice),
+                            }
+                        }, if queued_frame.is_none() && closing.is_none() && (outbound.is_none() || credit_waiting) => turn,
                         result = self.record_reader.read_next(&mut bounded_reader), if inbound_enabled => PumpTurn::Read(result),
                         // All data-plane arms may be disabled under backpressure;
                         // park while outer delivery, credit, fence and timers run.
@@ -1337,6 +1459,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         Some(SessionCommand::Bye { code }) => close!(CloseReason::LocalBye { code }),
                         None => close!(CloseReason::LocalBye { code: "fed_shutdown".into() }),
                     }
+                    },
+                    PumpTurn::Notice(notice) => {
+                        if let Some(notice) = notice {
+                            // Taking the frame releases its queue slot, even if
+                            // its ciphertext will be blocked by the transport.
+                            if !notice.ended.load(Ordering::Acquire) {
+                                let mut frame = PendingOutboundFrame::from_parts(notice.frame.header_json, notice.frame.body);
+                                frame.written = Some(notice.written);
+                                outbound = Some(frame);
+                            }
+                        }
                     },
                     PumpTurn::Read(result) => {
                     if let Err(error) = result {
@@ -1574,6 +1707,7 @@ struct PendingOutboundFrame {
     header: Vec<u8>,
     body: Vec<u8>,
     plan: FrameChunkPlan,
+    written: Option<oneshot::Sender<()>>,
 }
 
 impl PendingOutboundFrame {
@@ -1583,7 +1717,12 @@ impl PendingOutboundFrame {
 
     fn from_parts(header: Vec<u8>, body: Vec<u8>) -> Self {
         let plan = FrameChunkPlan::new(header.len(), body.len());
-        Self { header, body, plan }
+        Self {
+            header,
+            body,
+            plan,
+            written: None,
+        }
     }
 }
 
@@ -1635,6 +1774,7 @@ async fn advance_write<W: AsyncWrite + Unpin>(
 enum PumpTurn {
     Write(std::io::Result<bool>),
     Command(Option<SessionCommand>),
+    Notice(Option<QueuedNotice>),
     Read(Result<usize, TransportError>),
 }
 
@@ -2005,6 +2145,7 @@ pub fn debug_assert_header_valid(header_json: &[u8]) {
 #[cfg(test)]
 mod tests {
     include!("session_subscription_tests.rs");
+    include!("session_notice_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};
