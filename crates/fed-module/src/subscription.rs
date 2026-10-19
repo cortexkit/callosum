@@ -96,26 +96,34 @@ fn open_rate_burst(max_subscriptions: u64) -> u64 {
     max_subscriptions.max(OPEN_RATE_MIN_BURST)
 }
 
-/// The module request for a subscription: `{"method":<op>,"params":<body>}`,
-/// with the peer's body bytes spliced in unchanged.
+/// The params a subscribe with an empty fed body sends to the module.
+const EMPTY_BODY_PARAMS: &[u8] = b"{}";
+
+/// The module request for a subscription: `{"method":<op>,"params":<params>}`.
 ///
 /// The method is always the exposure-checked header `op`, so nothing inside
-/// the body can select another operation. Returns `None` when the body is not
-/// exactly one strict-JSON value: empty, not JSON, trailing bytes after the
-/// value, a duplicate member name, or nesting deeper than the strict-JSON
-/// limit once wrapped. The wrapped request itself is what gets checked, so the
-/// bytes the module receives are the bytes that passed.
+/// the body can select another operation. An empty fed body is valid and
+/// sends `{}` as params. A non-empty body is spliced in unchanged as params
+/// and must be exactly one strict-JSON value; `None` refuses one that is not
+/// JSON, has bytes after its value, repeats a member name, or nests deeper
+/// than the strict-JSON limit once wrapped. The wrapped request itself is what
+/// gets checked, so the bytes the module receives are the bytes that passed.
 pub(crate) fn module_request(op: &str, body: &[u8]) -> Option<Vec<u8>> {
-    // Exactly one value with nothing after it. The strict parse of the wrapped
-    // request below cannot prove this alone: a body such as `1,"x":2` would
-    // splice into a valid object with an extra member.
-    serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;
+    let params = if body.is_empty() {
+        EMPTY_BODY_PARAMS
+    } else {
+        // Exactly one value with nothing after it. The strict parse of the
+        // wrapped request below cannot prove this alone: a body such as
+        // `1,"x":2` would splice into a valid object with an extra member.
+        serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;
+        body
+    };
     let method = serde_json::to_vec(op).expect("an operation name serializes as a JSON string");
-    let mut request = Vec::with_capacity(body.len() + method.len() + 24);
+    let mut request = Vec::with_capacity(params.len() + method.len() + 24);
     request.extend_from_slice(b"{\"method\":");
     request.extend_from_slice(&method);
     request.extend_from_slice(b",\"params\":");
-    request.extend_from_slice(body);
+    request.extend_from_slice(params);
     request.push(b'}');
     fed_core::strict_json::parse(&request).ok()?;
     Some(request)
@@ -642,7 +650,8 @@ impl SubscriptionRelay {
     ///    (`fed_not_exposed`);
     /// 7. the operation is a watch (`fed_not_exposed`);
     /// 8. the module is not serial (`fed_not_exposed`);
-    /// 9. the body is one strict-JSON value (`fed_bad_call`);
+    /// 9. a non-empty body is one strict-JSON value (`fed_bad_call`); an empty
+    ///    body is valid;
     /// 10. a token was available and the peer and route are under their caps
     ///     (`fed_subscription_limit`).
     ///
@@ -1741,12 +1750,12 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Admission check 9: a body that is not one strict-JSON value is refused.
+    // Admission check 9: a non-empty body that is not one strict-JSON value is
+    // refused. Whitespace alone is not empty, and holds no value.
     #[tokio::test]
-    async fn empty_or_non_strict_body_is_refused_bad_call() {
+    async fn non_empty_body_that_is_not_one_strict_value_is_refused_bad_call() {
         let mut fixture = Fixture::new(64);
-        let bodies: [&[u8]; 8] = [
-            b"",
+        let bodies: [&[u8]; 7] = [
             b"   ",
             br#"{"a":1,"a":2}"#,
             br#"{"a":{"b":1,"b":2}}"#,
@@ -1765,8 +1774,30 @@ mod tests {
         fixture.cleanup();
     }
 
+    // Admission check 9: an empty body is valid. The subscription opens and
+    // the module receives `{}` as params.
+    #[tokio::test]
+    async fn empty_body_opens_with_empty_object_params() {
+        let mut fixture = Fixture::new(16);
+        fixture.subscribe_to(1, MODULE, WATCH, b"").await;
+        fixture.expect_open(1).await;
+        assert_eq!(
+            fixture.routes.requests(),
+            vec![(
+                MODULE.to_string(),
+                br#"{"method":"usage.watch","params":{}}"#.to_vec()
+            )]
+        );
+        fixture.cleanup();
+    }
+
     #[test]
     fn module_request_accepts_any_single_value_and_splices_it_verbatim() {
+        assert_eq!(
+            module_request(WATCH, b"").as_deref(),
+            Some(&br#"{"method":"usage.watch","params":{}}"#[..]),
+            "an empty body sends empty-object params"
+        );
         for body in [
             &b"null"[..],
             b"7",
@@ -1969,23 +2000,27 @@ mod tests {
     #[tokio::test]
     async fn admission_answers_with_the_first_failing_row() {
         let mut fixture = Fixture::new(16);
-        fixture.subscribe_to(1, "other", "usage.hidden", b"").await;
+        fixture
+            .subscribe_to(1, "other", "usage.hidden", b"not json")
+            .await;
         fixture
             .expect_refused_undispatched(1, FED_UNKNOWN_MODULE)
             .await;
         fixture
             .catalog
             .send_replace(quota_catalog(WireConcurrency::Serial));
-        fixture.subscribe_to(2, MODULE, "usage.get", b"").await;
+        fixture
+            .subscribe_to(2, MODULE, "usage.get", b"not json")
+            .await;
         fixture
             .expect_refused_undispatched(2, FED_NOT_EXPOSED)
             .await;
-        fixture.subscribe_to(3, MODULE, WATCH, b"").await;
+        fixture.subscribe_to(3, MODULE, WATCH, b"not json").await;
         fixture
             .expect_refused_undispatched(3, FED_NOT_EXPOSED)
             .await;
         assert!(fixture.drain.begin_draining());
-        fixture.subscribe_to(4, "other", WATCH, b"").await;
+        fixture.subscribe_to(4, "other", WATCH, b"not json").await;
         fixture
             .expect_refused_undispatched(4, FED_TARGET_UNAVAILABLE)
             .await;
