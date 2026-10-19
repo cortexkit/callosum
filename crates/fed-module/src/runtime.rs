@@ -33027,7 +33027,8 @@ mod tests {
         open_watch(&mut harness, &session, 2).await;
         let (session, forwarder, retention, mut incoming) = serving_parts(session, dispatch);
         // The notice channel is full, so the rekey notice cannot be handed
-        // over until the test reads; the ends must already be out by then.
+        // over until the test reads it. Both `end {rotating}` frames must
+        // reach the peer before that read.
         let (notice_tx, mut notice_rx) = mpsc::channel(1);
         notice_tx
             .send(SessionNotice::RekeyDue(tokio::time::Instant::now()))

@@ -1187,8 +1187,9 @@ impl SubscriptionRelay {
     }
 
     async fn finish(&self, id: u64, served: &ServedSubscription, reason: &str) -> bool {
-        // The module already ended these, so everything it sent is queued and
-        // the phone gets it all before the `end`.
+        // `completed` and `module_error` are the module ending the
+        // subscription itself, so every notice it sent is already queued; the
+        // peer receives all of them before the `end`.
         let drains = reason == END_COMPLETED || reason == END_MODULE_ERROR;
         if !drains {
             served.discard();
@@ -1370,8 +1371,9 @@ impl SubscriptionRelay {
             // with the rest of the backlog.
             return true;
         }
-        if len > RELAY_QUEUE_BYTES
-            || len as u64 > self.peer_max_body_bytes
+        // The byte budget also refuses a single notice larger than the whole
+        // queue, even when the queue is empty.
+        if len as u64 > self.peer_max_body_bytes
             || queue.notices.len() >= RELAY_QUEUE_NOTICES
             || queue.bytes + len > RELAY_QUEUE_BYTES
         {
@@ -3397,6 +3399,11 @@ mod tests {
         accept.add_permits(1);
         fixture.subscribe(3).await;
         fixture.expect_refused(3, FED_TARGET_UNAVAILABLE).await;
+        assert_eq!(
+            fixture.routes.requests().len(),
+            2,
+            "a subscribe after the rotation is refused before dispatch"
+        );
         assert_eq!(fixture.limits.live(&fixture.fp()), 0);
         fixture.cleanup();
     }
