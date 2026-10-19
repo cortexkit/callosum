@@ -2435,6 +2435,15 @@ pub struct PeerHealthEntry {
     /// Informational reservation capacity; warnings never close the serving gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_capacity: Option<LedgerCapacityHealth>,
+    /// Subscriptions currently open for this peer, across all of its
+    /// sessions: counted from `open` until the subscription ends.
+    pub subscriptions_live: u64,
+    /// Subscriptions of this peer that ended `lagged` since the process
+    /// started.
+    pub subscription_ends_lagged: u64,
+    /// Subscriptions of this peer that ended `module_restarted` since the
+    /// process started.
+    pub subscription_ends_module_restarted: u64,
     #[serde(skip)]
     catalog_sender_suppressed: bool,
     #[serde(skip)]
@@ -2498,6 +2507,17 @@ impl HealthState {
         let authority_gate = peers
             .get(peer_name)
             .and_then(|entry| entry.authority_gate.clone());
+        // Subscriptions outlive tunnel transitions in health: the live count
+        // tracks subscriptions that still exist, and the end counters cover
+        // the whole process lifetime.
+        let (subscriptions_live, subscription_ends_lagged, subscription_ends_module_restarted) =
+            peers.get(peer_name).map_or((0, 0, 0), |entry| {
+                (
+                    entry.subscriptions_live,
+                    entry.subscription_ends_lagged,
+                    entry.subscription_ends_module_restarted,
+                )
+            });
         let (gate_closed, gate_closed_reason) = match &authority_gate {
             Some(MutationGateState::Open) => (false, None),
             Some(MutationGateState::Closed(reason)) => (true, Some(reason.to_string())),
@@ -2514,6 +2534,9 @@ impl HealthState {
                 poisoned_ledger_epoch,
                 catalog_refusal_reason,
                 ledger_capacity,
+                subscriptions_live,
+                subscription_ends_lagged,
+                subscription_ends_module_restarted,
                 catalog_sender_suppressed,
                 authority_gate,
                 tunnel,
@@ -2552,6 +2575,34 @@ impl HealthState {
                     Some(MutationGateState::Closed(GateCloseReason::poisoned_epoch()));
                 entry.gate_closed = true;
                 entry.gate_closed_reason = Some("peer ledger epoch is poisoned".to_string());
+            }
+        }
+    }
+
+    /// Count a subscription of `peer_name` that just opened.
+    pub(crate) fn subscription_opened(&self, peer_name: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.subscriptions_live = entry.subscriptions_live.saturating_add(1);
+        }
+    }
+
+    /// Count the end of an open subscription of `peer_name`, and the end
+    /// reasons that tell an operator the phone or a module is struggling.
+    pub(crate) fn subscription_ended(&self, peer_name: &str, reason: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.subscriptions_live = entry.subscriptions_live.saturating_sub(1);
+            match reason {
+                crate::subscription::END_LAGGED => {
+                    entry.subscription_ends_lagged =
+                        entry.subscription_ends_lagged.saturating_add(1);
+                }
+                crate::subscription::END_MODULE_RESTARTED => {
+                    entry.subscription_ends_module_restarted =
+                        entry.subscription_ends_module_restarted.saturating_add(1);
+                }
+                _ => {}
             }
         }
     }
@@ -15969,6 +16020,7 @@ fn session_subscription_relay_with_routes(
         drain: Arc::clone(shared.health.serving_drain()),
         catalog: shared.catalog_tx.subscribe(),
         limits: Arc::clone(shared.health.serving_subscriptions()),
+        health: Arc::clone(&shared.health),
         routes,
     })
 }

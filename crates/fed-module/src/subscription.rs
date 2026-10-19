@@ -67,7 +67,7 @@ use crate::{
         body_too_large_error_body, relayed_module_error_body, ServingDrain,
         NEVER_FEDERATE_MANAGEMENT_OPERATIONS,
     },
-    runtime::{CatalogWatchValue, DispatchAuthoritySnapshot},
+    runtime::{CatalogWatchValue, DispatchAuthoritySnapshot, HealthState},
     store::{AuditEvent, FedStore},
     subc::ConsumerDispatchShared,
 };
@@ -796,6 +796,9 @@ pub(crate) struct RelayParts {
     pub drain: Arc<ServingDrain>,
     pub catalog: watch::Receiver<CatalogWatchValue>,
     pub limits: Arc<SubscriptionLimits>,
+    /// Where the peer's live subscriptions and notable end reasons are
+    /// counted, under `peers.<peer name>`.
+    pub health: Arc<HealthState>,
     pub routes: Arc<dyn WatchRoutes>,
 }
 
@@ -826,6 +829,7 @@ pub(crate) struct SubscriptionRelay {
     drain: Arc<ServingDrain>,
     catalog: watch::Receiver<CatalogWatchValue>,
     limits: Arc<SubscriptionLimits>,
+    health: Arc<HealthState>,
     routes: Arc<dyn WatchRoutes>,
     entries: StdMutex<HashMap<u64, Entry>>,
     /// Set when every subscription of the session was ended together (key
@@ -860,6 +864,7 @@ impl SubscriptionRelay {
             drain: parts.drain,
             catalog: parts.catalog,
             limits: parts.limits,
+            health: parts.health,
             routes: parts.routes,
             entries: StdMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
@@ -1083,6 +1088,10 @@ impl SubscriptionRelay {
         }
         self.audit(id, &module, &op, DECISION_OPENED, None, None)
             .await;
+        // Counted before `open` is queued, so health never shows fewer live
+        // subscriptions than the peer has been told about. Every opened
+        // subscription reaches `finish`, which takes it off the count.
+        self.health.subscription_opened(&self.peer.name);
         tracing::info!(target: "subscription",
             "fed subscription open peer={} module={module} op={op} id={id}",
             self.fp8()
@@ -1197,6 +1206,7 @@ impl SubscriptionRelay {
         if !served.release().await {
             return false;
         }
+        self.health.subscription_ended(&self.peer.name, reason);
         if drains {
             served.wait_drained().await;
         }
@@ -2185,6 +2195,7 @@ mod tests {
         drain: Arc<ServingDrain>,
         catalog: watch::Sender<CatalogWatchValue>,
         limits: Arc<SubscriptionLimits>,
+        health: Arc<HealthState>,
         peer: Arc<Peer>,
         store: Arc<FedStore>,
         dir: PathBuf,
@@ -2244,6 +2255,8 @@ mod tests {
             let routes = ScriptedRoutes::new();
             let drain = ServingDrain::new();
             let (catalog, catalog_rx) = watch::channel(local);
+            let health = Arc::new(HealthState::default());
+            health.set(&peer.name, "established");
             let relay = SubscriptionRelay::new(RelayParts {
                 peer: Arc::clone(&peer),
                 incarnation: INCARNATION.to_string(),
@@ -2254,6 +2267,7 @@ mod tests {
                 drain: Arc::clone(&drain),
                 catalog: catalog_rx,
                 limits: Arc::clone(&limits),
+                health: Arc::clone(&health),
                 routes: routes.clone(),
             });
             Self {
@@ -2264,6 +2278,7 @@ mod tests {
                 drain,
                 catalog,
                 limits,
+                health,
                 peer,
                 store,
                 dir,
@@ -3766,6 +3781,293 @@ mod tests {
         fixture.relay.on_unsubscribe(1).await;
         let second = fixture.open_on(&mut phone, 2).await;
         drop(second);
+        fixture.cleanup();
+    }
+
+    /// Every column of one `fed_audit` row except the timestamp and hashes.
+    #[derive(Debug, PartialEq)]
+    struct AuditRow {
+        peer_fingerprint: String,
+        incarnation: String,
+        seq: u64,
+        module: String,
+        tool: String,
+        decision: String,
+        outcome: Option<String>,
+        duration_ms: Option<u64>,
+        detail: Option<String>,
+    }
+
+    fn full_audit_rows(dir: &Path, id: u64) -> Vec<AuditRow> {
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT peer_fingerprint, incarnation, seq, module, tool, decision,
+                        outcome, duration_ms, detail
+                 FROM fed_audit WHERE incarnation = ?1 AND seq = ?2 ORDER BY row_id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map(rusqlite::params![INCARNATION, id as i64], |row| {
+                Ok(AuditRow {
+                    peer_fingerprint: row.get(0)?,
+                    incarnation: row.get(1)?,
+                    seq: row.get::<_, i64>(2)? as u64,
+                    module: row.get(3)?,
+                    tool: row.get(4)?,
+                    decision: row.get(5)?,
+                    outcome: row.get(6)?,
+                    duration_ms: row.get::<_, Option<i64>>(7)?.map(|ms| ms as u64),
+                    detail: row.get(8)?,
+                })
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    impl Fixture {
+        /// The row this fixture's relay writes for `id` with `decision`,
+        /// `outcome` and `duration_ms`.
+        fn row(
+            &self,
+            id: u64,
+            decision: &str,
+            outcome: Option<&str>,
+            duration_ms: Option<u64>,
+        ) -> AuditRow {
+            AuditRow {
+                peer_fingerprint: self.fp(),
+                incarnation: INCARNATION.to_string(),
+                seq: id,
+                module: MODULE.to_string(),
+                tool: WATCH.to_string(),
+                decision: decision.to_string(),
+                outcome: outcome.map(str::to_string),
+                duration_ms,
+                detail: None,
+            }
+        }
+
+        /// `peers.<name>` of the health snapshot:
+        /// (`subscriptions_live`, `subscription_ends_lagged`,
+        /// `subscription_ends_module_restarted`).
+        fn health_counts(&self) -> (u64, u64, u64) {
+            let snapshot = self.health.snapshot();
+            let peer = &snapshot["peers"][&self.peer.name];
+            let count = |key: &str| {
+                peer[key]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("health has no peers.{}.{key}", self.peer.name))
+            };
+            (
+                count("subscriptions_live"),
+                count("subscription_ends_lagged"),
+                count("subscription_ends_module_restarted"),
+            )
+        }
+
+        /// The `subscription` log lines about this fixture's peer since `mark`.
+        fn log_lines(&self, mark: usize) -> Vec<String> {
+            let peer = format!("peer={}", &self.fp()[..8]);
+            crate::rdv_control::test_records_since(mark)
+                .into_iter()
+                .filter(|record| record.target == "subscription" && record.message.contains(&peer))
+                .map(|record| {
+                    assert_eq!(record.level, tracing::Level::INFO, "{}", record.message);
+                    record.message
+                })
+                .collect()
+        }
+
+        fn open_line(&self, id: u64) -> String {
+            format!(
+                "fed subscription open peer={} module={MODULE} op={WATCH} id={id}",
+                &self.fp()[..8]
+            )
+        }
+
+        fn end_line(&self, id: u64, reason: &str) -> String {
+            format!(
+                "fed subscription end peer={} module={MODULE} op={WATCH} id={id} reason={reason}",
+                &self.fp()[..8]
+            )
+        }
+    }
+
+    // Opening writes the opened row with every column, counts the
+    // subscription live in health and logs one open line. Notices add no
+    // row and no log line, and their bodies are recorded nowhere. A refusal
+    // writes its own row with the code as outcome.
+    #[tokio::test]
+    async fn open_records_its_row_health_and_log_line_and_notices_record_nothing() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut fixture = Fixture::new(16);
+        assert_eq!(fixture.health_counts(), (0, 0, 0));
+        let probe = fixture.open(1).await;
+        assert_eq!(
+            full_audit_rows(&fixture.dir, 1),
+            vec![fixture.row(1, DECISION_OPENED, None, None)]
+        );
+        assert_eq!(fixture.health_counts(), (1, 0, 0));
+        let marker = format!("notice-marker-{}", &fixture.fp()[..8]);
+        for _ in 0..3 {
+            probe.notify(marker.clone().into_bytes());
+            assert_eq!(fixture.expect_notice(1).await, marker.as_bytes());
+        }
+        assert_eq!(
+            full_audit_rows(&fixture.dir, 1).len(),
+            1,
+            "notices write no audit row"
+        );
+        fixture.subscribe_to(2, "other", WATCH, BODY).await;
+        fixture.expect_refused(2, FED_UNKNOWN_MODULE).await;
+        assert_eq!(
+            full_audit_rows(&fixture.dir, 2),
+            vec![AuditRow {
+                module: "other".to_string(),
+                ..fixture.row(2, DECISION_REFUSED, Some(FED_UNKNOWN_MODULE), None)
+            }]
+        );
+        assert_eq!(
+            fixture.health_counts(),
+            (1, 0, 0),
+            "a refusal is never live"
+        );
+        assert_eq!(fixture.log_lines(mark), vec![fixture.open_line(1)]);
+        assert!(
+            !crate::rdv_control::test_records_since(mark)
+                .iter()
+                .any(|record| record.message.contains(&marker)),
+            "notice bodies are never logged"
+        );
+        let conn = rusqlite::Connection::open(fixture.dir.join("store.db")).unwrap();
+        let recorded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fed_audit
+                 WHERE instr(module || tool || decision || coalesce(outcome, '')
+                             || coalesce(detail, ''), ?1) > 0",
+                [&marker],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, 0, "notice bodies are never recorded");
+        fixture.cleanup();
+    }
+
+    // A `lagged` end writes the ended row with the reason and the time the
+    // subscription was open, takes it off the live count and counts the
+    // lagged end. A tunnel transition carries the counts forward.
+    #[tokio::test(start_paused = true)]
+    async fn lagged_end_records_its_row_health_counter_and_log_line() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        let _other = fixture.open(2).await;
+        assert_eq!(fixture.health_counts(), (2, 0, 0));
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        probe.notify(vec![b'x'; RELAY_QUEUE_BYTES + 1]);
+        fixture.expect_end(1, END_LAGGED).await;
+        let rows = full_audit_rows(&fixture.dir, 1);
+        let duration_ms = rows.last().and_then(|row| row.duration_ms);
+        assert!(
+            duration_ms.is_some_and(|ms| ms >= 1500),
+            "the ended row records how long the subscription was open: {duration_ms:?}"
+        );
+        assert_eq!(
+            rows,
+            vec![
+                fixture.row(1, DECISION_OPENED, None, None),
+                fixture.row(1, DECISION_ENDED, Some(END_LAGGED), duration_ms),
+            ]
+        );
+        assert_eq!(fixture.health_counts(), (1, 1, 0));
+        fixture.health.set(&fixture.peer.name, "dialing");
+        fixture.health.set_dormant(
+            &fixture.peer.name,
+            std::time::Instant::now() + Duration::from_secs(60),
+        );
+        assert_eq!(
+            fixture.health_counts(),
+            (1, 1, 0),
+            "tunnel transitions keep the subscription counts"
+        );
+        assert_eq!(
+            fixture.log_lines(mark),
+            vec![
+                fixture.open_line(1),
+                fixture.open_line(2),
+                fixture.end_line(1, END_LAGGED),
+            ]
+        );
+        fixture.cleanup();
+    }
+
+    // A `module_restarted` end writes its ended row and counts the restart.
+    #[tokio::test]
+    async fn module_restarted_end_records_its_row_health_counter_and_log_line() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        probe.end(ModuleWatchEnd::Lost("module reconnected".to_string()));
+        fixture.expect_end(1, END_MODULE_RESTARTED).await;
+        let rows = full_audit_rows(&fixture.dir, 1);
+        let duration_ms = rows.last().and_then(|row| row.duration_ms);
+        assert!(duration_ms.is_some(), "ended rows carry duration_ms");
+        assert_eq!(
+            rows,
+            vec![
+                fixture.row(1, DECISION_OPENED, None, None),
+                fixture.row(1, DECISION_ENDED, Some(END_MODULE_RESTARTED), duration_ms),
+            ]
+        );
+        assert_eq!(fixture.health_counts(), (0, 0, 1));
+        fixture.health.set(&fixture.peer.name, "closed:transport");
+        assert_eq!(fixture.health_counts(), (0, 0, 1));
+        assert_eq!(
+            fixture.log_lines(mark),
+            vec![
+                fixture.open_line(1),
+                fixture.end_line(1, END_MODULE_RESTARTED),
+            ]
+        );
+        fixture.cleanup();
+    }
+
+    // A session that is gone ends its subscriptions without frames, but each
+    // still gets its `session_closed` row and log line and leaves the live
+    // count. Neither end counter moves.
+    #[tokio::test]
+    async fn session_close_records_rows_health_and_log_lines_without_frames() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut fixture = Fixture::new(16);
+        fixture.open(1).await;
+        fixture.open(2).await;
+        assert_eq!(fixture.health_counts(), (2, 0, 0));
+        fixture.relay.close_session().await;
+        fixture.nothing_sent();
+        for id in [1, 2] {
+            let rows = full_audit_rows(&fixture.dir, id);
+            let duration_ms = rows.last().and_then(|row| row.duration_ms);
+            assert!(duration_ms.is_some(), "ended rows carry duration_ms");
+            assert_eq!(
+                rows,
+                vec![
+                    fixture.row(id, DECISION_OPENED, None, None),
+                    fixture.row(id, DECISION_ENDED, Some(END_SESSION_CLOSED), duration_ms),
+                ]
+            );
+        }
+        assert_eq!(fixture.health_counts(), (0, 0, 0));
+        assert_eq!(
+            fixture.log_lines(mark),
+            vec![
+                fixture.open_line(1),
+                fixture.open_line(2),
+                fixture.end_line(1, END_SESSION_CLOSED),
+                fixture.end_line(2, END_SESSION_CLOSED),
+            ]
+        );
         fixture.cleanup();
     }
 }
