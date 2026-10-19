@@ -15876,6 +15876,43 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
             .final_start(peer, CallSurfaceKind::Management, module, op, snapshot)
             .is_some()
     }
+
+    fn membership_refused(&self) -> bool {
+        self.admission.membership_refused()
+    }
+
+    fn device_class(&self) -> Option<&'static str> {
+        self.admission
+            .roster_entry()
+            .and_then(|entry| entry.device_class)
+            .map(DeviceClass::as_str)
+    }
+
+    fn session_gone(&self) -> bool {
+        let _local_barrier = self.admission.local_membership.admission_barrier();
+        let local = self.admission.local_membership.gate();
+        let state = self.admission.lock_state();
+        let current = state.session.as_ref().is_some_and(|session| {
+            session.generation == self.session_generation && !session.fence.is_cancelled()
+        });
+        state.tombstoned || local.hard_fenced || !current
+    }
+
+    fn changed(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        // Exposure and roster changes announce themselves on
+        // `catalog_authority_changed`; a local membership downgrade only on
+        // the gate's `changed`.
+        let mut authority = Box::pin(self.admission.catalog_authority_changed.notified());
+        authority.as_mut().enable();
+        let mut gate = Box::pin(self.admission.changed.notified());
+        gate.as_mut().enable();
+        Box::pin(async move {
+            tokio::select! {
+                () = authority => {}
+                () = gate => {}
+            }
+        })
+    }
 }
 
 /// Build one session's subscription relay, with production watch routes.
@@ -15914,6 +15951,7 @@ fn session_subscription_relay_with_routes(
     crate::subscription::SubscriptionRelay::new(crate::subscription::RelayParts {
         peer: Arc::clone(peer),
         incarnation: negotiated.peer_incarnation.clone(),
+        peer_max_body_bytes: negotiated.peer_max_body_bytes,
         wire: Arc::new(handle.clone()),
         store: Arc::clone(&shared.store),
         authority: Arc::new(SessionSubscriptionAuthority {
@@ -16230,6 +16268,9 @@ impl PeerSession {
         // Reachability and provider teardown remain per-session; peer-link origin
         // state is torn down by ConnectionManager after it classifies the close.
         retention.close_reachable_time_async().await;
+        // The session can carry no more frames: release every subscription's
+        // module side and record its end as `session_closed`.
+        self.subscriptions.close_session().await;
         #[cfg(test)]
         {
             *self
@@ -16618,6 +16659,13 @@ impl PeerSession {
                 None
             }
             Some(SessionEvent::RekeyDue { triggered_at }) => {
+                // Subscriptions never finish on their own, so the rotation
+                // drain would wait for them forever. End them all `rotating`
+                // before the rotation starts; the phone resubscribes on the
+                // successor session.
+                self.subscriptions
+                    .end_all(crate::subscription::END_ROTATING)
+                    .await;
                 if let Some(tx) = notice_tx {
                     let _ = tx.send(SessionNotice::RekeyDue(triggered_at)).await;
                 }
@@ -23549,7 +23597,21 @@ mod tests {
         Arc<LedgerRetention>,
         mpsc::Receiver<OutboundCallFrame>,
     ) {
-        let (session, _events, dispatch, _link) = harness.peer_session(None, None);
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, dispatch, _link) =
+            harness.peer_session_with_catalog(None, None, catalog);
+        serving_parts(session, dispatch)
+    }
+
+    fn serving_parts(
+        session: PeerSession,
+        dispatch: Arc<ConsumerDispatchShared>,
+    ) -> (
+        PeerSession,
+        Arc<Forwarder<PeerDispatch>>,
+        Arc<LedgerRetention>,
+        mpsc::Receiver<OutboundCallFrame>,
+    ) {
         let peer = session.peer();
         let fingerprint = peer.public_key.fingerprint();
         let bind_identity = peer_bind_identity(peer, Arc::clone(&session.link.admission));
@@ -32777,6 +32839,295 @@ mod tests {
         );
         drop(relays);
         drop(session);
+        harness.cleanup();
+    }
+
+    /// A session that exposes the `quota` module's `usage.watch` and sends
+    /// its subscriptions to a scripted module.
+    fn watch_session(
+        harness: &mut Harness,
+    ) -> (
+        PeerSession,
+        mpsc::Receiver<SessionEvent>,
+        Arc<ConsumerDispatchShared>,
+        Arc<crate::subscription::test_support::ScriptedRoutes>,
+    ) {
+        let exposure = [ExposeEntry::Operation {
+            module: "quota".into(),
+            operation: "usage.watch".into(),
+        }];
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (mut session, events, dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut module = sender_local_module("quota".into(), vec![], vec!["usage.watch".into()]);
+        module
+            .operation_delivery
+            .insert("usage.watch".into(), "watch".into());
+        module.management_concurrency = fed_core::catalog::WireConcurrency::ModuleManaged;
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(sender_local_catalog(1, vec![module])))));
+        let routes = crate::subscription::test_support::ScriptedRoutes::new();
+        session.subscriptions = session_subscription_relay_with_routes(
+            &session.shared,
+            &session.peer,
+            &session.negotiated,
+            &session.handle,
+            &session.link.admission,
+            session.admission_generation,
+            routes.clone(),
+        );
+        (session, events, dispatch, routes)
+    }
+
+    /// The next frame about subscriptions, skipping keepalives and catalogs.
+    async fn next_subscription_frame(harness: &mut Harness) -> FedFrame {
+        loop {
+            let frame = harness.next_peer_catalog_frame().await;
+            if !matches!(frame.header, FedHeader::Catalog { .. }) {
+                return frame;
+            }
+        }
+    }
+
+    async fn open_watch(harness: &mut Harness, session: &PeerSession, id: u64) {
+        session
+            .subscriptions
+            .on_subscribe(id, "quota".into(), "usage.watch".into(), b"{}".to_vec())
+            .await;
+        assert_eq!(
+            next_subscription_frame(harness).await.header,
+            FedHeader::Open { id }
+        );
+    }
+
+    fn subscription_rows(harness: &Harness, id: u64) -> Vec<(String, Option<String>)> {
+        let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT decision, outcome FROM fed_audit
+                 WHERE peer_fingerprint = ?1 AND seq = ?2 ORDER BY row_id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map(rusqlite::params![harness.peer_fp, id as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    fn end_frame(id: u64, reason: &str) -> FedHeader {
+        FedHeader::End {
+            id,
+            reason: reason.to_string(),
+        }
+    }
+
+    // A live profile reload that removes the watch from the peer's exposure
+    // ends its subscription `not_exposed`, through the peer admission's
+    // authority-change notification.
+    #[tokio::test]
+    async fn profile_reload_ends_a_withdrawn_subscription_not_exposed() {
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, _events, _dispatch, routes) = watch_session(&mut harness);
+        open_watch(&mut harness, &session, 1).await;
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+        runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&session.peer.public_key)
+            .unwrap()
+            .admission = Arc::clone(&harness.admission);
+        let mut candidate = runtime.shared.profile.clone();
+        candidate.peers[0].expose = vec![ExposeEntry::Operation {
+            module: "quota".into(),
+            operation: "usage.get".into(),
+        }];
+        assert_eq!(runtime.apply(&candidate), Ok(()));
+        assert_eq!(
+            next_subscription_frame(&mut harness).await.header,
+            end_frame(1, crate::subscription::END_NOT_EXPOSED)
+        );
+        assert!(routes.watch(0).unsubscribed());
+        runtime.shared.shutdown.cancel();
+        drop(session);
+        harness.cleanup();
+    }
+
+    // An org-grant reconcile that narrows the peer's exposure away from the
+    // watch ends its subscription `not_exposed`.
+    #[tokio::test]
+    async fn org_grant_reconcile_ends_a_withdrawn_subscription_not_exposed() {
+        let mut harness = Harness::new_with_exposure_context(
+            &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1],
+            true,
+        )
+        .await;
+        let (session, _events, _dispatch, routes) = watch_session(&mut harness);
+        open_watch(&mut harness, &session, 1).await;
+        harness
+            .admission
+            .reconcile_exposure(MemberExposureClaims::from_claim(Some(Vec::new()), true))
+            .await;
+        assert_eq!(
+            harness
+                .admission
+                .authority_snapshot()
+                .org_grant_exposure
+                .as_deref(),
+            Some(&[][..]),
+            "the reconcile published an empty grant"
+        );
+        assert_eq!(
+            next_subscription_frame(&mut harness).await.header,
+            end_frame(1, crate::subscription::END_NOT_EXPOSED)
+        );
+        assert!(routes.watch(0).unsubscribed());
+        harness.admission.cancel_exposure_retry_for_test();
+        drop(session);
+        harness.cleanup();
+    }
+
+    // A soft membership downgrade closes the gate but keeps the session, so
+    // its subscriptions end `revoked` on the wire.
+    #[tokio::test]
+    async fn soft_membership_downgrade_ends_subscriptions_revoked() {
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, _events, _dispatch, routes) = watch_session(&mut harness);
+        open_watch(&mut harness, &session, 1).await;
+        assert!(harness.admission.publish_roster_downgrade(RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+            ..RosterEntry::local(LocalTrust::Verified, 1)
+        }));
+        assert!(harness.admission.soft_membership_refused());
+        assert_eq!(
+            next_subscription_frame(&mut harness).await.header,
+            end_frame(1, crate::subscription::END_REVOKED)
+        );
+        assert!(routes.watch(0).unsubscribed());
+        drop(session);
+        harness.cleanup();
+    }
+
+    // RekeyDue ends every subscription `rotating` before the rotation is
+    // told to start: the notice to the connection manager waits behind the
+    // ends, so the rotation drain never waits on a subscription.
+    #[tokio::test]
+    async fn rekey_due_ends_subscriptions_rotating_before_the_rotation_starts() {
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, _events, dispatch, routes) = watch_session(&mut harness);
+        open_watch(&mut harness, &session, 1).await;
+        open_watch(&mut harness, &session, 2).await;
+        let (session, forwarder, retention, mut incoming) = serving_parts(session, dispatch);
+        // The notice channel is full, so the rekey notice cannot be handed
+        // over until the test reads; the ends must already be out by then.
+        let (notice_tx, mut notice_rx) = mpsc::channel(1);
+        notice_tx
+            .send(SessionNotice::RekeyDue(tokio::time::Instant::now()))
+            .await
+            .unwrap();
+        let handled = tokio::spawn(async move {
+            let mut state = PeerSessionState::Active;
+            let reason = session
+                .handle_session_event(
+                    Some(SessionEvent::RekeyDue {
+                        triggered_at: tokio::time::Instant::now(),
+                    }),
+                    &forwarder,
+                    &retention,
+                    &mut incoming,
+                    &mut state,
+                    Some(&notice_tx),
+                )
+                .await;
+            forwarder.shutdown();
+            (reason, session)
+        });
+        for id in 1..=2 {
+            assert_eq!(
+                next_subscription_frame(&mut harness).await.header,
+                end_frame(id, crate::subscription::END_ROTATING)
+            );
+            assert!(routes.watch(id as usize - 1).unsubscribed());
+        }
+        assert!(
+            !handled.is_finished(),
+            "the rekey notice was handed over before the subscriptions ended"
+        );
+        assert!(matches!(
+            notice_rx.recv().await,
+            Some(SessionNotice::RekeyDue(_))
+        ));
+        assert!(matches!(
+            notice_rx.recv().await,
+            Some(SessionNotice::RekeyDue(_))
+        ));
+        let (reason, session) = handled.await.unwrap();
+        assert!(reason.is_none());
+        drop(session);
+        harness.cleanup();
+    }
+
+    // A tombstone tears the session down without a terminal: the session's
+    // subscriptions get no `end`, but their module sides are released and
+    // each gets a `session_closed` row when the session closes.
+    #[tokio::test]
+    async fn tombstone_closes_subscriptions_without_frames() {
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, events, _dispatch, routes) = watch_session(&mut harness);
+        let relay = Arc::clone(&session.subscriptions);
+        let running = tokio::spawn(session.run(events));
+        relay
+            .on_subscribe(1, "quota".into(), "usage.watch".into(), b"{}".to_vec())
+            .await;
+        assert_eq!(
+            next_subscription_frame(&mut harness).await.header,
+            FedHeader::Open { id: 1 }
+        );
+        harness.admission.publish_tombstone();
+        tokio::time::timeout(Duration::from_secs(30), running)
+            .await
+            .expect("the session loop ends on a tombstone")
+            .unwrap();
+        assert!(routes.watch(0).unsubscribed());
+        assert_eq!(
+            subscription_rows(&harness, 1).last(),
+            Some(&(
+                "subscription_ended".to_string(),
+                Some(crate::subscription::END_SESSION_CLOSED.to_string())
+            ))
+        );
+        // Every byte the session wrote has arrived; none of it is an `end`.
+        loop {
+            let mut plaintext = Vec::new();
+            let received = futures_util::FutureExt::now_or_never(harness.peer_records.recv_chunk(
+                &mut harness.peer_noise,
+                &mut harness.peer_stream,
+                &mut plaintext,
+            ));
+            let Some(Ok(_)) = received else {
+                break;
+            };
+            harness
+                .peer_pending
+                .extend(harness.peer_assembler.feed(&plaintext).unwrap());
+        }
+        assert!(
+            !harness
+                .peer_pending
+                .iter()
+                .any(|frame| matches!(frame.header, FedHeader::End { .. })),
+            "a closed session wrote an end"
+        );
+        drop(relay);
         harness.cleanup();
     }
 

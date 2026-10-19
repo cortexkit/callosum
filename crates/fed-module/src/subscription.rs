@@ -1,4 +1,5 @@
-//! Serving-side admission for fed-wire subscriptions (`subscribe-v1`).
+//! Serving-side fed-wire subscriptions (`subscribe-v1`): admission, notice
+//! relay and ending.
 //!
 //! A paired peer opens a subscription with a `subscribe` frame that names a
 //! local module and one of its watch operations. This file decides, in a fixed
@@ -15,27 +16,57 @@
 //!
 //! A subscription holds no call slot, no deadline and no ledger row: it is not
 //! a unary call, so none of the forwarder's call machinery is involved.
+//!
+//! Notices: each open subscription has its own relay queue of at most
+//! [`RELAY_QUEUE_NOTICES`] notices or [`RELAY_QUEUE_BYTES`] bytes. One pump
+//! task per session moves notices from those queues into the session's notice
+//! lane, taking one notice from each subscription in turn. The lane has only a
+//! few session-wide slots and the session driver writes from it only when
+//! nothing else is waiting, so a phone that reads slowly never holds up a call
+//! terminal, an `open` or an `end`. A subscription that falls behind is never
+//! thinned out: one notice that does not fit ends it `lagged`, and the phone
+//! resubscribes from its cursor.
+//!
+//! Ending: every open subscription ends once, through
+//! [`SubscriptionRelay::end`], and the first trigger fixes the reason. The
+//! module side is unsubscribed first, freeing its route credit even while the
+//! phone is not reading; then the `subscription_ended` row is written and
+//! `end` is queued. For `completed` and `module_error` the notices the module
+//! sent before ending are written first; every other reason discards them, so
+//! no notice ever follows its `end`. When the session itself is gone no frame
+//! is written, but the module side is still released and the row and log line
+//! carry the reason `session_closed`, which never appears on the wire.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex as StdMutex, MutexGuard, Weak},
-    time::{SystemTime, UNIX_EPOCH},
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex, MutexGuard, Weak,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use fed_core::{
     catalog::WireConcurrency,
     frame::FedHeader,
     profile::Peer,
-    session::{OutboundFrame, SessionHandle},
+    session::{
+        NoticeSendError, OutboundFrame, SessionHandle, SessionSendError, SubscriptionNoticeLane,
+    },
 };
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use subc_protocol::BindIdentity;
 use tokio::{
-    sync::{oneshot, watch, RwLock},
+    sync::{oneshot, watch, Notify, RwLock},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    forwarder::{ServingDrain, NEVER_FEDERATE_MANAGEMENT_OPERATIONS},
+    forwarder::{
+        body_too_large_error_body, relayed_module_error_body, ServingDrain,
+        NEVER_FEDERATE_MANAGEMENT_OPERATIONS,
+    },
     runtime::{CatalogWatchValue, DispatchAuthoritySnapshot},
     store::{AuditEvent, FedStore},
     subc::ConsumerDispatchShared,
@@ -52,10 +83,33 @@ pub(crate) const FED_CANCELLED: &str = "fed_cancelled";
 pub(crate) const END_COMPLETED: &str = "completed";
 pub(crate) const END_UNSUBSCRIBED: &str = "unsubscribed";
 pub(crate) const END_MODULE_RESTARTED: &str = "module_restarted";
+pub(crate) const END_MODULE_ERROR: &str = "module_error";
+pub(crate) const END_LAGGED: &str = "lagged";
+pub(crate) const END_NOT_EXPOSED: &str = "not_exposed";
+pub(crate) const END_REVOKED: &str = "revoked";
+pub(crate) const END_ROTATING: &str = "rotating";
+pub(crate) const END_DRAINING: &str = "draining";
+/// Recorded in the log and the audit row when a subscription ends because its
+/// session is gone. No frame carries it: a closed session carries no frames.
+pub(crate) const END_SESSION_CLOSED: &str = "session_closed";
 
 const DECISION_OPENED: &str = "subscription_opened";
 const DECISION_ENDED: &str = "subscription_ended";
 const DECISION_REFUSED: &str = "subscription_refused";
+
+/// Most notices one subscription's relay queue holds.
+pub(crate) const RELAY_QUEUE_NOTICES: usize = 32;
+/// Most notice body bytes one subscription's relay queue holds. A single
+/// notice larger than this ends its subscription `lagged`.
+pub(crate) const RELAY_QUEUE_BYTES: usize = 256 * 1024;
+/// The SDK's event buffer for one held module subscription. It is larger than
+/// the relay queue, so a phone that falls behind overflows the relay queue
+/// first; the SDK buffer fills only if callosum itself stops taking events.
+pub(crate) const MODULE_EVENT_BUFFER: usize = 128;
+/// How long the notice pump waits before trying a full lane again when it has
+/// no write of its own to wait for. Only a lane shared with another producer
+/// can be full that way, so this is a safety net, not a schedule.
+const LANE_RETRY: Duration = Duration::from_millis(10);
 
 /// The open-rate bucket never holds fewer tokens than this, so a phone that
 /// reopens all of its screens' subscriptions at once (it holds at most nine
@@ -345,7 +399,11 @@ pub(crate) enum ModuleWatchEnd {
     Completed,
     /// The module answered with an Error frame; the encoded error body.
     ModuleError(Vec<u8>),
-    /// Anything else: route loss, connection loss, local backpressure.
+    /// The SDK's event buffer for this subscription filled because callosum
+    /// did not take the events in time.
+    Backpressure,
+    /// Anything else after `open`: route loss, connection loss, the SDK
+    /// rejecting the subscription on a reconnect, the consumer going away.
     Lost(String),
 }
 
@@ -354,7 +412,11 @@ pub(crate) enum ModuleWatchEnd {
 pub(crate) trait ModuleWatch: Send + 'static {
     /// Cancel the held request, freeing its route credit.
     fn unsubscribe(&mut self);
-    /// Resolves when the module side ends the subscription.
+    /// The module's next notice body, in the order it sent them. `None` once
+    /// the module side ended; every notice sent before the end comes first.
+    async fn next(&mut self) -> Option<Vec<u8>>;
+    /// How the module side ended. Await it after [`ModuleWatch::next`]
+    /// returned `None`.
     async fn closed(&mut self) -> ModuleWatchEnd;
 }
 
@@ -423,10 +485,14 @@ impl WatchRoutes for PeerWatchRoutes {
     }
 }
 
-/// The session's main send path, for the frames this file writes.
+/// The session's send paths, for the frames this file writes.
 #[async_trait::async_trait]
 pub(crate) trait SubscriptionWire: Send + Sync + 'static {
+    /// Queue a frame on the main send path, which carries every frame but
+    /// notices.
     async fn send(&self, header: FedHeader, body: Vec<u8>);
+    /// The notice producer for one subscription id.
+    fn notice_lane(&self, id: u64) -> Arc<dyn NoticeLane>;
 }
 
 #[async_trait::async_trait]
@@ -436,6 +502,33 @@ impl SubscriptionWire for SessionHandle {
             .expect("serving-side subscription headers are valid");
         // A closed session carries no frames; its subscriptions end without one.
         let _ = SessionHandle::send(self, OutboundFrame { header_json, body }).await;
+    }
+
+    fn notice_lane(&self, id: u64) -> Arc<dyn NoticeLane> {
+        Arc::new(SessionHandle::notice_lane(self, id))
+    }
+}
+
+/// One subscription's share of the session's notice lane: a few slots
+/// shared by every subscription of the session, written only when the main
+/// send path is idle.
+pub(crate) trait NoticeLane: Send + Sync + 'static {
+    /// Queue one notice without waiting. The receipt resolves once the notice
+    /// is written, and is dropped unresolved if the notice was discarded or
+    /// the session closed. A full lane hands the body back.
+    fn try_send(&self, body: Vec<u8>) -> Result<oneshot::Receiver<()>, NoticeSendError>;
+    /// Discard this id's queued notices and refuse later ones. Called before
+    /// a non-draining `end` is queued, so no notice follows it.
+    fn discard(&self);
+}
+
+impl NoticeLane for SubscriptionNoticeLane {
+    fn try_send(&self, body: Vec<u8>) -> Result<oneshot::Receiver<()>, NoticeSendError> {
+        SubscriptionNoticeLane::try_send(self, body)
+    }
+
+    fn discard(&self) {
+        SubscriptionNoticeLane::discard(self);
     }
 }
 
@@ -454,16 +547,58 @@ pub(crate) trait SubscriptionAuthority: Send + Sync + 'static {
         op: &str,
         snapshot: &DispatchAuthoritySnapshot,
     ) -> bool;
+    /// The peer's membership no longer admits new work, though the session
+    /// may stay up to let admitted work finish (a soft membership downgrade).
+    fn membership_refused(&self) -> bool;
+    /// The peer's device class, which stamps the watch route's harness and so
+    /// decides which device-class rules the module applies.
+    fn device_class(&self) -> Option<&'static str>;
+    /// The session can no longer carry frames, or is being torn down without
+    /// a terminal: a tombstone, a hard fence, or a replaced session.
+    /// Subscriptions then end with `session_closed` when the session closes,
+    /// never with a frame.
+    fn session_gone(&self) -> bool;
+    /// A future that resolves at the next authority change. It is registered
+    /// when this returns, so a change made before it is awaited still wakes it.
+    fn changed(&self) -> BoxFuture<'_, ()>;
 }
 
 /// A subscription the module accepted and the peer was told is open. It owns
 /// the module side (through its watcher task) and the limit slot until
-/// [`ServedSubscription::release`] gives both back.
+/// [`ServedSubscription::release`] gives both back, and it holds the notices
+/// the module sent that are not written yet.
 pub(crate) struct ServedSubscription {
+    id: u64,
     module: String,
     op: String,
+    /// The peer's device class when the subscription opened. A later change
+    /// means the module would now apply different device-class rules.
+    device_class: Option<&'static str>,
     opened_at: Instant,
     held: StdMutex<Option<HeldSubscription>>,
+    lane: Arc<dyn NoticeLane>,
+    queue: StdMutex<RelayQueue>,
+    /// Woken whenever the relay queue or the lane count shrinks, for an end
+    /// that waits for this subscription's notices to be written.
+    drained: Notify,
+    /// The relayed module error body, set when the module ended with an Error
+    /// frame and sent only if `module_error` is the reason that wins.
+    module_error: StdMutex<Option<Vec<u8>>>,
+}
+
+/// One subscription's notices that are not written yet.
+#[derive(Default)]
+struct RelayQueue {
+    /// Notices not yet handed to the session's lane, oldest first.
+    notices: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Notices handed to the lane whose write has not settled.
+    in_lane: usize,
+    /// Listed in the relay's ready ring.
+    ready: bool,
+    /// Ending without its backlog: queued notices were dropped and later ones
+    /// are not accepted.
+    discarded: bool,
 }
 
 struct HeldSubscription {
@@ -476,15 +611,34 @@ struct HeldSubscription {
 type StopRequest = oneshot::Receiver<oneshot::Sender<()>>;
 
 impl ServedSubscription {
-    fn new(module: String, op: String, slot: SubscriptionSlot) -> (Arc<Self>, StopRequest) {
+    fn new(
+        id: u64,
+        module: String,
+        op: String,
+        device_class: Option<&'static str>,
+        slot: SubscriptionSlot,
+        lane: Arc<dyn NoticeLane>,
+    ) -> (Arc<Self>, StopRequest) {
         let (stop, stop_rx) = oneshot::channel();
         let served = Arc::new(Self {
+            id,
             module,
             op,
+            device_class,
             opened_at: Instant::now(),
             held: StdMutex::new(Some(HeldSubscription { stop, _slot: slot })),
+            lane,
+            queue: StdMutex::new(RelayQueue::default()),
+            drained: Notify::new(),
+            module_error: StdMutex::new(None),
         });
         (served, stop_rx)
+    }
+
+    fn queue(&self) -> MutexGuard<'_, RelayQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Unsubscribe the module side first, which frees its route credit, then
@@ -507,35 +661,109 @@ impl ServedSubscription {
         drop(slot);
         true
     }
+
+    /// Drop every notice not written yet and refuse later ones, so none can
+    /// follow the `end` that is about to be queued. A notice the session has
+    /// already started writing still finishes first.
+    fn discard(&self) {
+        {
+            let mut queue = self.queue();
+            queue.discarded = true;
+            queue.notices.clear();
+            queue.bytes = 0;
+        }
+        self.lane.discard();
+        self.drained.notify_waiters();
+    }
+
+    /// One of this subscription's laned notices was written or dropped.
+    fn left_lane(&self) {
+        self.queue().in_lane -= 1;
+        self.drained.notify_waiters();
+    }
+
+    /// Wait until every notice this subscription queued has been written, or
+    /// dropped because the session closed.
+    async fn wait_drained(&self) {
+        loop {
+            let drained = self.drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            {
+                let queue = self.queue();
+                if queue.notices.is_empty() && queue.in_lane == 0 {
+                    return;
+                }
+            }
+            drained.await;
+        }
+    }
 }
 
-/// Watch the module side until the module ends it or the subscription is
-/// released. The relay is held weakly so a closed session is not kept alive.
+/// Watch the module side: queue each notice it sends, until the module ends
+/// the subscription, the subscription is released, or a notice does not fit
+/// in the relay queue. The relay and the subscription are held weakly so a
+/// closed session is not kept alive.
 fn spawn_watcher(
     relay: Weak<SubscriptionRelay>,
+    served: Weak<ServedSubscription>,
     id: u64,
     mut watch: Box<dyn ModuleWatch>,
     mut stop: StopRequest,
 ) {
     tokio::spawn(async move {
-        let end = tokio::select! {
-            biased;
-            request = &mut stop => {
-                watch.unsubscribe();
-                drop(watch);
-                if let Ok(ack) = request {
-                    let _ = ack.send(());
-                }
-                return;
+        // A release asked the module side to stop: unsubscribe it, then
+        // acknowledge so the release can go on to queue `end`.
+        fn stopped(
+            mut watch: Box<dyn ModuleWatch>,
+            request: Result<oneshot::Sender<()>, oneshot::error::RecvError>,
+        ) {
+            watch.unsubscribe();
+            drop(watch);
+            if let Ok(ack) = request {
+                let _ = ack.send(());
             }
-            end = watch.closed() => end,
+        }
+        let end = loop {
+            let notice = tokio::select! {
+                biased;
+                request = &mut stop => return stopped(watch, request),
+                notice = watch.next() => notice,
+            };
+            let Some(body) = notice else {
+                // Every notice the module sent is queued; now learn how it
+                // ended.
+                let end = tokio::select! {
+                    biased;
+                    request = &mut stop => return stopped(watch, request),
+                    end = watch.closed() => end,
+                };
+                break Some(end);
+            };
+            let queued = match (relay.upgrade(), served.upgrade()) {
+                (Some(relay), Some(served)) => relay.push_notice(&served, body),
+                // The session's relay is gone and drops the subscription
+                // with it; nothing is written.
+                _ => true,
+            };
+            if !queued {
+                // Fell behind: free the module's route credit now, before
+                // the subscription ends `lagged`.
+                watch.unsubscribe();
+                break None;
+            }
         };
         // A release racing this end must not wait for an acknowledgement
         // from this task, which is no longer listening.
         drop(stop);
         drop(watch);
         if let Some(relay) = relay.upgrade() {
-            relay.module_ended(id, end).await;
+            match end {
+                Some(end) => relay.module_ended(id, end).await,
+                None => {
+                    relay.end(id, END_LAGGED).await;
+                }
+            }
         }
     });
 }
@@ -546,9 +774,11 @@ enum Entry {
         module: String,
         op: String,
     },
-    /// Accepted and rechecked; `open` is being recorded and sent.
+    /// Accepted and rechecked; `open` is being recorded and sent. `ending` is
+    /// the first end trigger that arrived meanwhile; the opening task ends the
+    /// subscription with it right after `open`.
     Opening {
-        unsubscribe_requested: bool,
+        ending: Option<&'static str>,
     },
     Open(Arc<ServedSubscription>),
 }
@@ -558,6 +788,8 @@ pub(crate) struct RelayParts {
     pub peer: Arc<Peer>,
     /// The peer's hello incarnation, recorded in audit rows.
     pub incarnation: String,
+    /// The peer's advertised `max_body_bytes`: no frame body may exceed it.
+    pub peer_max_body_bytes: u64,
     pub wire: Arc<dyn SubscriptionWire>,
     pub store: Arc<FedStore>,
     pub authority: Arc<dyn SubscriptionAuthority>,
@@ -573,11 +805,21 @@ struct Admitted {
     snapshot: DispatchAuthoritySnapshot,
 }
 
+/// Open subscriptions with notices waiting for a lane slot, in the order the
+/// pump serves them.
+#[derive(Default)]
+struct LaneState {
+    ready: VecDeque<Arc<ServedSubscription>>,
+    /// The session is closed: no notice can be written any more.
+    closed: bool,
+}
+
 /// One session's subscriptions, from `subscribe` to their single terminal.
 pub(crate) struct SubscriptionRelay {
     peer: Arc<Peer>,
     peer_fp: String,
     incarnation: String,
+    peer_max_body_bytes: u64,
     wire: Arc<dyn SubscriptionWire>,
     store: Arc<FedStore>,
     authority: Arc<dyn SubscriptionAuthority>,
@@ -586,14 +828,32 @@ pub(crate) struct SubscriptionRelay {
     limits: Arc<SubscriptionLimits>,
     routes: Arc<dyn WatchRoutes>,
     entries: StdMutex<HashMap<u64, Entry>>,
+    /// Set when every subscription of the session was ended together (key
+    /// rotation, the daemon's drain, or the session closing). No subscription
+    /// opens after that. Only changed with `entries` locked.
+    closing: AtomicBool,
+    lane: StdMutex<LaneState>,
+    lane_wake: Arc<Notify>,
+    /// Stops this relay's background tasks when it is dropped.
+    shutdown: CancellationToken,
+}
+
+impl Drop for SubscriptionRelay {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl SubscriptionRelay {
+    /// Build the relay and start its two background tasks: the notice pump,
+    /// and the watcher that ends subscriptions when the peer's authority, the
+    /// local catalog or the daemon's drain notice says they must end.
     pub(crate) fn new(parts: RelayParts) -> Arc<Self> {
-        Arc::new(Self {
+        let relay = Arc::new(Self {
             peer_fp: parts.peer.public_key.fingerprint(),
             peer: parts.peer,
             incarnation: parts.incarnation,
+            peer_max_body_bytes: parts.peer_max_body_bytes,
             wire: parts.wire,
             store: parts.store,
             authority: parts.authority,
@@ -602,7 +862,24 @@ impl SubscriptionRelay {
             limits: parts.limits,
             routes: parts.routes,
             entries: StdMutex::new(HashMap::new()),
-        })
+            closing: AtomicBool::new(false),
+            lane: StdMutex::new(LaneState::default()),
+            lane_wake: Arc::new(Notify::new()),
+            shutdown: CancellationToken::new(),
+        });
+        tokio::spawn(run_notice_pump(
+            Arc::downgrade(&relay),
+            Arc::clone(&relay.lane_wake),
+            relay.shutdown.clone(),
+        ));
+        tokio::spawn(watch_authority(
+            Arc::downgrade(&relay),
+            Arc::clone(&relay.authority),
+            relay.catalog.clone(),
+            Arc::clone(&relay.drain),
+            relay.shutdown.clone(),
+        ));
+        relay
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<u64, Entry>> {
@@ -641,8 +918,10 @@ impl SubscriptionRelay {
     /// The admission checks, in order; the first failure answers:
     ///
     /// 1. the peer is verified (`fed_not_exposed`);
-    /// 2. the membership gate is open and neither a daemon drain nor a
-    ///    rotation drain is under way (`fed_target_unavailable`);
+    /// 2. the membership gate is open, neither a daemon drain nor a rotation
+    ///    drain is under way, and this session's subscriptions were not all
+    ///    ended for one of those or for the session closing
+    ///    (`fed_target_unavailable`);
     /// 3. the module is configured for the peer (`fed_unknown_module`);
     /// 4. a local catalog is held and lists the module (`fed_target_unavailable`);
     /// 5. exposure is determinate (`fed_target_unavailable`);
@@ -669,6 +948,11 @@ impl SubscriptionRelay {
             .limits
             .take_token(&self.peer_fp, max_subscriptions, Instant::now());
         if !self.authority.serving_gate_open() || self.drain.is_draining() {
+            return Err(FED_TARGET_UNAVAILABLE);
+        }
+        // Set just before the rotation drain or the session close is visible
+        // to the gate above, so it closes the gap between the two.
+        if self.closing.load(Ordering::Acquire) {
             return Err(FED_TARGET_UNAVAILABLE);
         }
         let static_expose = &snapshot.static_expose;
@@ -784,35 +1068,56 @@ impl SubscriptionRelay {
             }
             return;
         }
+        let device_class = self.authority.device_class();
         if !self.begin_opening(id) {
             watch.unsubscribe();
+            drop(watch);
+            drop(slot);
+            // Still pending means every subscription of the session was ended
+            // while the module decided, so this one is refused, not opened.
+            // Otherwise it was cancelled and already answered.
+            if self.take_pending(id) {
+                self.refuse(id, &module, &op, FED_TARGET_UNAVAILABLE).await;
+            }
             return;
         }
         self.audit(id, &module, &op, DECISION_OPENED, None, None)
             .await;
+        tracing::info!(target: "subscription",
+            "fed subscription open peer={} module={module} op={op} id={id}",
+            self.fp8()
+        );
         self.wire.send(FedHeader::Open { id }, Vec::new()).await;
-        let (served, stop) = ServedSubscription::new(module, op, slot);
-        let unsubscribe_requested = {
+        let lane = self.wire.notice_lane(id);
+        let (served, stop) = ServedSubscription::new(id, module, op, device_class, slot, lane);
+        let ending = {
             let mut entries = self.entries();
             match entries.remove(&id) {
-                Some(Entry::Opening {
-                    unsubscribe_requested: false,
-                }) => {
+                Some(Entry::Opening { ending: None }) => {
                     entries.insert(id, Entry::Open(Arc::clone(&served)));
-                    false
+                    None
                 }
-                _ => true,
+                Some(Entry::Opening {
+                    ending: Some(reason),
+                }) => Some(reason),
+                _ => Some(END_UNSUBSCRIBED),
             }
         };
-        if unsubscribe_requested {
+        if let Some(reason) = ending {
             watch.unsubscribe();
             drop(watch);
             drop(stop);
-            self.finish(id, &served, END_UNSUBSCRIBED).await;
+            self.finish(id, &served, reason).await;
         } else {
             // No await since the entry became Open, so a concurrent release
             // that sends a stop request finds the watcher already started.
-            spawn_watcher(Arc::downgrade(&self), id, watch, stop);
+            spawn_watcher(
+                Arc::downgrade(&self),
+                Arc::downgrade(&served),
+                id,
+                watch,
+                stop,
+            );
         }
     }
 
@@ -830,13 +1135,14 @@ impl SubscriptionRelay {
             let mut entries = self.entries();
             match entries.remove(&id) {
                 Some(Entry::Pending { module, op }) => Action::Cancel { module, op },
-                Some(Entry::Opening { .. }) => {
+                Some(Entry::Opening { ending }) => {
                     // `open` is already on its way; the opening task ends the
-                    // subscription right after it.
+                    // subscription right after it, with the first reason that
+                    // arrived.
                     entries.insert(
                         id,
                         Entry::Opening {
-                            unsubscribe_requested: true,
+                            ending: ending.or(Some(END_UNSUBSCRIBED)),
                         },
                     );
                     Action::Nothing
@@ -857,11 +1163,16 @@ impl SubscriptionRelay {
         }
     }
 
-    /// End an open subscription with `reason`. This is the one way an open
-    /// subscription ends with a frame: the module side is unsubscribed and the
-    /// limits released first, then the `subscription_ended` row is written and
-    /// `end` is sent. False when the id is not open, so a later trigger for
-    /// the same subscription does nothing.
+    /// End an open subscription with `reason`. Every end of an open
+    /// subscription goes through here, and the first trigger wins: it takes
+    /// the subscription out of the relay, so a later trigger for the same id
+    /// finds nothing and returns false.
+    ///
+    /// The module side is unsubscribed and the limits released first, then
+    /// the `subscription_ended` row is written and `end` is queued. For
+    /// `completed` and `module_error` the `end` waits until the notices the
+    /// module sent before ending are written; any other reason discards them
+    /// before `end`. With `session_closed` no frame is written at all.
     pub(crate) async fn end(&self, id: u64, reason: &str) -> bool {
         let served = {
             let mut entries = self.entries();
@@ -876,8 +1187,17 @@ impl SubscriptionRelay {
     }
 
     async fn finish(&self, id: u64, served: &ServedSubscription, reason: &str) -> bool {
+        // The module already ended these, so everything it sent is queued and
+        // the phone gets it all before the `end`.
+        let drains = reason == END_COMPLETED || reason == END_MODULE_ERROR;
+        if !drains {
+            served.discard();
+        }
         if !served.release().await {
             return false;
+        }
+        if drains {
+            served.wait_drained().await;
         }
         let duration_ms = u64::try_from(served.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.audit(
@@ -889,29 +1209,55 @@ impl SubscriptionRelay {
             Some(duration_ms),
         )
         .await;
+        tracing::info!(target: "subscription",
+            "fed subscription end peer={} module={} op={} id={id} reason={reason}",
+            self.fp8(),
+            served.module,
+            served.op
+        );
+        if reason == END_SESSION_CLOSED {
+            return true;
+        }
+        let body = if reason == END_MODULE_ERROR {
+            served
+                .module_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         self.wire
             .send(
                 FedHeader::End {
                     id,
                     reason: reason.to_string(),
                 },
-                Vec::new(),
+                body,
             )
             .await;
         true
     }
 
     async fn module_ended(&self, id: u64, end: ModuleWatchEnd) {
-        let reason = match &end {
+        let reason = match end {
             ModuleWatchEnd::Completed => END_COMPLETED,
             ModuleWatchEnd::ModuleError(body) => {
-                tracing::info!(target: "subscription",
-                    "module side of subscription {id} from peer {} answered an error ({} bytes)",
-                    self.peer.name,
-                    body.len()
-                );
-                END_MODULE_RESTARTED
+                let open = match self.entries().get(&id) {
+                    Some(Entry::Open(served)) => Some(Arc::clone(served)),
+                    _ => None,
+                };
+                if let Some(served) = open {
+                    *served
+                        .module_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(module_error_end_body(body, self.peer_max_body_bytes));
+                }
+                END_MODULE_ERROR
             }
+            ModuleWatchEnd::Backpressure => END_LAGGED,
             ModuleWatchEnd::Lost(cause) => {
                 tracing::info!(target: "subscription",
                     "module side of subscription {id} from peer {} was lost: {cause}",
@@ -921,6 +1267,211 @@ impl SubscriptionRelay {
             }
         };
         self.end(id, reason).await;
+    }
+
+    /// End every subscription of the session with `reason`, and open no more:
+    /// for a key rotation, the daemon's drain notice, or the session closing.
+    /// A subscription still being opened ends right after its `open`; one the
+    /// module has not accepted yet is refused.
+    pub(crate) async fn end_all(&self, reason: &'static str) {
+        let mut open: Vec<u64> = {
+            let mut entries = self.entries();
+            self.closing.store(true, Ordering::Release);
+            entries
+                .iter_mut()
+                .filter_map(|(id, entry)| match entry {
+                    Entry::Open(_) => Some(*id),
+                    Entry::Opening { ending } => {
+                        ending.get_or_insert(reason);
+                        None
+                    }
+                    Entry::Pending { .. } => None,
+                })
+                .collect()
+        };
+        open.sort_unstable();
+        for id in open {
+            self.end(id, reason).await;
+        }
+    }
+
+    /// The session is gone: release every subscription's module side and
+    /// record each as ended `session_closed`, without frames.
+    pub(crate) async fn close_session(&self) {
+        self.end_all(END_SESSION_CLOSED).await;
+    }
+
+    /// Recheck every open subscription against the peer's current authority
+    /// and the local catalog, after either changed, and end the ones that may
+    /// no longer run: `revoked` when the peer itself lost standing (it is no
+    /// longer verified, its membership no longer admits new work, or its
+    /// device class changed), `not_exposed` when only the operation lost
+    /// exposure or stopped being a watch. A session that is gone is left to
+    /// [`SubscriptionRelay::close_session`].
+    pub(crate) async fn reevaluate(&self) {
+        if self.authority.session_gone() {
+            return;
+        }
+        let snapshot = self.authority.snapshot();
+        let membership_refused = self.authority.membership_refused();
+        let device_class = self.authority.device_class();
+        let catalog = self.catalog.borrow().clone();
+        let mut ends: Vec<(u64, &'static str)> = self
+            .entries()
+            .iter()
+            .filter_map(|(id, entry)| {
+                let Entry::Open(served) = entry else {
+                    return None;
+                };
+                if !snapshot.effective_verified
+                    || membership_refused
+                    || device_class != served.device_class
+                {
+                    return Some((*id, END_REVOKED));
+                }
+                let still_watch = match catalog.as_ref() {
+                    // A module missing from the catalog has gone away, and
+                    // its own end reports that; only a listed operation that
+                    // is no longer a watch ends the subscription here.
+                    Some(Ok(catalog)) => catalog
+                        .modules
+                        .iter()
+                        .find(|local| local.module_id == served.module)
+                        .is_none_or(|local| local.is_watch_operation(&served.op)),
+                    _ => true,
+                };
+                let exposed = !snapshot.exposure_indeterminate
+                    && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&served.op.as_str())
+                    && self.peer.exposes_operation(
+                        &served.module,
+                        &served.op,
+                        true,
+                        &snapshot.static_expose,
+                        snapshot.org_grant_exposure.as_deref(),
+                    );
+                (!exposed || !still_watch).then_some((*id, END_NOT_EXPOSED))
+            })
+            .collect();
+        ends.sort_unstable();
+        for (id, reason) in ends {
+            self.end(id, reason).await;
+        }
+    }
+
+    /// Queue one notice the module sent. False when it does not fit: the
+    /// relay queue is full, or the notice alone is larger than the queue or
+    /// the peer's body cap. The subscription then ends `lagged`; a notice is
+    /// never dropped on its own while the subscription lives.
+    fn push_notice(&self, served: &Arc<ServedSubscription>, body: Vec<u8>) -> bool {
+        let len = body.len();
+        let mut queue = served.queue();
+        if queue.discarded || self.lane_state().closed {
+            // Ending, or nothing can be written any more: the notice goes
+            // with the rest of the backlog.
+            return true;
+        }
+        if len > RELAY_QUEUE_BYTES
+            || len as u64 > self.peer_max_body_bytes
+            || queue.notices.len() >= RELAY_QUEUE_NOTICES
+            || queue.bytes + len > RELAY_QUEUE_BYTES
+        {
+            return false;
+        }
+        queue.notices.push_back(body);
+        queue.bytes += len;
+        if !queue.ready {
+            queue.ready = true;
+            self.lane_state().ready.push_back(Arc::clone(served));
+        }
+        drop(queue);
+        self.lane_wake.notify_one();
+        true
+    }
+
+    fn lane_state(&self) -> MutexGuard<'_, LaneState> {
+        self.lane
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Move queued notices into the session's lane, one per subscription in
+    /// turn, until the lane is full or nothing is queued. True when the lane
+    /// was full. Each laned notice's receipt is added to `written`.
+    fn fill_lane(self: &Arc<Self>, written: &mut LanedNotices) -> bool {
+        loop {
+            let Some(served) = self.lane_state().ready.pop_front() else {
+                return false;
+            };
+            let mut queue = served.queue();
+            queue.ready = false;
+            if queue.discarded {
+                continue;
+            }
+            let Some(body) = queue.notices.pop_front() else {
+                continue;
+            };
+            let len = body.len();
+            match served.lane.try_send(body) {
+                Ok(receipt) => {
+                    queue.bytes -= len;
+                    queue.in_lane += 1;
+                    let more = !queue.notices.is_empty();
+                    queue.ready = more;
+                    drop(queue);
+                    if more {
+                        // To the back of the ring: every other subscription
+                        // with a notice ready gets a slot before this one's
+                        // next notice.
+                        self.lane_state().ready.push_back(Arc::clone(&served));
+                    }
+                    written.push(Box::pin(async move {
+                        let _ = receipt.await;
+                        served
+                    }));
+                }
+                Err(NoticeSendError::Full(body)) => {
+                    queue.notices.push_front(body);
+                    queue.ready = true;
+                    drop(queue);
+                    self.lane_state().ready.push_front(served);
+                    return true;
+                }
+                Err(NoticeSendError::Ended(_)) => {
+                    queue.notices.clear();
+                    queue.bytes = 0;
+                    drop(queue);
+                    served.drained.notify_waiters();
+                }
+                Err(NoticeSendError::Send {
+                    error: SessionSendError::Closed,
+                    ..
+                }) => {
+                    queue.notices.clear();
+                    queue.bytes = 0;
+                    drop(queue);
+                    self.lane_state().closed = true;
+                    served.drained.notify_waiters();
+                }
+                Err(NoticeSendError::Send { .. }) => {
+                    // The frame cannot be encoded. `push_notice` refuses any
+                    // notice above the peer's body cap, so this is not
+                    // expected; end the subscription rather than skip one.
+                    queue.notices.clear();
+                    queue.bytes = 0;
+                    drop(queue);
+                    let relay = Arc::clone(self);
+                    let id = served.id;
+                    tokio::spawn(async move {
+                        relay.end(id, END_LAGGED).await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// The first eight characters of the peer's fingerprint, for log lines.
+    fn fp8(&self) -> &str {
+        self.peer_fp.get(..8).unwrap_or(&self.peer_fp)
     }
 
     fn take_pending(&self, id: u64) -> bool {
@@ -939,11 +1490,12 @@ impl SubscriptionRelay {
 
     fn begin_opening(&self, id: u64) -> bool {
         let mut entries = self.entries();
+        if self.closing.load(Ordering::Acquire) {
+            return false;
+        }
         match entries.get_mut(&id) {
             Some(entry @ Entry::Pending { .. }) => {
-                *entry = Entry::Opening {
-                    unsubscribe_requested: false,
-                };
+                *entry = Entry::Opening { ending: None };
                 true
             }
             _ => false,
@@ -1003,17 +1555,100 @@ impl SubscriptionRelay {
     }
 }
 
+/// Receipts of laned notices, each resolving to its subscription once the
+/// notice was written or dropped.
+type LanedNotices = FuturesUnordered<BoxFuture<'static, Arc<ServedSubscription>>>;
+
+/// The body of `end {module_error}`: the module's error body rewrapped as for
+/// a call's error terminal, so a module cannot forge a `fed_` code. A body
+/// larger than the peer accepts is replaced by the serving-authored
+/// `fed_body_too_large` body a call terminal gets, which keeps the frame a
+/// valid `module_error` end.
+pub(crate) fn module_error_end_body(body: Vec<u8>, peer_max_body_bytes: u64) -> Vec<u8> {
+    let body = relayed_module_error_body(body);
+    let body_len = body.len() as u64;
+    if body_len > peer_max_body_bytes {
+        return body_too_large_error_body(body_len, peer_max_body_bytes);
+    }
+    body
+}
+
+/// Fill the session's notice lane from the relay queues whenever a notice is
+/// queued or a lane slot frees up. Runs until the relay is dropped.
+async fn run_notice_pump(
+    relay: Weak<SubscriptionRelay>,
+    wake: Arc<Notify>,
+    shutdown: CancellationToken,
+) {
+    let mut written = LanedNotices::new();
+    loop {
+        // `notify_one` keeps a permit when nobody waits, so a notice queued
+        // while the lane is being filled still wakes the next wait.
+        let queued = wake.notified();
+        let full = match relay.upgrade() {
+            Some(relay) => relay.fill_lane(&mut written),
+            None => return,
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            Some(served) = written.next(), if !written.is_empty() => served.left_lane(),
+            () = queued => {}
+            () = tokio::time::sleep(LANE_RETRY), if full && written.is_empty() => {}
+        }
+    }
+}
+
+/// End subscriptions when something outside them says they must: the peer's
+/// authority changing, the local catalog changing, or the daemon's drain
+/// notice. Runs until the relay is dropped.
+async fn watch_authority(
+    relay: Weak<SubscriptionRelay>,
+    authority: Arc<dyn SubscriptionAuthority>,
+    mut catalog: watch::Receiver<CatalogWatchValue>,
+    drain: Arc<ServingDrain>,
+    shutdown: CancellationToken,
+) {
+    let mut catalog_open = true;
+    loop {
+        // Registered before the recheck, so a change during it is not missed.
+        let changed = authority.changed();
+        {
+            let Some(relay) = relay.upgrade() else {
+                return;
+            };
+            if drain.is_draining() {
+                relay.end_all(END_DRAINING).await;
+                return;
+            }
+            relay.reevaluate().await;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = changed => {}
+            result = catalog.changed(), if catalog_open => {
+                if result.is_err() {
+                    catalog_open = false;
+                }
+            }
+            () = drain.draining() => {}
+        }
+    }
+}
+
 /// Scripted modules and authority for subscription tests, shared with the
 /// session tests in `runtime.rs`.
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Semaphore;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::{mpsc, Semaphore};
 
     /// What the test can see and do to one accepted module subscription.
     pub(crate) struct WatchProbe {
         unsubscribed: Arc<AtomicBool>,
+        notices: StdMutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+        sent: AtomicUsize,
+        taken: Arc<AtomicUsize>,
         end: StdMutex<Option<oneshot::Sender<ModuleWatchEnd>>>,
     }
 
@@ -1022,8 +1657,25 @@ pub(crate) mod test_support {
             self.unsubscribed.load(Ordering::SeqCst)
         }
 
-        /// End the subscription from the module side.
+        /// Send one notice from the module side.
+        pub(crate) fn notify(&self, body: Vec<u8>) {
+            let notices = self.notices.lock().unwrap();
+            let sender = notices.as_ref().expect("module side already ended");
+            // A relay that already let go of the module side drops it.
+            if sender.send(body).is_ok() {
+                self.sent.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// Whether the relay has taken every notice sent so far.
+        pub(crate) fn all_taken(&self) -> bool {
+            self.taken.load(Ordering::SeqCst) >= self.sent.load(Ordering::SeqCst)
+        }
+
+        /// End the subscription from the module side, after the notices
+        /// already sent.
         pub(crate) fn end(&self, end: ModuleWatchEnd) {
+            self.notices.lock().unwrap().take();
             let sender = self.end.lock().unwrap().take();
             let _ = sender.expect("module side already ended").send(end);
         }
@@ -1031,6 +1683,8 @@ pub(crate) mod test_support {
 
     struct ScriptedWatch {
         unsubscribed: Arc<AtomicBool>,
+        notices: mpsc::UnboundedReceiver<Vec<u8>>,
+        taken: Arc<AtomicUsize>,
         end: Option<oneshot::Receiver<ModuleWatchEnd>>,
     }
 
@@ -1038,6 +1692,14 @@ pub(crate) mod test_support {
     impl ModuleWatch for ScriptedWatch {
         fn unsubscribe(&mut self) {
             self.unsubscribed.store(true, Ordering::SeqCst);
+        }
+
+        async fn next(&mut self) -> Option<Vec<u8>> {
+            let notice = self.notices.recv().await;
+            if notice.is_some() {
+                self.taken.fetch_add(1, Ordering::SeqCst);
+            }
+            notice
         }
 
         async fn closed(&mut self) -> ModuleWatchEnd {
@@ -1148,13 +1810,20 @@ pub(crate) mod test_support {
                 return Err("scripted module refusal: secret detail".to_string());
             }
             let (end, ended) = oneshot::channel();
+            let (notices, notices_rx) = mpsc::unbounded_channel();
+            let taken = Arc::new(AtomicUsize::new(0));
             let probe = Arc::new(WatchProbe {
                 unsubscribed: Arc::new(AtomicBool::new(false)),
+                notices: StdMutex::new(Some(notices)),
+                sent: AtomicUsize::new(0),
+                taken: Arc::clone(&taken),
                 end: StdMutex::new(Some(end)),
             });
             self.watches.lock().unwrap().push(Arc::clone(&probe));
             Ok(Box::new(ScriptedWatch {
                 unsubscribed: Arc::clone(&probe.unsubscribed),
+                notices: notices_rx,
+                taken,
                 end: Some(ended),
             }))
         }
@@ -1171,6 +1840,10 @@ pub(crate) mod test_support {
     pub(crate) struct ScriptedAuthority {
         current: StdMutex<DispatchAuthoritySnapshot>,
         gate_open: AtomicBool,
+        membership_refused: AtomicBool,
+        device_class: StdMutex<Option<&'static str>>,
+        session_gone: AtomicBool,
+        changed: Notify,
     }
 
     impl ScriptedAuthority {
@@ -1188,18 +1861,44 @@ pub(crate) mod test_support {
                     exposure_generation: 0,
                 }),
                 gate_open: AtomicBool::new(true),
+                membership_refused: AtomicBool::new(false),
+                device_class: StdMutex::new(Some("phone")),
+                session_gone: AtomicBool::new(false),
+                changed: Notify::new(),
             })
         }
 
         /// Change the authority, as a profile reload or reconcile would.
         pub(crate) fn change(&self, change: impl FnOnce(&mut DispatchAuthoritySnapshot)) {
-            let mut current = self.current.lock().unwrap();
-            change(&mut current);
-            current.authority_generation += 1;
+            {
+                let mut current = self.current.lock().unwrap();
+                change(&mut current);
+                current.authority_generation += 1;
+            }
+            self.changed.notify_waiters();
         }
 
         pub(crate) fn close_gate(&self) {
             self.gate_open.store(false, Ordering::SeqCst);
+        }
+
+        /// A soft membership downgrade: the gate closes but the session stays.
+        pub(crate) fn refuse_membership(&self) {
+            self.gate_open.store(false, Ordering::SeqCst);
+            self.membership_refused.store(true, Ordering::SeqCst);
+            self.changed.notify_waiters();
+        }
+
+        pub(crate) fn set_device_class(&self, class: Option<&'static str>) {
+            *self.device_class.lock().unwrap() = class;
+            self.changed.notify_waiters();
+        }
+
+        /// The session is being torn down without a terminal, as a tombstone
+        /// or hard fence does, and the authority change announces it.
+        pub(crate) fn tear_down_session(&self) {
+            self.session_gone.store(true, Ordering::SeqCst);
+            self.change(|authority| authority.effective_verified = false);
         }
     }
 
@@ -1230,6 +1929,24 @@ pub(crate) mod test_support {
                     current.org_grant_exposure.as_deref(),
                 )
         }
+
+        fn membership_refused(&self) -> bool {
+            self.membership_refused.load(Ordering::SeqCst)
+        }
+
+        fn device_class(&self) -> Option<&'static str> {
+            *self.device_class.lock().unwrap()
+        }
+
+        fn session_gone(&self) -> bool {
+            self.session_gone.load(Ordering::SeqCst)
+        }
+
+        fn changed(&self) -> BoxFuture<'_, ()> {
+            let mut changed = Box::pin(self.changed.notified());
+            changed.as_mut().enable();
+            changed
+        }
     }
 }
 
@@ -1255,12 +1972,15 @@ mod tests {
     const WATCH: &str = "usage.watch";
     const BODY: &[u8] = br#"{"cursor":1}"#;
     const INCARNATION: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+    /// The body cap the recorded peer advertises.
+    const PEER_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
     /// One frame the relay sent, with the audit rows for its id that existed
-    /// at that moment and the peer's live count then.
+    /// at that moment and the peer's live count then. Notices record no rows.
     #[derive(Debug)]
     struct Sent {
         header: FedHeader,
+        body: Vec<u8>,
         audit: Vec<(String, Option<String>)>,
         live: u64,
     }
@@ -1276,6 +1996,7 @@ mod tests {
         match header {
             FedHeader::Open { id }
             | FedHeader::SubscriptionRefused { id, .. }
+            | FedHeader::Notice { id }
             | FedHeader::End { id, .. } => *id,
             other => panic!("unexpected frame {other:?}"),
         }
@@ -1301,14 +2022,57 @@ mod tests {
     #[async_trait::async_trait]
     impl SubscriptionWire for RecordingWire {
         async fn send(&self, header: FedHeader, body: Vec<u8>) {
-            assert!(body.is_empty(), "these frames carry no body");
+            if !matches!(
+                &header,
+                FedHeader::End { reason, .. } if reason == END_MODULE_ERROR
+            ) {
+                assert!(body.is_empty(), "these frames carry no body");
+            }
             let audit = audit_rows(&self.dir, header_id(&header));
             let live = self.limits.live(&self.peer_fp);
             let _ = self.sent.send(Sent {
                 header,
+                body,
                 audit,
                 live,
             });
+        }
+
+        fn notice_lane(&self, id: u64) -> Arc<dyn NoticeLane> {
+            Arc::new(RecordingLane {
+                id,
+                sent: self.sent.clone(),
+                ended: AtomicBool::new(false),
+            })
+        }
+    }
+
+    /// A notice lane that is never full: each notice is recorded as written
+    /// at once. Tests of a slow phone use a real session instead.
+    struct RecordingLane {
+        id: u64,
+        sent: mpsc::UnboundedSender<Sent>,
+        ended: AtomicBool,
+    }
+
+    impl NoticeLane for RecordingLane {
+        fn try_send(&self, body: Vec<u8>) -> Result<oneshot::Receiver<()>, NoticeSendError> {
+            if self.ended.load(Ordering::SeqCst) {
+                return Err(NoticeSendError::Ended(body));
+            }
+            let _ = self.sent.send(Sent {
+                header: FedHeader::Notice { id: self.id },
+                body,
+                audit: Vec::new(),
+                live: 0,
+            });
+            let (written, receipt) = oneshot::channel();
+            let _ = written.send(());
+            Ok(receipt)
+        }
+
+        fn discard(&self) {
+            self.ended.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1441,18 +2205,40 @@ mod tests {
         ) -> Self {
             let (store, dir) = temp_store();
             let (sent_tx, sent) = mpsc::unbounded_channel();
+            let wire: Arc<dyn SubscriptionWire> = Arc::new(RecordingWire {
+                sent: sent_tx,
+                dir: dir.clone(),
+                limits: Arc::clone(&limits),
+                peer_fp: peer.public_key.fingerprint(),
+            });
+            Self::with_wire(
+                peer,
+                limits,
+                authority,
+                local,
+                (store, dir),
+                (wire, sent),
+                PEER_MAX_BODY_BYTES,
+            )
+        }
+
+        fn with_wire(
+            peer: Arc<Peer>,
+            limits: Arc<SubscriptionLimits>,
+            authority: Arc<ScriptedAuthority>,
+            local: CatalogWatchValue,
+            (store, dir): (Arc<FedStore>, PathBuf),
+            (wire, sent): (Arc<dyn SubscriptionWire>, mpsc::UnboundedReceiver<Sent>),
+            peer_max_body_bytes: u64,
+        ) -> Self {
             let routes = ScriptedRoutes::new();
             let drain = ServingDrain::new();
             let (catalog, catalog_rx) = watch::channel(local);
             let relay = SubscriptionRelay::new(RelayParts {
                 peer: Arc::clone(&peer),
                 incarnation: INCARNATION.to_string(),
-                wire: Arc::new(RecordingWire {
-                    sent: sent_tx,
-                    dir: dir.clone(),
-                    limits: Arc::clone(&limits),
-                    peer_fp: peer.public_key.fingerprint(),
-                }),
+                peer_max_body_bytes,
+                wire,
                 store: Arc::clone(&store),
                 authority: authority.clone(),
                 drain: Arc::clone(&drain),
@@ -2241,5 +3027,730 @@ mod tests {
         assert!(sent.try_recv().is_err(), "a closed session sends no end");
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    impl Fixture {
+        /// The next frame must end `id` with `reason`, after its ended row and
+        /// after the module side and the limits were released.
+        async fn expect_end(&mut self, id: u64, reason: &str) -> Sent {
+            let sent = self.next().await;
+            assert_eq!(
+                sent.header,
+                FedHeader::End {
+                    id,
+                    reason: reason.to_string()
+                }
+            );
+            assert_eq!(
+                sent.audit.last(),
+                Some(&(DECISION_ENDED.to_string(), Some(reason.to_string()))),
+                "the ended row must exist before end is sent"
+            );
+            sent
+        }
+
+        async fn expect_notice(&mut self, id: u64) -> Vec<u8> {
+            let sent = self.next().await;
+            assert_eq!(sent.header, FedHeader::Notice { id });
+            sent.body
+        }
+
+        /// Open subscription `id` and return its module side.
+        async fn open(&mut self, id: u64) -> Arc<super::test_support::WatchProbe> {
+            let index = self.routes.watch_count();
+            self.subscribe(id).await;
+            self.expect_open(id).await;
+            self.routes.watch(index)
+        }
+    }
+
+    fn module_error_body(code: &str, message: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"code": code, "message": message})).unwrap()
+    }
+
+    // The module's notices reach the peer unchanged and in the order it sent
+    // them, binary and empty bodies included.
+    #[tokio::test]
+    async fn notices_are_relayed_byte_for_byte_in_order() {
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        let bodies: [&[u8]; 4] = [br#"{"v":1}"#, b"", &[0, 159, 255, 10], br#"{"v":2}"#];
+        for body in bodies {
+            probe.notify(body.to_vec());
+        }
+        for body in bodies {
+            assert_eq!(fixture.expect_notice(1).await, body);
+        }
+        fixture.nothing_sent();
+        fixture.cleanup();
+    }
+
+    // A notice that could never fit, in the relay queue or in one frame the
+    // peer accepts, ends the subscription `lagged` instead of being skipped.
+    #[tokio::test]
+    async fn a_notice_too_large_for_the_queue_or_the_peer_ends_lagged() {
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        probe.notify(b"small".to_vec());
+        assert_eq!(fixture.expect_notice(1).await, b"small");
+        probe.notify(vec![b'x'; RELAY_QUEUE_BYTES + 1]);
+        let sent = fixture.expect_end(1, END_LAGGED).await;
+        assert_eq!(sent.live, 0, "the slot is released before end");
+        assert!(probe.unsubscribed(), "the module side is unsubscribed");
+        fixture.nothing_sent();
+        fixture.cleanup();
+
+        // Within the queue's budget but above the peer's body cap.
+        let expose = vec![operation(MODULE, WATCH)];
+        let (store, dir) = temp_store();
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let limits = SubscriptionLimits::new();
+        let peer = peer(&expose, 16);
+        let wire: Arc<dyn SubscriptionWire> = Arc::new(RecordingWire {
+            sent: sent_tx,
+            dir: dir.clone(),
+            limits: Arc::clone(&limits),
+            peer_fp: peer.public_key.fingerprint(),
+        });
+        let mut fixture = Fixture::with_wire(
+            peer,
+            limits,
+            ScriptedAuthority::verified(expose),
+            quota_catalog(WireConcurrency::ModuleManaged),
+            (store, dir),
+            (wire, sent),
+            1024,
+        );
+        let probe = fixture.open(1).await;
+        probe.notify(vec![b'y'; 1024]);
+        assert_eq!(fixture.expect_notice(1).await.len(), 1024);
+        probe.notify(vec![b'y'; 1025]);
+        fixture.expect_end(1, END_LAGGED).await;
+        assert!(probe.unsubscribed());
+        fixture.nothing_sent();
+        fixture.cleanup();
+    }
+
+    // The SDK dropping the subscription because callosum fell behind is the
+    // same as the relay queue overflowing.
+    #[tokio::test]
+    async fn sdk_backpressure_ends_lagged() {
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        probe.end(ModuleWatchEnd::Backpressure);
+        let sent = fixture.expect_end(1, END_LAGGED).await;
+        assert_eq!(sent.live, 0);
+        fixture.cleanup();
+    }
+
+    // A module error is relayed as `end {module_error}` with the body
+    // rewrapped like a call's error terminal: a module-authored `fed_` code
+    // becomes a serving-authored `executor_error`, any other code is relayed
+    // verbatim.
+    #[tokio::test]
+    async fn module_error_end_rewraps_reserved_codes_and_relays_others() {
+        let mut fixture = Fixture::new(16);
+        let forged = fixture.open(1).await;
+        let plain = fixture.open(2).await;
+        forged.end(ModuleWatchEnd::ModuleError(module_error_body(
+            "fed_not_exposed",
+            "forged",
+        )));
+        let sent = fixture.expect_end(1, END_MODULE_ERROR).await;
+        let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": "executor_error",
+                "message": "module used a reserved federation error code",
+                "detail": {"code": "fed_not_exposed", "message": "forged"},
+            })
+        );
+        let original = module_error_body("quota_unavailable", "try later");
+        plain.end(ModuleWatchEnd::ModuleError(original.clone()));
+        let sent = fixture.expect_end(2, END_MODULE_ERROR).await;
+        assert_eq!(
+            sent.body, original,
+            "a module's own code is relayed verbatim"
+        );
+        fixture.nothing_sent();
+        fixture.cleanup();
+    }
+
+    // A module error body larger than the peer accepts is replaced by the
+    // `fed_body_too_large` body a call terminal gets, so the frame stays a
+    // valid `module_error` end within the peer's cap.
+    #[tokio::test]
+    async fn over_cap_module_error_body_becomes_body_too_large() {
+        const CAP: u64 = 256;
+        let expose = vec![operation(MODULE, WATCH)];
+        let (store, dir) = temp_store();
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let limits = SubscriptionLimits::new();
+        let peer = peer(&expose, 16);
+        let wire: Arc<dyn SubscriptionWire> = Arc::new(RecordingWire {
+            sent: sent_tx,
+            dir: dir.clone(),
+            limits: Arc::clone(&limits),
+            peer_fp: peer.public_key.fingerprint(),
+        });
+        let mut fixture = Fixture::with_wire(
+            peer,
+            limits,
+            ScriptedAuthority::verified(expose),
+            quota_catalog(WireConcurrency::ModuleManaged),
+            (store, dir),
+            (wire, sent),
+            CAP,
+        );
+        let probe = fixture.open(1).await;
+        let original = module_error_body("quota_unavailable", &"m".repeat(300));
+        let original_len = original.len();
+        probe.end(ModuleWatchEnd::ModuleError(original));
+        let sent = fixture.expect_end(1, END_MODULE_ERROR).await;
+        assert!(sent.body.len() as u64 <= CAP);
+        let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": "fed_body_too_large",
+                "message": format!(
+                    "result ({original_len} bytes) exceeds the peer's advertised cap ({CAP})"
+                ),
+            })
+        );
+        fixture.cleanup();
+    }
+
+    // Once a subscription has ended, later triggers for it do nothing: the
+    // first reason is the only one recorded and sent.
+    #[tokio::test]
+    async fn the_first_end_trigger_fixes_the_reason() {
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        assert!(fixture.relay.end(1, END_NOT_EXPOSED).await);
+        fixture.expect_end(1, END_NOT_EXPOSED).await;
+        assert!(!fixture.relay.end(1, END_REVOKED).await);
+        fixture.relay.on_unsubscribe(1).await;
+        fixture.relay.end_all(END_ROTATING).await;
+        tokio::task::yield_now().await;
+        fixture.nothing_sent();
+        assert_eq!(
+            audit_rows(&fixture.dir, 1)
+                .iter()
+                .filter(|(decision, _)| decision == DECISION_ENDED)
+                .count(),
+            1
+        );
+        assert!(probe.unsubscribed());
+        fixture.cleanup();
+    }
+
+    // A profile reload or an org-grant change that withdraws the operation,
+    // or a catalog change after which it is no longer a watch, ends the live
+    // subscription `not_exposed`. Other subscriptions are untouched.
+    #[tokio::test]
+    async fn losing_exposure_or_the_watch_marker_ends_not_exposed() {
+        // Static exposure narrowed, as a profile reload does.
+        let mut fixture = Fixture::new(16);
+        fixture.open(1).await;
+        fixture
+            .authority
+            .change(|authority| authority.static_expose = Arc::from([]));
+        fixture.expect_end(1, END_NOT_EXPOSED).await;
+        fixture.cleanup();
+
+        // An org grant that exposes nothing, as a reconcile publishes.
+        let mut fixture = Fixture::new(16);
+        fixture.open(1).await;
+        fixture
+            .authority
+            .change(|authority| authority.org_grant_exposure = Some(Arc::from([])));
+        fixture.expect_end(1, END_NOT_EXPOSED).await;
+        fixture.cleanup();
+
+        // The module's catalog stops marking the operation as a watch.
+        let mut fixture = Fixture::new(16);
+        fixture.open(1).await;
+        fixture.catalog.send_replace(catalog(vec![module(
+            MODULE,
+            &[(WATCH, None)],
+            WireConcurrency::ModuleManaged,
+        )]));
+        fixture.expect_end(1, END_NOT_EXPOSED).await;
+        fixture.cleanup();
+
+        // A change that leaves the operation exposed ends nothing.
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        fixture.authority.change(|_| {});
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        fixture.nothing_sent();
+        assert!(!probe.unsubscribed());
+        fixture.cleanup();
+    }
+
+    // The peer losing standing while its session stays up ends the
+    // subscription `revoked`: a soft membership downgrade, a change of its
+    // device class, or the loss of verification.
+    #[tokio::test]
+    async fn soft_membership_device_class_or_verification_loss_ends_revoked() {
+        type Trigger = fn(&ScriptedAuthority);
+        let triggers: [(&str, Trigger); 3] = [
+            ("soft membership downgrade", |authority| {
+                authority.refuse_membership()
+            }),
+            ("device class downgrade", |authority| {
+                authority.set_device_class(Some("sim"))
+            }),
+            ("verification lost", |authority| {
+                authority.change(|authority| authority.effective_verified = false)
+            }),
+        ];
+        for (name, trigger) in triggers {
+            let mut fixture = Fixture::new(16);
+            let probe = fixture.open(1).await;
+            trigger(&fixture.authority);
+            let sent = fixture.expect_end(1, END_REVOKED).await;
+            assert_eq!(sent.live, 0, "{name}: limits released before end");
+            assert!(probe.unsubscribed(), "{name}: module side released");
+            fixture.nothing_sent();
+            fixture.cleanup();
+        }
+    }
+
+    // When the session is torn down without a terminal (a tombstone, a hard
+    // fence, a key change, the transport closing), the subscriptions get no
+    // frame, but their module sides are released and each gets a
+    // `session_closed` row.
+    #[tokio::test]
+    async fn a_closed_session_ends_subscriptions_without_frames() {
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        fixture.authority.tear_down_session();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        fixture.nothing_sent();
+        assert!(
+            !probe.unsubscribed(),
+            "teardown is left to the session close"
+        );
+        fixture.relay.close_session().await;
+        assert!(probe.unsubscribed());
+        assert_eq!(fixture.limits.live(&fixture.fp()), 0);
+        assert_eq!(
+            audit_rows(&fixture.dir, 1).last(),
+            Some(&(
+                DECISION_ENDED.to_string(),
+                Some(END_SESSION_CLOSED.to_string())
+            ))
+        );
+        fixture.routes.wait_closes(1).await;
+        fixture.nothing_sent();
+        fixture.cleanup();
+    }
+
+    // The daemon's drain notice ends every subscription `draining`.
+    // Subscriptions are not counted in the Busy gauge, so they never hold
+    // the drain open.
+    #[tokio::test]
+    async fn the_daemon_drain_ends_every_subscription_draining() {
+        let mut fixture = Fixture::new(16);
+        fixture.open(1).await;
+        fixture.open(2).await;
+        assert_eq!(fixture.drain.ledgered_in_flight(), 0);
+        assert!(fixture.drain.begin_draining());
+        let mut ended = Vec::new();
+        for _ in 0..2 {
+            let sent = fixture.next().await;
+            match sent.header {
+                FedHeader::End { id, reason } if reason == END_DRAINING => ended.push(id),
+                other => panic!("expected end draining, got {other:?}"),
+            }
+        }
+        ended.sort_unstable();
+        assert_eq!(ended, [1, 2]);
+        fixture.subscribe(3).await;
+        fixture.expect_refused(3, FED_TARGET_UNAVAILABLE).await;
+        fixture.cleanup();
+    }
+
+    // A key rotation ends every subscription `rotating`. One the module has
+    // not accepted yet is refused once it does, and none opens after.
+    #[tokio::test]
+    async fn rotation_ends_every_subscription_and_opens_no_more() {
+        let mut fixture = Fixture::new(16);
+        let open = fixture.open(1).await;
+        let accept = fixture.routes.hold();
+        fixture.subscribe(2).await;
+        fixture.routes.wait_requests(2).await;
+        fixture.relay.end_all(END_ROTATING).await;
+        fixture.expect_end(1, END_ROTATING).await;
+        assert!(open.unsubscribed());
+        accept.add_permits(1);
+        fixture.expect_refused(2, FED_TARGET_UNAVAILABLE).await;
+        eventually(|| fixture.routes.watch_count() == 2).await;
+        assert!(fixture.routes.watch(1).unsubscribed());
+        accept.add_permits(1);
+        fixture.subscribe(3).await;
+        fixture.expect_refused(3, FED_TARGET_UNAVAILABLE).await;
+        assert_eq!(fixture.limits.live(&fixture.fp()), 0);
+        fixture.cleanup();
+    }
+
+    /// The phone's end of a real session: it reads frames only when asked,
+    /// so leaving it alone plays a phone that stopped reading.
+    struct Phone {
+        stream: tokio::io::DuplexStream,
+        noise: fed_core::transport::NoiseSession,
+        assembler: fed_core::frame::FrameAssembler,
+        pending: VecDeque<fed_core::frame::FedFrame>,
+        _events: mpsc::Receiver<fed_core::session::SessionEvent>,
+        _driver: tokio::task::JoinHandle<()>,
+    }
+
+    impl Phone {
+        async fn next(&mut self) -> fed_core::frame::FedFrame {
+            loop {
+                if let Some(frame) = self.pending.pop_front() {
+                    return frame;
+                }
+                let mut plaintext = Vec::new();
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.noise.recv_chunk(&mut self.stream, &mut plaintext),
+                )
+                .await
+                .expect("the phone received no frame")
+                .expect("the session's records decrypt");
+                self.pending
+                    .extend(self.assembler.feed(&plaintext).expect("valid frames"));
+            }
+        }
+
+        /// The next frame that is not a keepalive.
+        async fn next_frame(&mut self) -> fed_core::frame::FedFrame {
+            loop {
+                let frame = self.next().await;
+                if !matches!(frame.header, FedHeader::Keepalive { .. }) {
+                    return frame;
+                }
+            }
+        }
+    }
+
+    /// A relay on a real session whose transport buffers only `capacity`
+    /// bytes, so a phone that stops reading blocks the session's writes
+    /// almost at once.
+    async fn real_session_fixture(capacity: usize) -> (Fixture, SessionHandle, Phone) {
+        use fed_core::session::{
+            HelloParams, NegotiatedSession, SessionDriver, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
+        };
+        let callosum = DeviceKeypair::generate().unwrap();
+        let phone = DeviceKeypair::generate().unwrap();
+        let (mut local, mut remote) = tokio::io::duplex(capacity);
+        let pins = [callosum.public()];
+        let (noise, phone_noise) = tokio::join!(
+            fed_core::transport::initiate(&mut local, &callosum, phone.public()),
+            fed_core::transport::respond(&mut remote, &phone, &pins)
+        );
+        let features = vec![
+            FEATURE_MGMT_V1.to_string(),
+            FEATURE_SUBSCRIBE_V1.to_string(),
+        ];
+        // Keepalives and staleness are far beyond the test's lifetime.
+        let negotiated = NegotiatedSession {
+            version: 1,
+            peer_max_body_bytes: PEER_MAX_BODY_BYTES,
+            peer_max_in_flight: 64,
+            peer_keepalive_interval_ms: 600_000,
+            peer_incarnation: INCARNATION.to_string(),
+            peer_ledger_epoch: "phone-ledger".to_string(),
+            peer_features: features.clone(),
+            peer_connection_attempt_id: None,
+            peer_announcement: Default::default(),
+        };
+        let ours = HelloParams {
+            max_body_bytes: PEER_MAX_BODY_BYTES,
+            max_in_flight: 64,
+            max_subscriptions: 16,
+            keepalive_interval_ms: 600_000,
+            incarnation: "callosum-incarnation".to_string(),
+            ledger_epoch: "callosum-ledger".to_string(),
+            device_name: "callosum".to_string(),
+            features,
+            connection_attempt_id: None,
+        };
+        let (driver, handle, events) = SessionDriver::new(local, noise.unwrap(), negotiated, ours);
+        let driver = tokio::spawn(driver.run());
+        let expose = vec![operation(MODULE, WATCH)];
+        let limits = SubscriptionLimits::new();
+        let (_unused, sent) = mpsc::unbounded_channel();
+        let wire: Arc<dyn SubscriptionWire> = Arc::new(handle.clone());
+        let fixture = Fixture::with_wire(
+            peer(&expose, 16),
+            limits,
+            ScriptedAuthority::verified(expose),
+            quota_catalog(WireConcurrency::StatelessParallel),
+            temp_store(),
+            (wire, sent),
+            PEER_MAX_BODY_BYTES,
+        );
+        let phone = Phone {
+            stream: remote,
+            noise: phone_noise.unwrap(),
+            assembler: fed_core::frame::FrameAssembler::new(PEER_MAX_BODY_BYTES as usize),
+            pending: VecDeque::new(),
+            _events: events,
+            _driver: driver,
+        };
+        (fixture, handle, phone)
+    }
+
+    impl Fixture {
+        /// Open `id` on a real session, reading its `open` as the phone.
+        async fn open_on(
+            &self,
+            phone: &mut Phone,
+            id: u64,
+        ) -> Arc<super::test_support::WatchProbe> {
+            let index = self.routes.watch_count();
+            self.subscribe(id).await;
+            assert_eq!(phone.next_frame().await.header, FedHeader::Open { id });
+            self.routes.watch(index)
+        }
+    }
+
+    /// A notice body naming its subscription and sequence, padded so a few
+    /// notices fill the session's tiny transport buffer.
+    fn numbered_notice(id: u64, seq: usize) -> Vec<u8> {
+        let mut body = format!("{id}:{seq}:").into_bytes();
+        body.resize(2048, b'.');
+        body
+    }
+
+    fn notice_number(body: &[u8]) -> (u64, usize) {
+        let text = std::str::from_utf8(body).unwrap();
+        let mut parts = text.split(':');
+        let id = parts.next().unwrap().parse().unwrap();
+        let seq = parts.next().unwrap().parse().unwrap();
+        (id, seq)
+    }
+
+    // With the phone not reading and sixteen subscriptions holding full
+    // relay queues, a call terminal still reaches the wire with at most the
+    // one notice already being written ahead of it. The subscription that
+    // overflowed ends `lagged`, and no notice of it follows that `end`; every
+    // other subscription's notices arrive complete and in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_terminal_overtakes_sixteen_full_notice_queues() {
+        const SUBSCRIPTIONS: u64 = 16;
+        const LAGGING: u64 = 1;
+        let (fixture, handle, mut phone) = real_session_fixture(1024).await;
+        let mut probes = Vec::new();
+        for id in 1..=SUBSCRIPTIONS {
+            probes.push(fixture.open_on(&mut phone, id).await);
+        }
+        // The phone stops reading. The lagging subscription gets more than
+        // its queue and the whole lane can hold.
+        for (index, probe) in probes.iter().enumerate() {
+            let id = index as u64 + 1;
+            let count = if id == LAGGING {
+                RELAY_QUEUE_NOTICES + 9
+            } else {
+                RELAY_QUEUE_NOTICES
+            };
+            for seq in 0..count {
+                probe.notify(numbered_notice(id, seq));
+            }
+        }
+        // The lagging subscription's module side stops at the overflow; every
+        // other one's notices are all queued.
+        eventually(|| probes[1..].iter().all(|probe| probe.all_taken())).await;
+        eventually(|| probes[0].unsubscribed()).await;
+        handle
+            .send(OutboundFrame {
+                header_json: fed_core::session::call_frame_header(
+                    INCARNATION,
+                    7,
+                    "response",
+                    false,
+                    true,
+                    false,
+                ),
+                body: br#"{"ok":true}"#.to_vec(),
+            })
+            .await
+            .unwrap();
+        // The phone reads again.
+        let mut notices_before_terminal = None;
+        let mut notices = 0;
+        let mut lagged_ended = false;
+        let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
+        let expected = (SUBSCRIPTIONS - 1) as usize * RELAY_QUEUE_NOTICES;
+        while notices_before_terminal.is_none()
+            || !lagged_ended
+            || seen
+                .iter()
+                .filter(|(id, _)| **id != LAGGING)
+                .map(|(_, seqs)| seqs.len())
+                .sum::<usize>()
+                < expected
+        {
+            let frame = phone.next_frame().await;
+            match frame.header {
+                FedHeader::CallFrame { .. } => notices_before_terminal = Some(notices),
+                FedHeader::End { id, reason } => {
+                    assert_eq!((id, reason.as_str()), (LAGGING, END_LAGGED));
+                    lagged_ended = true;
+                }
+                FedHeader::Notice { id } => {
+                    assert!(
+                        !(id == LAGGING && lagged_ended),
+                        "a notice followed its subscription's end"
+                    );
+                    assert_eq!(notice_number(&frame.body).0, id);
+                    seen.entry(id)
+                        .or_default()
+                        .push(notice_number(&frame.body).1);
+                    notices += 1;
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        assert!(
+            notices_before_terminal.unwrap() <= 1,
+            "{} notices reached the wire ahead of the call terminal",
+            notices_before_terminal.unwrap()
+        );
+        for id in 1..=SUBSCRIPTIONS {
+            let seqs = seen.remove(&id).unwrap_or_default();
+            if id == LAGGING {
+                assert!(
+                    seqs.iter().copied().eq(0..seqs.len()),
+                    "the lagging subscription's notices were thinned: {seqs:?}"
+                );
+            } else {
+                assert!(
+                    seqs.iter().copied().eq(0..RELAY_QUEUE_NOTICES),
+                    "subscription {id} lost or reordered notices: {seqs:?}"
+                );
+            }
+        }
+        fixture.cleanup();
+    }
+
+    // Notice slots are handed out one subscription at a time: a subscription
+    // that queued a few notices behind another's long backlog is not starved
+    // until that backlog is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn notice_slots_are_filled_round_robin() {
+        let (fixture, _handle, mut phone) = real_session_fixture(1024).await;
+        let busy = fixture.open_on(&mut phone, 1).await;
+        let quiet = fixture.open_on(&mut phone, 2).await;
+        for seq in 0..20 {
+            busy.notify(numbered_notice(1, seq));
+        }
+        eventually(|| busy.all_taken()).await;
+        for seq in 0..2 {
+            quiet.notify(numbered_notice(2, seq));
+        }
+        eventually(|| quiet.all_taken()).await;
+        let mut order = Vec::new();
+        while order.len() < 22 {
+            let frame = phone.next_frame().await;
+            assert!(matches!(frame.header, FedHeader::Notice { .. }));
+            order.push(notice_number(&frame.body));
+        }
+        let last_busy = order.iter().rposition(|(id, _)| *id == 1).unwrap();
+        let last_quiet = order.iter().rposition(|(id, _)| *id == 2).unwrap();
+        assert!(
+            last_quiet < last_busy,
+            "the quiet subscription waited for the whole backlog: {order:?}"
+        );
+        fixture.cleanup();
+    }
+
+    // When the module ends with StreamEnd or an Error, the notices it sent
+    // before ending are all written before `end`, even if the phone was not
+    // reading when the module ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_end_writes_the_queued_notices_before_end() {
+        for (end, reason) in [
+            (ModuleWatchEnd::Completed, END_COMPLETED),
+            (
+                ModuleWatchEnd::ModuleError(module_error_body("quota_gone", "bye")),
+                END_MODULE_ERROR,
+            ),
+        ] {
+            let (fixture, _handle, mut phone) = real_session_fixture(1024).await;
+            let probe = fixture.open_on(&mut phone, 1).await;
+            for seq in 0..20 {
+                probe.notify(numbered_notice(1, seq));
+            }
+            probe.end(end);
+            // The limits are released as the end begins, before it waits for
+            // the phone to take the queued notices.
+            eventually(|| fixture.limits.live(&fixture.fp()) == 0).await;
+            for seq in 0..20 {
+                let frame = phone.next_frame().await;
+                assert_eq!(frame.header, FedHeader::Notice { id: 1 }, "{reason}");
+                assert_eq!(notice_number(&frame.body), (1, seq), "{reason}");
+            }
+            let frame = phone.next_frame().await;
+            assert_eq!(
+                frame.header,
+                FedHeader::End {
+                    id: 1,
+                    reason: reason.to_string()
+                }
+            );
+            fixture.cleanup();
+        }
+    }
+
+    // An unsubscribe while the phone is not reading frees the module's route
+    // credit and the limits at once, before `end` is written. The queued
+    // notices are discarded: at most the one already being written precedes
+    // `end`, and none follows it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsubscribe_releases_the_module_route_before_end_reaches_a_stalled_phone() {
+        let (fixture, _handle, mut phone) = real_session_fixture(1024).await;
+        let probe = fixture.open_on(&mut phone, 1).await;
+        for seq in 0..20 {
+            probe.notify(numbered_notice(1, seq));
+        }
+        eventually(|| probe.all_taken()).await;
+        fixture.relay.on_unsubscribe(1).await;
+        assert!(
+            probe.unsubscribed(),
+            "module side released before end is written"
+        );
+        assert_eq!(fixture.limits.live(&fixture.fp()), 0);
+        fixture.routes.wait_closes(1).await;
+        let mut notices_before_end = 0;
+        loop {
+            let frame = phone.next_frame().await;
+            match frame.header {
+                FedHeader::Notice { id: 1 } => notices_before_end += 1,
+                FedHeader::End { id: 1, reason } => {
+                    assert_eq!(reason, END_UNSUBSCRIBED);
+                    break;
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        assert!(
+            notices_before_end <= 1,
+            "{notices_before_end} discarded notices were written before end"
+        );
+        // Nothing of id 1 follows its end: the next frame is a later one.
+        fixture.relay.on_unsubscribe(1).await;
+        let second = fixture.open_on(&mut phone, 2).await;
+        drop(second);
+        fixture.cleanup();
     }
 }

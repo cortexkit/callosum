@@ -856,15 +856,32 @@ impl crate::subscription::ModuleWatch for subc_client_rs::Subscription {
         let _ = subc_client_rs::Subscription::unsubscribe(self);
     }
 
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        self.events().recv().await
+    }
+
     async fn closed(&mut self) -> crate::subscription::ModuleWatchEnd {
-        use crate::subscription::ModuleWatchEnd;
-        match subc_client_rs::Subscription::closed(self).await {
-            Ok(()) => ModuleWatchEnd::Completed,
-            Err(CallError::Module(body)) => ModuleWatchEnd::ModuleError(
-                serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
-            ),
-            Err(error) => ModuleWatchEnd::Lost(error.to_string()),
-        }
+        module_watch_end(subc_client_rs::Subscription::closed(self).await)
+    }
+}
+
+/// How a held module subscription ended, from the SDK's terminal result.
+///
+/// This SDK never resubscribes on its own: a daemon or module reconnect
+/// rejects the subscription, and that rejection arrives here as a route or
+/// connection error, which is `Lost`.
+fn module_watch_end(closed: Result<(), CallError>) -> crate::subscription::ModuleWatchEnd {
+    use crate::subscription::ModuleWatchEnd;
+    match closed {
+        Ok(()) => ModuleWatchEnd::Completed,
+        Err(CallError::Module(body)) => ModuleWatchEnd::ModuleError(
+            serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
+        ),
+        // The SDK's own event buffer for this subscription filled before
+        // callosum took the events: callosum fell behind the module, which
+        // ends the subscription the same way as its relay queue overflowing.
+        Err(CallError::SubscriptionBackpressure(_)) => ModuleWatchEnd::Backpressure,
+        Err(error) => ModuleWatchEnd::Lost(error.to_string()),
     }
 }
 
@@ -890,7 +907,10 @@ impl ConsumerDispatchShared {
                 },
                 identity,
                 request,
-                subc_client_rs::SubscribeOptions::default(),
+                subc_client_rs::SubscribeOptions {
+                    event_buffer: crate::subscription::MODULE_EVENT_BUFFER,
+                    ..subc_client_rs::SubscribeOptions::default()
+                },
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -2113,5 +2133,40 @@ mod tests {
         ));
 
         assert!(module.is_none());
+    }
+
+    // A subscription the SDK dropped because callosum's own event buffer for
+    // it filled is callosum falling behind the module, so it ends `lagged`;
+    // only a route or connection loss is a module restart.
+    #[test]
+    fn sdk_backpressure_ends_lagged_and_route_loss_ends_module_restarted() {
+        use crate::subscription::ModuleWatchEnd;
+        assert!(matches!(
+            module_watch_end(Ok(())),
+            ModuleWatchEnd::Completed
+        ));
+        assert!(matches!(
+            module_watch_end(Err(CallError::SubscriptionBackpressure(
+                "subscription event channel filled".into()
+            ))),
+            ModuleWatchEnd::Backpressure
+        ));
+        assert!(matches!(
+            module_watch_end(Err(CallError::OutcomeUnknown("route closed".into()))),
+            ModuleWatchEnd::Lost(_)
+        ));
+        match module_watch_end(Err(CallError::Module(subc_protocol::ErrorBody::new(
+            "fed_spoofed",
+            "boom",
+        )))) {
+            ModuleWatchEnd::ModuleError(body) => {
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    body["code"], "fed_spoofed",
+                    "rewrapping happens in the relay"
+                );
+            }
+            other => panic!("expected a module error, got {other:?}"),
+        }
     }
 }

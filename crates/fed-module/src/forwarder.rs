@@ -80,10 +80,16 @@ const DRAINING_MESSAGE: &str = "serving module is draining";
 /// before the module goes. The latch stops the first; the gauge, reported in
 /// the health metrics under [`LEDGERED_IN_FLIGHT_GAUGE`], lets the daemon
 /// wait for the second.
+///
+/// Subscriptions are not counted in the gauge, so they never hold the drain
+/// open. Each session's subscription relay instead waits on
+/// [`ServingDrain::draining`] and ends its subscriptions `draining`.
 #[derive(Debug, Default)]
 pub struct ServingDrain {
     draining: AtomicBool,
     ledgered_in_flight: AtomicU64,
+    /// Woken once, when the latch is set.
+    drain_started: tokio::sync::Notify,
     #[cfg(test)]
     completion_changed: tokio::sync::Notify,
 }
@@ -96,11 +102,30 @@ impl ServingDrain {
     /// Close admission for the rest of this process's life. Returns true only
     /// for the call that set the latch, so the caller can log it once.
     pub fn begin_draining(&self) -> bool {
-        !self.draining.swap(true, AtomicOrdering::SeqCst)
+        let first = !self.draining.swap(true, AtomicOrdering::SeqCst);
+        if first {
+            self.drain_started.notify_waiters();
+        }
+        first
     }
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Resolves once the drain latch is set, at once if it already is.
+    pub async fn draining(&self) {
+        loop {
+            let started = self.drain_started.notified();
+            tokio::pin!(started);
+            // Registered before the check, so a latch set in between still
+            // wakes this waiter.
+            started.as_mut().enable();
+            if self.is_draining() {
+                return;
+            }
+            started.await;
+        }
     }
 
     /// Serving-side ledgered dispatches admitted to the ledger whose outcome
@@ -300,8 +325,9 @@ impl serde::Serialize for HostRefusalReason {
 }
 
 /// The loopback dispatch the forwarder drives. One call = one unary route
-/// use (subscriptions are refused at the ORIGIN in phase 1, §8.1 — they
-/// never reach a serving forwarder).
+/// use. Subscriptions never reach the forwarder: a peer's `subscribe` frames
+/// go to the session's `SubscriptionRelay` (`subscription.rs`), which holds
+/// them on a separate watch route, and callosum originates none (§8.1).
 #[async_trait::async_trait]
 pub trait LocalDispatch: Send + Sync + 'static {
     /// Execute the (already exposure-checked, canonicalized) body against
@@ -2774,6 +2800,33 @@ fn reserved_module_error_body(metadata: &ModuleErrorMetadata) -> Vec<u8> {
     .expect("reserved module error serialization cannot fail")
 }
 
+/// A module's error body as it is relayed to a peer, for a call's `error`
+/// terminal or a subscription's `end {module_error}`. A module may not author a
+/// `fed_` code, which belongs to the federation layer, so such a body is
+/// rewrapped as a serving-authored `executor_error`; any other body is relayed
+/// verbatim.
+pub(crate) fn relayed_module_error_body(body: Vec<u8>) -> Vec<u8> {
+    match parse_module_error_metadata(&body) {
+        Some(metadata) if matches!(metadata.code.as_deref(), Some(code) if code.starts_with("fed_")) => {
+            reserved_module_error_body(&metadata)
+        }
+        _ => body,
+    }
+}
+
+/// The serving-authored error body that replaces a terminal body larger than
+/// the peer's advertised `max_body_bytes`.
+pub(crate) fn body_too_large_error_body(body_len: u64, peer_max_body_bytes: u64) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "code": "fed_body_too_large",
+        "message": body_too_large_message(body_len, peer_max_body_bytes),
+    }))
+    .expect("error body serialization cannot fail")
+}
+
+fn body_too_large_message(body_len: u64, peer_max_body_bytes: u64) -> String {
+    format!("result ({body_len} bytes) exceeds the peer's advertised cap ({peer_max_body_bytes})")
+}
 /// The unledgered `fed_target_unavailable` error body.
 ///
 /// Without a hint this is byte-identical to the plain two-field error body
@@ -2957,9 +3010,7 @@ fn cap_compliant_terminal(
         OutboundCallFrame::error(
             &effect,
             "fed_body_too_large",
-            &format!(
-                "result ({body_len} bytes) exceeds the peer's advertised cap ({peer_max_body_bytes})"
-            ),
+            &body_too_large_message(body_len, peer_max_body_bytes),
         ),
         "fed_body_too_large",
     )
