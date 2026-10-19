@@ -16646,16 +16646,11 @@ impl PeerSession {
             &authority.static_expose,
             authority.org_grant_exposure.as_deref(),
             self.negotiated.peer_supports_mgmt(),
+            self.negotiated.peer_supports_subscriptions(),
         );
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
-        // The sender and receiver use the same typed Class-A checker. The
-        // outbound builder produces the wire document, so translating that
-        // document is the shared boundary rather than a second cap walk.
-        let class_a_violation = match translate_snapshot(&full_body) {
-            Ok(modules) => validate_class_a(&modules).err(),
-            Err(error) => panic!("locally built catalog cannot be translated: {error}"),
-        };
+        let class_a_violation = crate::reexport::validate_outbound_class_a(&body_value).err();
         let suppressed = class_a_violation.is_some();
         let suppression_reason = class_a_violation
             .map(|violation| format!("catalog_sender_suppression:{violation}"))
@@ -22527,12 +22522,18 @@ mod tests {
             );
             let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
 
-            let origin_params = params(
+            let mut origin_params = params(
                 "origin",
                 store.incarnation(),
                 &[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2],
                 1000,
             );
+            if peer_features.contains(&fed_core::session::FEATURE_SUBSCRIBE_V1) {
+                origin_params.features.extend([
+                    FEATURE_MGMT_V1.to_string(),
+                    fed_core::session::FEATURE_SUBSCRIBE_V1.to_string(),
+                ]);
+            }
             let mut peer_params = params("peer", INC_B, peer_features, 60_000);
             peer_params.max_body_bytes = peer_max_body;
             let (origin_negotiated, peer_negotiated) = tokio::join!(
@@ -32371,6 +32372,8 @@ mod tests {
     ) -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
             module_id,
+            management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+            operation_delivery: Default::default(),
             module_version: "1".to_string(),
             concurrency: (!tool_names.is_empty())
                 .then_some(fed_core::catalog::WireConcurrency::Serial),
@@ -32415,6 +32418,45 @@ mod tests {
         };
         let body = serde_json::from_slice(&frame.body).expect("catalog body is JSON");
         (generation, body)
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_watch_visibility_follows_negotiated_subscribe() {
+        for features in [
+            vec![FEATURE_MGMT_V1],
+            vec![FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1],
+        ] {
+            let exposure = [ExposeEntry::Operation {
+                module: "quota".into(),
+                operation: "usage.watch".into(),
+            }];
+            let mut module =
+                sender_local_module("quota".into(), vec![], vec!["usage.watch".into()]);
+            module
+                .operation_delivery
+                .insert("usage.watch".into(), "watch".into());
+            let mut harness = Harness::new(&features).await;
+            let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+            let (session, _events, _dispatch, _link) =
+                harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+            session
+                .send_snapshot(&sender_local_catalog(1, vec![module]), &mut None)
+                .await;
+            let (_, body) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+            if features.contains(&fed_core::session::FEATURE_SUBSCRIBE_V1) {
+                assert_eq!(
+                    body["modules"][0]["management"]["operations"][0]["delivery"],
+                    "watch"
+                );
+            } else {
+                assert_eq!(
+                    body,
+                    serde_json::json!({"modules": []}),
+                    "watch catalog requires negotiated subscribe-v1"
+                );
+            }
+            harness.cleanup();
+        }
     }
 
     #[tokio::test]
@@ -34229,6 +34271,8 @@ mod tests {
             generation: 1,
             modules: vec![fed_core::catalog::LocalModule {
                 module_id: "remote".to_string(),
+                management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+                operation_delivery: Default::default(),
                 module_version: "1".to_string(),
                 concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
                 tools: vec![fed_core::catalog::LocalTool {
@@ -40579,6 +40623,8 @@ mod tests {
 
     fn exposure_catalog_module() -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
+            management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+            operation_delivery: Default::default(),
             module_id: "remote".to_string(),
             module_version: "1".to_string(),
             concurrency: Some(fed_core::catalog::WireConcurrency::Serial),

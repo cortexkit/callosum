@@ -1386,6 +1386,32 @@ impl<D: LocalDispatch> Forwarder<D> {
             );
         }
 
+        let is_watch = matches!(surface_kind, CallSurfaceKind::Management)
+            && self
+                .local_catalog_rx
+                .borrow()
+                .as_ref()
+                .is_some_and(|retained| {
+                    retained.as_ref().is_ok_and(|catalog| {
+                        catalog.modules.iter().any(|module| {
+                            module.module_id == call.module
+                                && module.is_watch_operation(&canonical.name)
+                        })
+                    })
+                });
+        if is_watch {
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    &canonical.name,
+                    "fed_not_exposed",
+                    "watch operations require subscribe-v1",
+                )
+                .await,
+            );
+        }
+
         let declared_pure =
             matches!(call.mutating, Some(false)) || (!self.effects_v1 && call.mutating.is_none());
         // The asymmetry is deliberate and protocol-settled. Ledgering follows the
@@ -4054,6 +4080,8 @@ mod tests {
             generation,
             modules: vec![LocalModule {
                 module_id: "stub".to_string(),
+                management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+                operation_delivery: Default::default(),
                 module_version: "1.0.0".to_string(),
                 concurrency: None,
                 tools: vec![LocalTool {
@@ -4072,6 +4100,8 @@ mod tests {
             generation,
             modules: vec![LocalModule {
                 module_id: "quota".to_string(),
+                management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+                operation_delivery: Default::default(),
                 module_version: "1.0.0".to_string(),
                 concurrency: None,
                 tools: Vec::new(),
@@ -5152,6 +5182,78 @@ mod tests {
             store.ledger_lookup("fp", &call_effect).unwrap(),
             LedgerAnswer::Recorded { kind, .. } if kind == "response"
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unary_watch_is_refused_without_dispatch_but_startup_calls_still_work() {
+        let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.set" }"#);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("unary-watch");
+        let mut catalog = management_catalog(1, WireOpKind::Query);
+        catalog.modules[0]
+            .operation_delivery
+            .insert("usage.set".into(), "watch".into());
+        let (forwarder, mut incoming, budget, catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            1,
+            false,
+            catalog,
+        );
+        forwarder
+            .on_call(
+                peer,
+                management_call_with_boot_snapshot(peer, 1, "quota", "usage.set"),
+            )
+            .await;
+        let refused = recv_frame(&mut incoming, "unary watch refusal").await;
+        assert_eq!(refused.kind, "error", "unary watch must be refused");
+        assert_eq!(
+            error_code(&refused),
+            "fed_not_exposed",
+            "unary watch must be refused"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.available_permits(), 1);
+
+        catalog_tx.send_replace(None);
+        forwarder
+            .on_call(
+                peer,
+                management_call_with_boot_snapshot(peer, 2, "quota", "usage.set"),
+            )
+            .await;
+        assert_eq!(
+            recv_frame(&mut incoming, "startup management response")
+                .await
+                .kind,
+            "response"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+
+        let mut catalog = management_catalog(2, WireOpKind::Query);
+        catalog.modules[0]
+            .operation_delivery
+            .insert("usage.set".into(), "future".into());
+        catalog_tx.send_replace(Some(Ok(Arc::new(catalog))));
+        forwarder
+            .on_call(
+                peer,
+                management_call_with_boot_snapshot(peer, 3, "quota", "usage.set"),
+            )
+            .await;
+        assert_eq!(
+            recv_frame(&mut incoming, "unknown delivery unary response")
+                .await
+                .kind,
+            "response"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
+        drop(forwarder);
+        drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
 

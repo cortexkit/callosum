@@ -15,7 +15,7 @@
 //! maps them onto `subc_protocol` manifest types when it HELLOs the re-export
 //! providers. This keeps fed-core wire-pure (no subc dependency).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
@@ -142,6 +142,27 @@ pub struct LocalModule {
     pub concurrency: Option<WireConcurrency>,
     pub tools: Vec<LocalTool>,
     pub management: Option<ManagementSurface>,
+    /// Management route capacity is independent of the tool provider's capacity.
+    /// Use serial when the local catalog supplies no management concurrency.
+    pub management_concurrency: WireConcurrency,
+    /// Open delivery vocabulary keyed by management operation name. Missing
+    /// entries are unary; unknown values are retained but are not subscribable.
+    pub operation_delivery: BTreeMap<String, String>,
+}
+
+impl LocalModule {
+    /// A delivery marker is subscribable only for a management query.
+    pub fn is_watch_operation(&self, op: &str) -> bool {
+        self.operation_delivery
+            .get(op)
+            .is_some_and(|delivery| delivery == "watch")
+            && self.management.as_ref().is_some_and(|surface| {
+                surface
+                    .operations
+                    .iter()
+                    .any(|operation| operation.name == op && operation.kind == WireOpKind::Query)
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -156,14 +177,24 @@ pub struct LocalTool {
 ///
 /// Only surfaces in the peer's allowlist appear. Modules with zero exposed
 /// tools AND zero exposed operations are absent entirely. `management` is
-/// omitted when the peer did not advertise `mgmt-v1`.
+/// omitted without `mgmt-v1`; watch queries are omitted without negotiated
+/// `subscribe-v1`.
 pub fn build_snapshot(
     local: &[LocalModule],
     peer: &Peer,
     verified: bool,
     peer_mgmt_v1: bool,
+    peer_subscribe_v1: bool,
 ) -> Value {
-    build_snapshot_with_exposure(local, peer, verified, &peer.expose, None, peer_mgmt_v1)
+    build_snapshot_with_exposure(
+        local,
+        peer,
+        verified,
+        &peer.expose,
+        None,
+        peer_mgmt_v1,
+        peer_subscribe_v1,
+    )
 }
 
 /// Build a peer-filtered catalog using the same optional org-grant exposure
@@ -176,6 +207,7 @@ pub fn build_snapshot_with_exposure(
     static_expose: &[ExposeEntry],
     org_grant_exposure: Option<&[ExposeEntry]>,
     peer_mgmt_v1: bool,
+    peer_subscribe_v1: bool,
 ) -> Value {
     let exposed_modules = peer.exposed_modules(verified, static_expose, org_grant_exposure);
     let mut modules = Vec::new();
@@ -217,19 +249,24 @@ pub fn build_snapshot_with_exposure(
                     .operations
                     .iter()
                     .filter(|op| {
-                        peer.exposes_operation(
-                            &module.module_id,
-                            &op.name,
-                            verified,
-                            static_expose,
-                            org_grant_exposure,
-                        )
+                        (peer_subscribe_v1 || !module.is_watch_operation(&op.name))
+                            && peer.exposes_operation(
+                                &module.module_id,
+                                &op.name,
+                                verified,
+                                static_expose,
+                                org_grant_exposure,
+                            )
                     })
                     .map(|op| {
-                        json!({
+                        let mut operation = json!({
                             "name": op.name,
                             "kind": op.kind.as_str(),
-                        })
+                        });
+                        if module.is_watch_operation(&op.name) {
+                            operation["delivery"] = json!("watch");
+                        }
+                        operation
                     })
                     .collect();
                 if operations.is_empty() {
@@ -282,7 +319,8 @@ pub fn build_snapshot_with_exposure(
 /// Drop rules (fed-wire §7.1–§7.2):
 /// - unknown FIELDS anywhere → ignored (additive evolution),
 /// - unknown `execution_mode` / non-string name / bad identifier → drop TOOL,
-/// - unknown `kind` / non-string name / bad operation name → drop OPERATION,
+/// - unknown `kind` / non-string name / bad operation name / any `delivery`
+///   field → drop OPERATION (origin-side subscriptions are not supported),
 /// - unknown `concurrency` / bad module_id / invalid conditional tool shape /
 ///   non-object shape → drop MODULE,
 /// - duplicate module_ids / duplicate tool names / duplicate operation names
@@ -402,6 +440,9 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                                 operation: name.to_string(),
                             });
                         }
+                        if operation_obj.contains_key("delivery") {
+                            continue;
+                        }
                         let Some(kind) = operation_obj
                             .get("kind")
                             .and_then(Value::as_str)
@@ -520,6 +561,8 @@ mod tests {
         vec![
             LocalModule {
                 module_id: "stub".into(),
+                management_concurrency: WireConcurrency::Serial,
+                operation_delivery: Default::default(),
                 module_version: "1.0.0".into(),
                 concurrency: Some(WireConcurrency::StatelessParallel),
                 tools: vec![
@@ -552,6 +595,8 @@ mod tests {
             },
             LocalModule {
                 module_id: "aft".into(),
+                management_concurrency: WireConcurrency::Serial,
+                operation_delivery: Default::default(),
                 module_version: "0.39.2".into(),
                 concurrency: Some(WireConcurrency::ModuleManaged),
                 tools: vec![LocalTool {
@@ -564,6 +609,8 @@ mod tests {
             },
             LocalModule {
                 module_id: "quota".into(),
+                management_concurrency: WireConcurrency::Serial,
+                operation_delivery: Default::default(),
                 module_version: "2.0.0".into(),
                 concurrency: None,
                 tools: vec![],
@@ -581,7 +628,7 @@ mod tests {
     #[test]
     fn snapshot_contains_only_exposed_tools_and_modules() {
         let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
-        let snapshot = build_snapshot(&local_catalog(), &peer, true, true);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true, true, false);
 
         let modules = snapshot["modules"].as_array().unwrap();
         // aft has no exposed tools and no management exposure → absent entirely.
@@ -623,6 +670,7 @@ mod tests {
             &peer.expose,
             Some(&org_grant_exposure),
             true,
+            false,
         );
         let modules = snapshot["modules"].as_array().unwrap();
 
@@ -644,7 +692,8 @@ mod tests {
     #[test]
     fn explicit_static_exposure_overrides_boot_peer_for_catalog() {
         let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
-        let empty = build_snapshot_with_exposure(&local_catalog(), &peer, true, &[], None, true);
+        let empty =
+            build_snapshot_with_exposure(&local_catalog(), &peer, true, &[], None, true, false);
         assert!(empty["modules"].as_array().unwrap().is_empty());
         let peer = peer_with_expose(&[]);
         let live = [ExposeEntry::Tool {
@@ -652,14 +701,14 @@ mod tests {
             tool: "stub_echo".into(),
         }];
         let snapshot =
-            build_snapshot_with_exposure(&local_catalog(), &peer, true, &live, None, true);
+            build_snapshot_with_exposure(&local_catalog(), &peer, true, &live, None, true, false);
         assert_eq!(snapshot["modules"][0]["tools"][0]["name"], "stub_echo");
     }
 
     #[test]
     fn deny_all_peer_gets_empty_snapshot() {
         let peer = peer_with_expose(&[]);
-        let snapshot = build_snapshot(&local_catalog(), &peer, true, true);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true, true, false);
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
 
@@ -684,7 +733,7 @@ mod tests {
 
         let mut profile = Profile::parse(&json, own).unwrap();
         let peer = profile.peers.remove(0);
-        let snapshot = build_snapshot(&local_catalog(), &peer, false, true);
+        let snapshot = build_snapshot(&local_catalog(), &peer, false, true, false);
         assert!(peer.exposed_modules(false, &peer.expose, None).is_empty());
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
@@ -696,13 +745,13 @@ mod tests {
             r#"{ "module": "quota", "operation": "usage.get" }"#,
         ]);
 
-        let without_mgmt = build_snapshot(&local_catalog(), &peer, true, false);
+        let without_mgmt = build_snapshot(&local_catalog(), &peer, true, false, false);
         let without_mgmt_modules = without_mgmt["modules"].as_array().unwrap();
         assert_eq!(without_mgmt_modules.len(), 1);
         assert_eq!(without_mgmt_modules[0]["module_id"], "stub");
         assert!(without_mgmt_modules[0].get("management").is_none());
 
-        let with_mgmt = build_snapshot(&local_catalog(), &peer, true, true);
+        let with_mgmt = build_snapshot(&local_catalog(), &peer, true, true, false);
         let modules = with_mgmt["modules"].as_array().unwrap();
         assert_eq!(modules.len(), 2);
         assert_eq!(modules[0]["module_id"], "stub");
@@ -726,7 +775,7 @@ mod tests {
             r#"{ "module": "aft", "tool": "read" }"#,
             r#"{ "module": "quota", "operation": "usage.get" }"#,
         ]);
-        let snapshot = build_snapshot(&local_catalog(), &peer, true, true);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true, true, false);
         let body = serde_json::to_vec(&snapshot).unwrap();
 
         let translated = translate_snapshot(&body).expect("own snapshot translates");
@@ -750,6 +799,116 @@ mod tests {
             translated[2].management.as_ref().unwrap().config_schema["properties"]["window"]
                 ["type"],
             "string"
+        );
+    }
+
+    #[test]
+    fn watch_predicate_requires_a_marked_management_query() {
+        let mut module = local_catalog().remove(0);
+        assert!(!module.is_watch_operation("usage.get"));
+        module.operation_delivery = BTreeMap::from([
+            ("usage.get".into(), "watch".into()),
+            ("usage.reset".into(), "watch".into()),
+            ("stub_echo".into(), "watch".into()),
+            ("missing".into(), "watch".into()),
+        ]);
+        assert!(module.is_watch_operation("usage.get"));
+        assert!(!module.is_watch_operation("usage.reset"));
+        assert!(!module.is_watch_operation("stub_echo"));
+        assert!(!module.is_watch_operation("missing"));
+        module
+            .operation_delivery
+            .insert("usage.get".into(), "future".into());
+        assert!(!module.is_watch_operation("usage.get"));
+        assert_eq!(module.operation_delivery["usage.get"], "future");
+        module
+            .operation_delivery
+            .insert("usage.get".into(), "watch".into());
+        module.management = None;
+        assert!(!module.is_watch_operation("usage.get"));
+    }
+
+    #[test]
+    fn watch_catalog_requires_subscribe_and_management_features() {
+        let peer = peer_with_expose(&[r#"{ "module": "quota", "operation": "usage.get" }"#]);
+        let mut local = local_catalog();
+        local[2]
+            .operation_delivery
+            .insert("usage.get".into(), "watch".into());
+        for (management, subscribe) in [(false, false), (false, true), (true, false)] {
+            let snapshot = build_snapshot(&local, &peer, true, management, subscribe);
+            assert_eq!(
+                snapshot,
+                json!({"modules": []}),
+                "unnegotiated watch must be invisible"
+            );
+        }
+        let snapshot = build_snapshot(&local, &peer, true, true, true);
+        assert_eq!(
+            snapshot["modules"][0]["management"]["operations"],
+            json!([
+                {"name": "usage.get", "kind": "query", "delivery": "watch"}
+            ])
+        );
+    }
+
+    #[test]
+    fn unary_catalog_bytes_omit_unknown_and_invalid_watch_delivery() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            r#"{ "module": "stub", "operation": "usage.reset" }"#,
+        ]);
+        let mut local = local_catalog();
+        let baseline =
+            serde_json::to_vec(&build_snapshot(&local, &peer, true, true, false)).unwrap();
+        let expected = json!({"modules": [{
+            "module_id": "stub", "module_version": "1.0.0",
+            "management": {
+                "operations": [
+                    {"name": "usage.get", "kind": "query"},
+                    {"name": "usage.reset", "kind": "mutate"}
+                ],
+                "config_schema": {"type": "object", "properties": {"limit": {"type": "integer"}}}
+            }
+        }]});
+        assert_eq!(baseline, serde_json::to_vec(&expected).unwrap());
+        local[0].operation_delivery = BTreeMap::from([
+            ("usage.get".into(), "future".into()),
+            ("usage.reset".into(), "watch".into()),
+        ]);
+        for subscribe in [false, true] {
+            let snapshot = build_snapshot(&local, &peer, true, true, subscribe);
+            assert_eq!(
+                serde_json::to_vec(&snapshot).unwrap(),
+                baseline,
+                "only a watch query may change the unary catalog bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_drops_every_present_delivery_value() {
+        let body = json!({"modules": [{
+            "module_id": "quota", "management": {"operations": [
+                {"name": "usage.get", "kind": "query"},
+                {"name": "usage.watch", "kind": "query", "delivery": "watch"},
+                {"name": "usage.future", "kind": "query", "delivery": "future"},
+                {"name": "usage.null", "kind": "query", "delivery": null},
+                {"name": "usage.number", "kind": "query", "delivery": 1}
+            ]}
+        }, {
+            "module_id": "watch_only", "management": {"operations": [
+                {"name": "changes", "kind": "query", "delivery": "watch"}
+            ]}
+        }]});
+        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(
+            modules[0].management.as_ref().unwrap().operations,
+            vec![ManagementOp {
+                name: "usage.get".into(),
+                kind: WireOpKind::Query,
+            }]
         );
     }
 

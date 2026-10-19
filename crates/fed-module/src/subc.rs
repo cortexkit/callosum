@@ -189,7 +189,7 @@ impl CatalogClient {
                 String::from_utf8_lossy(&frame.body).into_owned(),
             ));
         }
-        let response: ClientControlResponse = serde_json::from_slice(&frame.body).map_err(|e| {
+        let response = decode_catalog_response(&frame.body).map_err(|e| {
             CatalogClientError::Rejected(format!("undecodable catalog.list response: {e}"))
         })?;
         let ClientControlResponse::CatalogList {
@@ -353,6 +353,36 @@ impl std::fmt::Display for CatalogClientError {
 
 impl std::error::Error for CatalogClientError {}
 
+fn decode_catalog_response(body: &[u8]) -> Result<ClientControlResponse, serde_json::Error> {
+    let mut response: serde_json::Value = serde_json::from_slice(body)?;
+    if let Some(modules) = response
+        .get_mut("modules")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for module in modules {
+            if let Some(roles) = module
+                .get_mut("roles")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for role in roles {
+                    if role.get("role").and_then(serde_json::Value::as_str)
+                        == Some("management_surface")
+                    {
+                        // The SDK defaults omitted concurrency to module_managed.
+                        // A missing management capacity must instead be serial,
+                        // before typed decoding loses the field's presence.
+                        if let Some(role) = role.as_object_mut() {
+                            role.entry("concurrency")
+                                .or_insert(serde_json::json!("serial"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    serde_json::from_value(response)
+}
+
 fn map_concurrency(c: &Concurrency) -> WireConcurrency {
     match c {
         Concurrency::Serial => WireConcurrency::Serial,
@@ -398,6 +428,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
     let mut concurrency = None;
     let mut tools = Vec::new();
     let mut management = None;
+    let mut management_concurrency = WireConcurrency::Serial;
 
     for role in entry.roles {
         match role {
@@ -422,8 +453,10 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
             ProviderRole::ManagementSurface {
                 operations,
                 config_schema,
+                concurrency: role_concurrency,
                 ..
             } => {
+                management_concurrency = map_concurrency(&role_concurrency);
                 let mapped_ops: Vec<ManagementOp> = operations
                     .into_iter()
                     .map(|operation| ManagementOp {
@@ -450,6 +483,10 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         concurrency,
         tools,
         management,
+        management_concurrency,
+        // The current catalog protocol has no operation-delivery field. Keep
+        // its source here so a typed catalog marker can replace this default.
+        operation_delivery: Default::default(),
     })
 }
 
@@ -1852,6 +1889,10 @@ mod tests {
 
         assert_eq!(module.module_id, "quota");
         assert_eq!(module.concurrency, None);
+        assert_eq!(
+            module.management_concurrency,
+            WireConcurrency::ModuleManaged
+        );
         assert!(module.tools.is_empty());
         let management = module.management.expect("management surface");
         assert_eq!(management.operations.len(), 2);
@@ -1868,15 +1909,52 @@ mod tests {
     fn catalog_entry_merges_tool_and_management_roles() {
         let module = local_module_from_catalog_entry(CatalogEntry::new(
             "quota",
-            vec![tool_role(), management_role(Concurrency::StatelessParallel)],
+            vec![tool_role(), management_role(Concurrency::ModuleManaged)],
             vec![],
         ))
         .expect("mixed module should survive catalog mapping");
 
         assert_eq!(module.concurrency, Some(WireConcurrency::StatelessParallel));
+        assert_eq!(
+            module.management_concurrency,
+            WireConcurrency::ModuleManaged
+        );
         assert_eq!(module.tools.len(), 1);
         assert_eq!(module.tools[0].name, "read");
         assert!(module.management.is_some());
+    }
+
+    #[test]
+    fn catalog_entry_missing_management_concurrency_is_serial() {
+        let mut entry = serde_json::to_value(CatalogEntry::new(
+            "quota",
+            vec![management_role(Concurrency::ModuleManaged)],
+            vec![],
+        ))
+        .unwrap();
+        entry["roles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("concurrency");
+        let body = serde_json::to_vec(
+            &json!({"op": "catalog.list", "generation": 1, "modules": [entry], "subc_ops": []}),
+        )
+        .unwrap();
+        let ClientControlResponse::CatalogList { mut modules, .. } =
+            decode_catalog_response(&body).unwrap()
+        else {
+            panic!("catalog.list response expected");
+        };
+        let module = local_module_from_catalog_entry(modules.remove(0)).unwrap();
+        assert_eq!(module.management_concurrency, WireConcurrency::Serial);
+        let tools_only =
+            local_module_from_catalog_entry(CatalogEntry::new("tools", vec![tool_role()], vec![]))
+                .unwrap();
+        assert_eq!(tools_only.management_concurrency, WireConcurrency::Serial);
+        assert_eq!(
+            tools_only.concurrency,
+            Some(WireConcurrency::StatelessParallel)
+        );
     }
 
     #[test]

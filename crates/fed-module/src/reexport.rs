@@ -36,25 +36,60 @@ impl std::fmt::Display for CatalogCapViolation {
 }
 
 pub(crate) fn validate_class_a(modules: &[RemoteModule]) -> Result<(), CatalogCapViolation> {
-    if modules.len() > CLASS_A_MODULES_PER_PEER {
+    validate_class_a_counts(
+        modules.len(),
+        modules.iter().map(|module| {
+            (
+                module.tools.len(),
+                module
+                    .management
+                    .as_ref()
+                    .map_or(0, |surface| surface.operations.len()),
+            )
+        }),
+    )
+}
+
+/// Count the actual outbound operations, including watches that the receive
+/// translator deliberately drops because they cannot be re-exported.
+pub(crate) fn validate_outbound_class_a(
+    snapshot: &serde_json::Value,
+) -> Result<(), CatalogCapViolation> {
+    let modules = snapshot["modules"]
+        .as_array()
+        .expect("locally built catalog has modules");
+    validate_class_a_counts(
+        modules.len(),
+        modules.iter().map(|module| {
+            (
+                module["tools"].as_array().map_or(0, Vec::len),
+                module["management"]["operations"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+            )
+        }),
+    )
+}
+
+fn validate_class_a_counts(
+    module_count: usize,
+    counts: impl Iterator<Item = (usize, usize)>,
+) -> Result<(), CatalogCapViolation> {
+    if module_count > CLASS_A_MODULES_PER_PEER {
         return Err(CatalogCapViolation {
             dimension: "modules_per_peer",
-            observed: modules.len(),
+            observed: module_count,
             limit: CLASS_A_MODULES_PER_PEER,
         });
     }
-    for module in modules {
-        if module.tools.len() > CLASS_A_TOOLS_PER_MODULE {
+    for (tools, operations) in counts {
+        if tools > CLASS_A_TOOLS_PER_MODULE {
             return Err(CatalogCapViolation {
                 dimension: "tools_per_module",
-                observed: module.tools.len(),
+                observed: tools,
                 limit: CLASS_A_TOOLS_PER_MODULE,
             });
         }
-        let operations = module
-            .management
-            .as_ref()
-            .map_or(0, |management| management.operations.len());
         if operations > CLASS_A_OPERATIONS_PER_MODULE {
             return Err(CatalogCapViolation {
                 dimension: "operations_per_module",
@@ -235,6 +270,60 @@ mod tests {
     };
     use serde_json::json;
     use subc_protocol::manifest::ManagementOperationKind;
+
+    #[test]
+    fn outbound_caps_count_watch_operations_and_watch_only_modules() {
+        let watch_module = json!({"module_id": "quota", "management": {"operations": [
+            {"name": "usage.watch", "kind": "query", "delivery": "watch"}
+        ]}});
+        let too_many_modules =
+            json!({"modules": vec![watch_module.clone(); CLASS_A_MODULES_PER_PEER + 1]});
+        assert_eq!(
+            validate_outbound_class_a(&too_many_modules)
+                .unwrap_err()
+                .dimension,
+            "modules_per_peer"
+        );
+        let mut too_many_operations = json!({"modules": [watch_module]});
+        too_many_operations["modules"][0]["management"]["operations"] = json!(vec![
+            json!({"name": "changes", "kind": "query", "delivery": "watch"});
+            CLASS_A_OPERATIONS_PER_MODULE
+                + 1
+        ]);
+        assert_eq!(
+            validate_outbound_class_a(&too_many_operations)
+                .unwrap_err()
+                .dimension,
+            "operations_per_module"
+        );
+    }
+
+    #[test]
+    fn remote_watch_catalog_reexports_only_unary_operations() {
+        let body = json!({"modules": [{
+            "module_id": "quota", "module_version": "1",
+            "management": {"operations": [
+                {"name": "usage.get", "kind": "query"},
+                {"name": "usage.watch", "kind": "query", "delivery": "watch"},
+                {"name": "usage.future", "kind": "query", "delivery": "future"}
+            ]}
+        }]});
+        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(modules.len(), 1);
+        let manifest = reexport_manifest("abc123", &modules[0]);
+        assert_eq!(manifest.module_id, "fed:abc123:quota");
+        let ProviderRole::ManagementSurface { operations, .. } = &manifest.provides[0] else {
+            panic!("the unary management surface must be re-exported");
+        };
+        assert_eq!(
+            operations
+                .iter()
+                .map(|op| op.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["usage.get"],
+            "remote delivery-marked operations must not be re-exported"
+        );
+    }
 
     /// The re-export manifest describes a module on ANOTHER machine, so trust
     /// tier and bindings must stay absent: any value here is a fabrication
