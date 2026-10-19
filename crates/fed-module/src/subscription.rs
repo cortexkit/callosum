@@ -319,7 +319,8 @@ impl Drop for SubscriptionSlot {
         let routes = Arc::clone(&self.routes);
         runtime.spawn(async move {
             let _exclusive = lock.write().await;
-            // A subscribe admitted since the release keeps the route open.
+            // A subscribe admitted after this slot was given back keeps the
+            // route open: it counts on the route again, so it is not idle.
             if !limits.route_idle(&peer_fp, &module, &lock) {
                 return;
             }
@@ -629,7 +630,24 @@ impl SubscriptionRelay {
         }
     }
 
-    /// The admission checks, in order. The first failure answers.
+    /// The admission checks, in order; the first failure answers:
+    ///
+    /// 1. the peer is verified (`fed_not_exposed`);
+    /// 2. the membership gate is open and neither a daemon drain nor a
+    ///    rotation drain is under way (`fed_target_unavailable`);
+    /// 3. the module is configured for the peer (`fed_unknown_module`);
+    /// 4. a local catalog is held and lists the module (`fed_target_unavailable`);
+    /// 5. exposure is determinate (`fed_target_unavailable`);
+    /// 6. the operation is exposed and not on the never-federate list
+    ///    (`fed_not_exposed`);
+    /// 7. the operation is a watch (`fed_not_exposed`);
+    /// 8. the module is not serial (`fed_not_exposed`);
+    /// 9. the body is one strict-JSON value (`fed_bad_call`);
+    /// 10. a token was available and the peer and route are under their caps
+    ///     (`fed_subscription_limit`).
+    ///
+    /// Check 11, the module accepting (`fed_target_unavailable`), happens in
+    /// [`SubscriptionRelay::dispatch`].
     fn admit(&self, module: &str, op: &str, body: &[u8]) -> Result<Admitted, &'static str> {
         let snapshot = self.authority.snapshot();
         if !snapshot.effective_verified {
@@ -1068,7 +1086,13 @@ pub(crate) mod test_support {
 
         pub(crate) async fn wait_requests(&self, count: usize) {
             let mut seen = self.seen.subscribe();
-            seen.wait_for(|seen| *seen >= count).await.unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                seen.wait_for(|seen| *seen >= count),
+            )
+            .await
+            .expect("the module never received the subscribe")
+            .unwrap();
         }
 
         pub(crate) fn watch_count(&self) -> usize {
@@ -1085,7 +1109,13 @@ pub(crate) mod test_support {
 
         pub(crate) async fn wait_closes(&self, count: usize) {
             let mut closes = self.closes.subscribe();
-            closes.wait_for(|closes| *closes >= count).await.unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                closes.wait_for(|closes| *closes >= count),
+            )
+            .await
+            .expect("the watch route was never closed")
+            .unwrap();
         }
     }
 
@@ -1538,21 +1568,30 @@ mod tests {
         }
     }
 
-    // Admission table, row 1: the peer is verified.
-    #[tokio::test]
+    // Admission check 1 (see `SubscriptionRelay::admit`): an unverified peer is
+    // refused. Its subscribes take no open-rate tokens, so they cannot spend a
+    // verified session's burst.
+    #[tokio::test(start_paused = true)]
     async fn unverified_peer_is_refused_not_exposed_without_dispatch() {
         let mut fixture = Fixture::new(16);
         fixture
             .authority
             .change(|authority| authority.effective_verified = false);
-        fixture.subscribe(1).await;
+        for id in 0..=OPEN_RATE_MIN_BURST {
+            fixture.subscribe(id).await;
+            fixture
+                .expect_refused_undispatched(id, FED_NOT_EXPOSED)
+                .await;
+        }
         fixture
-            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
-            .await;
+            .authority
+            .change(|authority| authority.effective_verified = true);
+        fixture.subscribe(100).await;
+        fixture.expect_open(100).await;
         fixture.cleanup();
     }
 
-    // Row 2: membership gate open, no daemon drain, no rotation drain.
+    // Admission check 2: a closed membership gate and a daemon drain each refuse.
     #[tokio::test]
     async fn closed_serving_gate_or_daemon_drain_is_refused_target_unavailable() {
         let mut fixture = Fixture::new(16);
@@ -1572,7 +1611,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 3: the module is configured for the peer.
+    // Admission check 3: a module the peer's exposure does not name is refused.
     #[tokio::test]
     async fn unconfigured_module_is_refused_unknown_module() {
         let mut fixture = Fixture::new(16);
@@ -1583,7 +1622,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 4: a local catalog is held and the module is in it.
+    // Admission check 4: no local catalog, or one without the module, refuses.
     #[tokio::test]
     async fn missing_catalog_or_module_is_refused_target_unavailable() {
         let mut fixture = Fixture::new(16);
@@ -1604,7 +1643,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 5: exposure is determinate.
+    // Admission check 5: indeterminate exposure refuses.
     #[tokio::test]
     async fn indeterminate_exposure_is_refused_target_unavailable() {
         let mut fixture = Fixture::new(16);
@@ -1618,7 +1657,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 6: the operation is exposed.
+    // Admission check 6: a watch the peer's exposure does not list is refused.
     #[tokio::test]
     async fn unexposed_operation_is_refused_not_exposed() {
         let mut fixture = Fixture::new(16);
@@ -1634,7 +1673,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 6: an org grant takes precedence, and `Some([])` denies everything
+    // Admission check 6: an org grant takes precedence, and `Some([])` denies everything
     // the static profile exposes.
     #[tokio::test]
     async fn empty_org_grant_denies_a_statically_exposed_watch() {
@@ -1649,7 +1688,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 6: the never-federate list holds even when the profile exposes it.
+    // Admission check 6: the never-federate list holds even when the profile exposes it.
     #[tokio::test]
     async fn never_federated_operation_is_refused_not_exposed() {
         let op = crate::forwarder::PEER_KEYS_READ_OPERATION;
@@ -1671,7 +1710,8 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 7: the operation is a watch; unary and unknown deliveries are not.
+    // Admission check 7: an operation that is not a watch is refused, both a
+    // unary one and one with an unknown delivery value.
     #[tokio::test]
     async fn operation_that_is_not_a_watch_is_refused_not_exposed() {
         let mut fixture = Fixture::new(16);
@@ -1686,7 +1726,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 8: the module is not serial, including a management-only module
+    // Admission check 8: a serial module is refused, including a management-only module
     // whose missing management concurrency was recorded as serial.
     #[tokio::test]
     async fn serial_management_only_module_is_refused_not_exposed() {
@@ -1701,16 +1741,18 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 9: the body is one strict-JSON value.
+    // Admission check 9: a body that is not one strict-JSON value is refused.
     #[tokio::test]
     async fn empty_or_non_strict_body_is_refused_bad_call() {
         let mut fixture = Fixture::new(64);
-        let bodies: [&[u8]; 7] = [
+        let bodies: [&[u8]; 8] = [
             b"",
             b"   ",
             br#"{"a":1,"a":2}"#,
             br#"{"a":{"b":1,"b":2}}"#,
             br#"1,"method":"usage.get""#,
+            // Strict once spliced, but adds a member beside `params`.
+            br#"1,"extra":2"#,
             b"not json",
             b"\x00\xff\x80",
         ];
@@ -1747,23 +1789,42 @@ mod tests {
         );
     }
 
-    // Row 10: max_subscriptions counts pending subscriptions.
+    // Admission check 10: max_subscriptions counts pending subscriptions, across the
+    // peer's modules (the third subscribe goes to a module whose route is
+    // empty, so only the peer-wide limit can refuse it).
     #[tokio::test]
     async fn pending_subscriptions_count_toward_max_subscriptions() {
-        let mut fixture = Fixture::new(2);
+        let expose = vec![operation(MODULE, WATCH), operation("meter", WATCH)];
+        let mut fixture = Fixture::session(
+            peer(&expose, 2),
+            SubscriptionLimits::new(),
+            ScriptedAuthority::verified(expose),
+            catalog(vec![
+                module(
+                    MODULE,
+                    &[(WATCH, Some("watch"))],
+                    WireConcurrency::ModuleManaged,
+                ),
+                module(
+                    "meter",
+                    &[(WATCH, Some("watch"))],
+                    WireConcurrency::ModuleManaged,
+                ),
+            ]),
+        );
         let _held = fixture.routes.hold();
         fixture.subscribe(1).await;
         fixture.subscribe(2).await;
         fixture.routes.wait_requests(2).await;
         assert_eq!(fixture.limits.live(&fixture.fp()), 2);
-        fixture.subscribe(3).await;
+        fixture.subscribe_to(3, "meter", WATCH, BODY).await;
         fixture.expect_refused(3, FED_SUBSCRIPTION_LIMIT).await;
         assert_eq!(fixture.routes.requests().len(), 2, "nothing dispatched");
         fixture.nothing_sent();
         fixture.cleanup();
     }
 
-    // Row 10: the watch route cap is min(max_subscriptions, window - 4).
+    // Admission check 10: the watch route cap is min(max_subscriptions, window - 4).
     #[tokio::test]
     async fn module_managed_route_is_capped_at_window_less_headroom() {
         for max in [16_u64, 30, 64] {
@@ -1801,7 +1862,7 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Row 10: the open-rate bucket holds max(30, max_subscriptions) tokens and
+    // Admission check 10: the open-rate bucket holds max(30, max_subscriptions) tokens and
     // refills 0.5 a second. The module refuses every subscribe here so no
     // subscription stays live and only the bucket can refuse.
     #[tokio::test(start_paused = true)]
@@ -1892,7 +1953,7 @@ mod tests {
         reconnected.cleanup();
     }
 
-    // Row 11: the module's own refusal is not relayed.
+    // Admission check 11: the module's own refusal is not relayed.
     #[tokio::test]
     async fn module_refusal_is_answered_target_unavailable_and_releases_its_slot() {
         let mut fixture = Fixture::new(16);

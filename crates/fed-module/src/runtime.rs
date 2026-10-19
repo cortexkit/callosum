@@ -32648,8 +32648,10 @@ mod tests {
         harness.cleanup();
     }
 
-    // The recheck after the module accepts reads the live peer admission: an
-    // org grant that withdraws the watch while the module decides fails it.
+    // After the module accepts, the subscription's authority is rechecked
+    // against the live peer admission. An org grant that withdraws the watch
+    // while the module decides makes that recheck fail, so the subscription is
+    // refused instead of opened.
     #[tokio::test]
     async fn withdrawn_admission_authority_during_acceptance_refuses_not_exposed() {
         use crate::subscription::test_support::ScriptedRoutes;
@@ -32713,6 +32715,67 @@ mod tests {
             0
         );
         drop(relay);
+        drop(session);
+        harness.cleanup();
+    }
+
+    // Two sessions of one peer draw on the same process-wide limits, so the
+    // second session cannot open past the peer's max_subscriptions.
+    #[tokio::test]
+    async fn a_peers_sessions_share_its_subscription_limits() {
+        use crate::subscription::test_support::ScriptedRoutes;
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let exposure = [ExposeEntry::Operation {
+            module: "quota".into(),
+            operation: "usage.watch".into(),
+        }];
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut module = sender_local_module("quota".into(), vec![], vec!["usage.watch".into()]);
+        module
+            .operation_delivery
+            .insert("usage.watch".into(), "watch".into());
+        module.management_concurrency = fed_core::catalog::WireConcurrency::StatelessParallel;
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(sender_local_catalog(1, vec![module])))));
+        let max = session.peer.max_subscriptions;
+        let relays: Vec<_> = (0..2)
+            .map(|_| {
+                session_subscription_relay_with_routes(
+                    &session.shared,
+                    &session.peer,
+                    &session.negotiated,
+                    &session.handle,
+                    &session.link.admission,
+                    session.admission_generation,
+                    ScriptedRoutes::new(),
+                )
+            })
+            .collect();
+        for id in 0..max {
+            relays[0]
+                .on_subscribe(id, "quota".into(), "usage.watch".into(), b"{}".to_vec())
+                .await;
+            assert_eq!(
+                harness.next_peer_catalog_frame().await.header,
+                FedHeader::Open { id }
+            );
+        }
+        relays[1]
+            .on_subscribe(0, "quota".into(), "usage.watch".into(), b"{}".to_vec())
+            .await;
+        assert_eq!(
+            harness.next_peer_catalog_frame().await.header,
+            FedHeader::SubscriptionRefused {
+                id: 0,
+                code: "fed_subscription_limit".into()
+            }
+        );
+        drop(relays);
         drop(session);
         harness.cleanup();
     }
