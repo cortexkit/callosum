@@ -140,6 +140,36 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/fed-subscriptions-v1/README.md": {
+        "sha256": "e1819e624186b7afb2635b8ab2f81233981ca637c79e2a8e2949e8cea1a4ff37",
+        "source_repo": "subconscious@fadfdcf14175622157681d739806d11a256d8991 (fed-subscriptions-v1)",
+        "source_path": "vectors/fed-subscriptions-v1/README.md",
+    },
+    "test-vectors/fed-subscriptions-v1/SHA256SUMS": {
+        "sha256": "db7d26a264f2650fc9930f4c3eb7354126418a39a6908cd3fa70526e2f8a1ceb",
+        "source_repo": "subconscious@fadfdcf14175622157681d739806d11a256d8991 (fed-subscriptions-v1)",
+        "source_path": "vectors/fed-subscriptions-v1/SHA256SUMS",
+    },
+    "test-vectors/fed-subscriptions-v1/frames.json": {
+        "sha256": "92b3be4b40cbe40064271f6b7ccb911c3066345032983907ff1820323656d978",
+        "source_repo": "subconscious@fadfdcf14175622157681d739806d11a256d8991 (fed-subscriptions-v1)",
+        "source_path": "vectors/fed-subscriptions-v1/frames.json",
+    },
+    "test-vectors/fed-subscriptions-v1/sessions.json": {
+        "sha256": "aef0edb2a8ba45a4abb7ccdba54a0eee1f0bc2c12e385d25923ad04e337e3bd3",
+        "source_repo": "subconscious@fadfdcf14175622157681d739806d11a256d8991 (fed-subscriptions-v1)",
+        "source_path": "vectors/fed-subscriptions-v1/sessions.json",
+    },
+    "test-vectors/fed-subscriptions-v1/generate.py": {
+        "sha256": "edfeb4d9d16aa56dba5d9292dd6b3b2d963e8d8eab80fd6ee0d171fce6522737",
+        "source_repo": "subconscious@fadfdcf14175622157681d739806d11a256d8991 (fed-subscriptions-v1)",
+        "source_path": "vectors/fed-subscriptions-v1/generate.py",
+    },
+    "test-vectors/fed-subscriptions-v1/requirements.txt": {
+        "sha256": "94e8b10886a5f0c4d73c5890b6b35def0a04966217f147bc1d2528819c80bf1e",
+        "source_repo": "subconscious@fadfdcf14175622157681d739806d11a256d8991 (fed-subscriptions-v1)",
+        "source_path": "vectors/fed-subscriptions-v1/requirements.txt",
+    },
     "test-vectors/fed-pairing-v1/README.md": {
         "sha256": "7ddef7289b1940c7929b3c1b6b5c3490a4399a048374502e50ebcbdd53820726",
         "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
@@ -218,6 +248,21 @@ BASE64_SEGMENT = re.compile(r"[A-Za-z0-9_-]{16,}")
 # anything resembling an id would flag prose and produce the mass-failure mode
 # this script refuses elsewhere.
 MODULE_KEYS = ("module", "module_id")
+
+# These literal grammar probes are not fleet names. Their exemption belongs to
+# this digest-pinned corpus only; the same strings elsewhere still signal drift.
+SCOPED_SCENARIO_IDS = {
+    "test-vectors/fed-subscriptions-v1/frames.json": {
+        "", "a/b!", "bad name", "bad.name", "bad:name", "café",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    },
+}
+
+
+def unrecognized_module_ids(relative: str, found: list[str]) -> list[str]:
+    scoped = SCOPED_SCENARIO_IDS.get(relative, set())
+    return [i for i in found if i not in ALLOWED_MODULE_IDS
+            and i not in SYNTHETIC_SCENARIO_IDS and i not in scoped]
 
 
 def b64url_decode(segment: str) -> bytes | None:
@@ -334,6 +379,13 @@ def build_self_test_tokens() -> tuple[str, str]:
 def run_self_test() -> list[str]:
     """Prove each mechanism finds its own planted carrier. Returns failures."""
     failures: list[str] = []
+    for corpus, probes in SCOPED_SCENARIO_IDS.items():
+        for probe in probes:
+            if unrecognized_module_ids(corpus, [probe]):
+                failures.append(f"self-test: grammar probe {probe!r} rejected in {corpus}")
+            for other in VENDORED_FILES.keys() - {corpus}:
+                if unrecognized_module_ids(other, [probe]) != [probe]:
+                    failures.append(f"self-test: grammar probe {probe!r} escaped its path into {other}")
     signed, unsigned = build_self_test_tokens()
 
     signed_blob = json.dumps({"a2": signed})
@@ -454,11 +506,7 @@ def main() -> int:
             found = sorted(set(walk) | set(sweep) | set(plain))
             total_ids += len(found)
             live_ids_seen += len([i for i in found if i in ALLOWED_MODULE_IDS])
-            unknown = [
-                i
-                for i in found
-                if i not in ALLOWED_MODULE_IDS and i not in SYNTHETIC_SCENARIO_IDS
-            ]
+            unknown = unrecognized_module_ids(os.path.relpath(path, REPO_ROOT).replace(os.sep, "/"), found)
             if unknown:
                 failures.append(
                     f"{path}: module id(s) not on the live allowlist: {unknown}"

@@ -6988,6 +6988,7 @@ fn clone_profile_peer(peer: &Peer) -> Peer {
         bind_identity: peer.bind_identity.clone(),
         max_body_bytes: peer.max_body_bytes,
         max_in_flight: peer.max_in_flight,
+        max_subscriptions: peer.max_subscriptions,
         keepalive_interval_ms: peer.keepalive_interval_ms,
         default_deadline_ms: peer.default_deadline_ms,
         ledger_retention_grace_ms: peer.ledger_retention_grace_ms,
@@ -7018,6 +7019,7 @@ fn synthetic_peer_from_registry(shared: &Shared, pubkey: PublicKey, row: &Regist
         bind_identity,
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+        max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
         keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
         default_deadline_ms: DEFAULT_DEADLINE_MS,
         ledger_retention_grace_ms: DEFAULT_LEDGER_RETENTION_GRACE_MS,
@@ -14099,6 +14101,7 @@ impl SessionPreparation {
             return None;
         }
         let ours = HelloParams {
+            max_subscriptions: peer.max_subscriptions,
             max_body_bytes: peer.max_body_bytes,
             max_in_flight: peer.max_in_flight,
             keepalive_interval_ms: peer.keepalive_interval_ms,
@@ -16833,6 +16836,28 @@ impl PeerSession {
         outputs: &mut mpsc::Receiver<OutboundCallFrame>,
     ) -> PeerSessionState {
         match frame.header {
+            FedHeader::Subscribe { id, .. } => {
+                let header =
+                    fed_core::frame::subscription_header(&FedHeader::SubscriptionRefused {
+                        id,
+                        code: "fed_target_unavailable".into(),
+                    })
+                    .expect("valid subscription refusal");
+                let _ = self
+                    .handle
+                    .send(OutboundFrame {
+                        header_json: header,
+                        body: Vec::new(),
+                    })
+                    .await;
+            }
+            FedHeader::Unsubscribe { .. } => {}
+            FedHeader::Open { .. }
+            | FedHeader::SubscriptionRefused { .. }
+            | FedHeader::Notice { .. }
+            | FedHeader::End { .. } => {
+                return self.begin_protocol_close().await;
+            }
             FedHeader::Call {
                 effect,
                 module,
@@ -23836,6 +23861,7 @@ mod tests {
         keepalive_interval_ms: u64,
     ) -> HelloParams {
         HelloParams {
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
             keepalive_interval_ms,
@@ -24582,6 +24608,7 @@ mod tests {
             },
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
             default_deadline_ms: DEFAULT_DEADLINE_MS,
             ledger_retention_grace_ms: DEFAULT_LEDGER_RETENTION_GRACE_MS,
@@ -44256,6 +44283,7 @@ mod n1_identity_tests {
 
     fn remote_params() -> HelloParams {
         HelloParams {
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             keepalive_interval_ms: 15_000,

@@ -164,6 +164,28 @@ pub struct EffectStatusListItem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FedHeader {
     Hello(HelloHeader),
+    Subscribe {
+        id: u64,
+        module: String,
+        op: String,
+    },
+    Open {
+        id: u64,
+    },
+    SubscriptionRefused {
+        id: u64,
+        code: String,
+    },
+    Notice {
+        id: u64,
+    },
+    End {
+        id: u64,
+        reason: String,
+    },
+    Unsubscribe {
+        id: u64,
+    },
     Bye {
         code: String,
         message: Option<String>,
@@ -222,9 +244,25 @@ pub enum FedHeader {
 }
 
 impl FedHeader {
+    /// Subscription traffic is asymmetric: only origins send subscribe/unsubscribe.
+    /// Non-subscription types have their own direction rules at the caller.
+    pub fn subscription_direction_allowed(&self, receiving_server: bool) -> bool {
+        match self {
+            Self::Subscribe { .. } | Self::Unsubscribe { .. } => receiving_server,
+            Self::Open { .. }
+            | Self::SubscriptionRefused { .. }
+            | Self::Notice { .. }
+            | Self::End { .. } => !receiving_server,
+            _ => true,
+        }
+    }
+
     /// Whether this specific header value allows a non-empty body.
     pub fn allows_nonempty_body(&self) -> bool {
         match self {
+            Self::Subscribe { .. } | Self::Notice { .. } => true,
+            // Unknown reasons retain their opaque payload for forward compatibility.
+            Self::End { reason, .. } => !known_bodyless_end(reason),
             Self::Catalog { .. } | Self::Call { .. } | Self::Unknown { .. } => true,
             Self::CallFrame { body_omitted, .. } => !*body_omitted,
             Self::EffectStatusListResult { busy, .. } => !*busy,
@@ -268,6 +306,8 @@ pub struct HelloHeader {
     pub features: Vec<String>,
     pub max_body_bytes: u64,
     pub max_in_flight: u64,
+    /// Kept raw so invalid caps receive `fed_limits_unsupported`, not a schema error.
+    pub max_subscriptions: Option<Value>,
     pub keepalive_interval_ms: u64,
     pub incarnation: String,
     pub ledger_epoch: String,
@@ -641,6 +681,7 @@ impl HelloHeader {
             MIN_MAX_IN_FLIGHT,
             MAX_MAX_IN_FLIGHT,
         )?;
+        self.validate_subscription_limit(false)?;
         range(
             "keepalive_interval_ms",
             self.keepalive_interval_ms,
@@ -700,6 +741,23 @@ impl HelloHeader {
         })
     }
 
+    /// A negotiated serving hello must announce its cap. Origin-only peers may
+    /// omit it; any cap they do send is still checked, including on legacy hellos.
+    pub fn validate_subscription_limit(&self, require_cap: bool) -> Result<(), HelloRangeError> {
+        let valid = match &self.max_subscriptions {
+            None => !require_cap,
+            Some(value) => value.as_u64().is_some_and(|cap| {
+                (crate::profile::MIN_MAX_SUBSCRIPTIONS..=crate::profile::MAX_MAX_SUBSCRIPTIONS)
+                    .contains(&cap)
+            }),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(HelloRangeError::BadMaxSubscriptions)
+        }
+    }
+
     /// Effective inner version: highest common entry (fed-wire §6), or None →
     /// `bye {code:"fed_version_unsupported"}`.
     pub fn negotiate_version(&self, ours: &[u64]) -> Option<u64> {
@@ -715,6 +773,7 @@ impl HelloHeader {
 pub enum HelloRangeError {
     OutOfRange { field: &'static str, value: u64 },
     BadVersions,
+    BadMaxSubscriptions,
     TooManyFeatures,
     DeviceNameTooLong,
     BadIncarnation,
@@ -727,6 +786,9 @@ pub enum HelloRangeError {
 impl fmt::Display for HelloRangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BadMaxSubscriptions => {
+                write!(f, "hello max_subscriptions must be an integer in 1..=64")
+            }
             Self::OutOfRange { field, value } => {
                 write!(f, "hello {field} = {value} outside the accepted range")
             }
@@ -790,6 +852,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             features: require_str_array(obj, "features")?,
             max_body_bytes: require_safe_int(obj, "max_body_bytes")?,
             max_in_flight: require_safe_int(obj, "max_in_flight")?,
+            max_subscriptions: obj.get("max_subscriptions").cloned(),
             keepalive_interval_ms: require_safe_int(obj, "keepalive_interval_ms")?,
             incarnation: require_str(obj, "incarnation")?.to_string(),
             // Presence and type only. Emptiness is a range check in
@@ -803,6 +866,48 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             key_record: obj.get("key_record").cloned(),
             key_record_seen: obj.get("key_record_seen").cloned(),
         }),
+        "subscribe" | "open" | "subscription_refused" | "notice" | "end" | "unsubscribe" => {
+            let keys: &[&str] = match type_name {
+                "subscribe" => &["type", "id", "module", "op"],
+                "subscription_refused" => &["type", "id", "code"],
+                "end" => &["type", "id", "reason"],
+                _ => &["type", "id"],
+            };
+            if obj.keys().any(|key| !keys.contains(&key.as_str())) {
+                return Err(HeaderError::FieldRange {
+                    field: "header keys",
+                });
+            }
+            let id = require_safe_int(obj, "id")?;
+            match type_name {
+                "subscribe" => {
+                    let module = require_str(obj, "module")?;
+                    let op = require_str(obj, "op")?;
+                    if !crate::profile::valid_identifier(module) {
+                        return Err(HeaderError::FieldRange { field: "module" });
+                    }
+                    if !crate::profile::valid_operation_name(op) {
+                        return Err(HeaderError::FieldRange { field: "op" });
+                    }
+                    FedHeader::Subscribe {
+                        id,
+                        module: module.into(),
+                        op: op.into(),
+                    }
+                }
+                "open" => FedHeader::Open { id },
+                "subscription_refused" => FedHeader::SubscriptionRefused {
+                    id,
+                    code: require_nonempty_str(obj, "code")?.into(),
+                },
+                "notice" => FedHeader::Notice { id },
+                "end" => FedHeader::End {
+                    id,
+                    reason: require_nonempty_str(obj, "reason")?.into(),
+                },
+                _ => FedHeader::Unsubscribe { id },
+            }
+        }
         "bye" => FedHeader::Bye {
             code: require_str(obj, "code")?.to_string(),
             message: optional_str(obj, "message")?.map(str::to_string),
@@ -931,6 +1036,84 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
 }
 
 type Obj = serde_json::Map<String, Value>;
+
+fn known_bodyless_end(reason: &str) -> bool {
+    matches!(
+        reason,
+        "completed"
+            | "unsubscribed"
+            | "lagged"
+            | "module_restarted"
+            | "not_exposed"
+            | "revoked"
+            | "rotating"
+            | "draining"
+    )
+}
+
+/// Encode the exact subscription header schema, preserving decimal safe-integer IDs.
+pub fn subscription_header(header: &FedHeader) -> Result<Vec<u8>, HeaderError> {
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Wire<'a> {
+        Subscribe {
+            id: u64,
+            module: &'a str,
+            op: &'a str,
+        },
+        Open {
+            id: u64,
+        },
+        SubscriptionRefused {
+            id: u64,
+            code: &'a str,
+        },
+        Notice {
+            id: u64,
+        },
+        End {
+            id: u64,
+            reason: &'a str,
+        },
+        Unsubscribe {
+            id: u64,
+        },
+    }
+    let wire = match header {
+        FedHeader::Subscribe { id, module, op } => Wire::Subscribe {
+            id: *id,
+            module,
+            op,
+        },
+        FedHeader::Open { id } => Wire::Open { id: *id },
+        FedHeader::SubscriptionRefused { id, code } => Wire::SubscriptionRefused { id: *id, code },
+        FedHeader::Notice { id } => Wire::Notice { id: *id },
+        FedHeader::End { id, reason } => Wire::End { id: *id, reason },
+        FedHeader::Unsubscribe { id } => Wire::Unsubscribe { id: *id },
+        _ => return Err(HeaderError::FieldRange { field: "type" }),
+    };
+    let bytes = serde_json::to_vec(&wire).expect("subscription header serialization cannot fail");
+    parse_header(&bytes)?;
+    Ok(bytes)
+}
+
+fn validate_subscription_body(header: &FedHeader, body: &[u8]) -> Result<(), FrameError> {
+    if matches!(header, FedHeader::End { reason, .. } if reason == "module_error") {
+        let valid = strict_json::parse(body).ok().is_some_and(|value| {
+            let obj = value.as_object().expect("strict parse guarantees object");
+            obj.get("code")
+                .and_then(Value::as_str)
+                .is_some_and(|code| !code.is_empty())
+                && obj.get("message").is_none_or(Value::is_string)
+        });
+        if !valid {
+            return Err(FrameError::Header(HeaderError::FieldRange {
+                field: "module_error body",
+            }));
+        }
+    }
+    Ok(())
+}
 
 fn require_query_id(obj: &Obj) -> Result<u64, HeaderError> {
     require_safe_int(obj, "query_id").map_err(|err| match err {
@@ -1445,6 +1628,9 @@ impl FrameAssembler {
                     if body_len > effective_body_cap {
                         return Err(FrameError::BodyTooLarge { declared: body_len });
                     }
+                    if body_len == 0 {
+                        validate_subscription_body(&header, &[])?;
+                    }
                     if body_len > 0 && !header.allows_nonempty_body()
                         || header
                             .declared_body_len()
@@ -1457,6 +1643,7 @@ impl FrameAssembler {
                     self.state = AssemblerState::BodyPending { header, body_len };
                 }
                 AssemblerState::Body { header, .. } => {
+                    validate_subscription_body(&header, &self.body_buf)?;
                     frames.push(FedFrame {
                         header,
                         body: std::mem::take(&mut self.body_buf),
@@ -1504,6 +1691,12 @@ fn reserve_for_received(buffer: &mut Vec<u8>, declared_len: usize, incoming_len:
 
 fn header_type_name(header: &FedHeader) -> String {
     match header {
+        FedHeader::Subscribe { .. } => "subscribe".into(),
+        FedHeader::Open { .. } => "open".into(),
+        FedHeader::SubscriptionRefused { .. } => "subscription_refused".into(),
+        FedHeader::Notice { .. } => "notice".into(),
+        FedHeader::End { .. } => "end".into(),
+        FedHeader::Unsubscribe { .. } => "unsubscribe".into(),
         FedHeader::Hello(_) => "hello".to_string(),
         FedHeader::Bye { .. } => "bye".to_string(),
         FedHeader::Keepalive { .. } => "keepalive".to_string(),
@@ -2393,6 +2586,7 @@ mod tests {
             features: vec![],
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
+            max_subscriptions: None,
             keepalive_interval_ms: 15_000,
             incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
             ledger_epoch: "epoch-a".to_string(),

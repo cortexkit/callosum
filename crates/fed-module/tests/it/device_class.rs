@@ -307,6 +307,7 @@ async fn assert_session_stamp(
         &rig.peer_key,
         &rig.serving_public_key,
         HelloParams {
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
             keepalive_interval_ms: 1000,

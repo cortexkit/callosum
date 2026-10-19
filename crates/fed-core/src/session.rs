@@ -55,7 +55,21 @@ pub const SUPPORTED_VERSIONS: &[u64] = &[1];
 pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
-pub const SUPPORTED_FEATURES: &[&str] = &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2];
+pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
+/// Both participants must offer management and subscription semantics.
+pub fn subscriptions_negotiated(ours: &[String], theirs: &[String]) -> bool {
+    [ours, theirs].iter().all(|features| {
+        [FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1]
+            .iter()
+            .all(|required| features.iter().any(|feature| feature == required))
+    })
+}
+pub const SUPPORTED_FEATURES: &[&str] = &[
+    FEATURE_MGMT_V1,
+    FEATURE_EFFECTS_V1,
+    FEATURE_EFFECTS_V2,
+    FEATURE_SUBSCRIBE_V1,
+];
 
 /// The recipient peer was tombstoned; the sender remains healthy.
 pub const RECIPIENT_TOMBSTONED_BYE: &str = "fed_tombstoned";
@@ -86,6 +100,13 @@ pub struct NegotiatedSession {
 }
 
 impl NegotiatedSession {
+    pub fn peer_supports_subscriptions(&self) -> bool {
+        self.peer_supports_mgmt()
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == FEATURE_SUBSCRIBE_V1)
+    }
     pub fn peer_supports_mgmt(&self) -> bool {
         self.peer_features
             .iter()
@@ -112,6 +133,7 @@ impl NegotiatedSession {
 pub struct HelloParams {
     pub max_body_bytes: u64,
     pub max_in_flight: u64,
+    pub max_subscriptions: u64,
     pub keepalive_interval_ms: u64,
     pub incarnation: String,
     pub ledger_epoch: String,
@@ -149,6 +171,17 @@ impl HelloParams {
         });
         if let Some(attempt_id) = &self.connection_attempt_id {
             hello["connection_attempt_id"] = serde_json::Value::String(attempt_id.clone());
+        }
+        if self
+            .features
+            .iter()
+            .any(|feature| feature == FEATURE_SUBSCRIBE_V1)
+        {
+            assert!(
+                (1..=64).contains(&self.max_subscriptions),
+                "max_subscriptions must be in 1..=64"
+            );
+            hello["max_subscriptions"] = self.max_subscriptions.into();
         }
         if let Some(machine_id) = &announce.machine_id {
             hello["machine_id"] = serde_json::Value::String(machine_id.clone());
@@ -568,9 +601,11 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
                 .features
                 .iter()
                 .filter(|feature| {
-                    *feature != FEATURE_EFFECTS_V2
-                        || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
-                            && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2))
+                    (*feature != FEATURE_SUBSCRIBE_V1
+                        || subscriptions_negotiated(&ours.features, &theirs.features))
+                        && (*feature != FEATURE_EFFECTS_V2
+                            || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
+                                && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
                 })
                 .cloned()
                 .collect(),
@@ -752,6 +787,7 @@ pub struct SessionDriver<S> {
     negotiated: NegotiatedSession,
     ours: HelloParams,
     confirmed_watermark: Option<EffectRef>,
+    subscription_high_water: Option<u64>,
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
     fence: Arc<SessionFence>,
@@ -894,6 +930,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 negotiated,
                 ours,
                 confirmed_watermark: None,
+                subscription_high_water: None,
                 events: evt_tx,
                 commands: cmd_rx,
                 fence: Arc::clone(&fence),
@@ -1359,6 +1396,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
 
     fn dispatch(&mut self, frame: FedFrame, catalog_credit: Option<CatalogCredit>) -> Dispatch {
         match &frame.header {
+            FedHeader::Subscribe { .. }
+            | FedHeader::Open { .. }
+            | FedHeader::SubscriptionRefused { .. }
+            | FedHeader::Notice { .. }
+            | FedHeader::End { .. }
+            | FedHeader::Unsubscribe { .. }
+                if !self.negotiated.peer_supports_subscriptions() =>
+            {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "subscription frame without subscribe-v1".into(),
+                })
+            }
+            header if !header.subscription_direction_allowed(true) => {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "received serving-only subscription frame".into(),
+                })
+            }
+            FedHeader::Subscribe { id, .. } => {
+                if self
+                    .subscription_high_water
+                    .is_some_and(|previous| *id <= previous)
+                {
+                    return Dispatch::Close(CloseReason::Violation {
+                        what: "subscription id did not increase".into(),
+                    });
+                }
+                // Record attempts before admission, so refused IDs cannot be reused.
+                self.subscription_high_water = Some(*id);
+                Dispatch::Event(Box::new(SessionEvent::Frame(frame)))
+            }
             FedHeader::Hello(_) => {
                 // Post-negotiation hello is a violation (§6).
                 Dispatch::Close(CloseReason::Violation {
@@ -1937,6 +2004,7 @@ pub fn debug_assert_header_valid(header_json: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    include!("session_subscription_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};
@@ -2289,6 +2357,7 @@ mod tests {
 
     fn params_with_features(name: &str, incarnation: &str, features: &[&str]) -> HelloParams {
         HelloParams {
+            max_subscriptions: crate::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
             keepalive_interval_ms: 1000,
@@ -4192,9 +4261,8 @@ mod tests {
         }
     }
 
-    /// Advertising effects-v2 must not change what an older peer sees: our
-    /// hello differs from the pre-v2 hello only in its feature list, and a
-    /// peer that lists effects-v1 alone still negotiates exactly effects-v1.
+    /// New feature advertisements leave an older peer's negotiated features
+    /// unchanged. The subscription serving cap is the only new hello field.
     #[tokio::test]
     async fn supported_features_leave_a_v1_only_peer_unchanged() {
         assert!(SUPPORTED_FEATURES.contains(&FEATURE_EFFECTS_V2));
@@ -4208,8 +4276,19 @@ mod tests {
             serde_json::from_slice(&encode_hello(&legacy, &announce)).unwrap();
         assert_eq!(
             ours_json["features"],
-            serde_json::json!([FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2])
+            serde_json::json!([
+                FEATURE_MGMT_V1,
+                FEATURE_EFFECTS_V1,
+                FEATURE_EFFECTS_V2,
+                FEATURE_SUBSCRIBE_V1
+            ])
         );
+        assert_eq!(ours_json["max_subscriptions"], 16);
+        assert!(legacy_json.get("max_subscriptions").is_none());
+        ours_json
+            .as_object_mut()
+            .unwrap()
+            .remove("max_subscriptions");
         ours_json.as_object_mut().unwrap().remove("features");
         legacy_json.as_object_mut().unwrap().remove("features");
         assert_eq!(ours_json, legacy_json);
@@ -6538,6 +6617,7 @@ mod tests {
     /// The fixed hello parameters every vector is built on.
     fn vector_params() -> HelloParams {
         HelloParams {
+            max_subscriptions: crate::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: 16_777_216,
             max_in_flight: 64,
             keepalive_interval_ms: 15_000,

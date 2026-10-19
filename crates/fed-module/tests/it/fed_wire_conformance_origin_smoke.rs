@@ -33,6 +33,7 @@ async fn origin_smoke_listening_role() {
     let (peer_pub, peer_fp) = fed_init(&peer_key);
     let module_id = format!("fed:{peer_fp}:smoke");
     let hello = HelloParams {
+        max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
         max_body_bytes: 16 * 1024 * 1024,
         max_in_flight: 64,
         keepalive_interval_ms: T.as_millis() as u64,

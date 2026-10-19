@@ -36,6 +36,7 @@ struct Rig {
 
 fn hello(epoch: String) -> HelloParams {
     HelloParams {
+        max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
         max_body_bytes: 16 * 1024 * 1024,
         max_in_flight: 64,
         keepalive_interval_ms: T.as_millis() as u64,

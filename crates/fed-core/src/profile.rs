@@ -18,6 +18,8 @@ pub const MIN_MAX_BODY_BYTES: u64 = 4096;
 pub const MAX_MAX_BODY_BYTES: u64 = u32::MAX as u64;
 pub const MIN_MAX_IN_FLIGHT: u64 = 1;
 pub const MAX_MAX_IN_FLIGHT: u64 = 4096;
+pub const MIN_MAX_SUBSCRIPTIONS: u64 = 1;
+pub const MAX_MAX_SUBSCRIPTIONS: u64 = 64;
 pub const MIN_KEEPALIVE_MS: u64 = 1000;
 pub const MAX_KEEPALIVE_MS: u64 = 60_000;
 pub const MIN_DEADLINE_MS: u64 = 1;
@@ -40,6 +42,7 @@ pub const MAX_AUDIT_MAX_ROWS: u64 = i64::MAX as u64;
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: u64 = 64;
+pub const DEFAULT_MAX_SUBSCRIPTIONS: u64 = 16;
 pub const DEFAULT_KEEPALIVE_MS: u64 = 15_000;
 pub const DEFAULT_DEADLINE_MS: u64 = 300_000;
 pub const DEFAULT_LEDGER_RETENTION_GRACE_MS: u64 = 86_400_000;
@@ -197,6 +200,7 @@ pub struct Peer {
     pub bind_identity: BindIdentityConfig,
     pub max_body_bytes: u64,
     pub max_in_flight: u64,
+    pub max_subscriptions: u64,
     pub keepalive_interval_ms: u64,
     pub default_deadline_ms: u64,
     pub ledger_retention_grace_ms: u64,
@@ -774,6 +778,8 @@ struct RawPeer {
     max_body_bytes: Option<u64>,
     #[serde(default)]
     max_in_flight: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    max_subscriptions: Option<u64>,
     #[serde(default)]
     keepalive_interval_ms: Option<u64>,
     #[serde(default)]
@@ -1003,6 +1009,12 @@ impl Profile {
                 MIN_KEEPALIVE_MS,
                 MAX_KEEPALIVE_MS,
             )?;
+            let max_subscriptions = range(
+                "max_subscriptions",
+                peer.max_subscriptions.unwrap_or(DEFAULT_MAX_SUBSCRIPTIONS),
+                MIN_MAX_SUBSCRIPTIONS,
+                MAX_MAX_SUBSCRIPTIONS,
+            )?;
             let default_deadline_ms = range(
                 "default_deadline_ms",
                 peer.default_deadline_ms.unwrap_or(DEFAULT_DEADLINE_MS),
@@ -1055,6 +1067,7 @@ impl Profile {
                 },
                 max_body_bytes,
                 max_in_flight,
+                max_subscriptions,
                 keepalive_interval_ms,
                 default_deadline_ms,
                 ledger_retention_grace_ms,
@@ -1178,6 +1191,7 @@ impl Profile {
                 bind_identity: _,
                 max_body_bytes,
                 max_in_flight,
+                max_subscriptions,
                 keepalive_interval_ms,
                 default_deadline_ms,
                 ledger_retention_grace_ms,
@@ -1186,9 +1200,14 @@ impl Profile {
                 ledger_dispatch_max_ms,
                 reconnect_grace_ms,
             } = peer;
-            let knobs: [(&str, u64, u64); 8] = [
+            let knobs: [(&str, u64, u64); 9] = [
                 ("max_body_bytes", *max_body_bytes, DEFAULT_MAX_BODY_BYTES),
                 ("max_in_flight", *max_in_flight, DEFAULT_MAX_IN_FLIGHT),
+                (
+                    "max_subscriptions",
+                    *max_subscriptions,
+                    DEFAULT_MAX_SUBSCRIPTIONS,
+                ),
                 (
                     "keepalive_interval_ms",
                     *keepalive_interval_ms,
@@ -1549,6 +1568,42 @@ mod tests {
 
     fn peer_key_hex() -> String {
         DeviceKeypair::generate().unwrap().public().to_hex()
+    }
+
+    #[test]
+    fn subscription_profile_default_bounds_and_reporting() {
+        let base: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        let default = Profile::parse(&base.to_string(), own_key()).unwrap();
+        assert_eq!(default.peers[0].max_subscriptions, 16);
+        assert!(!default
+            .non_default_settings()
+            .iter()
+            .any(|setting| setting.knob == "max_subscriptions"));
+        for cap in [1, 16, 64] {
+            let mut doc = base.clone();
+            doc["peers"][0]["max_subscriptions"] = cap.into();
+            let profile = Profile::parse(&doc.to_string(), own_key()).unwrap();
+            assert_eq!(profile.peers[0].max_subscriptions, cap);
+            let settings: Vec<_> = profile
+                .non_default_settings()
+                .into_iter()
+                .filter(|s| s.knob == "max_subscriptions")
+                .collect();
+            assert_eq!(settings.len(), usize::from(cap != 16));
+            if cap != 16 {
+                assert_eq!(settings[0].configured, cap);
+                assert_eq!(settings[0].default, 16);
+            }
+        }
+        for invalid in ["0", "65", "-1", "1.0", "true", "\"16\"", "null"] {
+            let mut doc = base.clone();
+            doc["peers"][0]["max_subscriptions"] = serde_json::from_str(invalid).unwrap();
+            assert!(
+                Profile::parse(&doc.to_string(), own_key()).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     fn minimal_profile_json(peer_hex: &str) -> String {

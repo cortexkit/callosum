@@ -128,6 +128,7 @@ fn spawn_driver(
 
 fn hello_params(name: &str, incarnation: &str) -> HelloParams {
     HelloParams {
+        max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         max_in_flight: DEFAULT_MAX_IN_FLIGHT,
         keepalive_interval_ms: KEEPALIVE_MS,

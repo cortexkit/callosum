@@ -1298,6 +1298,7 @@ mod tests {
             .unwrap();
         let header = &after["records"][1]["header"];
         let params = HelloParams {
+            max_subscriptions: crate::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: header["max_body_bytes"].as_u64().unwrap(),
             max_in_flight: header["max_in_flight"].as_u64().unwrap(),
             keepalive_interval_ms: header["keepalive_interval_ms"].as_u64().unwrap(),

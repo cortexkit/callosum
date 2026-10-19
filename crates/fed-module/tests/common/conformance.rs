@@ -52,6 +52,7 @@ pub(crate) mod serving {
         ledger_epoch: &str,
     ) -> HelloParams {
         HelloParams {
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
             keepalive_interval_ms: PEER_KEEPALIVE_MS,
@@ -226,6 +227,7 @@ pub(crate) mod effects {
     pub(crate) const CALL_DEADLINE_MS: u64 = 120_000;
     pub(crate) fn effects_hello(incarnation: &str, max_body_bytes: u64) -> HelloParams {
         HelloParams {
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes,
             max_in_flight: 64,
             keepalive_interval_ms: KEEPALIVE_MS,

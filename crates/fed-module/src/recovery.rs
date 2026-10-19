@@ -1048,6 +1048,7 @@ mod tests {
 
     fn params(name: &str, incarnation: &str) -> HelloParams {
         HelloParams {
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
             // The longest interval hello allows. The harness's scripted peer

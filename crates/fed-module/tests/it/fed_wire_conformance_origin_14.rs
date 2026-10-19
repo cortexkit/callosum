@@ -42,6 +42,7 @@ impl Fixture {
         let peer_key = keys.join("peer.key");
         let (peer_pub, peer_fp) = fed_init(&peer_key);
         let hello = HelloParams {
+            max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: body_cap,
             max_in_flight: 64,
             keepalive_interval_ms: T.as_millis() as u64,
