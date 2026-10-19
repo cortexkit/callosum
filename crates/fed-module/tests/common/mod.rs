@@ -962,8 +962,8 @@ mod lifecycle_tests {
         let program = r#"
 import os, signal, subprocess, sys
 child = subprocess.Popen([sys.executable, '-u', '-c', '''
-import pathlib, signal, sys
-signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path(sys.argv[1]).write_text('exited'), sys.exit(0)))
+import pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), pathlib.Path(sys.argv[1]).write_text('exited'), sys.exit(0)))
 print('ready', flush=True)
 while True: signal.pause()
 ''', sys.argv[1]], stdout=subprocess.PIPE, text=True)
@@ -996,7 +996,13 @@ while True: signal.pause()
             cleanup: false,
             process_group,
         };
-        let retained = stop_daemon_retaining(daemon, Duration::from_secs(5)).await;
+        // The grandchild sleeps before writing its marker, so a shutdown that
+        // returns when only the direct child has exited is seen here. Without
+        // the sleep, the grandchild usually finishes first and the check passes
+        // vacuously. The budget only stops a hang: with 5 s, a loaded build
+        // server sometimes hadn't run the TERM handler yet, shutdown escalated
+        // to KILL, which skips the handler, and the marker was never written.
+        let retained = stop_daemon_retaining(daemon, Duration::from_secs(30)).await;
         let exited_before_return = marker.exists();
         // Always clean up the control's descendant, even when the assertion is red.
         // Silenced: when the descendant already exited, kill prints "No such
