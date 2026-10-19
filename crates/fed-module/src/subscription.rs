@@ -269,6 +269,13 @@ impl SubscriptionLimits {
             .take(burst, now)
     }
 
+    /// Take every open-rate token this peer has right now, as a burst of
+    /// subscribes would.
+    #[cfg(test)]
+    pub(crate) fn empty_bucket_for_test(&self, peer_fp: &str, max_subscriptions: u64) {
+        while self.take_token(peer_fp, max_subscriptions, Instant::now()) {}
+    }
+
     /// Count one more subscription for this peer and its (peer, module) watch
     /// route, or `None` when either is at its cap. The returned slot gives
     /// both back when dropped.

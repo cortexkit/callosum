@@ -19959,6 +19959,9 @@ mod tests {
     mod peer_reload {
         include!("peer_reload_tests.rs");
     }
+    mod subscription_session_replay {
+        include!("subscription_session_replay_tests.rs");
+    }
     use std::{
         collections::VecDeque,
         path::{Path, PathBuf},
@@ -22694,6 +22697,53 @@ mod tests {
         }
     }
 
+    /// What the test phone says as its hello.
+    enum PhoneHello {
+        /// A hello built from these parameters, negotiated as usual.
+        Params(HelloParams),
+        /// These exact plaintext frame bytes, as a recorded transcript holds
+        /// them. Callosum's hello is read but not checked.
+        Raw(Vec<u8>),
+    }
+
+    impl PhoneHello {
+        /// Exchange hellos from the phone's side. Returns the body cap the
+        /// phone advertised, which bounds every frame callosum sends it.
+        async fn exchange(self, stream: &mut DuplexStream, noise: &mut NoiseSession) -> u64 {
+            match self {
+                Self::Params(params) => {
+                    exchange_hello(stream, noise, &params).await.unwrap();
+                    params.max_body_bytes
+                }
+                Self::Raw(frame) => {
+                    let header_len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+                    let FedHeader::Hello(hello) =
+                        fed_core::frame::parse_header(&frame[4..4 + header_len]).unwrap()
+                    else {
+                        panic!("the recorded phone hello is not a hello");
+                    };
+                    noise.send_all(stream, &frame).await.unwrap();
+                    // Callosum's hello is its first record, and its driver
+                    // sends nothing more until both hellos are through.
+                    let mut plaintext = Vec::new();
+                    noise.recv_chunk(stream, &mut plaintext).await.unwrap();
+                    let frames = FrameAssembler::new(0).feed(&plaintext).unwrap();
+                    assert!(
+                        matches!(
+                            &frames[..],
+                            [FedFrame {
+                                header: FedHeader::Hello(_),
+                                ..
+                            }]
+                        ),
+                        "callosum must answer with exactly its hello: {frames:?}"
+                    );
+                    hello.max_body_bytes
+                }
+            }
+        }
+    }
+
     struct Harness {
         root: PathBuf,
         store: Arc<FedStore>,
@@ -22732,6 +22782,25 @@ mod tests {
             with_exposure: bool,
             peer_max_body: u64,
         ) -> Self {
+            let serving: &[&str] =
+                if peer_features.contains(&fed_core::session::FEATURE_SUBSCRIBE_V1) {
+                    &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]
+                } else {
+                    &[]
+                };
+            let mut peer_params = params("peer", INC_B, peer_features, 60_000);
+            peer_params.max_body_bytes = peer_max_body;
+            Self::new_with_phone_hello(serving, with_exposure, PhoneHello::Params(peer_params))
+                .await
+        }
+
+        /// A harness whose callosum side announces `serving_features` on top
+        /// of the effects features, and whose phone says `phone` as its hello.
+        async fn new_with_phone_hello(
+            serving_features: &[&str],
+            with_exposure: bool,
+            phone: PhoneHello,
+        ) -> Self {
             let root = temp_dir("runtime");
             let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
             let alice = DeviceKeypair::generate().unwrap();
@@ -22752,17 +22821,12 @@ mod tests {
                 &[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2],
                 1000,
             );
-            if peer_features.contains(&fed_core::session::FEATURE_SUBSCRIBE_V1) {
-                origin_params.features.extend([
-                    FEATURE_MGMT_V1.to_string(),
-                    fed_core::session::FEATURE_SUBSCRIBE_V1.to_string(),
-                ]);
-            }
-            let mut peer_params = params("peer", INC_B, peer_features, 60_000);
-            peer_params.max_body_bytes = peer_max_body;
-            let (origin_negotiated, peer_negotiated) = tokio::join!(
+            origin_params
+                .features
+                .extend(serving_features.iter().map(|feature| feature.to_string()));
+            let (origin_negotiated, peer_max_body) = tokio::join!(
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
-                exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
+                phone.exchange(&mut peer_stream, &mut peer_noise),
             );
             let origin_negotiated = origin_negotiated.unwrap();
             let catalog_credit_pool = new_catalog_credit_pool();
@@ -22803,7 +22867,6 @@ mod tests {
                 &execution_budget,
                 DEFAULT_MAX_IN_FLIGHT as usize,
             ));
-            let peer_negotiated = peer_negotiated.unwrap();
 
             Self {
                 root,
@@ -22821,7 +22884,7 @@ mod tests {
                 peer_stream,
                 peer_noise,
                 peer_records: RecordReader::new(),
-                peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
+                peer_assembler: FrameAssembler::new(peer_max_body as usize),
                 peer_pending: VecDeque::new(),
                 catalog_credit_pool,
                 driver_task,

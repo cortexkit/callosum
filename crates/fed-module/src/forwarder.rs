@@ -2778,25 +2778,32 @@ fn reserved_module_error_body(metadata: &ModuleErrorMetadata) -> Vec<u8> {
         .code
         .as_deref()
         .expect("reserved module error body requires a code");
-    let mut detail = serde_json::Map::new();
-    detail.insert(
-        "code".to_string(),
-        serde_json::Value::String(code.to_string()),
-    );
-    if let Some(message) = &metadata.message {
-        detail.insert(
-            "message".to_string(),
-            serde_json::Value::String(message.clone()),
-        );
+    // Members are written in this order, code then message then detail, as
+    // the fed-subscriptions-v1 vectors pin these bytes. A `json!` object would
+    // sort its keys and put `detail` before `message`.
+    #[derive(serde::Serialize)]
+    struct Wrapped<'a> {
+        code: &'static str,
+        message: &'static str,
+        detail: Detail<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct Detail<'a> {
+        code: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<&'a str>,
     }
 
     // This detail is serving-authored: the relay, rather than the module,
     // attests which reserved code and message it observed before wrapping it.
-    serde_json::to_vec(&serde_json::json!({
-        "code": "executor_error",
-        "message": "module used a reserved federation error code",
-        "detail": detail,
-    }))
+    serde_json::to_vec(&Wrapped {
+        code: "executor_error",
+        message: "module used a reserved federation error code",
+        detail: Detail {
+            code,
+            message: metadata.message.as_deref(),
+        },
+    })
     .expect("reserved module error serialization cannot fail")
 }
 
