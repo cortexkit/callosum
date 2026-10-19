@@ -1195,7 +1195,7 @@ impl OwnKeyRecordSource for NoOwnKeyRecord {
 /// served by the vault yet, so it is never announced.
 pub const MSGSIG_KIND: &str = "msgsig_ed25519";
 
-/// How often this machine re-reads its own keys from the vault.
+/// How often this machine re-reads its own keys when a watch is unavailable.
 ///
 /// A rotation reaches a peer only in its next session, because the record
 /// rides the hello, so a refresh faster than sessions are established buys
@@ -1283,22 +1283,691 @@ impl VaultOwnKeyRecord {
 }
 
 /// Install a vault-backed source of this machine's own record, read it now,
-/// and re-read it every [`OWN_KEY_RECORD_REFRESH`] until shutdown, so the
-/// announced record follows a rotation without a restart.
+/// and watch for replacements until shutdown. Older or unavailable vaults keep
+/// the periodic read, so the announced record follows rotation without a restart.
 pub fn spawn_own_key_record_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let source = Arc::new(VaultOwnKeyRecord::default());
     shared
         .health
         .set_own_key_record_source(Arc::clone(&source) as Arc<dyn OwnKeyRecordSource>);
     tokio::spawn(async move {
-        loop {
-            source.refresh(shared.dispatch.as_ref()).await;
-            tokio::select! {
-                () = shared.shutdown.cancelled() => return,
-                () = tokio::time::sleep(OWN_KEY_RECORD_REFRESH) => {}
+        run_own_key_record_refresh(&source, shared.dispatch.as_ref(), &shared.shutdown).await;
+    })
+}
+
+async fn run_own_key_record_refresh(
+    source: &VaultOwnKeyRecord,
+    vault: &dyn crate::subc::LocalVaultWatch,
+    shutdown: &tokio_util::sync::CancellationToken,
+) {
+    // Dropping the SDK subscription cancels its held request, including when a
+    // shutdown interrupts a read, route open, or stream close.
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {},
+        () = async {
+            source.refresh(vault).await;
+            let reason = watch_own_key_record(source, vault).await;
+            tracing::info!(target: "runtime",
+                "vault key watch fell back to 60 s reads: {reason}"
+            );
+            loop {
+                tokio::time::sleep(OWN_KEY_RECORD_REFRESH).await;
+                source.refresh(vault).await;
+            }
+        } => {},
+    }
+}
+
+async fn watch_own_key_record(
+    source: &VaultOwnKeyRecord,
+    vault: &dyn crate::subc::LocalVaultWatch,
+) -> String {
+    use crate::subc::VaultWatchEnd;
+    use cortexkit_claustrum_client::{WatchAction, WatchNotice, WatchTracker};
+
+    let mut tracker = WatchTracker::default();
+    let mut retrying = false;
+    let mut logged_open = false;
+    loop {
+        let mut watch = match vault.subscribe_own_key_watch().await {
+            Ok(watch) => watch,
+            Err(reason) => return format!("could not open watch: {reason}"),
+        };
+        tracker.opened();
+        if !logged_open {
+            tracing::info!(target: "runtime", "watching the vault for key changes");
+            logged_open = true;
+        }
+        while let Some(bytes) = watch.next().await {
+            let notice = match WatchNotice::decode(&bytes) {
+                Ok(notice) => notice,
+                Err(error) => return format!("invalid vault watch notice: {error}"),
+            };
+            retrying = false;
+            if let WatchAction::Reread { keys, .. } = tracker.notice(&notice) {
+                // The wire's `keys` is the held-key view, unaffected by token
+                // refreshes. Inventory-only hints do not change our announcement.
+                if keys || notice.seq == 1 {
+                    source.refresh(vault).await;
+                    if source.current().is_some() {
+                        tracker.keys_read(notice.keys);
+                    }
+                }
             }
         }
-    })
+        let (mut action, mut reason) = match watch.closed().await {
+            VaultWatchEnd::Closed => (tracker.closed(), "watch closed".to_string()),
+            VaultWatchEnd::UnknownMethod => {
+                (tracker.unknown_method(), "unknown_method".to_string())
+            }
+            VaultWatchEnd::RouteLost(reason) => (tracker.route_lost(), reason),
+            VaultWatchEnd::Refused(reason) => (tracker.refused(), reason),
+        };
+        drop(watch);
+        if action == WatchAction::ReadListOnce {
+            (action, reason) = match crate::subc::confirm_vault_watch(vault).await {
+                Ok(()) => (
+                    tracker.list_result(true),
+                    "zero-notice close: vault not accepting watches".into(),
+                ),
+                Err(VaultWatchEnd::RouteLost(error)) => (tracker.route_lost(), error),
+                Err(error) => (
+                    tracker.list_result(false),
+                    format!("zero-notice close: {error:?}"),
+                ),
+            };
+        }
+        match action {
+            WatchAction::ResubscribeAndReread | WatchAction::ReconnectAndReread => {
+                // One recovery attempt per live watch; repeated route loss before
+                // any notice must not become a busy re-subscription loop.
+                if retrying {
+                    return format!("watch recovery ended before a notice: {reason}");
+                }
+                retrying = true;
+                source.refresh(vault).await;
+            }
+            WatchAction::Fallback => return format!("watch unsupported: {reason}"),
+            WatchAction::Stop | WatchAction::RetryLater => return reason,
+            WatchAction::Reread { .. } | WatchAction::ReadListOnce => {
+                unreachable!("a close must be resolved before recovery")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod own_key_watch_tests {
+    use super::*;
+    use crate::subc::{LocalManagementCall, LocalVaultWatch, VaultWatch, VaultWatchEnd};
+    use cortexkit_claustrum_client::{WatchAction, WatchNotice, WatchTracker};
+    use serde_json::{json, Value};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    type Reply = (String, Result<Value, String>);
+
+    #[derive(Default)]
+    struct ScriptVault {
+        replies: Mutex<VecDeque<Reply>>,
+        calls: Mutex<Vec<String>>,
+        watches: Mutex<VecDeque<Result<ScriptWatch, String>>>,
+        subscribes: AtomicUsize,
+    }
+
+    struct ScriptWatch {
+        events: mpsc::Receiver<Vec<u8>>,
+        end: Option<VaultWatchEnd>,
+        dropped: Arc<AtomicUsize>,
+        delivered: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ScriptWatch {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VaultWatch for ScriptWatch {
+        async fn next(&mut self) -> Option<Vec<u8>> {
+            let event = self.events.recv().await;
+            if event.is_some() {
+                self.delivered.fetch_add(1, Ordering::SeqCst);
+            }
+            event
+        }
+
+        async fn closed(&mut self) -> VaultWatchEnd {
+            self.end.take().expect("one terminal observation")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LocalManagementCall for ScriptVault {
+        async fn call_management(
+            &self,
+            module: &str,
+            body: Vec<u8>,
+            deadline: Duration,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(module, "claustrum");
+            assert_eq!(deadline, crate::subc::VAULT_CALL_DEADLINE);
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let method = request["method"].as_str().unwrap();
+            assert_eq!(
+                request,
+                json!({"method": method, "params":
+                    if method == "credential.list_scoped" { json!({}) }
+                    else { json!({"credential_id":"signing:msgsig"}) }
+                })
+            );
+            self.calls.lock().unwrap().push(method.to_string());
+            let (expected, reply) = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected vault read: {method}"));
+            assert_eq!(method, expected);
+            reply.map(|result| serde_json::to_vec(&json!({"result": result})).unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LocalVaultWatch for ScriptVault {
+        async fn subscribe_own_key_watch(&self) -> Result<Box<dyn VaultWatch>, String> {
+            self.subscribes.fetch_add(1, Ordering::SeqCst);
+            self.watches
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err("no more scripted watches".into()))
+                .map(|watch| Box::new(watch) as Box<dyn VaultWatch>)
+        }
+    }
+
+    impl ScriptVault {
+        fn reply(&self, method: &str, reply: Result<Value, String>) {
+            self.replies
+                .lock()
+                .unwrap()
+                .push_back((method.into(), reply));
+        }
+
+        fn full_read(&self, public: &str, version: u64) {
+            self.reply("credential.status", Ok(json!({"record_version":version})));
+            self.reply(
+                "credential.public_key",
+                Ok(json!({"public_key_hex":public})),
+            );
+            self.reply("credential.status", Ok(json!({"record_version":version})));
+        }
+
+        fn watch(
+            &self,
+            end: VaultWatchEnd,
+        ) -> (mpsc::Sender<Vec<u8>>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let (tx, events) = mpsc::channel(32);
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let delivered = Arc::new(AtomicUsize::new(0));
+            self.watches.lock().unwrap().push_back(Ok(ScriptWatch {
+                events,
+                end: Some(end),
+                dropped: dropped.clone(),
+                delivered: delivered.clone(),
+            }));
+            (tx, dropped, delivered)
+        }
+
+        fn count(&self, method: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == method)
+                .count()
+        }
+    }
+
+    fn bytes(seq: u64, epoch: &str, view: &str, keys: &str) -> Vec<u8> {
+        serde_json::to_vec(
+            &json!({"kind":"changed", "epoch":epoch, "seq":seq, "view":view, "keys":keys}),
+        )
+        .unwrap()
+    }
+
+    fn record(public: &str, version: u64) -> KeyRecord {
+        KeyRecord::new([(
+            MSGSIG_KIND.to_string(),
+            fed_core::frame::VersionedKey::new(public, version),
+        )])
+        .unwrap()
+    }
+
+    async fn settle() {
+        // Each scripted operation is immediately ready; yielding lets the single
+        // background task drain its inputs without advancing the paused clock.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn start(
+        vault: Arc<ScriptVault>,
+    ) -> (
+        Arc<VaultOwnKeyRecord>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let source = Arc::new(VaultOwnKeyRecord::default());
+        let shutdown = CancellationToken::new();
+        let task_source = source.clone();
+        let task_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            run_own_key_record_refresh(&task_source, vault.as_ref(), &task_shutdown).await;
+        });
+        (source, shutdown, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn moved_held_keys_view_reads_once_and_announces_new_key() {
+        let vault = Arc::new(ScriptVault::default());
+        vault.full_read("abcd", 7);
+        vault.full_read("abcd", 7);
+        vault.full_read("beef", 8);
+        let (tx, dropped, delivered) = vault.watch(VaultWatchEnd::Closed);
+        let (source, shutdown, task) = start(vault.clone());
+        let health = HealthState::default();
+        health.set_own_key_record_source(source.clone());
+        settle().await;
+        tx.send(bytes(1, "epoch", "view", "old-held-keys"))
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(source.current(), Some(record("abcd", 7)));
+        let before = vault.calls.lock().unwrap().len();
+        tx.send(bytes(2, "epoch", "view", "new-held-keys"))
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(delivered.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            vault.calls.lock().unwrap().len() - before,
+            3,
+            "one full read per key change"
+        );
+        assert_eq!(source.current(), Some(record("beef", 8)));
+        assert_eq!(
+            health.own_key_record(),
+            Some(record("beef", 8)),
+            "the next hello uses the new record"
+        );
+        shutdown.cancel();
+        task.await.unwrap();
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "shutdown cancels the watch"
+        );
+        assert!(tx.send(bytes(3, "epoch", "view", "other")).await.is_err());
+        tokio::time::advance(OWN_KEY_RECORD_REFRESH * 2).await;
+        assert_eq!(vault.count("credential.public_key"), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_held_keys_view_does_not_read_the_vault() {
+        let vault = Arc::new(ScriptVault::default());
+        for _ in 0..6 {
+            vault.full_read("abcd", 7);
+        }
+        let (tx, _, delivered) = vault.watch(VaultWatchEnd::Closed);
+        let (_, shutdown, task) = start(vault.clone());
+        tx.send(bytes(1, "epoch", "view", "keys")).await.unwrap();
+        settle().await;
+        let before = vault.calls.lock().unwrap().len();
+        tx.send(bytes(2, "epoch", "token-refreshed", "keys"))
+            .await
+            .unwrap();
+        settle().await;
+        tx.send(bytes(4, "epoch", "token-refreshed", "keys"))
+            .await
+            .unwrap();
+        settle().await;
+        tx.send(bytes(5, "new-epoch", "view", "keys"))
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(delivered.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            vault.calls.lock().unwrap().len(),
+            before,
+            "unchanged held keys must not read the vault"
+        );
+        tokio::time::advance(OWN_KEY_RECORD_REFRESH * 3).await;
+        settle().await;
+        assert_eq!(
+            vault.calls.lock().unwrap().len(),
+            before,
+            "an active watch has no timer poll"
+        );
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_notice_close_reads_once_without_resubscribing() {
+        for accepted in [false, true] {
+            let vault = Arc::new(ScriptVault::default());
+            vault.full_read("abcd", 7);
+            vault.reply(
+                "credential.list_scoped",
+                Ok(if accepted {
+                    json!({"credentials":[],"view":"view"})
+                } else {
+                    json!({"error":{"code":"not_found","class":"permanent"}})
+                }),
+            );
+            vault.full_read("abcd", 7);
+            let (tx, _, _) = vault.watch(VaultWatchEnd::Closed);
+            drop(tx);
+            let (_, shutdown, task) = start(vault.clone());
+            settle().await;
+            assert_eq!(
+                vault.subscribes.load(Ordering::SeqCst),
+                1,
+                "zero-notice close must not re-subscribe"
+            );
+            assert!(
+                !task.is_finished(),
+                "closed watches must retain the fallback loop"
+            );
+            assert_eq!(vault.count("credential.list_scoped"), 1);
+            assert_eq!(vault.count("credential.public_key"), 1);
+            shutdown.cancel();
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_after_notices_resubscribes_exactly_once() {
+        let vault = Arc::new(ScriptVault::default());
+        for _ in 0..4 {
+            vault.full_read("abcd", 7);
+        }
+        let (tx, _, _) = vault.watch(VaultWatchEnd::Closed);
+        tx.send(bytes(1, "epoch", "view", "keys")).await.unwrap();
+        drop(tx);
+        let (next, _, delivered) = vault.watch(VaultWatchEnd::Closed);
+        let (_, shutdown, task) = start(vault.clone());
+        settle().await;
+        assert_eq!(vault.subscribes.load(Ordering::SeqCst), 2);
+        assert_eq!(vault.count("credential.public_key"), 3);
+        next.send(bytes(1, "epoch", "view", "keys")).await.unwrap();
+        settle().await;
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            vault.count("credential.public_key"),
+            4,
+            "seq 1 re-reads even the same digest"
+        );
+        assert_eq!(vault.subscribes.load(Ordering::SeqCst), 2);
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_method_keeps_sixty_second_reads_and_shutdown_stops_them() {
+        let vault = Arc::new(ScriptVault::default());
+        for _ in 0..3 {
+            vault.full_read("abcd", 7);
+        }
+        let (tx, _, _) = vault.watch(VaultWatchEnd::UnknownMethod);
+        drop(tx);
+        let (_, shutdown, task) = start(vault.clone());
+        settle().await;
+        assert_eq!(vault.count("credential.public_key"), 1);
+        for expected in [2, 3] {
+            tokio::time::advance(Duration::from_secs(59)).await;
+            settle().await;
+            assert_eq!(vault.count("credential.public_key"), expected - 1);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle().await;
+            assert_eq!(
+                vault.count("credential.public_key"),
+                expected,
+                "Fallback must keep the 60 s read"
+            );
+        }
+        assert_eq!(vault.subscribes.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
+        task.await.unwrap();
+        tokio::time::advance(OWN_KEY_RECORD_REFRESH * 2).await;
+        settle().await;
+        assert_eq!(vault.count("credential.public_key"), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_watch_read_clears_record_and_logs_warn_once_then_recovers() {
+        let mark = crate::rdv_control::install_test_logger();
+        let vault = Arc::new(ScriptVault::default());
+        const FAILURE: &str = "own-key-watch-scripted-read-failure-91822";
+        const VERSION: u64 = 9_182_201;
+        vault.full_read("abcd", VERSION);
+        vault.full_read("abcd", VERSION);
+        for _ in 0..2 {
+            vault.reply("credential.status", Err(FAILURE.into()));
+        }
+        vault.full_read("beef", VERSION);
+        let (tx, _, delivered) = vault.watch(VaultWatchEnd::Closed);
+        let (source, shutdown, task) = start(vault.clone());
+        for (seq, keys) in [(1, "old"), (2, "new"), (3, "new"), (4, "new")] {
+            tx.send(bytes(seq, "epoch", "view", keys)).await.unwrap();
+            settle().await;
+            if seq == 2 || seq == 3 {
+                assert_eq!(source.current(), None);
+            }
+        }
+        assert_eq!(delivered.load(Ordering::SeqCst), 4);
+        assert_eq!(source.current(), Some(record("beef", VERSION)));
+        let records = crate::rdv_control::test_records_since(mark);
+        let failures: Vec<_> = records
+            .iter()
+            .filter(|r| r.message.contains(FAILURE))
+            .collect();
+        assert_eq!(failures.len(), 1, "a repeated failure logs once");
+        assert_eq!(failures[0].level, tracing::Level::WARN);
+        let tag = format!("(version Some({VERSION}))");
+        let successes: Vec<_> = records
+            .iter()
+            .filter(|r| r.message.contains(&tag))
+            .collect();
+        assert_eq!(successes.len(), 2, "startup and recovery only");
+        assert!(successes.iter().all(|r| r.level == tracing::Level::INFO));
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_loss_recovers_once_then_falls_back_without_a_notice() {
+        let vault = Arc::new(ScriptVault::default());
+        vault.full_read("abcd", 7);
+        vault.full_read("abcd", 7);
+        for _ in 0..2 {
+            let (tx, _, _) = vault.watch(VaultWatchEnd::RouteLost("route_closed".into()));
+            drop(tx);
+        }
+        let (_, shutdown, task) = start(vault.clone());
+        settle().await;
+        assert!(!task.is_finished());
+        assert_eq!(vault.subscribes.load(Ordering::SeqCst), 2);
+        assert_eq!(vault.count("credential.public_key"), 2);
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_open_and_visible_refusal_and_invalid_notice_use_polling() {
+        for mode in 0..3 {
+            let vault = Arc::new(ScriptVault::default());
+            vault.full_read("abcd", 7);
+            vault.full_read("beef", 8);
+            if mode == 0 {
+                vault
+                    .watches
+                    .lock()
+                    .unwrap()
+                    .push_back(Err("vault unavailable".into()));
+            } else {
+                let (tx, _, _) = vault.watch(VaultWatchEnd::Refused("not_found".into()));
+                if mode == 2 {
+                    tx.send(b"invalid notice".to_vec()).await.unwrap();
+                }
+                drop(tx);
+            }
+            let (source, shutdown, task) = start(vault.clone());
+            settle().await;
+            tokio::time::advance(OWN_KEY_RECORD_REFRESH).await;
+            settle().await;
+            assert_eq!(source.current(), Some(record("beef", 8)));
+            assert_eq!(vault.subscribes.load(Ordering::SeqCst), 1);
+            shutdown.cancel();
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirming_list_transport_loss_gets_one_recovery_attempt() {
+        let vault = Arc::new(ScriptVault::default());
+        vault.full_read("abcd", 7);
+        vault.reply("credential.list_scoped", Err("route_closed".into()));
+        vault.full_read("abcd", 7);
+        let (tx, _, _) = vault.watch(VaultWatchEnd::Closed);
+        drop(tx);
+        vault
+            .watches
+            .lock()
+            .unwrap()
+            .push_back(Err("still unavailable".into()));
+        let (_, shutdown, task) = start(vault.clone());
+        settle().await;
+        assert_eq!(vault.subscribes.load(Ordering::SeqCst), 2);
+        assert_eq!(vault.count("credential.list_scoped"), 1);
+        assert_eq!(vault.count("credential.public_key"), 2);
+        assert!(!task.is_finished());
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    fn notice(seq: u64, epoch: &str, view: &str, keys: &str) -> WatchNotice {
+        WatchNotice::decode(&bytes(seq, epoch, view, keys)).unwrap()
+    }
+
+    fn tracked() -> WatchTracker {
+        let mut tracker = WatchTracker::default();
+        tracker.notice(&notice(1, "epoch", "view", "keys"));
+        tracker.inventory_read("view");
+        tracker.keys_read("keys");
+        tracker
+    }
+
+    #[test]
+    fn tracker_decision_table_matches_published_rows() {
+        use WatchAction::*;
+        let reread = |inventory, keys| Reread { inventory, keys };
+        // These are the client's tracker_* contract rows, including observations
+        // Callosum does not use for inventory because it announces only keys.
+        let mut initial = WatchTracker::default();
+        assert_eq!(
+            initial.notice(&notice(1, "epoch", "view", "keys")),
+            reread(true, true),
+            "first notice"
+        );
+        let mut acknowledged = WatchTracker::default();
+        acknowledged.inventory_read("view");
+        acknowledged.keys_read("keys");
+        assert_eq!(
+            acknowledged.notice(&notice(1, "epoch", "view", "keys")),
+            reread(true, false),
+            "first notice with acknowledged keys"
+        );
+        assert_eq!(
+            tracked().notice(&notice(2, "epoch", "view", "keys")),
+            reread(false, false),
+            "contiguous unchanged"
+        );
+        assert_eq!(
+            tracked().notice(&notice(2, "epoch", "new-view", "keys")),
+            reread(true, false),
+            "view change"
+        );
+        assert_eq!(
+            tracked().notice(&notice(2, "new-epoch", "view", "keys")),
+            reread(true, false),
+            "epoch change"
+        );
+        assert_eq!(
+            tracked().notice(&notice(3, "epoch", "view", "keys")),
+            reread(true, false),
+            "sequence gap"
+        );
+        assert_eq!(
+            tracked().notice(&notice(2, "epoch", "view", "new-keys")),
+            reread(false, true),
+            "keys only"
+        );
+        let mut pending = tracked();
+        pending.notice(&notice(2, "epoch", "new-view", "keys"));
+        assert_eq!(
+            pending.notice(&notice(3, "epoch", "new-view", "keys")),
+            reread(true, false),
+            "unacknowledged view still requests a read"
+        );
+        let mut closed = tracked();
+        assert_eq!(closed.closed(), ResubscribeAndReread, "close after notices");
+        assert_eq!(closed.closed(), Stop, "duplicate close");
+        let mut empty = WatchTracker::default();
+        assert_eq!(empty.closed(), ReadListOnce, "zero notices");
+        assert_eq!(empty.closed(), Stop, "duplicate empty close");
+        for (accepted, expected) in [(true, RetryLater), (false, Stop)] {
+            let mut confirm = WatchTracker::default();
+            confirm.closed();
+            assert_eq!(
+                confirm.list_result(accepted),
+                expected,
+                "confirming list result"
+            );
+        }
+        let mut lost = tracked();
+        assert_eq!(lost.route_lost(), ReconnectAndReread, "route loss");
+        assert_eq!(lost.route_lost(), Stop, "duplicate route loss");
+        let mut confirming = WatchTracker::default();
+        confirming.closed();
+        assert_eq!(
+            confirming.route_lost(),
+            ReconnectAndReread,
+            "confirming read transport loss"
+        );
+        assert_eq!(tracked().list_result(true), Stop, "unsolicited list result");
+        assert_eq!(tracked().unknown_method(), Fallback, "unknown method");
+        assert_eq!(tracked().refused(), Stop, "visible refusal");
+        assert_eq!(
+            closed.notice(&notice(2, "epoch", "new-view", "keys")),
+            Stop,
+            "notice after close"
+        );
+        closed.opened();
+        assert_eq!(closed.closed(), ReadListOnce, "reopen forgets old notices");
+        closed.opened();
+        assert_eq!(
+            closed.notice(&notice(2, "epoch", "view", "keys")),
+            reread(true, false),
+            "reopen forgets sequence, not acknowledged keys"
+        );
+    }
 }
 
 /// Operator-facing identity alerts, each keyed by the peer's fingerprint.

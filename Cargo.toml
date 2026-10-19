@@ -35,6 +35,7 @@ subc-client-rs = "0.28"
 cortexkit-store = "0.2"
 cortexkit-store-types = "0.2"
 cortexkit-lease = "0.1.2"
+cortexkit-claustrum-client = "=0.4.0"
 # cortexkit-log writes the fleet-format dated log segments under the module's
 # data dir. `store-paths` derives that dir through cortexkit-store-types, the
 # same crate declared above, so the lock carries one copy of it.

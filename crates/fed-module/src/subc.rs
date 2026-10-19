@@ -766,6 +766,127 @@ pub trait LocalManagementCall: Send + Sync {
     ) -> Result<Vec<u8>, String>;
 }
 
+/// A held vault request on the same consumer and principal as local reads.
+#[async_trait::async_trait]
+pub(crate) trait LocalVaultWatch: LocalManagementCall {
+    async fn subscribe_own_key_watch(&self) -> Result<Box<dyn VaultWatch>, String>;
+}
+
+#[derive(Debug)]
+pub(crate) enum VaultWatchEnd {
+    Closed,
+    UnknownMethod,
+    RouteLost(String),
+    Refused(String),
+}
+
+#[async_trait::async_trait]
+pub(crate) trait VaultWatch: Send {
+    async fn next(&mut self) -> Option<Vec<u8>>;
+    async fn closed(&mut self) -> VaultWatchEnd;
+}
+
+#[async_trait::async_trait]
+impl VaultWatch for subc_client_rs::Subscription {
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        self.events().recv().await
+    }
+
+    async fn closed(&mut self) -> VaultWatchEnd {
+        match self.closed().await {
+            Ok(()) => VaultWatchEnd::Closed,
+            Err(error) if error.code() == Some("unknown_method") => VaultWatchEnd::UnknownMethod,
+            Err(error) if error.code() == Some("not_found") => {
+                VaultWatchEnd::Refused(error.to_string())
+            }
+            Err(error) => VaultWatchEnd::RouteLost(error.to_string()),
+        }
+    }
+}
+
+fn own_key_bind_identity() -> BindIdentity {
+    BindIdentity::new(
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        "fed".to_string(),
+        "callosum-own-key-record".to_string(),
+    )
+}
+
+#[async_trait::async_trait]
+impl LocalVaultWatch for ConsumerDispatchShared {
+    async fn subscribe_own_key_watch(&self) -> Result<Box<dyn VaultWatch>, String> {
+        #[cfg(test)]
+        let Some(consumer) = self.consumer.as_ref() else {
+            return Err("test consumer is disconnected".to_string());
+        };
+        #[cfg(not(test))]
+        let consumer = &self.consumer;
+        let subscription = consumer
+            .subscribe(
+                RouteTarget::ManagementSurface {
+                    module_id: VAULT_MODULE_ID.to_string(),
+                },
+                own_key_bind_identity(),
+                serde_json::to_vec(&serde_json::json!({
+                    "method": "auth.watch_scoped", "params": {}
+                }))
+                .expect("vault request serialization cannot fail"),
+                subc_client_rs::SubscribeOptions {
+                    route_open_timeout: VAULT_CALL_DEADLINE,
+                    route_retry_deadline: VAULT_CALL_DEADLINE,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(subscription))
+    }
+}
+
+/// If a watch ends before any notice, read the scoped list once to learn why.
+/// The SDK discards terminal Response bodies, so a vault enrollment refusal
+/// looks like a clean stream end. The list uses the same principal and scope
+/// and reports that refusal instead of blindly opening another watch.
+pub(crate) async fn confirm_vault_watch(
+    vault: &dyn LocalManagementCall,
+) -> Result<(), VaultWatchEnd> {
+    let response = vault
+        .call_management(
+            VAULT_MODULE_ID,
+            serde_json::to_vec(&serde_json::json!({
+                "method": "credential.list_scoped", "params": {}
+            }))
+            .expect("vault request serialization cannot fail"),
+            VAULT_CALL_DEADLINE,
+        )
+        .await
+        .map_err(VaultWatchEnd::RouteLost)?;
+    let response: serde_json::Value = serde_json::from_slice(&response)
+        .map_err(|error| VaultWatchEnd::Refused(error.to_string()))?;
+    let result = response
+        .get("result")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            VaultWatchEnd::Refused(
+                "credential.list_scoped answered without a result object".to_string(),
+            )
+        })?;
+    if let Some(error) = result.get("error") {
+        return Err(VaultWatchEnd::Refused(format!(
+            "credential.list_scoped refused: {error}"
+        )));
+    }
+    if !result
+        .get("credentials")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        return Err(VaultWatchEnd::Refused(
+            "credential.list_scoped answered without credentials".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl LocalManagementCall for ConsumerDispatchShared {
     async fn call_management(
@@ -785,11 +906,7 @@ impl LocalManagementCall for ConsumerDispatchShared {
         };
         // The bind identity describes the calling session, not the principal;
         // see the trait for where the principal comes from.
-        let identity = BindIdentity::new(
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            "fed".to_string(),
-            "callosum-own-key-record".to_string(),
-        );
+        let identity = own_key_bind_identity();
         // Both bounds are the caller's deadline: an absent module must fail
         // this read quickly rather than hold it in route-open retries.
         let opts = CallOptions {
