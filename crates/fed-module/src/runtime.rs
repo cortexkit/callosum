@@ -1166,6 +1166,10 @@ pub struct HealthState {
     /// hears the daemon's drain notice, and every peer runtime, whose
     /// forwarders check the latch and count toward the gauge.
     serving_drain: Arc<crate::forwarder::ServingDrain>,
+    /// Per-peer subscription limits. They live here for the same reason as
+    /// the drain state: every peer runtime already shares this value, and the
+    /// limits must outlast each session so a reconnect does not reset them.
+    serving_subscriptions: Arc<crate::subscription::SubscriptionLimits>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,
 }
@@ -2370,6 +2374,7 @@ impl Default for HealthState {
             own_key_record: std::sync::RwLock::new(Arc::new(NoOwnKeyRecord)),
             identity_alerts: std::sync::Mutex::new(IdentityAlerts::default()),
             serving_drain: crate::forwarder::ServingDrain::new(),
+            serving_subscriptions: crate::subscription::SubscriptionLimits::new(),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
             #[cfg(test)]
@@ -2440,6 +2445,11 @@ impl HealthState {
     /// The process's serving drain state (see [`crate::forwarder::ServingDrain`]).
     pub fn serving_drain(&self) -> &Arc<crate::forwarder::ServingDrain> {
         &self.serving_drain
+    }
+
+    /// The process's per-peer subscription limits.
+    pub(crate) fn serving_subscriptions(&self) -> &Arc<crate::subscription::SubscriptionLimits> {
+        &self.serving_subscriptions
     }
 
     pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
@@ -14560,6 +14570,14 @@ impl ConnectionManager {
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
             pending_list_ids: Arc::new(Mutex::new(HashSet::new())),
             startup_buffer_policy: StartupBufferPolicy::default(),
+            subscriptions: session_subscription_relay(
+                &self.runtime.shared,
+                &self.runtime.peer,
+                &negotiated,
+                &handle,
+                &self.link.admission,
+                admission_generation,
+            ),
             #[cfg(test)]
             test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -15578,6 +15596,9 @@ struct PeerSession {
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
     pending_list_ids: Arc<Mutex<HashSet<u64>>>,
     startup_buffer_policy: StartupBufferPolicy,
+    /// This session's subscriptions. Dropped with the session, which
+    /// unsubscribes every module side and releases its limits without frames.
+    subscriptions: Arc<crate::subscription::SubscriptionRelay>,
     #[cfg(test)]
     test_effect_status_lookup_panics: Arc<AtomicBool>,
     #[cfg(test)]
@@ -15800,6 +15821,109 @@ fn peer_bind_identity(
             stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
             peer.bind_identity.session.clone(),
         )
+    })
+}
+
+/// The bind identity of a peer's watch route: the same harness stamp as its
+/// forwarded calls (see [`peer_bind_identity`]) with a distinct session value,
+/// so held subscriptions get their own route and never take the call route's
+/// flow-control credits.
+fn watch_bind_identity(
+    peer: &Peer,
+    admission: Arc<PeerAdmission>,
+) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
+    let calls = peer_bind_identity(peer, admission);
+    Arc::new(move || {
+        let mut identity = calls();
+        identity
+            .session
+            .push_str(crate::subscription::WATCH_ROUTE_SESSION_SUFFIX);
+        identity
+    })
+}
+
+/// A session's subscription authority: the peer admission state, pinned to
+/// the session generation so a subscription admitted on a session that has
+/// since been replaced fails the recheck.
+struct SessionSubscriptionAuthority {
+    admission: Arc<PeerAdmission>,
+    session_generation: u64,
+}
+
+impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority {
+    fn snapshot(&self) -> DispatchAuthoritySnapshot {
+        DispatchAuthoritySnapshot {
+            session_generation: self.session_generation,
+            ..self.admission.authority_snapshot()
+        }
+    }
+
+    fn serving_gate_open(&self) -> bool {
+        !self.admission.membership_refused() && !self.admission.is_rotating()
+    }
+
+    fn still_exposed(
+        &self,
+        peer: &Peer,
+        module: &str,
+        op: &str,
+        snapshot: &DispatchAuthoritySnapshot,
+    ) -> bool {
+        // The call path's final-start fence. Its guard counts a running
+        // dispatch for the drain; a subscription is not one, so it is
+        // released at once.
+        self.admission
+            .final_start(peer, CallSurfaceKind::Management, module, op, snapshot)
+            .is_some()
+    }
+}
+
+/// Build one session's subscription relay, with production watch routes.
+fn session_subscription_relay(
+    shared: &Arc<Shared>,
+    peer: &Arc<Peer>,
+    negotiated: &NegotiatedSession,
+    handle: &SessionHandle,
+    admission: &Arc<PeerAdmission>,
+    session_generation: u64,
+) -> Arc<crate::subscription::SubscriptionRelay> {
+    let routes = Arc::new(crate::subscription::PeerWatchRoutes::new(
+        Arc::clone(&shared.dispatch),
+        watch_bind_identity(peer, Arc::clone(admission)),
+    ));
+    session_subscription_relay_with_routes(
+        shared,
+        peer,
+        negotiated,
+        handle,
+        admission,
+        session_generation,
+        routes,
+    )
+}
+
+fn session_subscription_relay_with_routes(
+    shared: &Arc<Shared>,
+    peer: &Arc<Peer>,
+    negotiated: &NegotiatedSession,
+    handle: &SessionHandle,
+    admission: &Arc<PeerAdmission>,
+    session_generation: u64,
+    routes: Arc<dyn crate::subscription::WatchRoutes>,
+) -> Arc<crate::subscription::SubscriptionRelay> {
+    crate::subscription::SubscriptionRelay::new(crate::subscription::RelayParts {
+        peer: Arc::clone(peer),
+        incarnation: negotiated.peer_incarnation.clone(),
+        wire: Arc::new(handle.clone()),
+        store: Arc::clone(&shared.store),
+        authority: Arc::new(SessionSubscriptionAuthority {
+            admission: Arc::clone(admission),
+            session_generation,
+        }),
+        drain: Arc::clone(shared.health.serving_drain()),
+        catalog: shared.catalog_tx.subscribe(),
+        limits: Arc::clone(shared.health.serving_subscriptions()),
+        routes,
     })
 }
 
@@ -16831,22 +16955,14 @@ impl PeerSession {
         outputs: &mut mpsc::Receiver<OutboundCallFrame>,
     ) -> PeerSessionState {
         match frame.header {
-            FedHeader::Subscribe { id, .. } => {
-                let header =
-                    fed_core::frame::subscription_header(&FedHeader::SubscriptionRefused {
-                        id,
-                        code: "fed_target_unavailable".into(),
-                    })
-                    .expect("valid subscription refusal");
-                let _ = self
-                    .handle
-                    .send(OutboundFrame {
-                        header_json: header,
-                        body: Vec::new(),
-                    })
+            FedHeader::Subscribe { id, module, op } => {
+                self.subscriptions
+                    .on_subscribe(id, module, op, frame.body)
                     .await;
             }
-            FedHeader::Unsubscribe { .. } => {}
+            FedHeader::Unsubscribe { id } => {
+                self.subscriptions.on_unsubscribe(id).await;
+            }
             FedHeader::Open { .. }
             | FedHeader::SubscriptionRefused { .. }
             | FedHeader::Notice { .. }
@@ -22746,6 +22862,14 @@ mod tests {
                 effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
                 pending_list_ids: Arc::new(Mutex::new(HashSet::new())),
                 startup_buffer_policy: StartupBufferPolicy::default(),
+                subscriptions: session_subscription_relay(
+                    &runtime.shared,
+                    &runtime.peer,
+                    &self.negotiated,
+                    &self.handle,
+                    &self.admission,
+                    generation,
+                ),
                 test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 before_confirmation_store: StdMutex::new(None),
@@ -32457,6 +32581,140 @@ mod tests {
             }
             harness.cleanup();
         }
+    }
+
+    #[tokio::test]
+    async fn subscribe_and_unsubscribe_frames_reach_the_subscription_relay() {
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+        // The default test exposure names only the `remote` module.
+        for header in [
+            FedHeader::Subscribe {
+                id: 1,
+                module: "quota".into(),
+                op: "usage.watch".into(),
+            },
+            FedHeader::Unsubscribe { id: 1 },
+        ] {
+            let state = session
+                .on_frame(
+                    FedFrame {
+                        header,
+                        body: br#"{"cursor":1}"#.to_vec(),
+                    },
+                    &forwarder,
+                    &retention,
+                    &mut incoming,
+                )
+                .await;
+            assert!(matches!(state, PeerSessionState::Active));
+        }
+        let frame = harness.next_peer_catalog_frame().await;
+        assert_eq!(
+            frame.header,
+            FedHeader::SubscriptionRefused {
+                id: 1,
+                code: "fed_unknown_module".into()
+            }
+        );
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn watch_route_identity_keeps_the_call_harness_with_its_own_session() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let peer = session.peer();
+        let calls = peer_bind_identity(peer, Arc::clone(&session.link.admission))();
+        let watches = watch_bind_identity(peer, Arc::clone(&session.link.admission))();
+        assert_eq!(watches.project_root, calls.project_root);
+        assert_eq!(watches.harness, calls.harness);
+        assert!(watches.harness.starts_with("fed-"));
+        assert_ne!(
+            watches.session, calls.session,
+            "held watches must not share the call route"
+        );
+        assert_eq!(
+            watches.session,
+            format!(
+                "{}{}",
+                calls.session,
+                crate::subscription::WATCH_ROUTE_SESSION_SUFFIX
+            )
+        );
+        drop(session);
+        harness.cleanup();
+    }
+
+    // The recheck after the module accepts reads the live peer admission: an
+    // org grant that withdraws the watch while the module decides fails it.
+    #[tokio::test]
+    async fn withdrawn_admission_authority_during_acceptance_refuses_not_exposed() {
+        use crate::subscription::test_support::ScriptedRoutes;
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let exposure = [ExposeEntry::Operation {
+            module: "quota".into(),
+            operation: "usage.watch".into(),
+        }];
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut module = sender_local_module("quota".into(), vec![], vec!["usage.watch".into()]);
+        module
+            .operation_delivery
+            .insert("usage.watch".into(), "watch".into());
+        module.management_concurrency = fed_core::catalog::WireConcurrency::ModuleManaged;
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(sender_local_catalog(1, vec![module])))));
+        let routes = ScriptedRoutes::new();
+        let accept = routes.hold();
+        let relay = session_subscription_relay_with_routes(
+            &session.shared,
+            &session.peer,
+            &session.negotiated,
+            &session.handle,
+            &session.link.admission,
+            session.admission_generation,
+            routes.clone(),
+        );
+        relay
+            .on_subscribe(
+                3,
+                "quota".into(),
+                "usage.watch".into(),
+                br#"{"cursor":1}"#.to_vec(),
+            )
+            .await;
+        routes.wait_requests(1).await;
+        assert!(harness
+            .admission
+            .set_org_grant_exposure(Some(Vec::new()), crate::store::ExposureProvenance::OrgGrant));
+        accept.add_permits(1);
+        let frame = harness.next_peer_catalog_frame().await;
+        assert_eq!(
+            frame.header,
+            FedHeader::SubscriptionRefused {
+                id: 3,
+                code: "fed_not_exposed".into()
+            }
+        );
+        assert!(routes.watch(0).unsubscribed());
+        assert_eq!(
+            session
+                .shared
+                .health
+                .serving_subscriptions()
+                .live(&harness.peer_fp),
+            0
+        );
+        drop(relay);
+        drop(session);
+        harness.cleanup();
     }
 
     #[tokio::test]

@@ -841,6 +841,75 @@ impl VaultWatch for subc_client_rs::Subscription {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::subscription::ModuleWatch for subc_client_rs::Subscription {
+    fn unsubscribe(&mut self) {
+        // Best effort: the SDK sends a Cancel frame for the held request, and
+        // a stale connection has nothing left to cancel.
+        let _ = subc_client_rs::Subscription::unsubscribe(self);
+    }
+
+    async fn closed(&mut self) -> crate::subscription::ModuleWatchEnd {
+        use crate::subscription::ModuleWatchEnd;
+        match subc_client_rs::Subscription::closed(self).await {
+            Ok(()) => ModuleWatchEnd::Completed,
+            Err(CallError::Module(body)) => ModuleWatchEnd::ModuleError(
+                serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
+            ),
+            Err(error) => ModuleWatchEnd::Lost(error.to_string()),
+        }
+    }
+}
+
+impl ConsumerDispatchShared {
+    /// Open a held subscription on a module's management surface for a
+    /// peer's watch route. `request` is the complete `{method, params}` body.
+    pub(crate) async fn subscribe_management(
+        &self,
+        module_id: &str,
+        identity: BindIdentity,
+        request: Vec<u8>,
+    ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
+        #[cfg(test)]
+        let Some(consumer) = self.consumer.as_ref() else {
+            return Err("test consumer is disconnected".to_string());
+        };
+        #[cfg(not(test))]
+        let consumer = &self.consumer;
+        let subscription = consumer
+            .subscribe(
+                RouteTarget::ManagementSurface {
+                    module_id: module_id.to_string(),
+                },
+                identity,
+                request,
+                subc_client_rs::SubscribeOptions::default(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(subscription))
+    }
+
+    /// Close a peer's watch route to a module after its last subscription.
+    pub(crate) async fn close_management_route(&self, module_id: &str, identity: BindIdentity) {
+        #[cfg(test)]
+        let Some(consumer) = self.consumer.as_ref() else {
+            return;
+        };
+        #[cfg(not(test))]
+        let consumer = &self.consumer;
+        consumer
+            .close_route(
+                RouteTarget::ManagementSurface {
+                    module_id: module_id.to_string(),
+                },
+                identity,
+                subc_client_rs::CloseRouteOptions::default(),
+            )
+            .await;
+    }
+}
+
 fn own_key_bind_identity() -> BindIdentity {
     BindIdentity::new(
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),

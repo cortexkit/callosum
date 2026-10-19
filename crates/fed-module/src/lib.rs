@@ -35,6 +35,7 @@ pub mod roster;
 pub mod runtime;
 pub mod store;
 pub mod subc;
+mod subscription;
 mod wan_mapping;
 
 pub use admission::{
@@ -75,6 +76,11 @@ mod logger_name_tests {
         ("runtime.rs", include_str!("runtime.rs"), "runtime"),
         ("store.rs", include_str!("store.rs"), "store"),
         ("subc.rs", include_str!("subc.rs"), "subc"),
+        (
+            "subscription.rs",
+            include_str!("subscription.rs"),
+            "subscription",
+        ),
         (
             "wan_mapping.rs",
             include_str!("wan_mapping.rs"),

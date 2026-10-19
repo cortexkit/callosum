@@ -55,7 +55,7 @@ pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
 /// let a remote peer ask for another machine's sealing keys. The peer expose
 /// list is not trusted for any of them, so accidental entries cannot widen
 /// access.
-const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
+pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::IDENTITY_READ_OPERATION,
     crate::ACCOUNT_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
