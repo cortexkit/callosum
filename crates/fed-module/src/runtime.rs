@@ -20941,8 +20941,7 @@ mod tests {
         session
             .send_snapshot(&sender_local_catalog(2, vec![]), &mut last_sent)
             .await;
-        let (generation, body) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
         assert_eq!(generation, after + 1);
         assert_eq!(body["modules"].as_array().unwrap().len(), 0);
         assert_eq!(
@@ -32753,7 +32752,7 @@ mod tests {
             session
                 .send_snapshot(&sender_local_catalog(1, vec![module]), &mut None)
                 .await;
-            let (_, body) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+            let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
             if features.contains(&fed_core::session::FEATURE_SUBSCRIBE_V1) {
                 assert_eq!(
                     body["modules"][0]["management"]["operations"][0]["delivery"],
@@ -33284,8 +33283,7 @@ mod tests {
             .send_snapshot(&sender_local_catalog(1, modules), &mut last_sent)
             .await;
 
-        let (generation, body) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
         let next_generation = session.shared.store.next_catalog_generation().unwrap();
         assert!(
             next_generation > generation,
@@ -33333,8 +33331,7 @@ mod tests {
             )
             .await;
 
-        let (generation, body) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
         let next_generation = session.shared.store.next_catalog_generation().unwrap();
         assert!(next_generation > generation);
         assert_eq!(body["modules"].as_array().unwrap().len(), 0);
@@ -33379,8 +33376,7 @@ mod tests {
             )
             .await;
 
-        let (generation, body) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
         let next_generation = session.shared.store.next_catalog_generation().unwrap();
         assert!(next_generation > generation);
         assert_eq!(body["modules"].as_array().unwrap().len(), 0);
@@ -33424,8 +33420,7 @@ mod tests {
         session
             .send_snapshot(&sender_local_catalog(1, modules), &mut last_sent)
             .await;
-        let (empty_generation, empty_body) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (empty_generation, empty_body) = catalog_frame(harness.next_peer_catalog_frame().await);
         let empty_body_bytes = serde_json::to_vec(&empty_body).unwrap();
         link.process_catalog(
             link.admission
@@ -33450,8 +33445,7 @@ mod tests {
             )],
         );
         session.send_snapshot(&under_cap, &mut last_sent).await;
-        let (full_generation, full_body) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (full_generation, full_body) = catalog_frame(harness.next_peer_catalog_frame().await);
         assert!(full_generation > empty_generation);
         assert_eq!(full_body["modules"].as_array().unwrap().len(), 1);
         assert_eq!(full_body["modules"][0]["module_id"], "module-0");
@@ -33492,8 +33486,7 @@ mod tests {
             )
             .await;
 
-        let (_generation, body) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (_generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
         assert_eq!(body["modules"].as_array().unwrap().len(), 1);
         assert_eq!(body["modules"][0]["module_id"], "remote");
         assert_eq!(body["modules"][0]["tools"].as_array().unwrap().len(), 1);
@@ -33544,13 +33537,11 @@ mod tests {
         session
             .send_snapshot(&sender_local_catalog(1, modules.clone()), &mut last_sent)
             .await;
-        let (first_generation, _) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (first_generation, _) = catalog_frame(harness.next_peer_catalog_frame().await);
         session
             .send_snapshot(&sender_local_catalog(2, modules), &mut last_sent)
             .await;
-        let (second_generation, _) =
-            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (second_generation, _) = catalog_frame(harness.next_peer_catalog_frame().await);
 
         assert_eq!(session.snapshot_build_attempts.load(Ordering::Relaxed), 2);
         assert!(second_generation > first_generation);
@@ -43253,7 +43244,7 @@ mod tests {
             .unwrap()
             .admission = Arc::clone(&harness.admission);
         let task = tokio::spawn(session.run(events));
-        let (_, first) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (_, first) = catalog_frame(harness.next_peer_catalog_frame().await);
         assert_eq!(first["modules"][0]["tools"].as_array().unwrap().len(), 1);
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -43273,7 +43264,7 @@ mod tests {
             .expose
             .push(exposure_entry("remote", "added"));
         assert_eq!(runtime.apply(&candidate), Ok(()));
-        let (_, widened) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (_, widened) = catalog_frame(harness.next_peer_catalog_frame().await);
         let names = widened["modules"][0]["tools"]
             .as_array()
             .unwrap()
@@ -43543,7 +43534,7 @@ mod tests {
         assert_eq!(runtime.apply(&changed), Ok(()));
         release_tx.send(()).unwrap();
         work.await.unwrap();
-        let (_, body) = catalog_frame(harness.next_peer_frame(Duration::from_secs(30)).await);
+        let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
         let tools = body["modules"][0]["tools"].as_array().unwrap();
         assert_eq!(
             tools
