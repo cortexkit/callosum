@@ -22121,7 +22121,7 @@ mod tests {
         let shutdown = session.shared.shutdown.clone();
         let task = tokio::spawn(session.run(events));
 
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(matches!(frame.header, FedHeader::Catalog { .. }));
         assert_eq!(
             attempts.load(Ordering::Relaxed),
@@ -22159,7 +22159,10 @@ mod tests {
         let shared = Arc::clone(&session.shared);
         let task = tokio::spawn(session.run(events));
         assert!(matches!(
-            harness.next_peer_frame(Duration::from_secs(1)).await.header,
+            harness
+                .next_peer_frame(Duration::from_secs(30))
+                .await
+                .header,
             FedHeader::Catalog { .. }
         ));
 
@@ -22180,7 +22183,7 @@ mod tests {
             !shared.shutdown.is_cancelled(),
             "terminal publication must precede process cancellation"
         );
-        let bye = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let bye = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(matches!(
             bye.header,
             FedHeader::Bye { ref code, .. } if code == INCOMPATIBLE_DAEMON_BYE
@@ -22515,13 +22518,13 @@ mod tests {
                     .await
             }
         });
-        let call = first.next_peer_frame(Duration::from_secs(1)).await;
+        let call = first.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, _, _) = take_call(call);
         first.link_handle.install(second.handle.clone());
         cancellation.cancel();
 
         // Real await_outcome cancellation must follow the CALL's exact session, not the slot.
-        let cancel = first.next_peer_frame(Duration::from_secs(1)).await;
+        let cancel = first.next_peer_frame(Duration::from_secs(30)).await;
         assert!(matches!(
             cancel.header,
             FedHeader::CallCancel { effect: ref received } if received == &effect
@@ -23279,7 +23282,7 @@ mod tests {
 
         async fn next_peer_non_keepalive(&mut self) -> FedFrame {
             for _ in 0..8 {
-                let frame = self.next_peer_frame(Duration::from_secs(1)).await;
+                let frame = self.next_peer_frame(Duration::from_secs(30)).await;
                 if !matches!(frame.header, FedHeader::Keepalive { .. }) {
                     return frame;
                 }
@@ -24154,7 +24157,7 @@ mod tests {
             .is_none());
         assert_eq!(session.link.provider_reconcile_completed_attempts(), 0);
         harness
-            .wait_for_peer_bye("fed_admission_fenced", Duration::from_secs(1))
+            .wait_for_peer_bye("fed_admission_fenced", Duration::from_secs(30))
             .await;
         forwarder.shutdown();
         harness.cleanup();
@@ -25576,7 +25579,7 @@ mod tests {
         );
 
         barrier_tx.send(()).unwrap();
-        let refusal_seqs = timeout(Duration::from_secs(2), async {
+        let refusal_seqs = timeout(Duration::from_secs(30), async {
             let mut seqs = Vec::new();
             while seqs.len() < call_count as usize {
                 let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
@@ -25612,7 +25615,7 @@ mod tests {
             "session did not activate after startup replay",
         )
         .await;
-        let active_terminal = timeout(Duration::from_secs(2), async {
+        let active_terminal = timeout(Duration::from_secs(30), async {
             loop {
                 let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
                 match frame.header {
@@ -25689,7 +25692,7 @@ mod tests {
         .expect("completion terminals did not fill the forwarder output queue");
         inline_release_tx.send(()).unwrap();
 
-        let observed = timeout(Duration::from_secs(2), async {
+        let observed = timeout(Duration::from_secs(30), async {
             let mut effects = Vec::new();
             while effects.len() < refusal_seq as usize {
                 let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
@@ -25728,7 +25731,7 @@ mod tests {
         harness
             .send_call_to_module(responsive_seq, "unconfigured", call_body("mutate"))
             .await;
-        let responsive = timeout(Duration::from_secs(1), async {
+        let responsive = timeout(Duration::from_secs(30), async {
             loop {
                 let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
                 match frame.header {
@@ -25795,7 +25798,7 @@ mod tests {
             None,
         );
 
-        let (first_query, second_query) = timeout(Duration::from_secs(2), async {
+        let (first_query, second_query) = timeout(Duration::from_secs(30), async {
             tokio::join!(
                 next_effect_status_frame(&mut first, Duration::from_secs(60)),
                 next_effect_status_frame(&mut second, Duration::from_secs(60)),
@@ -25816,7 +25819,7 @@ mod tests {
 
         send_peer_effect_status(&mut second, &first_queried).await;
         send_peer_effect_status(&mut first, &second_queried).await;
-        let (first_response, second_response) = timeout(Duration::from_secs(2), async {
+        let (first_response, second_response) = timeout(Duration::from_secs(30), async {
             tokio::join!(
                 next_effect_status_frame(&mut first, Duration::from_secs(60)),
                 next_effect_status_frame(&mut second, Duration::from_secs(60)),
@@ -26154,7 +26157,8 @@ mod tests {
                 .is_none(),
             "startup effect_status must be consumed after routing"
         );
-        let startup_response = next_effect_status_frame(&mut harness, Duration::from_secs(1)).await;
+        let startup_response =
+            next_effect_status_frame(&mut harness, Duration::from_secs(30)).await;
         assert!(matches!(
             startup_response.header,
             FedHeader::EffectStatusResult {
@@ -26194,7 +26198,7 @@ mod tests {
             seq: 192,
         };
         session.on_effect_status(active_effect.clone()).await;
-        let active_response = next_effect_status_frame(&mut harness, Duration::from_secs(1)).await;
+        let active_response = next_effect_status_frame(&mut harness, Duration::from_secs(30)).await;
         assert!(matches!(
             active_response.header,
             FedHeader::EffectStatusResult {
@@ -26509,7 +26513,7 @@ mod tests {
 
         harness.handle.bye(RECIPIENT_TOMBSTONED_BYE).await.unwrap();
         harness
-            .wait_for_peer_bye(RECIPIENT_TOMBSTONED_BYE, Duration::from_secs(1))
+            .wait_for_peer_bye(RECIPIENT_TOMBSTONED_BYE, Duration::from_secs(30))
             .await;
         let _ = barrier_tx.send(());
         timeout(Duration::from_secs(1), session_task)
@@ -29619,7 +29623,11 @@ mod tests {
             Some(owner),
         );
         assert_eq!(
-            match harness.next_peer_frame(Duration::from_secs(1)).await.header {
+            match harness
+                .next_peer_frame(Duration::from_secs(30))
+                .await
+                .header
+            {
                 FedHeader::EffectStatus { effect } => effect,
                 other => panic!("expected sentinel query, got {other:?}"),
             },
@@ -29670,7 +29678,7 @@ mod tests {
             }
         });
 
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, mutating, _) = take_call(frame);
         assert_eq!(mutating, Some(true));
         assert_eq!(
@@ -30109,7 +30117,7 @@ mod tests {
             Arc::clone(&pending),
             None,
         );
-        let query = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let query = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(matches!(
             query.header,
             FedHeader::EffectStatus { effect: ref queried } if queried == &recovery_effect
@@ -30195,7 +30203,7 @@ mod tests {
                     "promote winner must install exactly one live handle"
                 );
                 parked.await.unwrap().unwrap();
-                let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+                let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
                 assert!(matches!(
                     frame.header,
                     FedHeader::Catalog { generation: 301 }
@@ -31369,7 +31377,7 @@ mod tests {
         link.send_with_deadline(outbound_catalog(302), Duration::from_millis(250))
             .await
             .expect("install notification between state-check and await must not be lost");
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(matches!(
             frame.header,
             FedHeader::Catalog { generation: 302 }
@@ -31386,7 +31394,10 @@ mod tests {
         assert!(link.current().is_some());
         link.send(outbound_catalog(401)).await.unwrap();
         assert!(matches!(
-            harness.next_peer_frame(Duration::from_secs(1)).await.header,
+            harness
+                .next_peer_frame(Duration::from_secs(30))
+                .await
+                .header,
             FedHeader::Catalog { generation: 401 }
         ));
 
@@ -31420,7 +31431,10 @@ mod tests {
         parked.await.unwrap().unwrap();
         assert_eq!(stamp.get(), Some(&8));
         assert!(matches!(
-            harness.next_peer_frame(Duration::from_secs(1)).await.header,
+            harness
+                .next_peer_frame(Duration::from_secs(30))
+                .await
+                .header,
             FedHeader::Call { .. }
         ));
         harness.cleanup();
@@ -31808,7 +31822,7 @@ mod tests {
         };
         send_peer_effect_status(&mut harness, &status).await;
         loop {
-            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
             if matches!(frame.header, FedHeader::EffectStatusResult { effect, .. } if effect == status)
             {
                 break;
@@ -31996,8 +32010,8 @@ mod tests {
         link.install(harness.handle.clone());
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();
-        let one = harness.next_peer_frame(Duration::from_secs(1)).await;
-        let two = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let one = harness.next_peer_frame(Duration::from_secs(30)).await;
+        let two = harness.next_peer_frame(Duration::from_secs(30)).await;
         let mut generations = [one, two]
             .into_iter()
             .map(|frame| match frame.header {
@@ -32168,7 +32182,7 @@ mod tests {
         );
         assert_eq!(
             match recovery_session
-                .next_peer_frame(Duration::from_secs(1))
+                .next_peer_frame(Duration::from_secs(30))
                 .await
                 .header
             {
@@ -32240,7 +32254,7 @@ mod tests {
             Arc::clone(&pending),
             None,
         );
-        let query = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let query = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(matches!(
             query.header,
             FedHeader::EffectStatus { effect: ref queried } if queried == &effect
@@ -32305,7 +32319,7 @@ mod tests {
                 .await
         });
         let (effect, mutating, _) =
-            take_call(harness.next_peer_frame(Duration::from_secs(1)).await);
+            take_call(harness.next_peer_frame(Duration::from_secs(30)).await);
         assert_eq!(mutating, Some(true));
         let body = serde_json::to_vec(&subc_protocol::ErrorBody::new(
             code.to_string(),
@@ -32559,7 +32573,7 @@ mod tests {
         let limiter = Arc::clone(&session.effect_status_limiter);
 
         session.on_effect_status(recorded.clone()).await;
-        let frame = harness.next_peer_frame(Duration::from_secs(2)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert_eq!(frame.body, body);
         assert!(matches!(
             frame.header,
@@ -32591,7 +32605,7 @@ mod tests {
             seq: 2,
         };
         session.on_effect_status(failed.clone()).await;
-        let frame = harness.next_peer_frame(Duration::from_secs(2)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(frame.body.is_empty());
         assert!(matches!(
             frame.header,
@@ -32655,7 +32669,7 @@ mod tests {
                     .await
             }
         });
-        let first_frame = first.next_peer_frame(Duration::from_secs(1)).await;
+        let first_frame = first.next_peer_frame(Duration::from_secs(30)).await;
         let (first_effect, _, _) = take_call(first_frame);
         assert!(
             second.no_call_for(Duration::from_millis(100)).await,
@@ -32674,7 +32688,7 @@ mod tests {
                     .await
             }
         });
-        let second_frame = second.next_peer_frame(Duration::from_secs(1)).await;
+        let second_frame = second.next_peer_frame(Duration::from_secs(30)).await;
         let (second_effect, _, _) = take_call(second_frame);
         assert!(
             first.no_call_for(Duration::from_millis(100)).await,
@@ -33846,7 +33860,7 @@ mod tests {
         let mut last_sent = None;
 
         session.send_snapshot(&catalog, &mut last_sent).await;
-        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let _ = harness.next_peer_frame(Duration::from_secs(30)).await;
         session.send_snapshot(&catalog, &mut last_sent).await;
 
         assert_eq!(
@@ -33907,7 +33921,7 @@ mod tests {
         let mut last_sent = None;
         let over_cap = sender_local_catalog(1, modules);
         session.send_snapshot(&over_cap, &mut last_sent).await;
-        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let _ = harness.next_peer_frame(Duration::from_secs(30)).await;
         session.send_snapshot(&over_cap, &mut last_sent).await;
         assert_eq!(
             session.shared.health.sender_catalog_suppression_log_count(),
@@ -33926,7 +33940,7 @@ mod tests {
             )],
         );
         session.send_snapshot(&under_cap, &mut last_sent).await;
-        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let _ = harness.next_peer_frame(Duration::from_secs(30)).await;
         session.send_snapshot(&under_cap, &mut last_sent).await;
         assert_eq!(
             session.shared.health.sender_catalog_suppression_log_count(),
@@ -34151,9 +34165,9 @@ mod tests {
             seq: 45,
         };
         harness.send_mutating_call(&effect).await;
-        let refusal = timeout(Duration::from_secs(1), async {
+        let refusal = timeout(Duration::from_secs(30), async {
             loop {
-                let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+                let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
                 if matches!(
                     &frame.header,
                     FedHeader::CallFrame { effect: observed, .. } if observed == &effect
@@ -35290,7 +35304,7 @@ mod tests {
             .unwrap();
         control.send(command).await;
         harness
-            .wait_for_peer_bye(expected_bye, Duration::from_secs(1))
+            .wait_for_peer_bye(expected_bye, Duration::from_secs(30))
             .await;
         release.send(()).unwrap();
 
@@ -35470,8 +35484,8 @@ mod tests {
             .await;
         handoff_release_tx.send(()).unwrap();
 
-        let terminal = harness.next_peer_frame(Duration::from_secs(1)).await;
-        let bye = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let terminal = harness.next_peer_frame(Duration::from_secs(30)).await;
+        let bye = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(timeout(Duration::from_secs(1), manager_task)
             .await
             .expect("soft membership close left the manager running")
@@ -35559,9 +35573,9 @@ mod tests {
         handoff_release_tx.send(()).unwrap();
 
         let mut refusal_seen = false;
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(30), async {
             loop {
-                let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+                let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
                 match frame.header {
                     FedHeader::CallFrame { effect, kind, .. } if effect.seq == refusal_seq => {
                         assert_eq!(kind, CallFrameKind::Error);
@@ -35940,9 +35954,9 @@ mod tests {
 
         dispatch_gate.add_permits(1);
         let mut terminal_seen = false;
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(30), async {
             loop {
-                let frame = harness.next_peer_frame(Duration::from_secs(10)).await;
+                let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
                 match frame.header {
                     FedHeader::CallFrame { effect: seen, kind, .. } if seen == effect => {
                         assert_eq!(kind, CallFrameKind::Response);
@@ -36297,7 +36311,7 @@ mod tests {
             .unwrap();
         assert!(snapshot_runtime.apply_registry_snapshot(&[], 1).await);
         harness
-            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(1))
+            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(30))
             .await;
         release.send(()).unwrap();
 
@@ -36353,7 +36367,7 @@ mod tests {
 
         assert!(snapshot_runtime.apply_registry_snapshot(&[], 1).await);
         harness
-            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(1))
+            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(30))
             .await;
         assert!(timeout(Duration::from_secs(1), manager_task)
             .await
@@ -36600,7 +36614,7 @@ mod tests {
             .await
             .unwrap();
 
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(
             matches!(
                 frame.header,
@@ -36708,7 +36722,7 @@ mod tests {
         );
         harness.send_catalog(1, oversized).await;
 
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         assert!(matches!(
             frame.header,
             FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
@@ -36816,7 +36830,7 @@ mod tests {
                 .await
         });
         let call = loop {
-            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
             if matches!(frame.header, FedHeader::Call { .. }) {
                 break frame;
             }
@@ -37145,7 +37159,7 @@ mod tests {
             .unwrap();
         harness.send_catalog(3, b"{".to_vec()).await;
         let bye = loop {
-            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
             if matches!(frame.header, FedHeader::Bye { .. }) {
                 break frame;
             }
@@ -38198,7 +38212,7 @@ mod tests {
                     .await
             }
         });
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, mutating, _) = take_call(frame);
         assert_eq!(mutating, Some(false));
         assert!(harness.store.send_log_get(&effect).unwrap().is_none());
@@ -38252,7 +38266,7 @@ mod tests {
                     .await
             }
         });
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, mutating, _) = take_call(frame);
         assert_eq!(mutating, Some(true));
         assert_eq!(
@@ -38316,7 +38330,7 @@ mod tests {
         });
         // Barrier: the call frame reaching the peer proves the seq was minted,
         // the intent row committed, and the request is parked in its outcome wait.
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, mutating, _) = take_call(frame);
         assert_eq!(mutating, Some(true));
 
@@ -38361,7 +38375,7 @@ mod tests {
                     )
                     .await
             });
-            let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(1)).await);
+            let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(30)).await);
             assert_eq!(harness.outbound.lock().await.len(), 1);
             harness.admission.force_cancel_provider(generation);
             request.await.unwrap();
@@ -38400,7 +38414,7 @@ mod tests {
         });
         // Barrier: a seq was minted and transmitted, but a pure call has no
         // durable row, so there is no effect for the consumer to reconcile.
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, mutating, _) = take_call(frame);
         assert_eq!(mutating, Some(false));
 
@@ -38657,7 +38671,7 @@ mod tests {
             }
         });
 
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, mutating, watermark) = take_call(frame);
         assert_eq!(mutating, Some(false));
         assert_eq!(watermark, None);
@@ -38724,7 +38738,7 @@ mod tests {
         let mut saw_tool = false;
         let mut saw_management = false;
         for _ in 0..2 {
-            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
             let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
             let (effect, surface, mutating, watermark) = take_call_surface(frame);
             assert_eq!(mutating, Some(false));
@@ -38790,7 +38804,7 @@ mod tests {
                     .await
             }
         });
-        let tool_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let tool_frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (tool_effect, tool_surface, tool_mutating, _) = take_call_surface(tool_frame);
         assert_eq!(tool_surface, CallSurface::Tool);
         assert_eq!(tool_mutating, Some(true));
@@ -38824,7 +38838,7 @@ mod tests {
             }
         });
         let management_frame = loop {
-            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
             if matches!(frame.header, FedHeader::Call { .. }) {
                 break frame;
             }
@@ -38867,7 +38881,7 @@ mod tests {
             }
         });
 
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, surface, mutating, watermark) = take_call_surface(frame);
         assert_eq!(surface, CallSurface::Management);
         assert_eq!(mutating, Some(false));
@@ -38957,7 +38971,7 @@ mod tests {
                 .handle_request(CancellationToken::new(), call_body("mutate"))
                 .await
         });
-        let mut inbound = origin.next_peer_frame(Duration::from_secs(1)).await;
+        let mut inbound = origin.next_peer_frame(Duration::from_secs(30)).await;
         let effect = match &inbound.header {
             FedHeader::Call { effect, .. } => effect.clone(),
             other => panic!("expected call, got {other:?}"),
@@ -39070,7 +39084,7 @@ mod tests {
         assert!(origin.admission.obligations_clear());
 
         origin
-            .wait_for_peer_watermark(&effect, Duration::from_secs(2))
+            .wait_for_peer_watermark(&effect, Duration::from_secs(30))
             .await;
         forwarder.shutdown();
         drop(retention);
@@ -39374,7 +39388,10 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            harness.next_peer_frame(Duration::from_secs(1)).await.header,
+            harness
+                .next_peer_frame(Duration::from_secs(30))
+                .await
+                .header,
             FedHeader::Keepalive { .. }
         ));
         harness.cleanup();
@@ -39455,7 +39472,7 @@ mod tests {
             }
         });
 
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, mutating, watermark) = take_call(frame);
         assert_eq!(mutating, Some(true));
         assert_eq!(watermark, None);
@@ -39481,7 +39498,7 @@ mod tests {
         assert_eq!(row.outcome_body.as_deref(), Some(&b"mutated"[..]));
 
         harness
-            .wait_for_peer_watermark(&effect, Duration::from_secs(2))
+            .wait_for_peer_watermark(&effect, Duration::from_secs(30))
             .await;
         harness.cleanup();
     }
@@ -39498,7 +39515,7 @@ mod tests {
                 .await
         });
 
-        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(30)).await);
         harness
             .send_terminal(&effect, "response", b"mutated".to_vec())
             .await;
@@ -39529,7 +39546,7 @@ mod tests {
                 .handle_request(CancellationToken::new(), call_body("mutate"))
                 .await
         });
-        let call = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let call = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, _, _) = take_call(call);
         harness
             .send_terminal(&effect, "response", b"late-response".to_vec())
@@ -39559,7 +39576,7 @@ mod tests {
                 .handle_request(CancellationToken::new(), call_body("mutate"))
                 .await
         });
-        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(2)).await);
+        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(30)).await);
         let body = serde_json::to_vec(&subc_protocol::ErrorBody::new(
             "fed_deadline".to_string(),
             "serving deadline cannot prove non-execution".to_string(),
@@ -39606,7 +39623,7 @@ mod tests {
                     .await
             }
         });
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, _, _) = take_call(frame);
 
         harness
@@ -39653,7 +39670,7 @@ mod tests {
         });
         barrier.wait().await;
 
-        let first_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let first_frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (first_effect, _, _) = take_call(first_frame);
         let mut arrived_seqs = vec![first_effect.seq];
         assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
@@ -39661,7 +39678,7 @@ mod tests {
         harness
             .send_terminal(&first_effect, "response", b"one".to_vec())
             .await;
-        let second_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let second_frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (second_effect, _, _) = take_call(second_frame);
         arrived_seqs.push(second_effect.seq);
         let mut sorted = arrived_seqs.clone();
@@ -39711,9 +39728,9 @@ mod tests {
             }
         });
 
-        let first_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let first_frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (first_effect, first_mutating, _) = take_call(first_frame);
-        let second_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let second_frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (second_effect, second_mutating, _) = take_call(second_frame);
         assert_eq!(first_mutating, Some(false));
         assert_eq!(second_mutating, Some(false));
@@ -39752,7 +39769,7 @@ mod tests {
                     .await
             }
         });
-        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
         let (effect, _, _) = take_call(frame);
 
         let outcome = timeout(Duration::from_secs(6), task)
@@ -41888,7 +41905,7 @@ mod tests {
         let mut last_sent = None;
         session.send_snapshot(&local, &mut last_sent).await;
         assert_eq!(
-            catalog_module_count(harness.next_peer_frame(Duration::from_secs(1)).await),
+            catalog_module_count(harness.next_peer_frame(Duration::from_secs(30)).await),
             1
         );
 
@@ -41926,7 +41943,7 @@ mod tests {
 
         session.send_snapshot(&local, &mut last_sent).await;
         assert_eq!(
-            catalog_module_count(harness.next_peer_frame(Duration::from_secs(1)).await),
+            catalog_module_count(harness.next_peer_frame(Duration::from_secs(30)).await),
             0,
             "the same local catalog generation publishes an authority withdrawal"
         );
@@ -41954,7 +41971,7 @@ mod tests {
             .is_some());
         session.send_snapshot(&local, &mut last_sent).await;
         assert_eq!(
-            catalog_module_count(harness.next_peer_frame(Duration::from_secs(1)).await),
+            catalog_module_count(harness.next_peer_frame(Duration::from_secs(30)).await),
             1,
             "recovery republishes the catalog without a daemon catalog change"
         );

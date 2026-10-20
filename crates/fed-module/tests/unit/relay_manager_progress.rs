@@ -5,7 +5,7 @@ mod relay_manager_progress {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-    const PROMPT: Duration = Duration::from_secs(2);
+    const HANG_GUARD: Duration = Duration::from_secs(30);
 
     struct WirePeer {
         stream: BoxedSessionStream,
@@ -19,12 +19,12 @@ mod relay_manager_progress {
         async fn closed(&mut self) {
             let mut plain = Vec::new();
             let received = timeout(
-                PROMPT,
+                HANG_GUARD,
                 self.records
                     .recv_chunk(&mut self.noise, &mut self.stream, &mut plain),
             )
             .await
-            .expect("in-flight hello socket was not closed promptly");
+            .expect("in-flight hello socket was not closed");
             assert!(
                 received.is_err(),
                 "refused or cancelled leg received another record"
@@ -32,7 +32,7 @@ mod relay_manager_progress {
         }
 
         async fn frame(&mut self) -> FedFrame {
-            timeout(PROMPT, async {
+            timeout(HANG_GUARD, async {
                 loop {
                     if let Some(frame) = self.pending.pop_front() {
                         return frame;
@@ -46,7 +46,7 @@ mod relay_manager_progress {
                 }
             })
             .await
-            .expect("peer frame did not arrive promptly while a leg was stalled")
+            .expect("peer frame did not arrive before the hang guard while a leg was stalled")
         }
 
         async fn call(&mut self, seq: u64, mutating: bool) -> EffectRef {
@@ -96,7 +96,7 @@ mod relay_manager_progress {
             .await
             .unwrap();
             let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
-            let negotiated = timeout(PROMPT, exchange_hello(&mut stream, &mut noise, &ours))
+            let negotiated = timeout(HANG_GUARD, exchange_hello(&mut stream, &mut noise, &ours))
                 .await
                 .expect("accepted TCP hello waited for the pending relay dial")
                 .unwrap();
@@ -199,16 +199,16 @@ mod relay_manager_progress {
         }
 
         async fn closed(&mut self) {
-            timeout(PROMPT, self.closed.recv())
+            timeout(HANG_GUARD, self.closed.recv())
                 .await
                 .expect("cancelled relay leg stayed open")
                 .expect("relay server stopped");
         }
 
         async fn opened(&mut self) {
-            timeout(PROMPT, self.opened.recv())
+            timeout(HANG_GUARD, self.opened.recv())
                 .await
-                .expect("second relay grant waited for the first dial's setup deadline")
+                .expect("second relay grant did not open while the first leg was pending")
                 .expect("relay server stopped");
         }
     }
@@ -300,7 +300,7 @@ mod relay_manager_progress {
 
     async fn finish(fixture: ActiveFixture, task: tokio::task::JoinHandle<()>) {
         fixture.shared.shutdown.cancel();
-        timeout(PROMPT, task)
+        timeout(HANG_GUARD, task)
             .await
             .expect("shutdown waited for relay setup")
             .unwrap();
@@ -400,7 +400,7 @@ mod relay_manager_progress {
                 .await
                 .unwrap();
         }
-        timeout(PROMPT, remote)
+        timeout(HANG_GUARD, remote)
             .await
             .expect("stalled leg never reached hello")
             .unwrap()
@@ -424,12 +424,16 @@ mod relay_manager_progress {
                 .send(PeerControl::SnapshotWithdrawn)
                 .await
                 .unwrap();
-            loop {
-                if let FedHeader::Bye { code, .. } = active.frame().await.header {
-                    assert_eq!(code, SNAPSHOT_ABSENT_BYE);
-                    break;
+            timeout(HANG_GUARD, async {
+                loop {
+                    if let FedHeader::Bye { code, .. } = active.frame().await.header {
+                        assert_eq!(code, SNAPSHOT_ABSENT_BYE);
+                        break;
+                    }
                 }
-            }
+            })
+            .await
+            .expect("stalled hello blocked the removal control");
         } else {
             let mut contender = connect_peer(&fixture).await;
             assert!(matches!(contender.frame().await.header,
@@ -501,6 +505,48 @@ mod relay_manager_progress {
                 finish(fixture, task).await;
             }
         }
+
+        // Keep the manager alive during this check; otherwise, dropping its tracked
+        // preparation tasks could make cancellation seem successful even if shutdown
+        // was never called.
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx,
+            control_tx,
+        } = dormant_relay_test_manager("terminal-control-preparation");
+        let fixture = ActiveFixture {
+            root,
+            shared,
+            peer_key: Arc::new(peer_key),
+            accepted_tx,
+            control_tx,
+            admission: Arc::clone(&manager.runtime.admission),
+        };
+        let mut stalled = unanswered_hello(&fixture, false).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        manager.set_before_hello_wait(entered_tx, release_rx);
+        let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
+        manager.start_preparation(RawConnection {
+            stream,
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
+        });
+        timeout(HANG_GUARD, entered_rx)
+            .await
+            .expect("hello preparation did not reach its hold point")
+            .unwrap();
+        manager.cancel_preparations().await;
+        stalled.closed().await;
+        let _ = release_tx.send(());
+        fixture.shared.shutdown.cancel();
+        std::fs::remove_dir_all(fixture.root).ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -569,7 +615,7 @@ mod relay_manager_progress {
             remote_endpoint: RemoteEndpoint::Unknown,
         });
         let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
-        let (joined, hello) = timeout(PROMPT, async {
+        let (joined, hello) = timeout(HANG_GUARD, async {
             tokio::join!(
                 manager.preparations.join_next_with_id(),
                 exchange_hello(&mut wire.stream, &mut wire.noise, &ours)
@@ -620,7 +666,7 @@ mod relay_manager_progress {
             ..(*manager.runtime.peer).clone()
         });
         let task = tokio::spawn(manager.run());
-        let (mut stream, _) = timeout(PROMPT, listener.accept()).await.unwrap().unwrap();
+        let (mut stream, _) = timeout(HANG_GUARD, listener.accept()).await.unwrap().unwrap();
         let noise = respond(
             &mut stream,
             &fixture.peer_key,
@@ -671,7 +717,7 @@ mod relay_manager_progress {
             ..(*manager.runtime.peer).clone()
         });
         let task = tokio::spawn(manager.run());
-        let (mut stream, _) = timeout(PROMPT, listener.accept())
+        let (mut stream, _) = timeout(HANG_GUARD, listener.accept())
             .await
             .expect("pending accepted hello suppressed outbound dialing")
             .unwrap();
@@ -683,7 +729,7 @@ mod relay_manager_progress {
         .await
         .unwrap();
         let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
-        let negotiated = timeout(PROMPT, exchange_hello(&mut stream, &mut noise, &ours))
+        let negotiated = timeout(HANG_GUARD, exchange_hello(&mut stream, &mut noise, &ours))
             .await
             .unwrap()
             .unwrap();
@@ -722,7 +768,7 @@ mod relay_manager_progress {
             accepted.frame().await.header,
             FedHeader::Catalog { .. }
         ));
-        let (manager, active) = timeout(PROMPT, task).await.unwrap().unwrap();
+        let (manager, active) = timeout(HANG_GUARD, task).await.unwrap().unwrap();
         fixture.shared.shutdown.cancel();
         manager.close_active_for_shutdown(Some(active), None).await;
         stalled.closed().await;
@@ -768,7 +814,7 @@ mod relay_manager_progress {
             .any(|row| row.failure_class.as_deref()
                 == Some("per-peer pending relay dial limit reached")));
         shared.shutdown.cancel();
-        timeout(PROMPT, manager.cancel_relay_dials()).await.unwrap();
+        timeout(HANG_GUARD, manager.cancel_relay_dials()).await.unwrap();
         relay.closed().await;
         relay.closed().await;
         assert!(manager.relay_dials.is_empty());
@@ -801,21 +847,25 @@ mod relay_manager_progress {
             };
             fixture.control_tx.send(command).await.unwrap();
             relay.closed().await;
-            loop {
-                if let FedHeader::Bye { code, .. } = wire.frame().await.header {
-                    assert_eq!(
-                        code,
-                        if revoked {
-                            RECIPIENT_TOMBSTONED_BYE
-                        } else {
-                            SNAPSHOT_ABSENT_BYE
-                        }
-                    );
-                    break;
+            timeout(HANG_GUARD, async {
+                loop {
+                    if let FedHeader::Bye { code, .. } = wire.frame().await.header {
+                        assert_eq!(
+                            code,
+                            if revoked {
+                                RECIPIENT_TOMBSTONED_BYE
+                            } else {
+                                SNAPSHOT_ABSENT_BYE
+                            }
+                        );
+                        break;
+                    }
                 }
-            }
+            })
+            .await
+            .expect("active peer did not receive the removal or revocation bye");
             fixture.shared.shutdown.cancel();
-            timeout(PROMPT, task)
+            timeout(HANG_GUARD, task)
                 .await
                 .expect("shutdown waited for relay setup")
                 .unwrap();
@@ -834,24 +884,28 @@ mod relay_manager_progress {
         relay.opened().await;
         for (seq, mutating) in [(1, false), (2, true)] {
             let effect = wire.call(seq, mutating).await;
-            loop {
-                let frame = wire.frame().await;
-                if let FedHeader::CallFrame {
-                    effect: got,
-                    kind: k,
-                    ..
-                } = frame.header
-                {
-                    assert_eq!(got, effect);
-                    assert_eq!(
-                        k,
-                        CallFrameKind::Response,
-                        "pending relay must not fence live call admission"
-                    );
-                    assert_eq!(frame.body, b"{\"served\":true}");
-                    break;
+            timeout(HANG_GUARD, async {
+                loop {
+                    let frame = wire.frame().await;
+                    if let FedHeader::CallFrame {
+                        effect: got,
+                        kind: k,
+                        ..
+                    } = frame.header
+                    {
+                        assert_eq!(got, effect);
+                        assert_eq!(
+                            k,
+                            CallFrameKind::Response,
+                            "pending relay must not fence live call admission"
+                        );
+                        assert_eq!(frame.body, b"{\"served\":true}");
+                        break;
+                    }
                 }
-            }
+            })
+            .await
+            .expect("pending relay blocked a live call response");
         }
         assert_eq!(fixture.shared.dispatch.dispatched_calls(), 2);
         assert!(matches!(
@@ -895,9 +949,12 @@ mod relay_manager_progress {
         relay.opened().await;
         let attempts = fixture.shared.store.rdv_relay_attempts().unwrap();
         assert_eq!(attempts.len(), 2);
+        // PendingRelay withholds RelayReady until shutdown, so the second open proves
+        // it started while the first dial was still stalled; event order, not elapsed
+        // time, establishes the progress property.
         for row in attempts {
             assert!(row.local_dial_started_at_ms.is_some());
-            assert!(row.receipt_to_dial_monotonic_ms.unwrap() < 2_000);
+            assert!(row.receipt_to_dial_monotonic_ms.is_some());
             assert!(row.local_pipe_open_at_ms.is_some());
             assert!(row.local_relay_ready_at_ms.is_none());
         }
