@@ -33266,6 +33266,279 @@ mod tests {
         harness.cleanup();
     }
 
+    /// The peer's `subscriptions_live` gauge in the health snapshot.
+    fn health_subscriptions_live(shared: &Shared) -> Option<u64> {
+        shared.health.snapshot()["peers"]["peer"]["subscriptions_live"].as_u64()
+    }
+
+    /// Every frame the phone receives up to and including the `bye` with
+    /// `code`. A closing session writes nothing after its `bye`.
+    async fn frames_until_bye(harness: &mut Harness, code: &str) -> Vec<FedFrame> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut frames = Vec::new();
+        loop {
+            let frame = harness
+                .next_peer_frame(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .await;
+            let bye = matches!(&frame.header, FedHeader::Bye { code: sent, .. } if sent == code);
+            frames.push(frame);
+            if bye {
+                return frames;
+            }
+        }
+    }
+
+    /// Apply a profile reload made by `edit` while the peer's running session
+    /// holds two live subscriptions, the way a profile edit reaches a running
+    /// daemon: `RendezvousRuntime::apply` on a blocking thread, with the
+    /// session owned by its connection manager. The reload must close that
+    /// session with every subscription released on the module side, its
+    /// slot and health count given back, and a `session_closed` row written,
+    /// and the phone must receive no `end`. `after_reload` then inspects the
+    /// runtime's peer map once the reload has returned.
+    async fn profile_reload_closes_subscriptions_without_frames(
+        edit: impl FnOnce(&mut Profile) + Send + 'static,
+        after_reload: impl FnOnce(&RendezvousRuntime, PublicKey),
+    ) {
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, events, _dispatch, routes) = watch_session(&mut harness);
+        open_watch(&mut harness, &session, 1).await;
+        open_watch(&mut harness, &session, 2).await;
+        let relay = Arc::clone(&session.subscriptions);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let limits = Arc::clone(shared.health.serving_subscriptions());
+        assert_eq!(limits.live(&harness.peer_fp), 2);
+        assert_eq!(health_subscriptions_live(&shared), Some(2));
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (mut manager, mut active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared: Arc::clone(&shared),
+                peer: Arc::clone(&peer),
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        // The manager applies the withdrawal but holds back the reload's
+        // acknowledgement until the checks below have run. Once acknowledged,
+        // the reload retires the peer, which removes its health row.
+        let mut manager_task = tokio::spawn(async move {
+            let reload_ack = match manager.runtime.control_rx.recv().await {
+                Some(PeerControl::ProfileWithdrawn(reload_ack)) => reload_ack,
+                other => panic!("expected a profile withdrawal, got {other:?}"),
+            };
+            let (applied, acknowledged) = oneshot::channel();
+            manager
+                .apply_control(PeerControl::ProfileWithdrawn(applied), &mut active, &mut None)
+                .await;
+            acknowledged
+                .await
+                .expect("the manager acknowledges a profile withdrawal");
+            (active.is_none(), reload_ack)
+        });
+        let mut candidate = shared.profile.clone();
+        edit(&mut candidate);
+        let applier = runtime.clone();
+        let mut reload = tokio::task::spawn_blocking(move || applier.apply(&candidate));
+        let (closed, reload_ack) = tokio::select! {
+            withdrawn = &mut manager_task => withdrawn.unwrap(),
+            applied = &mut reload => {
+                panic!("the reload returned {applied:?} without withdrawing the old key's session")
+            }
+            () = tokio::time::sleep(Duration::from_secs(30)) => {
+                panic!("the reload did not withdraw the old key's session")
+            }
+        };
+        assert!(closed, "the withdrawal ended the old key's session");
+        for (index, id) in [1, 2].into_iter().enumerate() {
+            assert!(
+                routes.watch(index).unsubscribed(),
+                "subscription {id} kept its module side"
+            );
+            let ended: Vec<_> = subscription_rows(&harness, id)
+                .into_iter()
+                .filter(|(decision, _)| decision == "subscription_ended")
+                .collect();
+            assert_eq!(
+                ended,
+                vec![(
+                    "subscription_ended".to_string(),
+                    Some(crate::subscription::END_SESSION_CLOSED.to_string())
+                )],
+                "subscription {id} needs exactly one session_closed row"
+            );
+        }
+        assert_eq!(limits.live(&harness.peer_fp), 0);
+        assert_eq!(health_subscriptions_live(&shared), Some(0));
+        let frames = frames_until_bye(&mut harness, SNAPSHOT_ABSENT_BYE).await;
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame.header, FedHeader::End { .. })),
+            "the withdrawn session wrote an end: {:?}",
+            frames.iter().map(|frame| &frame.header).collect::<Vec<_>>()
+        );
+        reload_ack.send(()).unwrap();
+        let applied = timeout(Duration::from_secs(30), reload)
+            .await
+            .expect("the reload returns once the withdrawal is acknowledged")
+            .unwrap();
+        assert_eq!(applied, Ok(()));
+        after_reload(&runtime, peer.public_key);
+        shared.shutdown.cancel();
+        drop(relay);
+        harness.cleanup();
+    }
+
+    // A reload that changes the peer's pinned key revokes the old key at
+    // once: its session closes, and its subscriptions are released on the
+    // module side and recorded `session_closed` without any `end`.
+    #[tokio::test]
+    async fn pinned_key_change_closes_subscriptions_without_frames() {
+        let replacement = DeviceKeypair::generate().unwrap().public();
+        profile_reload_closes_subscriptions_without_frames(
+            move |profile| profile.peers[0].public_key = replacement,
+            move |runtime, old_key| {
+                let peers = runtime.peers.lock().unwrap();
+                assert!(!peers.contains_key(&old_key), "the old key was retired");
+                assert!(
+                    peers.contains_key(&replacement),
+                    "the new key runs as the peer"
+                );
+            },
+        )
+        .await;
+    }
+
+    // A reload that removes the peer from the profile closes its session the
+    // same way: subscriptions released and recorded `session_closed`, no
+    // `end` on the wire.
+    #[tokio::test]
+    async fn peer_removal_closes_subscriptions_without_frames() {
+        profile_reload_closes_subscriptions_without_frames(
+            |profile| profile.peers.clear(),
+            |runtime, old_key| {
+                assert!(
+                    runtime.peers.lock().unwrap().is_empty(),
+                    "the removed peer {} was retired",
+                    old_key.fingerprint()
+                );
+            },
+        )
+        .await;
+    }
+
+    // The relay's authority watcher wakes on the admission gate's `changed`
+    // as well as on `catalog_authority_changed`. The gate also wakes for
+    // every dispatch guard, so a gate wake counts only when membership
+    // refusal flipped: a guard's release ends nothing, while a local soft
+    // membership downgrade, which is announced on the gate alone, ends every
+    // subscription `revoked`.
+    #[tokio::test]
+    async fn gate_wake_ends_subscriptions_only_when_membership_refusal_flips() {
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, _events, _dispatch, routes) = watch_session(&mut harness);
+        open_watch(&mut harness, &session, 1).await;
+        open_watch(&mut harness, &session, 2).await;
+        let limits = Arc::clone(session.shared.health.serving_subscriptions());
+        let admission = Arc::clone(&harness.admission);
+        let decisions = |harness: &Harness, id: u64| -> Vec<String> {
+            subscription_rows(harness, id)
+                .into_iter()
+                .map(|(decision, _)| decision)
+                .collect()
+        };
+
+        // A dispatch guard's release wakes the gate and leaves membership as
+        // it was.
+        let gate = admission.changed.notified();
+        tokio::pin!(gate);
+        gate.as_mut().enable();
+        let authority = admission.catalog_authority_changed.notified();
+        tokio::pin!(authority);
+        authority.as_mut().enable();
+        let guard = admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "quota",
+                "usage.watch",
+                &admission.authority_snapshot(),
+            )
+            .expect("the exposed watch admits a dispatch");
+        drop(guard);
+        assert!(
+            futures_util::FutureExt::now_or_never(gate.as_mut()).is_some(),
+            "releasing the guard wakes the gate"
+        );
+        assert!(
+            futures_util::FutureExt::now_or_never(authority.as_mut()).is_none(),
+            "releasing the guard is not an authority change"
+        );
+        assert!(!admission.membership_refused());
+        // Let the watcher act on the wake before looking.
+        tokio::task::yield_now().await;
+        for (index, id) in [1, 2].into_iter().enumerate() {
+            assert!(
+                !routes.watch(index).unsubscribed(),
+                "a gate wake without a membership flip ended subscription {id}"
+            );
+            assert_eq!(decisions(&harness, id), vec!["subscription_opened"]);
+        }
+        assert_eq!(limits.live(&harness.peer_fp), 2);
+
+        // A local soft downgrade flips membership refusal through the gate
+        // alone.
+        let authority = admission.catalog_authority_changed.notified();
+        tokio::pin!(authority);
+        authority.as_mut().enable();
+        latch_test_local_membership(&harness, false);
+        assert!(admission.membership_refused());
+        assert!(
+            futures_util::FutureExt::now_or_never(authority.as_mut()).is_none(),
+            "a local membership downgrade is announced on the gate only"
+        );
+        // Anything the guard's wake had written would arrive first.
+        for id in [1, 2] {
+            assert_eq!(
+                next_subscription_frame(&mut harness).await.header,
+                end_frame(id, crate::subscription::END_REVOKED)
+            );
+        }
+        for (index, id) in [1, 2].into_iter().enumerate() {
+            assert!(routes.watch(index).unsubscribed());
+            assert_eq!(
+                subscription_rows(&harness, id),
+                vec![
+                    ("subscription_opened".to_string(), None),
+                    (
+                        "subscription_ended".to_string(),
+                        Some(crate::subscription::END_REVOKED.to_string())
+                    ),
+                ]
+            );
+        }
+        assert_eq!(limits.live(&harness.peer_fp), 0);
+        drop(session);
+        harness.cleanup();
+    }
+
     #[tokio::test]
     async fn sender_catalog_suppresses_module_cap() {
         let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
