@@ -241,7 +241,10 @@ impl ConformancePeer {
             };
             match received {
                 Err(_) => return ReadOutcome::Silence,
-                Ok(Err(_)) => return ReadOutcome::Eof,
+                Ok(Err(error)) => {
+                    eprintln!("scripted peer receive ended: {error:?}");
+                    return ReadOutcome::Eof;
+                }
                 Ok(Ok(_)) => self
                     .queued
                     .extend(self.assembler.feed(&plaintext).expect("fed frame parse")),
