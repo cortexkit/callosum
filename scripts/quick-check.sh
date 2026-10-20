@@ -20,6 +20,9 @@ while IFS= read -r command; do
            run_gate "test-$index" bash -c "$command" || : ;;
     esac
 done <"$log_dir/plan"
+# The deliberate-break catalogue takes seconds to check, and a bad merge of it
+# (mutations.toml merges by union) otherwise reaches a deploy unnoticed.
+run_gate mutation-catalogue ckdev-mutate check || :
 wait "$scans_pid" || { touch "$log_dir/scans.failed"; }
 if "$e2e"; then
     run_gate e2e bash scripts/e2e-gates.sh || :

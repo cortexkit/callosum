@@ -172,6 +172,13 @@ if name == "bash" and (args[0] == "-c" or args[0] == "scripts/e2e-gates.sh"):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("gates FAILED: e2e", result.stdout)
 
+    def test_quick_checks_the_mutation_catalogue_and_fails_on_it(self):
+        self.init_git()
+        (self.root / "notes.md").write_text("docs only\n")
+        result = self.run_gate("quick-check.sh", "HEAD", fail="ckdev-mutate check")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("gates FAILED: mutation-catalogue", result.stdout)
+
     def test_bad_base_fails_before_checks(self):
         self.init_git()
         result = self.run_gate("quick-check.sh", "missing-base")
