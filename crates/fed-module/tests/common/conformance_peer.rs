@@ -401,6 +401,93 @@ mod close_boundary_tests {
         let error = counted.read_exact(&mut [0; 1]).await.unwrap_err();
         assert!(!clean_eof(&TransportError::Io(error), bytes, false));
     }
+
+    #[tokio::test]
+    async fn peer_read_distinguishes_clean_eof_from_truncation_and_corruption() {
+        for (mode, name) in [
+            "complete frame",
+            "partial length prefix",
+            "partial ciphertext",
+            "partial logical frame",
+            "corrupt ciphertext",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let client_key = DeviceKeypair::generate().unwrap();
+            let server_key = DeviceKeypair::generate().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, server) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let mut client = client.unwrap();
+            let (mut server, _) = server.unwrap();
+            let pinned = [client_key.public()];
+            let (client_noise, server_noise) = tokio::join!(
+                initiate(&mut client, &client_key, server_key.public()),
+                fed_core::transport::respond(&mut server, &server_key, &pinned)
+            );
+            let ours = crate::common::conformance::serving::hello_params(
+                &uuid::Uuid::new_v4().to_string(),
+                &[],
+                "close-boundary-epoch",
+            );
+            let mut peer = ConformancePeer {
+                stream: client,
+                noise: client_noise.unwrap(),
+                records: RecordReader::new(),
+                record_bytes: 0,
+                eof_was_clean: false,
+                assembler: FrameAssembler::new(ours.max_body_bytes as usize),
+                queued: VecDeque::new(),
+                negotiated: None,
+                ours: ours.clone(),
+                send_keepalives: false,
+                next_keepalive: Instant::now(),
+            };
+            let mut server_noise = server_noise.unwrap();
+            {
+                let (_, result) = tokio::join!(
+                    peer.hello(),
+                    exchange_hello(&mut server, &mut server_noise, &ours)
+                );
+                result.unwrap();
+            }
+            peer.keepalives_during_hold(false);
+            let plaintext = if mode == 3 {
+                let body = br#"{"modules":[]}"#;
+                let mut frame = encode_frame(&catalog_header(1), body).unwrap();
+                frame.truncate(frame.len() - body.len());
+                frame
+            } else {
+                encode_frame(&keepalive_header(None), &[]).unwrap()
+            };
+            let mut record = Vec::new();
+            server_noise
+                .encrypt_outer_record_into(&plaintext, &mut record)
+                .unwrap();
+            match mode {
+                1 => record.truncate(2),
+                2 => record.truncate(6),
+                4 => *record.last_mut().unwrap() ^= 1,
+                _ => {}
+            }
+            server.write_all(&record).await.unwrap();
+            server.shutdown().await.unwrap();
+            if mode == 0 {
+                assert!(matches!(
+                    peer.read(HANG_TIMEOUT).await,
+                    ReadOutcome::Frame(_)
+                ));
+            }
+            assert!(
+                matches!(peer.read(HANG_TIMEOUT).await, ReadOutcome::Eof),
+                "{name}"
+            );
+            assert_eq!(peer.eof_was_clean(), mode == 0, "{name}");
+        }
+    }
 }
 
 // Keep the listening peer separate from the dialer test helper so the dialer's
