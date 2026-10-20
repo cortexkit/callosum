@@ -1093,7 +1093,7 @@ impl SubscriptionRelay {
             }
             return;
         }
-        self.audit(id, &module, &op, DECISION_OPENED, None, None, None)
+        self.audit(id, &module, &op, DECISION_OPENED, None, None)
             .await;
         // Counted before `open` is queued, so health never shows fewer live
         // subscriptions than the peer has been told about. Every opened
@@ -1234,16 +1234,16 @@ impl SubscriptionRelay {
         let detail = (reason == END_MODULE_ERROR)
             .then(|| crate::forwarder::module_error_audit_detail(&body))
             .flatten();
-        self.audit(
+        let mut event = self.audit_event(
             id,
             &served.module,
             &served.op,
             DECISION_ENDED,
             Some(reason),
             Some(duration_ms),
-            detail,
-        )
-        .await;
+        );
+        event.detail = detail;
+        self.append_audit(event).await;
         tracing::info!(target: "subscription",
             "fed subscription end peer={} module={} op={} id={id} reason={reason}",
             self.fp8(),
@@ -1538,7 +1538,7 @@ impl SubscriptionRelay {
 
     /// Write the refusal row, then send the refusal.
     async fn refuse(&self, id: u64, module: &str, op: &str, code: &str) {
-        self.audit(id, module, op, DECISION_REFUSED, Some(code), None, None)
+        self.audit(id, module, op, DECISION_REFUSED, Some(code), None)
             .await;
         self.wire
             .send(
@@ -1563,9 +1563,23 @@ impl SubscriptionRelay {
         decision: &str,
         outcome: Option<&str>,
         duration_ms: Option<u64>,
-        detail: Option<String>,
     ) {
-        let event = AuditEvent {
+        self.append_audit(self.audit_event(id, module, op, decision, outcome, duration_ms))
+            .await;
+    }
+
+    /// The row `audit` writes, before it is appended, so a caller can add a
+    /// `detail`.
+    fn audit_event(
+        &self,
+        id: u64,
+        module: &str,
+        op: &str,
+        decision: &str,
+        outcome: Option<&str>,
+        duration_ms: Option<u64>,
+    ) -> AuditEvent {
+        AuditEvent {
             ts_unix_ms: now_unix_ms(),
             peer_fingerprint: self.peer_fp.clone(),
             incarnation: self.incarnation.clone(),
@@ -1575,8 +1589,11 @@ impl SubscriptionRelay {
             decision: decision.to_string(),
             outcome: outcome.map(str::to_string),
             duration_ms,
-            detail,
-        };
+            detail: None,
+        }
+    }
+
+    async fn append_audit(&self, event: AuditEvent) {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || store.append_audit(&event)).await {
             Ok(Ok(())) => {}
