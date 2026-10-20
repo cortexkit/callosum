@@ -15432,6 +15432,9 @@ fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static str> {
     if negotiated.peer_supports_effects_v2() {
         features.push(FEATURE_EFFECTS_V2);
     }
+    if negotiated.peer_supports_subscriptions() {
+        features.push(fed_core::session::FEATURE_SUBSCRIBE_V1);
+    }
     features
 }
 
@@ -28941,6 +28944,13 @@ mod tests {
         assert_eq!(with(&[FEATURE_EFFECTS_V1]), vec![FEATURE_EFFECTS_V1]);
         // v2 without v1 is not negotiated, so the log must not claim it.
         assert_eq!(with(&[FEATURE_EFFECTS_V2]), Vec::<&str>::new());
+        // A negotiated subscribe-v1 is listed; it always comes with mgmt-v1.
+        let subscribe = fed_core::session::FEATURE_SUBSCRIBE_V1;
+        assert_eq!(
+            with(&[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, subscribe]),
+            vec![FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, subscribe]
+        );
+        assert_eq!(with(&[subscribe]), Vec::<&str>::new());
     }
 
     fn outbound_catalog(generation: u64) -> OutboundFrame {
