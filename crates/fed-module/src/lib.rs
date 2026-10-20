@@ -10,6 +10,9 @@ pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";
 /// Local management operation that reads the enrolled CortexKit account id.
 pub const ACCOUNT_READ_OPERATION: &str = "callosum.account_read";
 
+/// Local management inventory for the operator's Devices and Home screens.
+pub const DEVICES_READ_OPERATION: &str = "callosum.devices_read";
+
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
@@ -19,6 +22,7 @@ pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
 pub mod admission;
 pub mod cli;
+pub mod devices_read;
 pub mod effect_status_list;
 pub mod forwarder;
 pub mod ledger;

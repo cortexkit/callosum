@@ -2523,6 +2523,14 @@ pub struct CandidateSet {
 }
 
 impl CandidateSet {
+    /// Current advertised LAN socket addresses, without enumerating interfaces again.
+    pub fn lan_addrs(&self) -> Vec<String> {
+        sorted_candidate_addrs(&self.lan_candidates)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn empty() -> Self {
         Self {
             listen_port: 0,
@@ -11970,6 +11978,16 @@ mod tests {
             }],
             public_candidates: Vec::new(),
         }
+    }
+
+    #[test]
+    fn devices_read_lan_addrs_project_the_current_advertisement() {
+        let (tx, rx) = watch::channel(CandidateSet::empty());
+        assert!(rx.borrow().lan_addrs().is_empty());
+        tx.send_replace(lan_candidate_set("192.168.2.3:7841"));
+        assert_eq!(rx.borrow().lan_addrs(), vec!["192.168.2.3:7841"]);
+        tx.send_replace(lan_candidate_set("[fd00::123]:7841"));
+        assert_eq!(rx.borrow().lan_addrs(), vec!["[fd00::123]:7841"]);
     }
 
     fn wire_candidate_updates(sent: &[Message]) -> Vec<CandidateUpdate> {

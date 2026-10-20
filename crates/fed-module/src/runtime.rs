@@ -2422,6 +2422,10 @@ pub struct PeerHealthEntry {
     pub carrier: Option<&'static str>,
     /// Unix ms of the last state transition.
     pub since_unix_ms: u64,
+    /// Shared across tunnel transitions; the session driver writes without
+    /// taking the health snapshot's peer-map lock. Zero serializes as null.
+    #[serde(serialize_with = "serialize_last_seen")]
+    last_seen_unix_ms: Arc<AtomicU64>,
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
@@ -2450,7 +2454,30 @@ pub struct PeerHealthEntry {
     authority_gate: Option<MutationGateState>,
 }
 
+fn serialize_last_seen<S: serde::Serializer>(
+    timestamp: &Arc<AtomicU64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let value = timestamp.load(Ordering::Relaxed);
+    serde::Serialize::serialize(&((value != 0).then_some(value)), serializer)
+}
+
 impl HealthState {
+    fn last_seen_observer(&self, peer_name: &str) -> Arc<AtomicU64> {
+        if let Some(entry) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(peer_name)
+        {
+            return Arc::clone(&entry.last_seen_unix_ms);
+        }
+        self.set(peer_name, "awaiting_dial");
+        Arc::clone(
+            &self.peers.lock().unwrap_or_else(|p| p.into_inner())[peer_name].last_seen_unix_ms,
+        )
+    }
+
     /// The process's serving drain state (see [`crate::forwarder::ServingDrain`]).
     pub fn serving_drain(&self) -> &Arc<crate::forwarder::ServingDrain> {
         &self.serving_drain
@@ -2491,6 +2518,10 @@ impl HealthState {
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let tunnel = tunnel.into();
+        let last_seen_unix_ms = peers
+            .get(peer_name)
+            .map(|entry| Arc::clone(&entry.last_seen_unix_ms))
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
         let poisoned_ledger_epoch = peers
             .get(peer_name)
             .and_then(|entry| entry.poisoned_ledger_epoch.clone());
@@ -2542,6 +2573,7 @@ impl HealthState {
                 tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
+                last_seen_unix_ms,
                 deadline_unix_ms,
             },
         );
@@ -4833,6 +4865,99 @@ impl RendezvousRuntime {
             self.router.transiently_tombstoned(key)
                 || self.shared.store.rdv_is_tombstoned(key).unwrap_or(true)
         }))
+    }
+
+    /// Build from the live roster so pending and unverified peers remain visible;
+    /// connection and subscription state come from the existing health entries.
+    pub fn devices_read(&self) -> Result<serde_json::Value, StoreError> {
+        let health = self.shared.health.snapshot();
+        let names: HashMap<_, _> = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|(key, peer)| {
+                peer.admission
+                    .health
+                    .as_ref()
+                    .map(|(_, name)| (*key, name.clone()))
+            })
+            .collect();
+        let mut entries = self.shared.roster.entries();
+        entries.sort_by_key(|(key, _)| key.fingerprint());
+        let mut devices = Vec::new();
+        for (key, entry) in entries {
+            if key == self.shared.keypair.public() {
+                continue;
+            }
+            let fingerprint = key.fingerprint();
+            let name = names
+                .get(&key)
+                .cloned()
+                .or_else(|| {
+                    self.shared
+                        .profile
+                        .peer_by_key(&key)
+                        .map(|peer| peer.name.clone())
+                })
+                .unwrap_or_else(|| fingerprint.clone());
+            let tombstoned = self.router.transiently_tombstoned(key)
+                || self.shared.store.rdv_is_tombstoned(key)?
+                || matches!(
+                    entry.provenance,
+                    Provenance::OrgGrant(OrgMembership::Tombstoned)
+                );
+            let trust = if tombstoned {
+                "tombstoned"
+            } else if entry.effective_verified() {
+                "verified"
+            } else {
+                "suspended"
+            };
+            let live = &health["peers"][&name];
+            let tunnel = live["tunnel"].as_str().unwrap_or("closed:not_running");
+            // Health also uses membership refusal labels. The inventory's
+            // tunnel vocabulary represents those as closed reasons.
+            let tunnel = match tunnel {
+                "established" | "dormant" | "dialing" | "awaiting_dial" => tunnel.to_owned(),
+                value if value.starts_with("closed:") => value.to_owned(),
+                reason => format!("closed:{reason}"),
+            };
+            let mut device = serde_json::json!({
+                "name": name,
+                "fingerprint": fingerprint,
+                "device_class": entry.device_class.map(DeviceClass::as_str).unwrap_or("unknown"),
+                "trust": trust,
+                "tunnel": tunnel,
+                "since_unix_ms": live["since_unix_ms"].as_u64().unwrap_or(0),
+                "last_seen_unix_ms": live["last_seen_unix_ms"],
+                "subscriptions_live": live["subscriptions_live"].as_u64().unwrap_or(0),
+            });
+            if let Some(carrier) = live["carrier"].as_str() {
+                device["carrier"] = serde_json::json!(carrier);
+            }
+            devices.push(device);
+        }
+        let mut own = serde_json::json!({
+            "rendezvous": health["rendezvous"],
+            "wan_reachability": health["wan_reachability"],
+            "wan_port_mapping": health["wan_port_mapping"],
+        });
+        if let Some(Ok(catalog)) = self.shared.catalog_tx.borrow().as_ref() {
+            let count: usize = catalog
+                .modules
+                .iter()
+                .map(|module| {
+                    module
+                        .operation_delivery
+                        .keys()
+                        .filter(|op| module.is_watch_operation(op))
+                        .count()
+                })
+                .sum();
+            own["watch_ops_offered"] = serde_json::json!(count);
+        }
+        Ok(serde_json::json!({"devices": devices, "self": own}))
     }
 
     /// One peer through the one accessor.
@@ -14605,13 +14730,14 @@ impl ConnectionManager {
             );
             return None;
         }
-        let (driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
+        let (mut driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
             prepared.stream,
             prepared.noise,
             negotiated.clone(),
             prepared.ours,
             self.runtime.shared.catalog_credit_pool.clone(),
         );
+        driver.observe_last_seen(self.runtime.shared.health.last_seen_observer(&peer.name));
         let driver_task = tokio::spawn(driver.run());
         let poisoned = self
             .runtime
@@ -29943,6 +30069,180 @@ mod tests {
             carrier: CarrierKind::Tcp,
         };
         (root, store, manager, prepared, peer_wire, health)
+    }
+
+    #[tokio::test]
+    async fn devices_read_roster_trust_and_live_health_have_one_source() {
+        let (root, _store, manager, _prepared, _wire, health) =
+            first_clean_activation_fixture().await;
+        let shared = Arc::clone(&manager.runtime.shared);
+        let (_, _, inventory) = build_runtimes_with_control(Arc::clone(&shared));
+        let key = manager.peer().public_key;
+        // The durable projection deliberately disagrees with the live cache.
+        shared
+            .store
+            .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        for (index, (provenance, trust)) in [
+            (Provenance::Local(LocalTrust::Verified), "verified"),
+            (Provenance::Local(LocalTrust::Pending), "suspended"),
+            (Provenance::Local(LocalTrust::Revoked), "suspended"),
+            (Provenance::OrgGrant(OrgMembership::Member), "verified"),
+            (Provenance::OrgGrant(OrgMembership::Suspended), "suspended"),
+            (Provenance::OrgGrant(OrgMembership::Dissolved), "suspended"),
+            (
+                Provenance::OrgGrant(OrgMembership::Tombstoned),
+                "tombstoned",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry = RosterEntry::local(LocalTrust::Pending, index as u64 + 2);
+            entry.provenance = provenance;
+            entry.device_class = Some(DeviceClass::Sim);
+            shared.roster.publish(key, entry);
+            health.set_established("peer", CarrierKind::RelayWs);
+            health.subscription_opened("peer");
+            let reply = inventory.devices_read().unwrap();
+            let row = &reply["devices"][0];
+            assert_eq!(reply["devices"].as_array().unwrap().len(), 1);
+            assert_eq!(row["trust"], trust);
+            assert_eq!(row["device_class"], "sim");
+            assert_eq!(row["carrier"], "relay");
+            let source = health.snapshot();
+            for field in [
+                "tunnel",
+                "carrier",
+                "since_unix_ms",
+                "last_seen_unix_ms",
+                "subscriptions_live",
+            ] {
+                assert_eq!(
+                    row[field], source["peers"]["peer"][field],
+                    "{field} must use health"
+                );
+            }
+            health.set_dormant("peer", Instant::now() + Duration::from_secs(30));
+            let dormant = inventory.devices_read().unwrap();
+            assert_eq!(dormant["devices"][0]["tunnel"], "dormant");
+            assert!(dormant["devices"][0].get("carrier").is_none());
+            assert!(dormant["devices"][0]["last_seen_unix_ms"].is_null());
+        }
+        for (index, (class, label)) in [
+            (Some(DeviceClass::Phone), "phone"),
+            (Some(DeviceClass::Sim), "sim"),
+            (Some(DeviceClass::Mac), "mac"),
+            (None, "unknown"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry = RosterEntry::local(LocalTrust::Verified, 100 + index as u64);
+            entry.device_class = class;
+            shared.roster.publish(key, entry);
+            assert_eq!(
+                inventory.devices_read().unwrap()["devices"][0]["device_class"],
+                label
+            );
+        }
+        for (state, expected) in [
+            ("dialing", "dialing"),
+            ("awaiting_dial", "awaiting_dial"),
+            ("closed:stale", "closed:stale"),
+            ("unpaired", "closed:unpaired"),
+            (FED_SUSPENDED_BYE, "closed:fed_suspended"),
+        ] {
+            health.set("peer", state);
+            let reply = inventory.devices_read().unwrap();
+            assert_eq!(reply["devices"][0]["tunnel"], expected);
+            assert!(reply["devices"][0].get("carrier").is_none());
+        }
+        shared
+            .store
+            .rdv_append_tombstone(&supersession_tombstone_for_retry_test(key, "retired", 1, 1))
+            .unwrap();
+        assert_eq!(
+            inventory.devices_read().unwrap()["devices"][0]["trust"],
+            "tombstoned",
+            "durable tombstone overrides verified roster"
+        );
+        // Roster-only peers are still listed, even with no profile or runtime.
+        let extra = DeviceKeypair::generate().unwrap().public();
+        shared
+            .roster
+            .publish(extra, RosterEntry::local(LocalTrust::Pending, 1));
+        let reply = inventory.devices_read().unwrap();
+        let row = reply["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["fingerprint"] == extra.fingerprint())
+            .unwrap();
+        assert_eq!(row["name"], extra.fingerprint());
+        assert_eq!(row["device_class"], "unknown");
+        assert_eq!(row["trust"], "suspended");
+        assert_eq!(row["tunnel"], "closed:not_running");
+        assert_eq!(row["since_unix_ms"], 0);
+        assert!(row.get("carrier").is_none());
+        inventory
+            .router
+            .publish_tombstone(extra, Some(1), "retired-extra");
+        let reply = inventory.devices_read().unwrap();
+        let row = reply["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["fingerprint"] == extra.fingerprint())
+            .unwrap();
+        assert_eq!(
+            row["trust"], "tombstoned",
+            "transient tombstone is visible before durability"
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn devices_read_last_seen_is_wired_to_the_authenticated_driver() {
+        let (root, _store, mut manager, prepared, mut wire, health) =
+            first_clean_activation_fixture().await;
+        let shared = Arc::clone(&manager.runtime.shared);
+        let (_, _, inventory) = build_runtimes_with_control(Arc::clone(&shared));
+        shared.roster.publish(
+            manager.peer().public_key,
+            RosterEntry::local(LocalTrust::Verified, 1),
+        );
+        let active = manager
+            .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
+            .await
+            .unwrap();
+        assert!(inventory.devices_read().unwrap()["devices"][0]["last_seen_unix_ms"].is_null());
+        let keepalive =
+            fed_core::frame::encode_frame(&fed_core::session::keepalive_header(None), &[]).unwrap();
+        wire.noise
+            .send_chunk(&mut wire.stream, &keepalive)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while health.snapshot()["peers"]["peer"]["last_seen_unix_ms"].is_null() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("authenticated driver must publish last_seen");
+        let seen = inventory.devices_read().unwrap()["devices"][0]["last_seen_unix_ms"].clone();
+        assert!(seen.as_u64().unwrap() > 0);
+        health.set("peer", "dialing");
+        health.set_dormant("peer", Instant::now() + Duration::from_secs(30));
+        assert_eq!(
+            inventory.devices_read().unwrap()["devices"][0]["last_seen_unix_ms"],
+            seen,
+            "state changes must preserve, not renew, last_seen"
+        );
+        shared.shutdown.cancel();
+        manager.close_active_for_shutdown(Some(active), None).await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
