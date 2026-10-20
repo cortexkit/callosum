@@ -738,12 +738,12 @@ impl OutboundCallFrame {
 /// feature invited, and it is not observable in testing at low N -- it arrives
 /// when the Nth phone subscribes.
 ///
-/// fed-wire.md:309 refuses subscription-class calls at the origin for this
-/// reason and anticipates the lift as "a features entry with its own flow
-/// control". So a stream lane needs a SEPARATE budget negotiated in `features`,
-/// not a larger number here: raising the capacity trades the outage for a
-/// slower outage and leaves unary traffic sharing a pool with holders that
-/// never return.
+/// That is why subscriptions (fed-wire §8.9, the `subscribe-v1` feature) have
+/// their own limits rather than a larger number here: `max_subscriptions` per
+/// peer, a capped dedicated watch route per module, and their own open-rate
+/// bucket. None of them takes an `ExecutionBudget` permit. Raising this
+/// capacity instead would only trade the outage for a slower one, with unary
+/// traffic sharing a pool with holders that never return.
 pub(crate) struct ExecutionBudget {
     slots: Arc<Semaphore>,
     resize: StdMutex<ExecutionResize>,
