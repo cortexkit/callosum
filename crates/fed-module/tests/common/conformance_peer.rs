@@ -662,13 +662,15 @@ async fn serve_session(
     {
         return;
     }
-    record(&state, &changed, id, WireEvent::Hello);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut keepalives = {
         let mut s = state.lock().unwrap();
         s.sessions.insert(id, tx.clone());
         s.keepalives
     };
+    // Hello is the fixture's readiness barrier. Register the command channel
+    // before waking callers that may immediately send a catalog on this session.
+    record(&state, &changed, id, WireEvent::Hello);
     let mut incoming = FrameAssembler::new(hello.max_body_bytes as usize);
     let mut outgoing = FrameAssembler::new(hello.max_body_bytes as usize);
     let mut next_tick = Instant::now() + LISTENING_T;

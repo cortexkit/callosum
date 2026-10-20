@@ -22,7 +22,7 @@ E2E_PATHS = (
     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-module/src/rdv_control.rs",
     "crates/fed-module/src/main.rs", "crates/*/migrations/*",
     "crates/*/Cargo.toml", "crates/*/tests/*",
-    "scripts/e2e-gates.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
+    "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
 )
 CRATES = ("fed-core", "fed-module")
 # These integration tests scan fed-module's whole source and test trees, so a

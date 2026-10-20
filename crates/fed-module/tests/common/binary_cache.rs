@@ -191,16 +191,7 @@ mod tests {
             .any(|(key, value)| key == "CARGO_TARGET_DIR" && value == Some(target.as_os_str())));
     }
 
-    #[test]
-    fn rig_binary_is_a_tmp_copy_not_a_cargo_hard_link() {
-        // ckdev_callosum gives the daemon rig the executable it supervises and
-        // runs CLI commands with. cortexkit-test-support should hand back a
-        // copy of Cargo's build output under the platform's publication temp
-        // root. This tests the path the rig
-        // really uses, so a later edit that skips the shared helper and runs
-        // Cargo's output directly fails here. Testing the shared helper alone
-        // with a fixture binary would not catch that.
-        let program = super::super::ckdev_callosum();
+    fn publication_temp_root() -> PathBuf {
         // macOS publication uses /tmp rather than the per-user TMPDIR, which
         // would add execution assessment delays. Other Unix hosts publish under
         // an absolute TMPDIR when one is set (a build server gives each job its
@@ -214,9 +205,23 @@ mod tests {
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         #[cfg(windows)]
         let temp_root = std::env::temp_dir();
+        temp_root
+    }
+
+    #[test]
+    fn rig_binary_is_a_tmp_copy_not_a_cargo_hard_link() {
+        // ckdev_callosum gives the daemon rig the executable it supervises and
+        // runs CLI commands with. cortexkit-test-support should hand back a
+        // copy of Cargo's build output under the platform's publication temp
+        // root. This tests the path the rig
+        // really uses, so a later edit that skips the shared helper and runs
+        // Cargo's output directly fails here. Testing the shared helper alone
+        // with a fixture binary would not catch that.
+        let program = super::super::ckdev_callosum();
+        let temp_root = publication_temp_root();
         assert!(
             program.starts_with(&temp_root),
-            "rig binaries must execute under {}: {}",
+            "rig binaries must execute under the publication temp root {}: {}",
             temp_root.display(),
             program.display()
         );
@@ -312,6 +317,12 @@ mod tests {
         let second = ckdev_binary(super::super::build_subc_binary("fake-aft-stub"));
         assert_eq!(first, second);
         assert_eq!(first.file_name().unwrap(), "ckdev-fake-aft-stub");
-        assert!(first.starts_with("/tmp"));
+        let temp_root = publication_temp_root();
+        assert!(
+            first.starts_with(&temp_root),
+            "rig binaries must execute under the publication temp root {}: {}",
+            temp_root.display(),
+            first.display()
+        );
     }
 }

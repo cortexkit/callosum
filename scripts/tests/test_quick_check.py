@@ -23,7 +23,7 @@ class SelectionTests(unittest.TestCase):
                      "crates/fed-module/src/runtime.rs",
                      "crates/fed-module/src/forwarder.rs", "crates/fed-module/src/store.rs",
                      "crates/fed-module/migrations/008.sql", "crates/fed-module/tests/common/mod.rs",
-                     "scripts/e2e-gates.sh", "Cargo.lock"):
+                     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertTrue(quick.plan([path], ROOT)[0])
 
@@ -90,7 +90,7 @@ class GateTests(unittest.TestCase):
         self.bin.mkdir()
         self.trace = self.root / "trace"
         shim = self.bin / "shim"
-        shim.write_text("#!" + sys.executable + "\n" + '''import json, os, pathlib, sys
+        shim.write_text("#!" + sys.executable + "\n" + '''import json, os, pathlib, subprocess, sys
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["TRACE"], "a") as log:
@@ -99,14 +99,20 @@ if os.environ.get("FAIL_MATCH", "NEVER MATCH") in " ".join([name, *args]):
     sys.exit(23)
 if name == "python3" and args[0] == "scripts/lib/quick_check.py":
     os.execv(sys.executable, [sys.executable, *args])
-if name == "bash" and (args[0] == "-c" or args[0] == "scripts/e2e-gates.sh"):
+if name == "bash" and (args[0] == "-c" or args[0] in ("scripts/e2e-gates.sh", "scripts/e2e-remote.sh")):
     os.execv("/bin/bash", ["bash", *args])
+if name == "ck" and args[:2] == ["motor", "run"]:
+    print("job_id=12345678-1234-1234-1234-123456789abc", file=sys.stderr)
+    sys.exit(subprocess.call(["/bin/bash", "-c", args[args.index("--") + 1]]))
 ''')
         shim.chmod(0o755)
-        for name in ("cargo", "python3", "bash", "ckdev-mutate"):
+        for name in ("cargo", "rustc", "python3", "bash", "ckdev-mutate", "ck"):
             (self.bin / name).symlink_to(shim.name)
+        sibling = self.root / "subconscious"
+        sibling.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                        TRACE=str(self.trace), TMPDIR=str(self.root), PYTHONDONTWRITEBYTECODE="1")
+                        TRACE=str(self.trace), TMPDIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
+                        SUBCONSCIOUS_ROOT=str(sibling))
 
     def run_gate(self, script, *args, fail="NEVER MATCH"):
         return subprocess.run(["/bin/bash", "scripts/" + script, *args], cwd=self.root,
@@ -137,13 +143,19 @@ if name == "bash" and (args[0] == "-c" or args[0] == "scripts/e2e-gates.sh"):
         self.assertIn("all gates passed", result.stdout)
 
     def test_e2e_retains_every_suite_and_propagates_failure(self):
-        result = self.run_gate("local-gates.sh", "--e2e", fail="--ignored two_daemon_e2e::")
+        result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
         self.assertEqual(len(calls), 16)
         self.assertIn("qr_pairing::", [call[-1] for call in calls])
         self.assertEqual([call[-1] for call in calls[-4:]], ["fed_wire_conformance_origin_" + suffix + "::"
                                                           for suffix in ("smoke", "14", "14b", "14c")])
+
+    def test_local_e2e_submits_remote_wrapper_and_fails_closed(self):
+        result = self.run_gate("local-gates.sh", "--e2e", fail="bash scripts/e2e-remote.sh")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("gates FAILED: e2e", result.stdout)
+        self.assertIn(["bash", "scripts/e2e-remote.sh"], self.calls())
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.STDOUT)

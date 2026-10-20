@@ -25,7 +25,7 @@ done <"$log_dir/plan"
 run_gate mutation-catalogue ckdev-mutate check || :
 wait "$scans_pid" || { touch "$log_dir/scans.failed"; }
 if "$e2e"; then
-    run_gate e2e bash scripts/e2e-gates.sh || :
+    run_gate e2e bash scripts/e2e-remote.sh || :
 else
     echo "SKIP  e2e (no session, call-path, store or rig changes)"
 fi
