@@ -104,8 +104,13 @@ fn resolve_once(
 
 /// Build a binary from `../subconscious`, whose `ck-subc` daemon hosts the
 /// federation module, without allowing Cargo to rewrite that workspace's lockfile.
+///
+/// The build goes to `../subconscious/target` unless `CALLOSUM_SUBC_TARGET_DIR`
+/// names another directory. A build server supplies the sibling read-only, so
+/// its jobs point this at a directory inside callosum's own tree.
 pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
-    build_binary(&super::subconscious_root(), None, name)
+    let target = std::env::var_os("CALLOSUM_SUBC_TARGET_DIR").map(PathBuf::from);
+    build_binary(&super::subconscious_root(), target.as_deref(), name)
 }
 
 #[cfg(test)]
