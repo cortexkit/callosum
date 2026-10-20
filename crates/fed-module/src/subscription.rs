@@ -1908,6 +1908,7 @@ pub(crate) mod test_support {
                     exposure_indeterminate: false,
                     session_generation: 1,
                     authority_generation: 1,
+                    capability_generation: 0,
                     local_membership_generation: 0,
                     exposure_provenance: crate::store::ExposureProvenance::Local,
                     exposure_generation: 0,
@@ -1972,6 +1973,7 @@ pub(crate) mod test_support {
         ) -> bool {
             let current = self.current.lock().unwrap();
             current.authority_generation == snapshot.authority_generation
+                && current.capability_generation == snapshot.capability_generation
                 && !current.exposure_indeterminate
                 && peer.exposes_operation(
                     module,
