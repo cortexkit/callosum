@@ -33344,7 +33344,11 @@ mod tests {
             };
             let (applied, acknowledged) = oneshot::channel();
             manager
-                .apply_control(PeerControl::ProfileWithdrawn(applied), &mut active, &mut None)
+                .apply_control(
+                    PeerControl::ProfileWithdrawn(applied),
+                    &mut active,
+                    &mut None,
+                )
                 .await;
             acknowledged
                 .await
