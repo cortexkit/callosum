@@ -1093,7 +1093,7 @@ impl SubscriptionRelay {
             }
             return;
         }
-        self.audit(id, &module, &op, DECISION_OPENED, None, None)
+        self.audit(id, &module, &op, DECISION_OPENED, None, None, None)
             .await;
         // Counted before `open` is queued, so health never shows fewer live
         // subscriptions than the peer has been told about. Every opened
@@ -1218,6 +1218,22 @@ impl SubscriptionRelay {
             served.wait_drained().await;
         }
         let duration_ms = u64::try_from(served.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let body = if reason == END_MODULE_ERROR {
+            served
+                .module_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // As for a call's module error: the row records the error's code and a
+        // bounded prefix of its message, never the body, so an operator can see
+        // why a watch ended without the phone's help.
+        let detail = (reason == END_MODULE_ERROR)
+            .then(|| crate::forwarder::module_error_audit_detail(&body))
+            .flatten();
         self.audit(
             id,
             &served.module,
@@ -1225,6 +1241,7 @@ impl SubscriptionRelay {
             DECISION_ENDED,
             Some(reason),
             Some(duration_ms),
+            detail,
         )
         .await;
         tracing::info!(target: "subscription",
@@ -1236,16 +1253,6 @@ impl SubscriptionRelay {
         if reason == END_SESSION_CLOSED {
             return true;
         }
-        let body = if reason == END_MODULE_ERROR {
-            served
-                .module_error
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         self.wire
             .send(
                 FedHeader::End {
@@ -1531,7 +1538,7 @@ impl SubscriptionRelay {
 
     /// Write the refusal row, then send the refusal.
     async fn refuse(&self, id: u64, module: &str, op: &str, code: &str) {
-        self.audit(id, module, op, DECISION_REFUSED, Some(code), None)
+        self.audit(id, module, op, DECISION_REFUSED, Some(code), None, None)
             .await;
         self.wire
             .send(
@@ -1556,6 +1563,7 @@ impl SubscriptionRelay {
         decision: &str,
         outcome: Option<&str>,
         duration_ms: Option<u64>,
+        detail: Option<String>,
     ) {
         let event = AuditEvent {
             ts_unix_ms: now_unix_ms(),
@@ -1567,7 +1575,7 @@ impl SubscriptionRelay {
             decision: decision.to_string(),
             outcome: outcome.map(str::to_string),
             duration_ms,
-            detail: None,
+            detail,
         };
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || store.append_audit(&event)).await {
@@ -3205,6 +3213,21 @@ mod tests {
             sent.body, original,
             "a module's own code is relayed verbatim"
         );
+        // The ended row records the relayed error's code and message, as a
+        // call's module error row does, so the reason is visible without the
+        // phone's help.
+        let detail = |id| {
+            full_audit_rows(&fixture.dir, id)
+                .into_iter()
+                .find(|row| row.decision == DECISION_ENDED)
+                .expect("ended row")
+                .detail
+        };
+        assert_eq!(
+            detail(1).as_deref(),
+            Some("executor_error: module used a reserved federation error code")
+        );
+        assert_eq!(detail(2).as_deref(), Some("quota_unavailable: try later"));
         fixture.nothing_sent();
         fixture.cleanup();
     }

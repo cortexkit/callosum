@@ -2773,6 +2773,15 @@ fn bounded_module_error_detail(metadata: &ModuleErrorMetadata) -> Option<String>
     }
 }
 
+/// The audit `detail` for a module error body: its code and a bounded prefix
+/// of its message, as call rows record them. `None` when the body has no
+/// string code.
+pub(crate) fn module_error_audit_detail(body: &[u8]) -> Option<String> {
+    parse_module_error_metadata(body)
+        .as_ref()
+        .and_then(bounded_module_error_detail)
+}
+
 fn reserved_module_error_body(metadata: &ModuleErrorMetadata) -> Vec<u8> {
     let code = metadata
         .code
