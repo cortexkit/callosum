@@ -1,7 +1,13 @@
 #![allow(dead_code)]
 //! Dial-only fed-wire peer. Noise, header serialization and record I/O belong to fed-core.
 
-use std::{collections::VecDeque, path::Path, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use fed_core::{
     frame::{
@@ -12,10 +18,14 @@ use fed_core::{
         bye_header, call_header, catalog_header, effect_status_header, encode_hello,
         exchange_hello, keepalive_header, HelloParams, NegotiatedSession,
     },
-    transport::{initiate, NoiseSession, RecordReader},
+    transport::{initiate, NoiseSession, RecordReader, TransportError},
 };
 use serde_json::Value;
-use tokio::{net::TcpStream, time::Instant};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    net::TcpStream,
+    time::Instant,
+};
 
 /// Safety net for real-daemon and peer events, not a protocol timing assertion.
 /// Leave scheduling slack even when the advertised keepalive interval is 1 s.
@@ -37,6 +47,8 @@ pub(crate) struct ConformancePeer {
     /// due, so the reader must outlive that receive to keep a partly read
     /// record.
     records: RecordReader,
+    record_bytes: usize,
+    eof_was_clean: bool,
     assembler: FrameAssembler,
     queued: VecDeque<FedFrame>,
     pub(crate) negotiated: Option<NegotiatedSession>,
@@ -78,6 +90,8 @@ impl ConformancePeer {
             stream,
             noise,
             records: RecordReader::new(),
+            record_bytes: 0,
+            eof_was_clean: false,
             assembler: FrameAssembler::new(ours.max_body_bytes as usize),
             queued: VecDeque::new(),
             negotiated: None,
@@ -223,25 +237,23 @@ impl ConformancePeer {
                 };
             }
             let mut plaintext = Vec::new();
+            let next_keepalive = self.next_keepalive;
             let received = if self.send_keepalives {
                 tokio::select! {
-                    result = tokio::time::timeout_at(deadline, self.records.recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext)) => result,
-                    _ = tokio::time::sleep_until(self.next_keepalive) => {
+                    result = tokio::time::timeout_at(deadline, self.recv_plaintext(&mut plaintext)) => result,
+                    _ = tokio::time::sleep_until(next_keepalive) => {
                         self.keepalive(None).await;
                         continue;
                     }
                 }
             } else {
-                tokio::time::timeout_at(
-                    deadline,
-                    self.records
-                        .recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext),
-                )
-                .await
+                tokio::time::timeout_at(deadline, self.recv_plaintext(&mut plaintext)).await
             };
             match received {
                 Err(_) => return ReadOutcome::Silence,
                 Ok(Err(error)) => {
+                    self.eof_was_clean =
+                        clean_eof(&error, self.record_bytes, self.assembler.in_progress());
                     eprintln!("scripted peer receive ended: {error:?}");
                     return ReadOutcome::Eof;
                 }
@@ -250,6 +262,26 @@ impl ConformancePeer {
                     .extend(self.assembler.feed(&plaintext).expect("fed frame parse")),
             }
         }
+    }
+
+    async fn recv_plaintext(&mut self, plaintext: &mut Vec<u8>) -> Result<usize, TransportError> {
+        let mut reader = CountRead {
+            reader: &mut self.stream,
+            bytes: &mut self.record_bytes,
+        };
+        let result = self
+            .records
+            .recv_chunk(&mut self.noise, &mut reader, plaintext)
+            .await;
+        if result.is_ok() {
+            self.record_bytes = 0;
+            self.eof_was_clean = false;
+        }
+        result
+    }
+
+    pub(crate) fn eof_was_clean(&self) -> bool {
+        self.eof_was_clean
     }
 
     pub(crate) fn hello_frame(outcome: ReadOutcome) -> HelloHeader {
@@ -262,6 +294,112 @@ impl ConformancePeer {
             }
             other => panic!("expected peer hello, got {other:?}"),
         }
+    }
+}
+
+// The transport API reports the same UnexpectedEof for a clean close and a
+// truncated record. Keep progress outside each cancelable receive so a close
+// check cannot mistake a partial record for a clean boundary.
+struct CountRead<'a, R> {
+    reader: &'a mut R,
+    bytes: &'a mut usize,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CountRead<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut *this.reader).poll_read(cx, buf);
+        *this.bytes += buf.filled().len() - before;
+        result
+    }
+}
+
+fn clean_eof(error: &TransportError, record_bytes: usize, frame_in_progress: bool) -> bool {
+    matches!(error, TransportError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof)
+        && record_bytes == 0
+        && !frame_in_progress
+}
+
+#[cfg(test)]
+mod close_boundary_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn eof() -> TransportError {
+        TransportError::Io(std::io::ErrorKind::UnexpectedEof.into())
+    }
+
+    #[test]
+    fn clean_eof_accepts_only_a_complete_boundary() {
+        assert!(clean_eof(&eof(), 0, false));
+        assert!(
+            !clean_eof(&eof(), 1, false),
+            "a partial record is not a clean close"
+        );
+        assert!(
+            !clean_eof(&eof(), 0, true),
+            "a partial frame is not a clean close"
+        );
+    }
+
+    #[test]
+    fn clean_eof_rejects_reset_and_decryption_errors() {
+        assert!(!clean_eof(
+            &TransportError::Io(std::io::ErrorKind::ConnectionReset.into()),
+            0,
+            false
+        ));
+        assert!(!clean_eof(
+            &TransportError::Noise("bad tag".into()),
+            0,
+            false
+        ));
+    }
+
+    #[test]
+    fn clean_eof_rejects_a_body_pending_logical_frame() {
+        let body = br#"{"modules":[]}"#;
+        let frame = encode_frame(&catalog_header(1), body).unwrap();
+        let split = frame.len() - body.len();
+        let mut assembler = FrameAssembler::new(4096);
+        assert!(assembler.feed(&frame[..split]).unwrap().is_empty());
+        assert_eq!(assembler.buffered_len(), 0);
+        assert!(assembler.in_progress());
+        assert!(!clean_eof(&eof(), 0, assembler.in_progress()));
+        assert_eq!(assembler.feed(body).unwrap().len(), 1);
+        assert!(clean_eof(&eof(), 0, assembler.in_progress()));
+    }
+
+    #[tokio::test]
+    async fn record_byte_counter_survives_cancelled_reads() {
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        writer.write_all(&[0]).await.unwrap();
+        let mut bytes = 0;
+        {
+            let mut counted = CountRead {
+                reader: &mut reader,
+                bytes: &mut bytes,
+            };
+            let mut buf = [0; 2];
+            tokio::select! {
+                biased;
+                result = counted.read_exact(&mut buf) => panic!("partial record completed: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(bytes, 1, "the cancelled receive must retain read progress");
+        writer.shutdown().await.unwrap();
+        let mut counted = CountRead {
+            reader: &mut reader,
+            bytes: &mut bytes,
+        };
+        let error = counted.read_exact(&mut [0; 1]).await.unwrap_err();
+        assert!(!clean_eof(&TransportError::Io(error), bytes, false));
     }
 }
 
