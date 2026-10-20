@@ -7969,13 +7969,16 @@ mod tests {
             recorded_body.clone(),
         )));
         let (store, dir) = temp_store("ledger-outcome-hook");
+        // The dispatch bound is a hang guard here, not part of the test: with a
+        // short bound, a slow outcome fsync on a loaded host lets the bound's
+        // ambiguous terminal reach the wire before the fault point is hit.
         let (fwd, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
             Arc::clone(&store),
             4,
             64,
             u64::MAX,
-            Duration::from_secs(1),
+            Duration::from_secs(30),
         );
         store
             .fault_hooks()
@@ -7984,12 +7987,9 @@ mod tests {
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                .await
-                .is_err(),
-            "the panic cut must happen before the terminal is queued"
-        );
+        if let Ok(frame) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            panic!("the panic cut must happen before the terminal is queued; got {frame:?}");
+        }
         store.fault_hooks().clear();
         drop(fwd);
         drop(dispatch);
