@@ -963,9 +963,11 @@ mod lifecycle_tests {
 import os, signal, subprocess, sys
 child = subprocess.Popen([sys.executable, '-u', '-c', '''
 import pathlib, signal, sys, time
-signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), pathlib.Path(sys.argv[1]).write_text('exited'), sys.exit(0)))
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 print('ready', flush=True)
-while True: signal.pause()
+signal.sigwait({signal.SIGTERM})
+time.sleep(0.5)
+pathlib.Path(sys.argv[1]).write_text('exited')
 ''', sys.argv[1]], stdout=subprocess.PIPE, text=True)
 assert child.stdout.readline().strip() == 'ready'
 print(child.pid, flush=True)
@@ -999,10 +1001,22 @@ while True: signal.pause()
         // The grandchild sleeps before writing its marker, so a shutdown that
         // returns when only the direct child has exited is seen here. Without
         // the sleep, the grandchild usually finishes first and the check passes
-        // vacuously. The budget only stops a hang: with 5 s, a loaded build
-        // server sometimes hadn't run the TERM handler yet, shutdown escalated
-        // to KILL, which skips the handler, and the marker was never written.
-        let retained = stop_daemon_retaining(daemon, Duration::from_secs(30)).await;
+        // vacuously.
+        //
+        // The grandchild blocks SIGTERM and takes it with sigwait, rather than
+        // installing a Python handler and looping on signal.pause(). A Python
+        // handler only runs once the interpreter checks for signals: a TERM
+        // that lands after the last check but before pause() is entered is
+        // consumed by the C-level handler, and pause() then sleeps until a
+        // second signal that never comes. On a loaded Linux build server that
+        // window was hit often enough that TERM never ended the group, shutdown
+        // escalated to KILL after its budget, and the marker was never written.
+        // A blocked signal stays pending until sigwait collects it, so there is
+        // no window. The budget only stops a hang.
+        let budget = Duration::from_secs(30);
+        let started = Instant::now();
+        let retained = stop_daemon_retaining(daemon, budget).await;
+        let shutdown_took = started.elapsed();
         let exited_before_return = marker.exists();
         // Always clean up the control's descendant, even when the assertion is red.
         // Silenced: when the descendant already exited, kill prints "No such
@@ -1015,7 +1029,9 @@ while True: signal.pause()
             .status();
         assert!(
             exited_before_return,
-            "rig shutdown must await supervised child exit before returning"
+            "rig shutdown must await supervised child exit before returning \
+             (shutdown took {shutdown_took:?}; a time near the {budget:?} budget \
+             means TERM did not end the group and shutdown escalated to KILL)"
         );
         std::fs::remove_dir_all(retained).unwrap();
     }
