@@ -1,0 +1,252 @@
+use crate::{runtime::RendezvousRuntime, DEVICES_READ_OPERATION};
+use serde_json::Value;
+use std::{net::SocketAddr, sync::Arc};
+use subc_client_rs::HandlerOutcome;
+use subc_protocol::Principal;
+
+/// Serve the local operator inventory using the daemon-stamped caller.
+pub async fn handle_value(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    listen_addr: Option<SocketAddr>,
+    lan_addrs: Option<Vec<String>>,
+) -> HandlerOutcome {
+    if value["method"] != DEVICES_READ_OPERATION
+        || !value["params"]
+            .as_object()
+            .is_some_and(|params| params.is_empty())
+    {
+        return HandlerOutcome::Error {
+            code: "fed_bad_request".into(),
+            message: "callosum.devices_read requires empty object params".into(),
+        };
+    }
+    // Only the daemon-stamped route identity is authority; request JSON cannot
+    // turn a module into the operator's direct client.
+    if !matches!(caller, Some(Principal::Direct)) {
+        return HandlerOutcome::Error {
+            code: "fed_not_authorized".into(),
+            message: "callosum.devices_read requires a direct caller".into(),
+        };
+    }
+    let (Some(runtime), Some(lan_addrs)) = (runtime.cloned(), lan_addrs) else {
+        return HandlerOutcome::Error {
+            code: "fed_not_ready".into(),
+            message: "device inventory is not ready yet".into(),
+        };
+    };
+    match tokio::task::spawn_blocking(move || runtime.devices_read())
+        .await
+        .expect("device inventory lookup task panicked")
+    {
+        Ok(mut reply) => {
+            reply["self"]["listen_addr"] =
+                serde_json::json!(listen_addr.map(|addr| addr.to_string()));
+            reply["self"]["lan_addrs"] = serde_json::json!(lan_addrs);
+            HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap())
+        }
+        Err(_) => HandlerOutcome::Error {
+            code: "fed_target_unavailable".into(),
+            message: "could not read device inventory".into(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn code(outcome: HandlerOutcome) -> String {
+        match outcome {
+            HandlerOutcome::Error { code, .. } => code,
+            other => panic!("expected typed refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn devices_read_requires_direct_route_principal_and_empty_params() {
+        let request =
+            json!({"method": DEVICES_READ_OPERATION, "params": {}, "principal": "direct"});
+        for principal in [
+            None,
+            Some(Principal::Unverified),
+            Some(Principal::Reserved {
+                module_id: "prefrontal-core".into(),
+            }),
+            Some(Principal::Reserved {
+                module_id: "ck".into(),
+            }),
+        ] {
+            assert_eq!(
+                code(handle_value(None, principal.as_ref(), &request, None, Some(vec![])).await),
+                "fed_not_authorized"
+            );
+        }
+        assert_eq!(
+            code(handle_value(None, Some(&Principal::Direct), &request, None, Some(vec![])).await),
+            "fed_not_ready"
+        );
+        for params in [json!(null), json!([]), json!(""), json!({"extra": true})] {
+            let request = json!({"method": DEVICES_READ_OPERATION, "params": params});
+            assert_eq!(
+                code(
+                    handle_value(None, Some(&Principal::Direct), &request, None, Some(vec![]))
+                        .await
+                ),
+                "fed_bad_request"
+            );
+        }
+        assert_eq!(
+            code(
+                handle_value(
+                    None,
+                    Some(&Principal::Direct),
+                    &json!({"method": DEVICES_READ_OPERATION}),
+                    None,
+                    Some(vec![])
+                )
+                .await
+            ),
+            "fed_bad_request"
+        );
+    }
+    use crate::{
+        runtime::{
+            build_runtimes_with_control, new_catalog_watch, AuthorityDomains, HealthState,
+            RendezvousHealth, Shared,
+        },
+        store::FedStore,
+        subc::{CatalogClient, ConsumerDispatchShared},
+    };
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use fed_core::{identity::DeviceKeypair, profile::Profile};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn descriptor(root: &std::path::Path) -> StorageDescriptor {
+        StorageDescriptor {
+            module_id: "devices-read-test".into(),
+            storage_namespace: "default".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: root.join("store.db").to_string_lossy().into_owned(),
+            },
+        }
+    }
+
+    fn response_value(outcome: HandlerOutcome) -> Value {
+        match outcome {
+            HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            other => panic!("expected reply, got {other:?}"),
+        }
+    }
+    #[tokio::test]
+    async fn devices_read_direct_caller_gets_full_shape_from_runtime_sources() {
+        use crate::roster::{
+            DeviceClass, LocalMembershipAuthority, LocalTrust, RosterAuthority, RosterEntry,
+        };
+        use crate::runtime::{
+            new_catalog_credit_pool, new_catalog_parse_permits, new_startup_buffer_budget,
+        };
+        use fed_core::catalog::{
+            LocalModule, ManagementOp, ManagementSurface, WireConcurrency, WireOpKind,
+        };
+        let root = temp_dir("devices-read");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let profile = Profile::parse(&format!(r#"{{"device_key_path":"/tmp/key","peers":[{{"name":"phone","public_key_hex":"{}","bind_identity":{{"project_root":".","session":"test"}}}}]}}"#, peer.to_hex()), keypair.public()).unwrap();
+        let health = Arc::new(HealthState::default());
+        let catalog_tx = new_catalog_watch();
+        catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
+            generation: 1,
+            modules: vec![LocalModule {
+                module_id: "inventory".into(),
+                module_version: "1".into(),
+                concurrency: None,
+                tools: vec![],
+                management: Some(ManagementSurface {
+                    operations: vec![
+                        ManagementOp {
+                            name: "watch".into(),
+                            kind: WireOpKind::Query,
+                        },
+                        ManagementOp {
+                            name: "mutate".into(),
+                            kind: WireOpKind::Mutate,
+                        },
+                        ManagementOp {
+                            name: "unary".into(),
+                            kind: WireOpKind::Query,
+                        },
+                    ],
+                    config_schema: serde_json::json!({}),
+                }),
+                management_concurrency: WireConcurrency::Serial,
+                operation_delivery: [
+                    ("watch".into(), "watch".into()),
+                    ("mutate".into(), "watch".into()),
+                    ("ghost".into(), "watch".into()),
+                ]
+                .into(),
+            }],
+        }))));
+        let shared = Arc::new(Shared {
+            keypair,
+            profile,
+            roster: RosterAuthority::new(),
+            local_membership: LocalMembershipAuthority::new(),
+            authority_domains: AuthorityDomains::reconstruct(&store),
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing.json")),
+            catalog_tx,
+            active_peers: Default::default(),
+            catalog_hub_wake: Default::default(),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing.json"),
+            own_module_id: "callosum".into(),
+            health: Arc::clone(&health),
+            probe_watch: Default::default(),
+            shutdown: Default::default(),
+            catalog_credit_pool: new_catalog_credit_pool(),
+            catalog_parse_permits: new_catalog_parse_permits(),
+            startup_buffer_budget: new_startup_buffer_budget(),
+        });
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = Some(DeviceClass::Phone);
+        runtime.publish_roster_entry_startup(peer, entry);
+        health.set("phone", "dialing");
+        health.set_rendezvous(RendezvousHealth::Connected);
+        let source = health.snapshot();
+        let reply = response_value(
+            handle_value(
+                Some(&runtime),
+                Some(&subc_protocol::Principal::Direct),
+                &serde_json::json!({"method": DEVICES_READ_OPERATION, "params": {}}),
+                Some("127.0.0.1:7841".parse().unwrap()),
+                Some(vec!["192.168.1.2:7841".into()]),
+            )
+            .await,
+        );
+        assert_eq!(
+            reply,
+            serde_json::json!({
+                "devices": [{"name":"phone", "fingerprint":peer.fingerprint(), "device_class":"phone", "trust":"verified",
+                    "tunnel":"dialing", "since_unix_ms":source["peers"]["phone"]["since_unix_ms"], "last_seen_unix_ms":null, "subscriptions_live":0}],
+                "self": {"listen_addr":"127.0.0.1:7841", "lan_addrs":["192.168.1.2:7841"], "rendezvous":"connected",
+                    "wan_reachability":source["wan_reachability"], "wan_port_mapping":source["wan_port_mapping"], "watch_ops_offered":1}
+            })
+        );
+        assert!(reply["devices"][0]["since_unix_ms"].as_u64().unwrap() > 0);
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

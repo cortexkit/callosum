@@ -1129,6 +1129,71 @@ empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. The query is local-only and
 is refused to federation peers even if an expose list names it.
 
+## Local device inventory: `callosum.devices_read`
+
+The `ck` terminal's Devices and Home screens request
+`{"method":"callosum.devices_read","params":{}}` on the local management
+surface. This query accepts only the daemon-stamped `Principal::Direct` route
+principal. All module principals (including `reserved:prefrontal-core`),
+unverified callers, and absent principals receive the typed `fed_not_authorized`
+refusal. JSON cannot supply caller authority. Missing, non-object or non-empty
+params receive `fed_bad_request`. Federation always receives `fed_not_exposed`,
+even if an expose list includes the operation. Startup returns `fed_not_ready`;
+an unreadable tombstone store returns `fed_target_unavailable`.
+
+Example reply (timestamps and addresses are illustrative):
+
+```json
+{
+  "devices": [{
+    "name": "phone",
+    "fingerprint": "0123456789abcdef0123456789abcdef",
+    "device_class": "phone",
+    "trust": "verified",
+    "tunnel": "established",
+    "carrier": "direct",
+    "since_unix_ms": 1792500000000,
+    "last_seen_unix_ms": 1792500001000,
+    "subscriptions_live": 2
+  }],
+  "self": {
+    "listen_addr": "0.0.0.0:7841",
+    "lan_addrs": ["192.168.1.2:7841"],
+    "rendezvous": "disabled",
+    "wan_reachability": null,
+    "wan_port_mapping": "unsupported",
+    "watch_ops_offered": 3
+  }
+}
+```
+
+Every peer in the runtime's roster cache appears, ordered by fingerprint,
+including pending and unverified entries; the local identity is excluded.
+`device_class` is the roster declaration (`phone|sim|mac|unknown`), not a name
+or learned platform. `trust` is `tombstoned` when the durable/transient tombstone
+gate or roster tombstone applies, otherwise `verified` for local Verified or org
+Member, otherwise `suspended` (including Pending, Revoked, Suspended and Dissolved).
+Names use the runtime/profile name, falling back to the fingerprint.
+
+Tunnel, carrier, transition time and live subscription count use the same
+`HealthState` entries as health.check. Tunnel values are `established`, `dormant`,
+`dialing`, `awaiting_dial`, or `closed:<reason>` (health's `unpaired` and
+`fed_suspended` membership labels become closed reasons); `carrier` (`direct|relay`) is
+absent without an active session. A roster-only peer without a runtime reports
+`closed:not_running`, transition time `0` (no recorded transition), no carrier,
+and zero subscriptions. `last_seen_unix_ms` is null until the session driver
+authenticates a nonempty inbound record; it updates even when that record's
+plaintext ends partway through a Fed frame, excludes idle/outbound/empty/rejected
+records, and survives reconnects and tunnel
+state changes in memory. It is not persisted across process restarts.
+
+`self.listen_addr` is the actual bound socket (null without a listener), and
+`lan_addrs` comes from the existing candidate-advertisement watch. Rendezvous and
+WAN values preserve health's JSON types. `watch_ops_offered` counts management
+queries marked `watch` in the current local catalog; it is omitted when no
+successful catalog is available, rather than inventing a zero. There is no
+existing aggregate relay-connection source, so `relay_connected` is omitted.
+
 ## Local target discovery: `callosum.push_targets_read`
 
 Before each send, prefrontal-core requests

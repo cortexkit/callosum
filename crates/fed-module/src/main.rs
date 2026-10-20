@@ -20,6 +20,7 @@ use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
+use fed_module::devices_read;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::rdv_control::{
     bind_candidate_listener, load_credential, spawn_control_client,
@@ -34,8 +35,8 @@ use fed_module::runtime::{
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
-    cli, ACCOUNT_READ_OPERATION, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION,
-    PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
+    cli, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION, IDENTITY_READ_OPERATION,
+    PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
 };
 mod push_submit;
 mod push_targets;
@@ -383,6 +384,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Returns verified roster phones and their fresh hosted push state to prefrontal-core; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
+                ManagementOperation {
+                    name: DEVICES_READ_OPERATION.to_string(),
+                    description: Some("Returns paired devices and local connectivity to the direct operator; local only.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
             ],
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
@@ -457,6 +463,7 @@ async fn run_module() -> Result<Stop, String> {
         push_device_reader: std::sync::Mutex::new(None),
         account_credential_path: std::sync::Mutex::new(None),
         push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        candidate_updates: std::sync::OnceLock::new(),
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
         listen_addr: std::sync::OnceLock::new(),
@@ -682,6 +689,9 @@ async fn run_module() -> Result<Stop, String> {
     }
     let (candidate_updates, advertiser_task) =
         spawn_local_candidate_advertiser(Arc::clone(&shared), listener_families).await;
+    let _ = handler_state
+        .candidate_updates
+        .set(candidate_updates.clone());
     for runtime in runtimes {
         tokio::spawn(runtime.run());
     }
@@ -823,6 +833,8 @@ struct FedModuleHandlerState {
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     account_credential_path: std::sync::Mutex<Option<PathBuf>>,
     push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
+    candidate_updates:
+        std::sync::OnceLock<tokio::sync::watch::Receiver<fed_module::rdv_control::CandidateSet>>,
     device_keypair: std::sync::Mutex<Option<Arc<DeviceKeypair>>>,
     /// The runtime that owns the one accessor for peer names and keys, set
     /// once the peer runtimes are built.
@@ -894,7 +906,7 @@ impl ModuleHandler for FedModuleHandler {
                     .await
                     .expect("peer keys lookup task panicked")
             }
-            PUSH_SUBMIT_OPERATION | PUSH_TARGETS_READ_OPERATION => {
+            PUSH_SUBMIT_OPERATION | PUSH_TARGETS_READ_OPERATION | DEVICES_READ_OPERATION => {
                 let handle = ctx.route_handle();
                 let caller = self
                     .state
@@ -909,7 +921,25 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                if request.method == PUSH_TARGETS_READ_OPERATION {
+                if request.method == DEVICES_READ_OPERATION {
+                    let runtime = self
+                        .state
+                        .peer_keys
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    devices_read::handle_value(
+                        runtime.as_ref(),
+                        caller.as_ref(),
+                        &request.value,
+                        self.state.listen_addr.get().copied(),
+                        self.state
+                            .candidate_updates
+                            .get()
+                            .map(|updates| updates.borrow().lan_addrs()),
+                    )
+                    .await
+                } else if request.method == PUSH_TARGETS_READ_OPERATION {
                     let runtime = self
                         .state
                         .peer_keys
@@ -1753,6 +1783,19 @@ mod tests {
     }
 
     #[test]
+    fn devices_read_manifest_is_query() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        assert_eq!(
+            operations
+                .iter()
+                .find(|op| op["name"] == DEVICES_READ_OPERATION)
+                .unwrap()["kind"],
+            "query"
+        );
+    }
+
+    #[test]
     fn push_targets_manifest_is_query() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         let operations = wire["provides"][0]["operations"].as_array().unwrap();
@@ -1811,6 +1854,7 @@ mod tests {
                 push_device_reader: std::sync::Mutex::new(None),
                 account_credential_path: std::sync::Mutex::new(None),
                 push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                candidate_updates: std::sync::OnceLock::new(),
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),
                 listen_addr: std::sync::OnceLock::new(),

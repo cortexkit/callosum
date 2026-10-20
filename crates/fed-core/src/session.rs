@@ -17,7 +17,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -907,6 +907,7 @@ pub struct SessionDriver<S> {
     fence: Arc<SessionFence>,
     shutdown: Arc<Notify>,
     terminal_events: VecDeque<SessionEvent>,
+    last_seen_unix_ms: Option<Arc<AtomicU64>>,
     #[cfg(test)]
     liveness_observer: Option<Arc<std::sync::Mutex<(Instant, bool)>>>,
     #[cfg(test)]
@@ -1053,6 +1054,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 fence: Arc::clone(&fence),
                 shutdown: Arc::clone(&shutdown),
                 terminal_events: VecDeque::new(),
+                last_seen_unix_ms: None,
                 #[cfg(test)]
                 liveness_observer: None,
                 #[cfg(test)]
@@ -1073,6 +1075,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             },
             evt_rx,
         )
+    }
+
+    /// Observe authenticated nonempty inbound records, including partial-frame
+    /// progress, with a relaxed Unix-millisecond store. Zero means unseen.
+    /// The caller can reuse the atomic across reconnects; no observer is installed
+    /// by default. Empty or rejected records do not renew this liveness signal.
+    pub fn observe_last_seen(&mut self, timestamp: Arc<AtomicU64>) {
+        self.last_seen_unix_ms = Some(timestamp);
     }
 
     /// The session loop. Consumes the driver; resolves when the session ends.
@@ -1505,7 +1515,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         }
                         active.log("rescued", stale_at);
                     }
-                    if plaintext_len > 0 { stale_at = authenticated_at + window; }
+                    if plaintext_len > 0 {
+                        stale_at = authenticated_at + window;
+                        if let Some(timestamp) = &self.last_seen_unix_ms {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default().as_millis() as u64;
+                            timestamp.store(now_ms, Ordering::Relaxed);
+                        }
+                    }
                     input_offset = Some(0);
                     },
                 },
@@ -5337,6 +5355,66 @@ mod tests {
         );
         driver_task.await.unwrap();
         drop(held_peer);
+    }
+
+    #[tokio::test]
+    async fn last_seen_tracks_only_authenticated_nonempty_records() {
+        use std::future::poll_fn;
+
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
+        let (mut driver, _handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let timestamp = Arc::new(AtomicU64::new(0));
+        driver.observe_last_seen(Arc::clone(&timestamp));
+        let mut pump = Box::pin(driver.pump());
+        async fn poll_pending<F: Future>(pump: &mut Pin<Box<F>>) {
+            poll_fn(|cx| {
+                assert!(pump.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        poll_pending(&mut pump).await;
+        assert_eq!(
+            timestamp.load(Ordering::Relaxed),
+            0,
+            "idle is not inbound traffic"
+        );
+        nb.send_chunk(&mut sb, &[]).await.unwrap();
+        poll_pending(&mut pump).await;
+        assert_eq!(
+            timestamp.load(Ordering::Relaxed),
+            0,
+            "empty records are not liveness"
+        );
+
+        let keepalive = encode_frame(&keepalive_header(None), &[]).unwrap();
+        nb.send_chunk(&mut sb, &keepalive[..4]).await.unwrap();
+        poll_pending(&mut pump).await;
+        let first = timestamp.load(Ordering::Relaxed);
+        assert!(
+            first > 0,
+            "authenticated partial-frame progress must be observed"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        nb.send_chunk(&mut sb, &keepalive[4..]).await.unwrap();
+        poll_pending(&mut pump).await;
+        let second = timestamp.load(Ordering::Relaxed);
+        assert!(
+            second > first,
+            "a completed authenticated frame must advance last_seen"
+        );
+        nb.send_chunk(&mut sb, &[]).await.unwrap();
+        poll_pending(&mut pump).await;
+        assert_eq!(timestamp.load(Ordering::Relaxed), second);
+
+        sb.write_all(&16u32.to_be_bytes()).await.unwrap();
+        sb.write_all(&[0; 16]).await.unwrap();
+        let _reason = pump.await;
+        assert_eq!(
+            timestamp.load(Ordering::Relaxed),
+            second,
+            "authentication failure is not liveness"
+        );
     }
 
     #[tokio::test(start_paused = true)]
