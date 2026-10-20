@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Full local gates; run after deploying and observing the narrow checked change.
+# By default, full gates run on Linux; the local machine only submits.
 # Usage: scripts/local-gates.sh [--e2e]
-# --e2e submits the daemon rigs to the Linux build server.
+# --e2e includes the daemon rigs in the same job.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 [[ $# -eq 0 || ( $# -eq 1 && "$1" == --e2e ) ]] || {
     echo "usage: $0 [--e2e]" >&2; exit 2;
 }
+if [[ "${CALLOSUM_IN_JOB:-}" != 1 && "${CALLOSUM_LOCAL:-}" != 1 ]]; then
+    source scripts/lib/motor_submit.sh
+    motor_submit local-gates 8 5400 bash scripts/local-gates.sh "$@"
+    exit $?
+fi
+if [[ "${CALLOSUM_IN_JOB:-}" != 1 && "${CALLOSUM_LOCAL:-}" == 1 ]]; then
+    echo "LOCAL opt-in: gates normally run on Linux; use this only for macOS-only code."
+fi
 source scripts/lib/gates.sh
 init_gates || exit 1
 
@@ -22,6 +30,10 @@ run_gate test cargo test --locked --workspace || :
 run_gate mutation-catalogue ckdev-mutate check || :
 wait "$scans_pid" || { touch "$log_dir/scans.failed"; }
 if [[ "${1:-}" == --e2e ]]; then
-    run_gate e2e bash scripts/e2e-remote.sh || :
+    if [[ "${CALLOSUM_IN_JOB:-}" == 1 ]]; then
+        run_gate e2e bash scripts/e2e-gates.sh || :
+    else
+        run_gate e2e bash scripts/e2e-remote.sh || :
+    fi
 fi
 finish_gates

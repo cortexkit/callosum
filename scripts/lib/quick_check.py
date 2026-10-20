@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Print shell-quoted test commands for changes against a local Git base."""
 import fnmatch
+import os
 import pathlib
 import re
 import shlex
@@ -23,6 +24,7 @@ E2E_PATHS = (
     "crates/fed-module/src/main.rs", "crates/*/migrations/*",
     "crates/*/Cargo.toml", "crates/*/tests/*",
     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
+    "scripts/lib/motor_submit.sh",
 )
 CRATES = ("fed-core", "fed-module")
 # These integration tests scan fed-module's whole source and test trees, so a
@@ -35,13 +37,21 @@ FED_MODULE_SOURCE_GUARDS = (
 
 
 def changed_files(base):
+    # Git may refresh the index after diffing stat-only changes. Snapshot metadata
+    # is read-only, so all selection commands must disable that optional write.
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     # --no-renames includes both the old and new path, so moving a protected
     # file cannot bypass the daemon tests. Include untracked files as well.
     subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", base + "^{commit}"],
-                   check=True, stdout=subprocess.DEVNULL)
-    tracked = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", base, "--"])
-    untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"])
-    return sorted(set(p.decode() for p in (tracked + untracked).split(b"\0") if p))
+                   check=True, stdout=subprocess.DEVNULL, env=env)
+    # --name-only can report every stat-mismatched snapshot file without checking
+    # its contents. --numstat compares contents without refreshing the index.
+    diff = subprocess.check_output(["git", "-c", "diff.autoRefreshIndex=false", "diff",
+                                    "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv",
+                                    "-z", base, "--"], env=env)
+    tracked = [row.split(b"\t", 2)[2] for row in diff.split(b"\0") if row]
+    untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], env=env)
+    return sorted(set(p.decode() for p in tracked + untracked.split(b"\0") if p))
 
 
 def plan(paths, root):

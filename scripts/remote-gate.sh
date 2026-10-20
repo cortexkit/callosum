@@ -29,7 +29,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 code=0
 ck motor run --vcpus 8 --timeout 3600 --secret-file "$tmp/secret" --cwd "$gate" \
-    -- 'scripts/local-gates.sh' 2> >(tee "$tmp/stderr" >&2) || code=$?
+    -- 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 scripts/local-gates.sh' 2> >(tee "$tmp/stderr" >&2) || code=$?
 # Let tee flush before reading what it captured.
 sleep 1
 job_id=$(grep -oE 'job_id=[0-9a-f-]{36}' "$tmp/stderr" | sort -u | sed 's/job_id=//')
