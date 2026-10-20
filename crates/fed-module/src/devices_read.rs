@@ -36,9 +36,11 @@ pub async fn handle_value(
             message: "device inventory is not ready yet".into(),
         };
     };
-    match tokio::task::spawn_blocking(move || runtime.devices_read())
+    // A panicking lookup becomes the same typed refusal as a store error,
+    // rather than taking the management handler down with it.
+    match tokio::task::spawn_blocking(move || runtime.devices_read().map_err(|_| ()))
         .await
-        .expect("device inventory lookup task panicked")
+        .unwrap_or(Err(()))
     {
         Ok(mut reply) => {
             reply["self"]["listen_addr"] =
