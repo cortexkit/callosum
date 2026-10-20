@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Full local gates; run after deploying and observing the narrow checked change.
 # Usage: scripts/local-gates.sh [--e2e]
-# --e2e also builds and spawns ck-subc from ../subconscious on macOS.
+# --e2e submits the daemon rigs to the Linux build server.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -22,6 +22,6 @@ run_gate test cargo test --locked --workspace || :
 run_gate mutation-catalogue ckdev-mutate check || :
 wait "$scans_pid" || { touch "$log_dir/scans.failed"; }
 if [[ "${1:-}" == --e2e ]]; then
-    run_gate e2e bash scripts/e2e-gates.sh || :
+    run_gate e2e bash scripts/e2e-remote.sh || :
 fi
 finish_gates

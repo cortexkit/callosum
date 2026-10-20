@@ -26,6 +26,7 @@ run_scans() {
     run_gate audit-verifier env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_verify_audit_chain.py || :
     run_gate local-gates-script bash scripts/tests/local-gates.test.sh || :
     run_gate quick-check-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_quick_check.py || :
+    run_gate e2e-remote-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_e2e_remote.py || :
     run_gate deploy-local-script bash scripts/tests/deploy-local.test.sh || :
     run_gate vendored-ids python3 test-vectors/scan-vendored-ids.py || :
 }

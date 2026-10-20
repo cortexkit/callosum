@@ -1396,10 +1396,20 @@ phone call path, and fix forward if needed. Signing, debugger refusal, health
 wait and schema-aware automatic rollback still apply; never downgrade a store
 whose schema exceeds the backup binary's support.
 
-After observing the deploy, run `scripts/local-gates.sh --e2e` on the Mac and
-`scripts/remote-gate.sh HEAD` for the exact-commit Linux full gate, then push.
-`scripts/local-gates.sh` omits daemon rigs; `scripts/e2e-gates.sh` runs just those
-rigs and needs `../subconscious`. Full gates retain every test and catalogue
+After observing the deploy, run `scripts/remote-gate.sh HEAD` for the exact-commit
+Linux full gate and `scripts/e2e-remote.sh` for the daemon end-to-end suites,
+then push. Builds and tests run on the Linux build server; the Mac only deploys.
+`scripts/e2e-remote.sh` resolves `../subconscious` from the repository's parent
+(also for linked worktrees), snapshots it with `ck motor run --sibling`, and
+sets `SUBCONSCIOUS_ROOT` and `CALLOSUM_SUBC_TARGET_DIR=$PWD/target/subc` in the job.
+The sibling snapshot is read-only, so the daemon must build in the job's own
+writable target directory. Set `SUBCONSCIOUS_ROOT` to override sibling discovery.
+The wrapper saves its reattach secret in a private temporary directory, streams
+all suite logs, reattaches if `ck motor run` returns 201 (connection lost), and
+returns the suites' exit code. It never falls back to a local build.
+`scripts/e2e-gates.sh` is the
+Linux job entrypoint; `--e2e` on local gates and the quick-check e2e lane submit
+through the remote wrapper too. Full gates retain every test and catalogue
 check, print per-stage timings/log paths, and fail if any stage fails. GitHub CI
 is paused for private-repository billing; when restored, keep the Windows and
 mutation workflows in the post-deploy loop too.

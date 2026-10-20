@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run callosum's local gates for one exact commit on the build server (Linux),
 # and pass only if the server attests a successful remote run of that commit's
-# tree. Used as the Linux half of a landing while GitHub CI cannot run; the Mac
-# half is `scripts/local-gates.sh --e2e` on the same commit.
+# tree. Pair with `scripts/e2e-remote.sh` for daemon rigs on the same commit;
+# the Mac only deploys while GitHub CI cannot run.
 #
 #   scripts/remote-gate.sh <commit>
 set -euo pipefail

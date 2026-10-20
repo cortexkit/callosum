@@ -40,6 +40,38 @@ async fn dial_established(rig: &ServingPeerRig, params: HelloParams) -> (Conform
     (peer, snapshot)
 }
 
+async fn best_effort_protocol_violation_close(peer: &mut ConformancePeer, what: &str) {
+    // The protocol violation bye is best-effort: a pending outbound frame may
+    // prevent it. An untyped close must still be at a clean boundary, without
+    // any further frame; a response, truncation, reset or silence is not proof
+    // that the malformed input was refused.
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    let mut saw_frame = false;
+    loop {
+        match peer
+            .read(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await
+        {
+            ReadOutcome::Bye(code) => {
+                assert_eq!(code, PROTOCOL_VIOLATION, "{what}");
+                observe_closed(peer).await;
+                return;
+            }
+            ReadOutcome::Eof => {
+                assert!(
+                    peer.eof_was_clean() && !saw_frame,
+                    "{what}: expected protocol violation close, got unclean EOF or an additional frame"
+                );
+                return;
+            }
+            ReadOutcome::Frame(frame) if matches!(frame.header, FedHeader::Keepalive { .. }) => {
+                saw_frame = true;
+            }
+            other => panic!("{what}: expected protocol violation close, got {other:?}"),
+        }
+    }
+}
+
 async fn exposed_call_succeeds(peer: &mut ConformancePeer, seq: u64) {
     serving::exposed_call_succeeds(peer, seq, false).await;
 }
@@ -476,7 +508,11 @@ async fn serving_14_13_sanitized_and_strict_json() {
         let header = call_header(incarnation, stimulus, "stub", None, None, None, 15_000);
         peer.send_frame(&header, fuzzed.as_bytes()).await;
         let (kind, body) = terminal(&mut peer, stimulus).await;
-        assert_eq!(kind, CallFrameKind::Error, "call body {class} was answered");
+        assert_eq!(
+            kind,
+            CallFrameKind::Error,
+            "strict-JSON call body {class} was answered"
+        );
         assert_eq!(error_code(&body), "fed_bad_call", "call body {class}");
         assert_eq!(
             stub_event_count(&rig.stub_events, DISPATCH_KIND),
@@ -511,6 +547,7 @@ async fn serving_14_13_sanitized_and_strict_json() {
         ),
     ] {
         let (mut peer, _) = dial_established(&rig, hello_params(incarnation, &[])).await;
+        let dispatched = stub_event_count(&rig.stub_events, DISPATCH_KIND);
         let body = serde_json::to_vec(&tool_call("stub_echo")).unwrap();
         let control = next_seq();
         let header = call_header(incarnation, control, "stub", None, None, None, 15_000);
@@ -527,12 +564,12 @@ async fn serving_14_13_sanitized_and_strict_json() {
         let header = call_header(incarnation, stimulus, "stub", None, None, None, 15_000);
         peer.send_frame(&header_with_prefix(&fuzzed_member, &header), &body)
             .await;
+        best_effort_protocol_violation_close(&mut peer, &format!("header {class}")).await;
         assert_eq!(
-            typed_close(&mut peer).await,
-            PROTOCOL_VIOLATION,
-            "header {class}"
+            stub_event_count(&rig.stub_events, DISPATCH_KIND),
+            dispatched + 1,
+            "header {class}: only the valid control may dispatch"
         );
-        observe_closed(&mut peer).await;
     }
 
     // Catalog-body fuzz (C21: `catalog_header` plus a test-authored body).
@@ -562,11 +599,6 @@ async fn serving_14_13_sanitized_and_strict_json() {
         generation += 1;
         peer.send_frame(&catalog_header(generation), fuzzed.as_bytes())
             .await;
-        assert_eq!(
-            typed_close(&mut peer).await,
-            PROTOCOL_VIOLATION,
-            "catalog body {class}"
-        );
-        observe_closed(&mut peer).await;
+        best_effort_protocol_violation_close(&mut peer, &format!("catalog body {class}")).await;
     }
 }

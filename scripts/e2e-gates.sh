@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Usage: scripts/e2e-gates.sh
-# Keep one cargo lane: the rigs share a daemon build and saturate the Mac under
-# load. In particular, concurrent origin files have timed out despite isolated
-# ports; run each origin file separately rather than raising test concurrency.
+# Linux job entrypoint; submit from the Mac with scripts/e2e-remote.sh.
+# Run one Cargo test command at a time: the rigs share a daemon build. Concurrent
+# origin conformance suites have timed out under load despite isolated ports;
+# run each suite separately rather than raising test concurrency.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 source scripts/lib/gates.sh
