@@ -61,6 +61,8 @@ sys.exit(code or 0)
         scripts.mkdir(parents=True)
         source = Path(__file__).resolve().parents[1] / "e2e-remote.sh"
         shutil.copyfile(source, scripts / "e2e-remote.sh")
+        (scripts / "lib").mkdir()
+        shutil.copyfile(source.parent / "lib/motor_submit.sh", scripts / "lib/motor_submit.sh")
         gate = scripts / "e2e-gates.sh"
         gate.write_text('''#!/usr/bin/env bash
 printf '%s\\n%s\\n' "$SUBCONSCIOUS_ROOT" "$CALLOSUM_SUBC_TARGET_DIR" > "$MOCK_BASE/env"

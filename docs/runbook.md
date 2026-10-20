@@ -1385,12 +1385,17 @@ For each vendored file under `test-vectors/` that carries a `source` key:
 ## Landing and deploying
 
 Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
-tests, fmt, workspace clippy and cheap scans. It includes working-tree changes;
+tests, fmt, workspace clippy and cheap scans **on the Linux build server**. The
+Mac only submits gates and deploys; it does not build or test for normal gating.
+Quick check snapshots working-tree changes and resolves the base commit before
+submission, so selection does not depend on remote refs in the job's snapshot;
 session, call-path, store/schema and rig changes also run the daemon e2e suites
 before deployment. The protected paths are listed in `scripts/lib/quick_check.py`.
 
 Commit and fast-forward local `master`, then run `scripts/deploy-local.sh` from
-that clean branch. An unpushed master is allowed with a warning. Watch
+that clean branch. **`scripts/deploy-local.sh` still builds the release binary on
+the Mac**, then signs and deploys it. An unpushed master is allowed with a warning.
+Watch
 `ck module status callosum` and `ck --json provenance callosum`, exercise the
 phone call path, and fix forward if needed. Signing, debugger refusal, health
 wait and schema-aware automatic rollback still apply; never downgrade a store
@@ -1398,8 +1403,15 @@ whose schema exceeds the backup binary's support.
 
 After observing the deploy, run `scripts/remote-gate.sh HEAD` for the exact-commit
 Linux full gate and `scripts/e2e-remote.sh` for the daemon end-to-end suites,
-then push. Builds and tests run on the Linux build server; the Mac only deploys.
-`scripts/e2e-remote.sh` resolves `../subconscious` from the repository's parent
+then push. For full working-tree gates, `scripts/local-gates.sh [--e2e]` also
+submits itself to the Linux build server despite its historical name. `--e2e`
+and the quick-check e2e lane run `scripts/e2e-gates.sh` directly inside that same
+job, without submitting a nested job. `remote-gate.sh` marks its exact-commit job
+the same way. `CALLOSUM_IN_JOB=1` is the explicit internal marker, not an OS or
+hostname heuristic; do not set it on the submitting machine.
+
+All three submission wrappers share `scripts/lib/motor_submit.sh`. It resolves
+`subconscious` next to the repository (`../subconscious` from the repository root)
 (also for linked worktrees), snapshots it with `ck motor run --sibling`, and
 sets `SUBCONSCIOUS_ROOT` and `CALLOSUM_SUBC_TARGET_DIR=$PWD/target/subc` in the job.
 The sibling snapshot is read-only, so the daemon must build in the job's own
@@ -1407,12 +1419,18 @@ writable target directory. Set `SUBCONSCIOUS_ROOT` to override sibling discovery
 The wrapper saves its reattach secret in a private temporary directory, streams
 all suite logs, reattaches if `ck motor run` returns 201 (connection lost), and
 returns the suites' exit code. It never falls back to a local build.
-`scripts/e2e-gates.sh` is the
-Linux job entrypoint; `--e2e` on local gates and the quick-check e2e lane submit
-through the remote wrapper too. Full gates retain every test and catalogue
+`scripts/e2e-gates.sh` is the standalone Linux daemon-rig job entrypoint.
+Full gates retain every test and catalogue
 check, print per-stage timings/log paths, and fail if any stage fails. GitHub CI
 is paused for private-repository billing; when restored, keep the Windows and
 mutation workflows in the post-deploy loop too.
+
+Linux never compiles `#[cfg(target_os = "macos")]` code. When changing those
+paths, explicitly opt into a native check with
+`CALLOSUM_LOCAL=1 scripts/quick-check.sh [base]` or
+`CALLOSUM_LOCAL=1 scripts/local-gates.sh`. The script prints a local-run warning;
+this is an exceptional macOS-only check, not the normal gating path. Even in
+this opt-in mode, selected daemon e2e suites still use `scripts/e2e-remote.sh`.
 
 ## Native Windows CI
 
@@ -1431,8 +1449,8 @@ trigger, condition, concurrency and timeout rules.
 
 The normal test command does not run `#[ignore]` daemon-rig suites. Those need a
 sibling `ck-subc` build and POSIX process-group teardown; continue to run the
-local rigs on macOS with `scripts/local-gates.sh --e2e`. Native Windows CI is
-runtime evidence for the non-ignored suite, not a Windows daemon installation,
+rigs on the Linux build server with `scripts/local-gates.sh --e2e`. Native Windows
+CI is runtime evidence for the non-ignored suite, not a Windows daemon installation,
 router discovery or WAN-probe test.
 
 Windows directory synchronization currently has an explicit interim no-op

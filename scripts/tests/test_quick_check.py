@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("quick_check", ROOT / "scripts/lib/quick_check.py")
@@ -23,7 +24,7 @@ class SelectionTests(unittest.TestCase):
                      "crates/fed-module/src/runtime.rs",
                      "crates/fed-module/src/forwarder.rs", "crates/fed-module/src/store.rs",
                      "crates/fed-module/migrations/008.sql", "crates/fed-module/tests/common/mod.rs",
-                     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "Cargo.lock"):
+                     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/lib/motor_submit.sh", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertTrue(quick.plan([path], ROOT)[0])
 
@@ -99,11 +100,30 @@ if os.environ.get("FAIL_MATCH", "NEVER MATCH") in " ".join([name, *args]):
     sys.exit(23)
 if name == "python3" and args[0] == "scripts/lib/quick_check.py":
     os.execv(sys.executable, [sys.executable, *args])
-if name == "bash" and (args[0] == "-c" or args[0] in ("scripts/e2e-gates.sh", "scripts/e2e-remote.sh")):
+if name == "bash" and (args[0] == "-c" or args[0] in ("scripts/e2e-gates.sh", "scripts/e2e-remote.sh",
+                                                        "scripts/quick-check.sh", "scripts/local-gates.sh")):
     os.execv("/bin/bash", ["bash", *args])
 if name == "ck" and args[:2] == ["motor", "run"]:
-    print("job_id=12345678-1234-1234-1234-123456789abc", file=sys.stderr)
+    if os.environ.get("MOCK_JOB_DEPTH") == "1":
+        sys.exit("unexpected nested submission")
+    if os.environ.get("DROP_REMOTE_REFS") == "1":
+        subprocess.check_call(["git", "update-ref", "-d", "refs/remotes/origin/master"])
+    os.environ["MOCK_JOB_DEPTH"] = "1"
+if name == "ck":
+    outcomes = pathlib.Path(os.environ["TRACE"]).with_name("outcomes")
+    if outcomes.exists():
+        codes = json.loads(outcomes.read_text())
+        code = codes.pop(0)
+        outcomes.write_text(json.dumps(codes))
+        print("job_id=12345678-1234-1234-1234-123456789abc", file=sys.stderr, flush=True)
+        sys.exit(code)
+if name == "ck" and args[:2] == ["motor", "run"]:
+    print("job_id=12345678-1234-1234-1234-123456789abc", file=sys.stderr, flush=True)
     sys.exit(subprocess.call(["/bin/bash", "-c", args[args.index("--") + 1]]))
+if name in ("cargo", "rustc"):
+    if os.environ.get("CALLOSUM_IN_JOB") != "1" and os.environ.get("CALLOSUM_LOCAL") != "1":
+        sys.exit("compiler invoked on submitting machine")
+    print(name + " mock-version")
 ''')
         shim.chmod(0o755)
         for name in ("cargo", "rustc", "python3", "bash", "ckdev-mutate", "ck"):
@@ -113,6 +133,8 @@ if name == "ck" and args[:2] == ["motor", "run"]:
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TRACE=str(self.trace), TMPDIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
                         SUBCONSCIOUS_ROOT=str(sibling))
+        for key in ("CALLOSUM_IN_JOB", "CALLOSUM_LOCAL", "CALLOSUM_QUICK_BASE_SHA", "MOCK_JOB_DEPTH"):
+            self.env.pop(key, None)
 
     def run_gate(self, script, *args, fail="NEVER MATCH"):
         return subprocess.run(["/bin/bash", "scripts/" + script, *args], cwd=self.root,
@@ -120,6 +142,8 @@ if name == "ck" and args[:2] == ["motor", "run"]:
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
 
     def calls(self):
+        if not self.trace.exists():
+            return []
         return [json.loads(line) for line in self.trace.read_text().splitlines()]
 
     def test_full_gate_preserves_failure_and_keeps_running(self):
@@ -143,6 +167,7 @@ if name == "ck" and args[:2] == ["motor", "run"]:
         self.assertIn("all gates passed", result.stdout)
 
     def test_e2e_retains_every_suite_and_propagates_failure(self):
+        self.env["CALLOSUM_IN_JOB"] = "1"
         result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
@@ -152,10 +177,128 @@ if name == "ck" and args[:2] == ["motor", "run"]:
                                                           for suffix in ("smoke", "14", "14b", "14c")])
 
     def test_local_e2e_submits_remote_wrapper_and_fails_closed(self):
+        self.env["CALLOSUM_LOCAL"] = "1"
         result = self.run_gate("local-gates.sh", "--e2e", fail="bash scripts/e2e-remote.sh")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("gates FAILED: e2e", result.stdout)
         self.assertIn(["bash", "scripts/e2e-remote.sh"], self.calls())
+
+    def test_submission_runs_once_and_in_job_never_resubmits(self):
+        self.init_git()
+        rig = self.root / "crates/fed-module/tests/new_rig.rs"
+        rig.parent.mkdir(parents=True)
+        rig.write_text("// rig\n")
+        for script, args in (("quick-check.sh", ("HEAD",)), ("local-gates.sh", ("--e2e",))):
+            for in_job in (False, True):
+                with self.subTest(script=script, in_job=in_job):
+                    self.trace.unlink(missing_ok=True)
+                    self.env["CALLOSUM_IN_JOB"] = "1" if in_job else "0"
+                    result = self.run_gate(script, *args)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    calls = self.calls()
+                    self.assertEqual(sum(call[:3] == ["ck", "motor", "run"] for call in calls),
+                                     0 if in_job else 1)
+                    self.assertIn(["bash", "scripts/e2e-gates.sh"], calls)
+                    self.assertNotIn(["bash", "scripts/e2e-remote.sh"], calls)
+
+    def test_args_and_base_survive_snapshot_without_remote_refs(self):
+        self.init_git()
+        sha = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("update-ref", "refs/remotes/origin/master", sha)
+        self.env["DROP_REMOTE_REFS"] = "1"
+        result = self.run_gate("quick-check.sh")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(["python3", "scripts/lib/quick_check.py", sha], self.calls())
+        self.assertNotEqual(subprocess.run(["git", "rev-parse", "--verify", "origin/master"],
+                                          cwd=self.root, capture_output=True).returncode, 0)
+        self.trace.unlink()
+        quoted_base = "base'quoted"
+        self.git("branch", quoted_base)
+        result = self.run_gate("quick-check.sh", quoted_base)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        command = next(call[-1] for call in self.calls() if call[:3] == ["ck", "motor", "run"])
+        self.assertIn("scripts/quick-check.sh base\\'quoted", command)
+        self.assertIn(["python3", "scripts/lib/quick_check.py", sha], self.calls())
+        self.trace.unlink()
+        result = self.run_gate("local-gates.sh", "--e2e")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        command = next(call[-1] for call in self.calls() if call[:3] == ["ck", "motor", "run"])
+        self.assertIn("scripts/local-gates.sh --e2e", command)
+        self.assertIn(["bash", "scripts/e2e-gates.sh"], self.calls())
+
+    def test_terminal_codes_and_reattach_propagate(self):
+        self.init_git()
+        for script, args in (("quick-check.sh", ("HEAD",)), ("local-gates.sh", ("--e2e",))):
+            for codes in ([7], [200], [201, 201, 7], [201, 0]):
+                with self.subTest(script=script, codes=codes):
+                    self.trace.unlink(missing_ok=True)
+                    (self.root / "outcomes").write_text(json.dumps(codes))
+                    result = self.run_gate(script, *args)
+                    self.assertEqual(result.returncode, codes[-1], result.stdout)
+                    calls = self.calls()
+                    self.assertEqual(len(calls), len(codes))
+                    run = calls[0]
+                    secret = run[run.index("--secret-file") + 1]
+                    for attach in calls[1:]:
+                        self.assertEqual(attach, ["ck", "motor", "attach",
+                                                 "12345678-1234-1234-1234-123456789abc",
+                                                 "--secret-file", secret])
+
+    def test_local_opt_in_runs_checks_without_submission(self):
+        self.init_git()
+        self.env["CALLOSUM_LOCAL"] = "1"
+        # A local run must not even need the sibling used by the submitter.
+        self.env["SUBCONSCIOUS_ROOT"] = str(self.root / "absent")
+        for script, args in (("quick-check.sh", ("HEAD",)), ("local-gates.sh", ())):
+            with self.subTest(script=script):
+                self.trace.unlink(missing_ok=True)
+                result = self.run_gate(script, *args)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(result.stdout.count("LOCAL opt-in:"), 1)
+                self.assertIn("macOS-only", result.stdout)
+                self.assertTrue(any(call[0] == "cargo" for call in self.calls()))
+                self.assertFalse(any(call[0] == "ck" for call in self.calls()))
+
+    def test_selection_disables_optional_locks_and_ignores_stat_only_changes(self):
+        self.init_git()
+        index = self.root / ".git/index"
+        before = index.read_bytes(), index.stat().st_mtime_ns
+        for path in (self.root / "scripts").rglob("*"):
+            if path.is_file():
+                os.utime(path, (1, 1))
+        with mock.patch.object(quick.subprocess, "run", wraps=subprocess.run) as run, \
+             mock.patch.object(quick.subprocess, "check_output", wraps=subprocess.check_output) as output:
+            previous = pathlib.Path.cwd()
+            try:
+                os.chdir(self.root)
+                self.assertEqual(quick.changed_files("HEAD"), [])
+            finally:
+                os.chdir(previous)
+            for call in run.call_args_list + output.call_args_list:
+                self.assertEqual(call.kwargs["env"]["GIT_OPTIONAL_LOCKS"], "0")
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+
+    def test_readonly_selection_keeps_real_content_mode_and_untracked_changes(self):
+        special = self.root / "name\twith\nwhitespace"
+        special.write_text("before\n")
+        binary = self.root / "binary"
+        binary.write_bytes(b"\0before")
+        self.init_git()
+        special.write_text("after\n")
+        binary.write_bytes(b"\0after")
+        (self.root / "new-file").write_text("untracked\n")
+        mode = self.root / "scripts/lib/quick_check.py"
+        mode.chmod(mode.stat().st_mode ^ 0o111)
+        deleted = self.root / "scripts/lib/gates.sh"
+        deleted.unlink()
+        previous = pathlib.Path.cwd()
+        try:
+            os.chdir(self.root)
+            self.assertEqual(quick.changed_files("HEAD"),
+                             ["binary", special.name, "new-file", "scripts/lib/gates.sh",
+                              "scripts/lib/quick_check.py"])
+        finally:
+            os.chdir(previous)
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.STDOUT)
