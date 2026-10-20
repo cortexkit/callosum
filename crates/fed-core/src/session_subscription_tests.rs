@@ -36,6 +36,17 @@ async fn subscription_negotiation_requires_both_features_in_both_hellos() {
 }
 
 #[test]
+fn notice_lane_header_matches_the_subscription_codec() {
+    for id in [0, 1, 17, (1u64 << 53) - 1] {
+        assert_eq!(
+            notice_header(id),
+            crate::frame::subscription_header(&FedHeader::Notice { id }).unwrap(),
+            "{id}"
+        );
+    }
+}
+
+#[test]
 fn subscription_hello_advertises_configured_cap_only_with_feature() {
     for cap in [1, 16, 64] {
         for features in [

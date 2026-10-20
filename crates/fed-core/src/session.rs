@@ -529,6 +529,13 @@ impl std::fmt::Display for SessionSendError {
 }
 impl std::error::Error for SessionSendError {}
 
+/// The `notice` header for subscription `id`. Formatted directly so the
+/// notice path has no encode error to handle (the id was validated when the
+/// subscription opened). A test pins it to `frame::subscription_header`.
+fn notice_header(id: u64) -> Vec<u8> {
+    format!(r#"{{"type":"notice","id":{id}}}"#).into_bytes()
+}
+
 /// A subscription's access to the session's low-priority notice queue.
 #[derive(Clone)]
 pub struct SubscriptionNoticeLane {
@@ -547,7 +554,7 @@ impl SubscriptionNoticeLane {
             return Err(NoticeSendError::Ended(body));
         }
         let frame = OutboundFrame {
-            header_json: format!(r#"{{"type":"notice","id":{}}}"#, self.id).into_bytes(),
+            header_json: notice_header(self.id),
             body,
         };
         if let Err(error) = self.session.check_frame(&frame) {
