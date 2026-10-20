@@ -1463,6 +1463,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         let call_meta = CallMeta::from(&call);
         let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
 
+        #[cfg(test)]
+        if let Some(authority) = &self.authority {
+            authority.wait_before_final_start().await;
+        }
+
         let mut final_start_guard = None;
         // One unit of the drain gauge, taken once the ledger admits a
         // ledgered call (see below); pure calls never take one.
@@ -4136,6 +4141,7 @@ mod tests {
             exposure_indeterminate: false,
             session_generation: 1,
             authority_generation: 0,
+            capability_generation: 0,
             local_membership_generation: 0,
             exposure_provenance: crate::store::ExposureProvenance::Local,
             exposure_generation: 0,

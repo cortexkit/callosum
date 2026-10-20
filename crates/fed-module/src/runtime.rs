@@ -4346,12 +4346,12 @@ impl ExposureApplier for RendezvousRuntime {
                 blocked.push(name.clone());
             } else if !exposure_entries_equal(&state.static_expose, target)
                 && state.org_grant_exposure.is_none()
-                && state.authority_generation == u64::MAX
+                && state.capability_generation == u64::MAX
             {
                 blocked.push(name.clone());
                 exhausted.push(name.clone());
                 fatal = true;
-                PeerAdmission::close_locked(state, "authority generation exhausted");
+                PeerAdmission::close_locked(state, "capability generation exhausted");
             }
         }
         if !blocked.is_empty() {
@@ -4375,9 +4375,9 @@ impl ExposureApplier for RendezvousRuntime {
             let bumped = state.org_grant_exposure.is_none();
             state.static_expose = target.clone().into();
             if bumped {
-                state.authority_generation += 1; // Exhaustion was checked for every peer above.
-                notify.push(Arc::clone(admission.as_ref().unwrap()));
+                state.capability_generation += 1; // Exhaustion was checked for every peer above.
             }
+            notify.push(Arc::clone(admission.as_ref().unwrap()));
             tracing::info!(target: "runtime", peer = %name, old_count, new_count = target.len(), bumped, "applied peer exposure");
         }
         drop(states);
@@ -8309,9 +8309,20 @@ pub(crate) struct DispatchAuthoritySnapshot {
     pub exposure_indeterminate: bool,
     pub session_generation: u64,
     pub authority_generation: u64,
+    pub capability_generation: u64,
     pub local_membership_generation: u64,
     pub exposure_provenance: ExposureProvenance,
     pub exposure_generation: u64,
+}
+
+impl DispatchAuthoritySnapshot {
+    fn catalog_key(&self, local_generation: u64) -> (u64, u64, u64) {
+        (
+            local_generation,
+            self.authority_generation,
+            self.capability_generation,
+        )
+    }
 }
 
 struct PeerAdmissionState {
@@ -8338,10 +8349,14 @@ struct PeerAdmissionState {
     /// valid static fallback until the stored authority is readable again.
     exposure_indeterminate: bool,
     exposure_provenance: ExposureProvenance,
-    /// An authority change prevents calls that captured the previous snapshot
-    /// from reaching dispatch. The generation value lets the final
-    /// authorization check detect that change.
+    /// Trust/transport epoch pinned by established sessions. Unlike static
+    /// exposure edits, trust changes must retire the old transport even after
+    /// a reversible membership suspension is restored.
     authority_generation: u64,
+    /// In-memory static capability epoch. The last authorization check before
+    /// marking a call running rejects captured dispatch authority from before
+    /// an exposure edit, including withdrawal followed by re-exposure.
+    capability_generation: u64,
     /// Reserved for a future compare-and-swap operation that will safely update
     /// in-memory exposure while reconciling it with the current org-grant
     /// authority; it is currently unused.
@@ -8394,6 +8409,10 @@ pub(crate) struct PeerAdmission {
     reconcile_sequence: AtomicU64,
     #[cfg(test)]
     after_exposure_phase1: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    before_final_start: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    before_inbound_dispatch: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     exposure_retry_shutdown: CancellationToken,
     #[cfg(test)]
@@ -8576,6 +8595,7 @@ impl PeerAdmission {
                 exposure_indeterminate: false,
                 exposure_provenance: ExposureProvenance::Local,
                 authority_generation: 0,
+                capability_generation: 0,
                 exposure_generation: 0,
                 latch_owner: None,
                 pending_exposure_retry: None,
@@ -8604,6 +8624,10 @@ impl PeerAdmission {
             reconcile_sequence: AtomicU64::new(1),
             #[cfg(test)]
             after_exposure_phase1: StdMutex::new(None),
+            #[cfg(test)]
+            before_final_start: StdMutex::new(None),
+            #[cfg(test)]
+            before_inbound_dispatch: StdMutex::new(None),
             exposure_context: None,
             exposure_retry_shutdown: CancellationToken::new(),
             #[cfg(test)]
@@ -8858,9 +8882,19 @@ impl PeerAdmission {
                 .as_ref()
                 .map_or(state.session_generation, |session| session.generation),
             authority_generation: state.authority_generation,
+            capability_generation: state.capability_generation,
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_before_final_start(&self) {
+        let hook = self.before_final_start.lock().unwrap().take();
+        if let Some((entered, release)) = hook {
+            let _ = entered.send(());
+            release.await.unwrap();
         }
     }
 
@@ -9893,6 +9927,7 @@ impl PeerAdmission {
             || state.tombstone_token.is_cancelled()
             || !session_valid
             || state.authority_generation != snapshot.authority_generation
+            || state.capability_generation != snapshot.capability_generation
             || !local.allows_new
             || local.generation != snapshot.local_membership_generation
             || !Self::effective_verified_locked(&state)
@@ -10825,6 +10860,7 @@ impl PeerAdmission {
             exposure_indeterminate: state.exposure_indeterminate,
             session_generation: session.generation,
             authority_generation: state.authority_generation,
+            capability_generation: state.capability_generation,
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
@@ -11215,6 +11251,13 @@ pub(crate) struct InboundDispatchGuard {
 impl InboundAdmissionPermit {
     fn admit_dispatch(&self) -> Option<InboundDispatchGuard> {
         let authority = self.authority.upgrade()?;
+        #[cfg(test)]
+        {
+            let hook = authority.before_inbound_dispatch.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let _local_barrier = authority.local_membership.admission_barrier();
         let local = authority.local_membership.gate();
         let mut state = authority.lock_state();
@@ -16154,7 +16197,7 @@ impl PeerSession {
 
         // A newly established peer reads the retained value explicitly because
         // watch::Receiver::changed does not report values published before subscribe.
-        let mut last_sent_catalog: Option<(u64, u64)> = None;
+        let mut last_sent_catalog: Option<(u64, u64, u64)> = None;
         let initial_catalog = catalog_rx.borrow_and_update().clone();
         if let Some(reason) = self
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
@@ -16797,7 +16840,7 @@ impl PeerSession {
     async fn handle_catalog_value(
         &self,
         catalog: CatalogWatchValue,
-        last_sent_catalog: &mut Option<(u64, u64)>,
+        last_sent_catalog: &mut Option<(u64, u64, u64)>,
     ) -> Option<CloseReason> {
         match catalog {
             Some(Ok(local)) => {
@@ -16846,7 +16889,7 @@ impl PeerSession {
     async fn send_snapshot(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<(u64, u64)>,
+        last_sent_catalog: &mut Option<(u64, u64, u64)>,
     ) {
         while self.send_snapshot_once(local, last_sent_catalog).await {}
         // The store work inside a pass runs on the blocking pool, so a test
@@ -16860,16 +16903,16 @@ impl PeerSession {
     async fn send_snapshot_once(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<(u64, u64)>,
+        last_sent_catalog: &mut Option<(u64, u64, u64)>,
     ) -> bool {
         let authority = self.link.admission.authority_snapshot();
-        let catalog_key = (local.generation, authority.authority_generation);
+        let catalog_key = authority.catalog_key(local.generation);
         if last_sent_catalog.is_some_and(|sent_key| sent_key == catalog_key) {
             // This is the sole snapshot deduplication point. The catalog daemon
             // mints a fresh generation for every catalog change; `suppressed` is
             // determined only by the peer-filtered snapshot, whose remaining
             // inputs are immutable session data or authority fields that advance
-            // `authority_generation`. An unchanged key therefore has the same
+            // the trust or capability epoch. An unchanged key therefore has the same
             // suppression verdict, so skipping its computation is safe. If the
             // daemon generation contract weakens, this check has no fallback.
             return false;
@@ -16934,8 +16977,8 @@ impl PeerSession {
                 .link
                 .admission
                 .authority_snapshot()
-                .authority_generation
-                != authority.authority_generation;
+                .catalog_key(local.generation)
+                != catalog_key;
         }
         let store = Arc::clone(&self.shared.store);
         #[cfg(test)]
@@ -16963,8 +17006,8 @@ impl PeerSession {
             .link
             .admission
             .authority_snapshot()
-            .authority_generation
-            != authority.authority_generation
+            .catalog_key(local.generation)
+            != catalog_key
         {
             return true;
         }
@@ -16980,8 +17023,8 @@ impl PeerSession {
         self.link
             .admission
             .authority_snapshot()
-            .authority_generation
-            != authority.authority_generation
+            .catalog_key(local.generation)
+            != catalog_key
     }
 
     async fn send_catalog_frame(&self, frame: OutboundFrame) -> bool {
@@ -19963,6 +20006,9 @@ mod tests {
     }
     mod peer_reload {
         include!("peer_reload_tests.rs");
+    }
+    mod exposure_reload {
+        include!("exposure_reload_tests.rs");
     }
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
@@ -23620,6 +23666,7 @@ mod tests {
                 exposure_indeterminate: false,
                 session_generation: 1,
                 authority_generation: 0,
+                capability_generation: 0,
                 local_membership_generation: 0,
                 exposure_provenance: ExposureProvenance::Local,
                 exposure_generation: 0,
@@ -43294,8 +43341,8 @@ mod tests {
         let after_apply = {
             let mut state = admission.state.lock().unwrap();
             state.static_expose = target.clone().into();
-            state.authority_generation += 1;
-            state.authority_generation
+            state.capability_generation += 1;
+            state.capability_generation
         };
         let observed = Arc::new(StdMutex::new(None));
         let observed_hook = Arc::clone(&observed);
@@ -43320,7 +43367,7 @@ mod tests {
             "phase 2 must recompute the intersection with the widened set"
         );
         let snapshot = admission.authority_snapshot();
-        assert!(snapshot.authority_generation >= after_apply);
+        assert!(snapshot.capability_generation >= after_apply);
         assert!(exposure_entries_equal(
             snapshot.org_grant_exposure.as_deref().unwrap(),
             &target
@@ -43343,7 +43390,7 @@ mod tests {
         {
             let mut state = admission.state.lock().unwrap();
             state.static_expose = vec![added.clone()].into();
-            state.authority_generation += 1;
+            state.capability_generation += 1;
         }
         let before = admission.authority_snapshot();
         let latch_before = admission.state.lock().unwrap().latch_owner;
@@ -43490,7 +43537,7 @@ mod tests {
                 tool: "new".into()
             }
         );
-        b_admission.state.lock().unwrap().authority_generation = u64::MAX;
+        b_admission.state.lock().unwrap().capability_generation = u64::MAX;
         assert_eq!(runtime.apply(&boot), Err((vec!["b".into()], true)));
         assert_eq!(
             a_admission.authority_snapshot().static_expose[0],
@@ -43645,7 +43692,7 @@ mod tests {
             .await
             .expect("keepalive confirmation store step was not reached")
             .unwrap();
-        let before = harness.admission.authority_snapshot().authority_generation;
+        let before = harness.admission.authority_snapshot().capability_generation;
         let mut candidate = runtime.shared.profile.clone();
         candidate.peers[0]
             .expose
@@ -43654,7 +43701,7 @@ mod tests {
         // The exposure change must be published while the keepalive store step
         // is still held; a change published after release would be seen by the
         // loop's next select and prove nothing about the held window.
-        assert!(harness.admission.authority_snapshot().authority_generation > before);
+        assert!(harness.admission.authority_snapshot().capability_generation > before);
         release_tx.send(()).unwrap();
 
         let widened = timeout(Duration::from_secs(30), async {
@@ -44892,7 +44939,7 @@ mod tests {
             .expect("the original authority admits the call");
         assert!(harness
             .admission
-            .set_org_grant_exposure(Some(Vec::new()), ExposureProvenance::OrgGrant));
+            .publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 9)));
         assert!(
             permit.admit_dispatch().is_none(),
             "the early dispatch permit must reject a stale authority generation"
