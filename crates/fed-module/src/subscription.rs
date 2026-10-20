@@ -3591,22 +3591,23 @@ mod tests {
         for id in 1..=SUBSCRIPTIONS {
             probes.push(fixture.open_on(&mut phone, id).await);
         }
-        // The phone stops reading. The lagging subscription gets more than
-        // its queue and the whole lane can hold.
-        for (index, probe) in probes.iter().enumerate() {
+        // The phone stops reading. The other subscriptions fill their queues
+        // first, which also fills the notice lane and the transport, so
+        // nothing more can drain. Only then does the lagging subscription get
+        // more notices than its queue holds. Notifying it first let it drain
+        // into the still-empty lane and transport and never overflow, on hosts
+        // that schedule its relay before the other notifies.
+        for (index, probe) in probes.iter().enumerate().skip(1) {
             let id = index as u64 + 1;
-            let count = if id == LAGGING {
-                RELAY_QUEUE_NOTICES + 9
-            } else {
-                RELAY_QUEUE_NOTICES
-            };
-            for seq in 0..count {
+            for seq in 0..RELAY_QUEUE_NOTICES {
                 probe.notify(numbered_notice(id, seq));
             }
         }
-        // The lagging subscription's module side stops at the overflow; every
-        // other one's notices are all queued.
         eventually(|| probes[1..].iter().all(|probe| probe.all_taken())).await;
+        for seq in 0..RELAY_QUEUE_NOTICES + 9 {
+            probes[0].notify(numbered_notice(LAGGING, seq));
+        }
+        // The lagging subscription's module side stops at the overflow.
         eventually(|| probes[0].unsubscribed()).await;
         handle
             .send(OutboundFrame {
