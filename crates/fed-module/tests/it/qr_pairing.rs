@@ -190,6 +190,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     let script = keys.join("operator-script");
     std::fs::write(&script, "decline\nunavailable\nhang\napprove\napprove\n").unwrap();
     let events = keys.join("operator-events");
+    let _events_on_failure = OperatorEventsOnFailure(events.clone());
     let mut daemon = start_daemon_in_with_env(&subc, unique_temp_dir("qr-management-daemon"), None,
         json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}}),
         Duration::from_secs(90), &[
@@ -234,6 +235,8 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     let secret = [0x83; 32];
     let psk = derive_psk(local.public(), &secret);
     let mut all_notices = Vec::new();
+    let mut transcripts = Vec::new();
+    let mut prompts = 0;
     for grant in [false, true] {
         // Seeding the window avoids depending on a LAN interface in a loopback
         // rig. The open operation's payload and validation have unit coverage.
@@ -255,6 +258,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
         all_notices.push(open);
         let (mut socket, mut transport, words) =
             management_phone(&address, local.public(), &psk).await;
+        transcripts.push(words.clone());
         let claimed = management_notice(&mut watch).await;
         assert_eq!(claimed["state"], "claimed");
         assert_eq!(claimed["fingerprint"], phone.fingerprint());
@@ -278,6 +282,13 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
                     matches!(result, Err(CallError::Module(ref e)) if e.code == "fed_operator_confirmation_refused"),
                     "{outcome}: {result:?}"
                 );
+                prompts += 1;
+                let expected = match outcome {
+                    "decline" => "declined",
+                    "hang" => "error",
+                    _ => "unavailable",
+                };
+                expect_operator_result(&events, prompts, expected).await;
                 assert_eq!(
                     fed_module::store::qr_cli_window(&store, id, now_ms())
                         .unwrap()
@@ -293,6 +304,13 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
                     )
                     .unwrap();
                 assert_eq!(grants, 0, "operator refusal grants nothing");
+                if outcome == "decline" {
+                    // SUBC backs off prompts for the same module and principal
+                    // for 30 seconds after a person declines. Wait from receipt
+                    // of that refusal, with a margin, before consuming the next
+                    // scripted outcome. A new route or QR window cannot reset it.
+                    tokio::time::sleep(Duration::from_secs(31)).await;
+                }
             }
         }
         let typed = if grant {
@@ -309,6 +327,8 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
             )
             .await
             .unwrap();
+        prompts += 1;
+        expect_operator_result(&events, prompts, "approved").await;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&result).unwrap(),
             json!({"result":if grant {"granted"} else {"mismatch"}})
@@ -389,6 +409,12 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
         .unwrap();
     assert_eq!(grants, 1, "the approved transcript grants exactly once");
     let events = std::fs::read_to_string(events).unwrap();
+    for words in transcripts {
+        assert!(
+            !events.contains(&words),
+            "operator audit never carries confirmation words"
+        );
+    }
     assert!(
         !events.contains("wrong four words here"),
         "operator audit never carries words"
@@ -442,4 +468,64 @@ async fn management_phone(
     hs.read_message(&msg2, &mut []).unwrap();
     let words = confirmation_words(hs.get_handshake_hash().try_into().unwrap()).join(" ");
     (socket, hs.into_transport_mode().unwrap(), words)
+}
+
+struct OperatorEventsOnFailure(PathBuf);
+
+impl Drop for OperatorEventsOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Provider events contain prompts and outcomes, never submitted words.
+            eprintln!(
+                "scripted operator events at {}:\n{}",
+                self.0.display(),
+                std::fs::read_to_string(&self.0).unwrap_or_else(|e| format!(
+                    "events unavailable: {e}; the scripted provider may not have activated"
+                ))
+            );
+        }
+    }
+}
+
+async fn expect_operator_result(path: &Path, prompts: usize, expected: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut poll = tokio::time::interval(Duration::from_millis(20));
+    loop {
+        poll.tick().await;
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let shown = events
+            .iter()
+            .filter(|event| event["event"] == "prompt_shown")
+            .count();
+        let returned: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "provider_returned")
+            .collect();
+        if returned.len() >= prompts {
+            assert_eq!(
+                shown, prompts,
+                "one operator prompt per confirmation request: {text}"
+            );
+            assert_eq!(
+                returned.len(),
+                prompts,
+                "one consumed script entry per prompt: {text}"
+            );
+            assert_eq!(
+                returned[prompts - 1]["result"],
+                expected,
+                "script outcome order: {text}"
+            );
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected scripted result {expected} for prompt {prompts}; events at {}: {text}",
+            path.display()
+        );
+    }
 }

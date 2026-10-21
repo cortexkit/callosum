@@ -1243,8 +1243,10 @@ request-kind distinction or way to detect whether a caller consumes events.
 The daemon does not refuse a direct unary call to this watch. The handler
 therefore emits the current state immediately and ends at the window's terminal
 state for every caller; it cannot give a special unary refusal. A plain `call`
-does not expose notices and may wait until terminal state (at most the window's
-remaining lifetime), or hit its own shorter deadline. Clients must use
+does not expose notices; it returns only when the window ends or the plain call
+reaches its own shorter deadline. An unclaimed window lasts up to five minutes;
+a claimed handshake uses the existing two-minute confirmation deadline measured from its
+claim. Clients must use
 `subscribe`, not rely on a unary reply or interpret a timeout as pairing refusal.
 
 Notices are current state followed by changes, not a replay log:
@@ -1296,6 +1298,18 @@ the CLI's failed comparison and grant nothing. Repeating confirmation on a
 terminal window returns `fed_pairing_not_pending`, without prompting again.
 Words are never logged or reflected in errors.
 
+SUBC applies a **30-second operator-prompt backoff** after a person declines,
+keyed by `(module_id, principal)`. A retry from callosum with the same Direct
+principal during that interval is refused without another prompt, even on a new
+route or QR window. Unavailable presence and prompt timeouts do not start this
+backoff. Callosum still leaves the window pending; its confirmation deadline
+continues running. If the person just declined, `ck` should tell them to wait
+30 seconds before trying again, not automatically retry in a tight loop.
+The daemon's raw error detail distinguishes `person` from `backoff`, but SDK
+0.30.1 maps both to `OperatorConfirmError::Declined` and discards that detail;
+callosum cannot give `ck` a reliable distinction or retry-after value through
+this SDK. Both therefore use `fed_operator_confirmation_refused`.
+
 Other typed refusals: `fed_not_ready` during startup or without a listener,
 `fed_target_unavailable` on store/profile/encoding failures (including an unknown
 exposure group or unavailable LAN hints), `fed_pairing_not_found` when watching
@@ -1310,6 +1324,9 @@ daemon built with `subc-core/test-support`. Supply its binary as
 `CALLOSUM_OPERATOR_TEST_DAEMON`; the rig copies it under a `ckdev-` filename,
 configures the child's `SUBC_TEST_OPERATOR_SCRIPT`, and tests decline,
 unavailable, hang/timeout, approved mismatch and approved matching words. It
+waits out the daemon's real 30-second backoff after the scripted person decline
+and asserts the provider's prompt/result counts, rather than treating an
+unprompted daemon refusal as a consumed script entry. It
 also checks terminal-window unary completion, SDK stream termination, no words in notices,
 and exactly one grant. No live operator prompt or rendezvous service is used.
 
