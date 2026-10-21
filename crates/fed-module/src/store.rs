@@ -340,6 +340,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "rdv_pairing_ceremonies",
     "rdv_relay_attempts",
     "wan_reachability_verdicts",
+    // This key is local to the machine's vault, so a store imported on
+    // another machine must re-read that machine's key.
+    "vault_push_seal_key",
 ];
 const AUTHORITY_TABLES: &[&str] = &[
     "account_standing",
@@ -1301,6 +1304,23 @@ const MIGRATIONS: &[Migration] = &[
             CREATE TABLE qr_foreign_attempts (
                 window_id INTEGER NOT NULL REFERENCES qr_pairing_windows(id),
                 source TEXT NOT NULL, PRIMARY KEY (window_id, source)
+            );
+        ",
+    },
+    Migration {
+        version: 44,
+        statements: "
+            -- The public half of this machine's push-notification sealing key,
+            -- as last read from the vault (claustrum). The private half never
+            -- leaves the vault; `ck callosum enroll` registers this public key.
+            -- One row at most: the machine has one push key.
+            CREATE TABLE vault_push_seal_key (
+                id INTEGER PRIMARY KEY CHECK (id = 0),
+                credential_id TEXT NOT NULL,
+                public_key_hex TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                algorithm TEXT NOT NULL,
+                recorded_at_ms INTEGER NOT NULL CHECK (recorded_at_ms >= 0)
             );
         ",
     },
@@ -3597,6 +3617,56 @@ pub fn rdv_cli_upsert_pairing_window(
 }
 
 /// Delete one peer's pairing window from the separate CLI process.
+/// The public half of this machine's push-notification sealing key, as the
+/// vault (claustrum) reported it from `credential.public_key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPushSealKey {
+    /// The vault credential holding the private half.
+    pub credential_id: String,
+    /// The X25519 public key, 64 lowercase hex characters.
+    pub public_key_hex: String,
+    /// The vault's identifier for this key version.
+    pub key_id: String,
+    /// The algorithm the vault named for the key.
+    pub algorithm: String,
+}
+
+fn recorded_vault_push_seal_key_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Option<VaultPushSealKey>> {
+    conn.query_row(
+        "SELECT credential_id, public_key_hex, key_id, algorithm
+           FROM vault_push_seal_key WHERE id = 0",
+        [],
+        |row| {
+            Ok(VaultPushSealKey {
+                credential_id: row.get(0)?,
+                public_key_hex: row.get(1)?,
+                key_id: row.get(2)?,
+                algorithm: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Read the vault push key the daemon recorded, from a separate CLI process
+/// and without taking the daemon's single-writer lease. A store whose daemon
+/// has not yet applied the migration that adds the table reads as `None`, the
+/// same as a daemon that has not read a key from the vault.
+pub fn cli_recorded_vault_push_seal_key(
+    path: &Path,
+) -> Result<Option<VaultPushSealKey>, StoreError> {
+    let conn = open_read_only_store(path)?;
+    let present = table_exists(&conn, "vault_push_seal_key")
+        .map_err(|error| StoreError::Backend(format!("inspect vault push key table: {error}")))?;
+    if !present {
+        return Ok(None);
+    }
+    recorded_vault_push_seal_key_conn(&conn)
+        .map_err(|error| StoreError::Backend(format!("read vault push key: {error}")))
+}
+
 /// List roster rows from a separate CLI process without taking the daemon's
 /// single-writer lease. The daemon applies migrations before operators use this
 /// command, so this deliberately reads the durable schema as it stands.
@@ -4937,6 +5007,48 @@ impl FedStore {
             )?;
             Ok(changed > 0)
         })
+    }
+
+    /// Record the push-notification sealing key read from the vault, writing
+    /// only when it differs from the recorded one. Returns whether the row
+    /// changed. A changed key replaces the old one: enrollment must register
+    /// the key the vault holds now.
+    pub fn record_vault_push_seal_key(&self, key: &VaultPushSealKey) -> Result<bool, StoreError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            });
+        self.store.with_conn(|conn| {
+            let changed = conn.execute(
+                "INSERT INTO vault_push_seal_key
+                     (id, credential_id, public_key_hex, key_id, algorithm, recorded_at_ms)
+                 VALUES (0, ?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                     credential_id = excluded.credential_id,
+                     public_key_hex = excluded.public_key_hex,
+                     key_id = excluded.key_id,
+                     algorithm = excluded.algorithm,
+                     recorded_at_ms = excluded.recorded_at_ms
+                 WHERE credential_id IS NOT excluded.credential_id
+                    OR public_key_hex IS NOT excluded.public_key_hex
+                    OR key_id IS NOT excluded.key_id
+                    OR algorithm IS NOT excluded.algorithm",
+                rusqlite::params![
+                    key.credential_id,
+                    key.public_key_hex,
+                    key.key_id,
+                    key.algorithm,
+                    now_ms
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// The push-notification sealing key last recorded from the vault, if any.
+    pub fn vault_push_seal_key(&self) -> Result<Option<VaultPushSealKey>, StoreError> {
+        self.store.with_conn(recorded_vault_push_seal_key_conn)
     }
 
     /// The machine id recorded in `fed_identity`, if any.

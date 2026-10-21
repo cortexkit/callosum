@@ -11,7 +11,7 @@ use base64::{
 };
 use fed_core::identity::{
     sync_parent_directory, verification_code, verification_code_with_machine_ids, DeviceKeypair,
-    PublicKey, PushSealKeypair, MACHINE_ID_LEN,
+    PublicKey, MACHINE_ID_LEN,
 };
 use fed_core::profile::{ExposeEntry, Profile};
 use fed_core::rdv::{
@@ -28,6 +28,7 @@ mod registry_pair;
 
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
+use crate::store::{cli_recorded_vault_push_seal_key, VaultPushSealKey};
 use crate::store::{
     export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
     rdv_cli_confirm_pairing_ceremony_for_device, rdv_cli_delete_pairing_window,
@@ -36,6 +37,7 @@ use crate::store::{
     roster_cli_class_peers, roster_cli_effective_verified, roster_cli_reenrolled_pending,
     roster_cli_set_class, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
 };
+use crate::subc::PUSH_SEAL_CREDENTIAL_ID;
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
@@ -619,7 +621,7 @@ fn read_account_file(path: &Path) -> Result<String, CliError> {
 fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let Some(credential_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
+            "usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--store <store-path>] [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
         ));
     };
     let credential_path = Path::new(credential_path);
@@ -631,10 +633,12 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let mut platform = None;
     let mut dev_secret = None;
     let mut fake_verifier = false;
+    let mut store_path = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--key" => device_key_path = Some(parse_path_flag(args, &mut i, "--key")?),
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             "--control-url" => {
                 control_url = Some(parse_string_flag(args, &mut i, "--control-url")?)
             }
@@ -655,7 +659,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
+                    "unexpected argument '{other}' (usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--store <store-path>] [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
                 )));
             }
         }
@@ -663,6 +667,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
 
     let device_key_path = require_flag(device_key_path, "--key")?;
     let control_url = require_flag(control_url, "--control-url")?;
+    let store_path = resolve_store_path(store_path);
     let account = match (account, account_file) {
         (Some(_), Some(_)) => {
             return Err(CliError::usage(
@@ -707,23 +712,11 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             ),
         )
     })?;
-    recover_enrollment(credential_path, &device_key_path)?;
-    let push_seal = PushSealKeypair::generate();
-    // Each attempt writes a fresh key to its own public-key-named file without
-    // replacing the active key. An unknown network outcome retains that file
-    // because the server may have recorded it. Only confirmed enrollment makes
-    // it active; fresh keys allow recovery from a leaked notification key.
-    let staged_key = enrollment_key_path(&device_key_path, &push_seal.public().to_hex());
-    push_seal.save(&staged_key).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not write push notification sealing key '{}': {e}",
-                staged_key.display()
-            ),
-        )
-    })?;
-    let push_seal_pubkey_hex = push_seal.public().to_hex();
+    // The push key is the vault's: refuse before any network call or file
+    // write when the running module has not recorded it.
+    let push_seal = vault_push_seal_key(store_path)?;
+    let push_seal_pubkey_hex = push_seal.public_key_hex.clone();
+    recover_enrollment(credential_path)?;
 
     let capabilities = vec!["fed-serve".to_string()];
     let challenge_request = EnrollChallengeRequest {
@@ -789,51 +782,140 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
         acked_device_fingerprints: Vec::new(),
         tombstones: Vec::new(),
     };
-    let active = push_seal_key_path(&device_key_path);
-    let previous_public = if active.exists() {
-        Some(
-            PushSealKeypair::load(&active)
-                .map_err(|e| {
-                    CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
-                })?
-                .public()
-                .to_hex(),
-        )
-    } else {
-        None
-    };
-    let transition = serde_json::json!({
-        "push_seal_pubkey_hex": push_seal.public().to_hex(),
-        "previous_push_seal_pubkey_hex": previous_public,
-        "credential": credential,
-    });
+    let transition = serde_json::json!({ "credential": credential });
     atomic_replace(
         &enrollment_transition_path(credential_path),
         &serde_json::to_vec(&transition).map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?,
     )?;
-    recover_enrollment(credential_path, &device_key_path)?;
+    recover_enrollment(credential_path)?;
     println!("wrote rendezvous credential: {}", credential_path.display());
     println!(
         "account_signing_key_id: {}",
         enrollment.account_signing_key.key_id
     );
     println!("fingerprint:            {}", device.public().fingerprint());
+    println!(
+        "push_seal_key:          {} key_id {}",
+        push_seal.credential_id, push_seal.key_id
+    );
+    // The rendezvous now holds the vault key, so private push keys an older
+    // build generated and kept beside the device key have no further use.
+    remove_legacy_push_seal_key_files(&device_key_path);
     Ok(())
 }
 
-fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
-    device_key_path.with_extension("push-seal.key")
+/// The push-notification key enrollment registers: the public half of the
+/// vault's key, as the running module last recorded it in its store.
+/// Enrollment never generates a push key of its own, so it refuses when no
+/// key is recorded.
+fn vault_push_seal_key(store_path: Option<PathBuf>) -> Result<VaultPushSealKey, CliError> {
+    let repair = format!(
+        "ensure claustrum holds {PUSH_SEAL_CREDENTIAL_ID} (with a read grant for \
+         reserved:callosum) and callosum is running, so it records the key's public \
+         half; then enroll again"
+    );
+    let Some(store_path) = store_path else {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "enroll registers the vault's push notification key recorded in callosum's \
+                 store; pass --store <store-path> or set {FED_STORE_PATH_ENV}"
+            ),
+        ));
+    };
+    let recorded = cli_recorded_vault_push_seal_key(&store_path).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "no vault push notification key: could not read it from '{}': {error}; {repair}",
+                store_path.display()
+            ),
+        )
+    })?;
+    let Some(key) = recorded else {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "no vault push notification key is recorded in '{}'; {repair}",
+                store_path.display()
+            ),
+        ));
+    };
+    PublicKey::from_hex(&key.public_key_hex).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("the recorded vault push notification key is malformed: {error}; {repair}"),
+        )
+    })?;
+    Ok(key)
 }
 
-fn enrollment_key_path(device_key_path: &Path, public_hex: &str) -> PathBuf {
-    device_key_path.with_extension(format!("push-seal.{public_hex}.key"))
+/// Delete the private push-notification key files older builds wrote beside
+/// the device key: `<device key stem>.push-seal.key` (the active key) and
+/// `<device key stem>.push-seal.<public hex>.key` (staged or retained
+/// attempts). Each removal is printed. A file that cannot be removed is
+/// reported and left in place; enrollment itself has already succeeded.
+fn remove_legacy_push_seal_key_files(device_key_path: &Path) {
+    let stem = device_key_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let active = format!("{stem}.push-seal.key");
+    let prefix = format!("{stem}.push-seal.");
+    let parent = device_key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "warning: could not list '{}' for old push notification key files: {error}",
+                parent.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let legacy = name == active || (name.starts_with(&prefix) && name.ends_with(".key"));
+        if !legacy {
+            continue;
+        }
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => println!("removed old push notification key file: {}", path.display()),
+            Err(error) => eprintln!(
+                "warning: could not remove old push notification key file '{}': {error}",
+                path.display()
+            ),
+        }
+    }
+    if let Err(error) = sync_parent_directory(device_key_path) {
+        eprintln!(
+            "warning: could not sync '{}' after removing old push notification key files: {error}",
+            parent.display()
+        );
+    }
 }
 
 fn enrollment_transition_path(credential_path: &Path) -> PathBuf {
     credential_path.with_extension("enroll-transition.json")
 }
 
-fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<(), CliError> {
+/// Finish an enrollment the rendezvous confirmed but whose credential file was
+/// not yet written: enroll records the confirmed credential in a transition
+/// file first, so an interrupted write is completed by the next enroll.
+///
+/// A transition file left by an older build also names a push key it
+/// generated (`push_seal_pubkey_hex`, `previous_push_seal_pubkey_hex`). Those
+/// fields are ignored: the credential it holds is still the one the
+/// rendezvous confirmed, so it is written, and the key files that build left
+/// beside the device key are deleted once an enrollment registers the vault's
+/// push key.
+fn recover_enrollment(credential_path: &Path) -> Result<(), CliError> {
     let journal = enrollment_transition_path(credential_path);
     let raw = match fs::read(&journal) {
         Ok(raw) => raw,
@@ -847,19 +929,6 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
     };
     let transition: Value = serde_json::from_slice(&raw)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("parse enrollment transition: {e}")))?;
-    let public = transition["push_seal_pubkey_hex"]
-        .as_str()
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "enrollment transition has no sealing key"))?;
-    PublicKey::from_hex(public)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment transition key: {e}")))?;
-    let staged = PushSealKeypair::load(&enrollment_key_path(device_key_path, public))
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("load staged enrollment key: {e}")))?;
-    if staged.public().to_hex() != public {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            "staged enrollment key does not match confirmed key",
-        ));
-    }
     let credential: RendezvousCredential = serde_json::from_value(transition["credential"].clone())
         .map_err(|e| {
             CliError::new(
@@ -867,58 +936,8 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
                 format!("enrollment transition credential: {e}"),
             )
         })?;
-    let active_path = push_seal_key_path(device_key_path);
-    if active_path.exists() {
-        let old = PushSealKeypair::load(&active_path).map_err(|e| {
-            CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
-        })?;
-        let retained = enrollment_key_path(device_key_path, &old.public().to_hex());
-        if !retained.exists() {
-            old.save(&retained).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("retain previous enrollment key: {e}"))
-            })?;
-        }
-    }
-    // If publishing the credential file or active key is interrupted, the next
-    // enroll invocation finishes the switch recorded in this journal. The
-    // previously active key remains available throughout and after that switch.
     write_credential(credential_path, &credential)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
-    staged
-        .replace(&active_path)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("publish enrollment key: {e}")))?;
-    let previous = transition["previous_push_seal_pubkey_hex"].as_str();
-    let prefix = format!(
-        "{}.push-seal.",
-        device_key_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
-    let parent = device_key_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for entry in fs::read_dir(parent)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("list attempted enrollment keys: {e}")))?
-    {
-        let entry = entry.map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hex) = name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".key"))
-        else {
-            continue;
-        };
-        if PublicKey::from_hex(hex).is_ok() && hex != public && Some(hex) != previous {
-            fs::remove_file(entry.path()).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("prune attempted enrollment key: {e}"))
-            })?;
-        }
-    }
-    sync_parent_directory(&active_path)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment key cleanup: {e}")))?;
     fs::remove_file(&journal)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("clear enrollment transition: {e}")))?;
     sync_parent_directory(&journal)
@@ -2334,44 +2353,91 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn confirmed_credential() -> Value {
+        serde_json::json!({ "device_token": "confirmed-token", "account_signing_key": { "key_id": "account", "ed25519_pubkey_hex": "ab".repeat(32) }, "device_joined": [], "acked_device_fingerprints": [], "tombstones": [] })
+    }
+
+    /// A confirmed enrollment's transition file is replayed into the
+    /// credential file and then cleared; replaying it again is harmless.
     #[test]
-    fn confirmed_enrollment_prunes_older_attempts_and_replays_switch() {
+    fn confirmed_enrollment_transition_writes_the_credential_and_replays() {
         let dir = std::env::temp_dir().join(format!("enroll-recovery-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
-        let device = dir.join("device.key");
         let credential = dir.join("credential.json");
-        let old = PushSealKeypair::generate();
-        old.save(&push_seal_key_path(&device)).unwrap();
-        let abandoned = PushSealKeypair::generate();
-        let abandoned_path = enrollment_key_path(&device, &abandoned.public().to_hex());
-        abandoned.save(&abandoned_path).unwrap();
-        let fresh = PushSealKeypair::generate();
-        fresh
-            .save(&enrollment_key_path(&device, &fresh.public().to_hex()))
-            .unwrap();
-        let journal = serde_json::json!({
-            "push_seal_pubkey_hex": fresh.public().to_hex(),
-            "previous_push_seal_pubkey_hex": old.public().to_hex(),
-            "credential": { "device_token": "confirmed-token", "account_signing_key": { "key_id": "account", "ed25519_pubkey_hex": "ab".repeat(32) }, "device_joined": [], "acked_device_fingerprints": [], "tombstones": [] }
-        });
-        let bytes = serde_json::to_vec(&journal).unwrap();
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({ "credential": confirmed_credential() }))
+                .unwrap();
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&credential, &device).unwrap();
-        assert_eq!(
-            PushSealKeypair::load(&push_seal_key_path(&device))
-                .unwrap()
-                .public(),
-            fresh.public()
-        );
-        assert!(!abandoned_path.exists());
-        assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
+        recover_enrollment(&credential).unwrap();
         assert!(!enrollment_transition_path(&credential).exists());
-        atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&credential, &device).unwrap();
-        assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
         assert!(fs::read_to_string(&credential)
             .unwrap()
             .contains("confirmed-token"));
+        atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
+        recover_enrollment(&credential).unwrap();
+        assert!(fs::read_to_string(&credential)
+            .unwrap()
+            .contains("confirmed-token"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A half-finished transition file from a build that generated its own
+    /// push key still holds a confirmed credential: recovery writes it and
+    /// ignores the push-key fields, leaving that build's key files for the
+    /// cleanup that follows a successful enrollment.
+    #[test]
+    fn old_transition_file_with_push_key_fields_still_recovers_the_credential() {
+        let dir =
+            std::env::temp_dir().join(format!("enroll-recovery-old-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let credential = dir.join("credential.json");
+        let staged = dir.join(format!("device.push-seal.{}.key", "cd".repeat(32)));
+        fs::write(&staged, "old staged key").unwrap();
+        let journal = serde_json::json!({
+            "push_seal_pubkey_hex": "cd".repeat(32),
+            "previous_push_seal_pubkey_hex": null,
+            "credential": confirmed_credential(),
+        });
+        atomic_replace(
+            &enrollment_transition_path(&credential),
+            &serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        recover_enrollment(&credential).unwrap();
+        assert!(!enrollment_transition_path(&credential).exists());
+        assert!(fs::read_to_string(&credential)
+            .unwrap()
+            .contains("confirmed-token"));
+        assert!(staged.exists(), "recovery itself deletes no key file");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The cleanup removes every push key file an older build wrote for this
+    /// device key and nothing else.
+    #[test]
+    fn legacy_push_seal_key_cleanup_removes_only_this_device_keys_push_files() {
+        let dir = std::env::temp_dir().join(format!("push-seal-cleanup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let device = dir.join("device.key");
+        let legacy = [
+            dir.join("device.push-seal.key"),
+            dir.join(format!("device.push-seal.{}.key", "ef".repeat(32))),
+        ];
+        let kept = [
+            device.clone(),
+            dir.join("other.push-seal.key"),
+            dir.join("device.push-seal.json"),
+        ];
+        for path in legacy.iter().chain(&kept) {
+            fs::write(path, "x").unwrap();
+        }
+        remove_legacy_push_seal_key_files(&device);
+        for path in &legacy {
+            assert!(!path.exists(), "{} must be removed", path.display());
+        }
+        for path in &kept {
+            assert!(path.exists(), "{} must be kept", path.display());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1084,36 +1084,168 @@ pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(Str
     ))
 }
 
-/// One vault management operation, returning its `result` object. The vault
-/// answers every route reply as `{"result": ...}`, and reports an operation
-/// refusal inside it as `{"error": {"code": ..., "class": ...}}`.
+/// One vault management operation on the message-signing credential,
+/// returning its `result` object.
 async fn vault_operation(
     vault: &dyn LocalManagementCall,
     method: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    match vault_credential_operation(vault, method, MSGSIG_CREDENTIAL_ID).await {
+        Ok(result) => Ok(result),
+        Err(VaultOperationError::Unreachable(reason) | VaultOperationError::Invalid(reason)) => {
+            Err(reason)
+        }
+        Err(VaultOperationError::Refused { code, .. }) => {
+            Err(format!("{method} refused {MSGSIG_CREDENTIAL_ID}: {code}"))
+        }
+    }
+}
+
+/// Why a vault operation produced no usable result.
+#[derive(Debug)]
+enum VaultOperationError {
+    /// The call never got an answer: no vault module on this machine, a vault
+    /// that is not running, or a route that failed.
+    Unreachable(String),
+    /// The vault answered with its own refusal code.
+    Refused { code: String },
+    /// The vault answered with bytes that are not a well-formed reply.
+    Invalid(String),
+}
+
+/// One vault management operation on `credential_id`, returning its `result`
+/// object. The vault answers every route reply as `{"result": ...}`, and
+/// reports an operation refusal inside it as
+/// `{"error": {"code": ..., "class": ...}}`.
+async fn vault_credential_operation(
+    vault: &dyn LocalManagementCall,
+    method: &str,
+    credential_id: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, VaultOperationError> {
     let body = serde_json::to_vec(&serde_json::json!({
         "method": method,
-        "params": { "credential_id": MSGSIG_CREDENTIAL_ID },
+        "params": { "credential_id": credential_id },
     }))
     .expect("vault request serialization cannot fail");
     let response = vault
         .call_management(VAULT_MODULE_ID, body, VAULT_CALL_DEADLINE)
         .await
-        .map_err(|error| format!("{method} failed: {error}"))?;
-    let response: serde_json::Value = serde_json::from_slice(&response)
-        .map_err(|error| format!("{method} answered with undecodable JSON: {error}"))?;
+        .map_err(|error| VaultOperationError::Unreachable(format!("{method} failed: {error}")))?;
+    let response: serde_json::Value = serde_json::from_slice(&response).map_err(|error| {
+        VaultOperationError::Invalid(format!("{method} answered with undecodable JSON: {error}"))
+    })?;
     let result = response
         .get("result")
         .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{method} answered without a result object"))?;
+        .ok_or_else(|| {
+            VaultOperationError::Invalid(format!("{method} answered without a result object"))
+        })?;
     if let Some(error) = result.get("error") {
         let code = error
             .get("code")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("<no code>");
-        return Err(format!("{method} refused {MSGSIG_CREDENTIAL_ID}: {code}"));
+        return Err(VaultOperationError::Refused {
+            code: code.to_string(),
+        });
     }
     Ok(result.clone())
+}
+
+/// The vault credential holding this machine's push-notification sealing key:
+/// an X25519 key minted inside the vault, whose private half is never
+/// exported. Callosum's principal holds an exact `read` grant on it, which
+/// serves `credential.public_key`.
+pub const PUSH_SEAL_CREDENTIAL_ID: &str = "kem:mac-push:1";
+
+/// The algorithm the vault names for an X25519 key in `credential.public_key`.
+const PUSH_SEAL_ALGORITHM: &str = "x25519";
+
+/// What one read of the vault's push-notification key found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushSealKeyRead {
+    /// The vault holds the key and described its public half.
+    Held(crate::store::VaultPushSealKey),
+    /// The vault has no such key for this caller: it answers `not_found` both
+    /// when the credential does not exist and when callosum holds no grant on
+    /// it. Also used when no vault answers at all, as on a machine without
+    /// claustrum. The string says which.
+    Absent(String),
+}
+
+/// Read the public half of this machine's push-notification sealing key from
+/// the vault with `credential.public_key`.
+///
+/// `Err` is a read that went wrong (a refusal other than `not_found`, or a
+/// reply that is not a well-formed X25519 public key); the caller keeps what
+/// it recorded before. A vault that does not answer is reported as
+/// [`PushSealKeyRead::Absent`], since a missing vault and a stopped one look
+/// the same from here; the caller keeps its record in that case too.
+pub async fn read_push_seal_key(
+    vault: &dyn LocalManagementCall,
+) -> Result<PushSealKeyRead, String> {
+    let method = "credential.public_key";
+    let result = match vault_credential_operation(vault, method, PUSH_SEAL_CREDENTIAL_ID).await {
+        Ok(result) => result,
+        Err(VaultOperationError::Unreachable(reason)) => {
+            return Ok(PushSealKeyRead::Absent(format!(
+                "no vault answered: {reason}"
+            )))
+        }
+        Err(VaultOperationError::Refused { code }) if code == "not_found" => {
+            return Ok(PushSealKeyRead::Absent(format!(
+                "the vault holds no {PUSH_SEAL_CREDENTIAL_ID} readable by callosum (not_found)"
+            )))
+        }
+        Err(VaultOperationError::Refused { code }) => {
+            return Err(format!(
+                "{method} refused {PUSH_SEAL_CREDENTIAL_ID}: {code}"
+            ))
+        }
+        Err(VaultOperationError::Invalid(reason)) => return Err(reason),
+    };
+    let field = |name: &str| {
+        result
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!("{method} for {PUSH_SEAL_CREDENTIAL_ID} answered without {name}")
+            })
+    };
+    let public_key_hex = field("public_key_hex")?;
+    let key_id = field("key_id")?;
+    let algorithm = field("algorithm")?;
+    if algorithm != PUSH_SEAL_ALGORITHM {
+        return Err(format!(
+            "{PUSH_SEAL_CREDENTIAL_ID} is a {algorithm:?} key, not {PUSH_SEAL_ALGORITHM:?}"
+        ));
+    }
+    let lower_hex = |value: &str| {
+        value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if public_key_hex.len() != 64 || !lower_hex(&public_key_hex) {
+        return Err(format!(
+            "{PUSH_SEAL_CREDENTIAL_ID} public_key_hex is not 64 lowercase hex characters"
+        ));
+    }
+    fed_core::identity::PublicKey::from_hex(&public_key_hex).map_err(|error| {
+        format!("{PUSH_SEAL_CREDENTIAL_ID} public_key_hex is not an X25519 public key: {error}")
+    })?;
+    // A bounded identifier: it is stored and printed, never interpreted.
+    if key_id.is_empty() || key_id.len() > 64 || !lower_hex(&key_id) {
+        return Err(format!(
+            "{PUSH_SEAL_CREDENTIAL_ID} key_id is not 1 to 64 lowercase hex characters"
+        ));
+    }
+    Ok(PushSealKeyRead::Held(crate::store::VaultPushSealKey {
+        credential_id: PUSH_SEAL_CREDENTIAL_ID.to_string(),
+        public_key_hex,
+        key_id,
+        algorithm,
+    }))
 }
 
 /// The credential's `record_version`: an unsigned integer that fits the

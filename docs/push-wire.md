@@ -46,6 +46,15 @@ does not restate it. The two halves are owned by different parties because they
 are enforced by different parties: the payload is opaque here by construction,
 so nothing in it is checkable at this surface.
 
+**Where a Mac's sealing key lives.** On a Mac running callosum, the private
+X25519 sealing key is held by the claustrum vault as `kem:mac-push:1`, minted
+there and never exported, so opening a sealed payload goes through the vault. Callosum reads
+only the public half (`credential.public_key`), records it in its store, and
+`ck callosum enroll` registers that public key as `push_seal_pubkey_hex`. No
+private sealing key is kept on disk beside the device key; enroll deletes the
+files older builds left there (see `docs/runbook.md`, "Enrolling a computer in
+the account").
+
 ---
 
 ## 1. What this surface is for
