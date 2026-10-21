@@ -260,6 +260,14 @@ impl PairingQr {
             Ok(row) => row,
             Err(e) => return e,
         };
+        // The operator approved the device named in the prompt; commit only
+        // if the window still holds that same key.
+        if row.peer.as_ref().map(|peer| peer.fingerprint()) != Some(fingerprint) {
+            return error(
+                "fed_pairing_not_pending",
+                "QR window no longer holds the approved device",
+            );
+        }
         let this = self.clone();
         match tokio::task::spawn_blocking(move || {
             qr_pair::confirm_window(&this.profile, &this.store, &row, &p.words)
