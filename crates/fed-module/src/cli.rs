@@ -2219,6 +2219,13 @@ struct LoadedProfile {
 pub struct CliError {
     exit_code: u8,
     message: String,
+    kind: CliErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliErrorKind {
+    General,
+    UnknownExposeProfile,
 }
 
 impl std::fmt::Display for CliError {
@@ -2232,11 +2239,24 @@ impl CliError {
         Self {
             exit_code,
             message: message.into(),
+            kind: CliErrorKind::General,
         }
     }
 
     fn usage(message: impl Into<String>) -> Self {
         Self::new(EXIT_FAILURE, message)
+    }
+
+    fn unknown_expose_profile(exposure: &str) -> Self {
+        Self {
+            exit_code: EXIT_FAILURE,
+            message: format!("unknown expose profile {exposure:?}"),
+            kind: CliErrorKind::UnknownExposeProfile,
+        }
+    }
+
+    pub(crate) fn is_unknown_expose_profile(&self) -> bool {
+        self.kind == CliErrorKind::UnknownExposeProfile
     }
 }
 

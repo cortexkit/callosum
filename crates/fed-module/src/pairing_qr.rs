@@ -134,6 +134,7 @@ impl PairingQr {
         .await
         {
             Ok(Ok(opened)) => response(serde_json::to_value(opened).expect("QR window reply")),
+            Ok(Err(e)) if e.is_unknown_expose_profile() => error("fed_bad_request", &e.to_string()),
             Ok(Err(e)) => error("fed_target_unavailable", &e.to_string()),
             Err(_) => error("fed_target_unavailable", "could not open QR window"),
         }
@@ -245,10 +246,12 @@ impl PairingQr {
         };
         let fingerprint = key.fingerprint();
         let summary = format!(
-            "Pair \"{}\" (key {} {}) with this Mac?",
+            "Pair \"{}\" (key {} {}) as a {} with \"{}\" access?",
             display_safe(row.name.as_deref().unwrap_or("Phone")),
             &fingerprint[..4],
-            &fingerprint[4..8]
+            &fingerprint[4..8],
+            row.class,
+            display_safe(&row.group)
         );
         if let Err(refusal) = operator(summary).await {
             return operator_refusal(refusal);
@@ -419,6 +422,25 @@ mod tests {
                 "open",
                 "invalid open must not cancel a window"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_unknown_expose_profile_is_bad_request() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        match service
+            .open(
+                Some(&Principal::Direct),
+                &json!({"params":{"class":"phone","expose_profile":"missing"}}),
+            )
+            .await
+        {
+            HandlerOutcome::Error { code, message } => {
+                assert_eq!(code, "fed_bad_request");
+                assert_eq!(message, "unknown expose profile \"missing\"");
+            }
+            other => panic!("expected unknown-profile bad request, got {other:?}"),
         }
     }
 
@@ -687,8 +709,8 @@ mod tests {
         rusqlite::Connection::open(&f.path)
             .unwrap()
             .execute(
-                "UPDATE qr_pairing_windows SET device_name=?1 WHERE id=?2",
-                rusqlite::params!["i\u{202e}Phone\n\u{1b}[31m", id],
+                "UPDATE qr_pairing_windows SET device_name=?1, expose_group=?2 WHERE id=?3",
+                rusqlite::params!["i\u{202e}Phone\n\u{1b}[31m", "mobile\n\u{1b}[31m", id],
             )
             .unwrap();
         let key = f.phone.fingerprint();
@@ -702,7 +724,7 @@ mod tests {
                             assert_eq!(
                                 summary,
                                 format!(
-                                    "Pair \"iPhone[31m\" (key {} {}) with this Mac?",
+                                    "Pair \"iPhone[31m\" (key {} {}) as a phone with \"mobile[31m\" access?",
                                     &key[..4],
                                     &key[4..8]
                                 )

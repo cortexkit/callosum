@@ -163,7 +163,24 @@ mod tests {
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         let keypair = Arc::new(DeviceKeypair::generate().unwrap());
         let peer = DeviceKeypair::generate().unwrap().public();
-        let profile = Profile::parse(&format!(r#"{{"device_key_path":"/tmp/key","peers":[{{"name":"phone","public_key_hex":"{}","bind_identity":{{"project_root":".","session":"test"}}}}]}}"#, peer.to_hex()), keypair.public()).unwrap();
+        let profile_raw = serde_json::json!({
+            "device_key_path": "/tmp/key",
+            "expose_profiles": {
+                "zeta": {"expose": []},
+                "mobile": {"expose": [
+                    {"module": "remote", "tool": "read"},
+                    {"module": "remote", "tool": "write"}
+                ]}
+            },
+            "peers": [{
+                "name": "phone",
+                "public_key_hex": peer.to_hex(),
+                "expose_profile": "mobile",
+                "bind_identity": {"project_root": ".", "session": "test"}
+            }]
+        })
+        .to_string();
+        let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
         let health = Arc::new(HealthState::default());
         let catalog_tx = new_catalog_watch();
         catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
@@ -244,7 +261,11 @@ mod tests {
                 "devices": [{"name":"phone", "fingerprint":peer.fingerprint(), "device_class":"phone", "trust":"verified",
                     "tunnel":"dialing", "since_unix_ms":source["peers"]["phone"]["since_unix_ms"], "last_seen_unix_ms":null, "subscriptions_live":0}],
                 "self": {"listen_addr":"127.0.0.1:7841", "lan_addrs":["192.168.1.2:7841"], "rendezvous":"connected",
-                    "wan_reachability":source["wan_reachability"], "wan_port_mapping":source["wan_port_mapping"], "watch_ops_offered":1}
+                    "wan_reachability":source["wan_reachability"], "wan_port_mapping":source["wan_port_mapping"], "watch_ops_offered":1,
+                    "expose_profiles":[
+                        {"name":"mobile","operation_count":2,"peers_using":1},
+                        {"name":"zeta","operation_count":0,"peers_using":0}
+                    ]}
             })
         );
         assert!(reply["devices"][0]["since_unix_ms"].as_u64().unwrap() > 0);
