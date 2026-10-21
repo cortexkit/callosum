@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::MachineId;
 
-mod qr_pair;
+pub(crate) mod qr_pair;
 mod registry_pair;
 
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};

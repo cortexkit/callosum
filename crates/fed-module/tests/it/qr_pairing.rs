@@ -156,3 +156,290 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
     drop(daemon);
     std::fs::remove_dir_all(keys).unwrap();
 }
+
+/// Exercise the real daemon's operator provider, route principal and SDK stream.
+/// The caller supplies a test-support daemon; the normal daemon intentionally
+/// ignores scripted approvals.
+#[tokio::test]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn pairing_qr_management_scripted_operator_and_subscription() {
+    use crate::common::{binary_cache::ckdev_binary, start_daemon_in_with_env};
+    use fed_module::{PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_WATCH_OPERATION};
+    use subc_client_rs::{
+        CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions, SubscriptionEnd,
+    };
+    use subc_protocol::{BindIdentity, RouteTarget};
+    assert!(
+        std::env::var_os("SUBC_MODULE_ID").is_none(),
+        "run this direct-consumer rig without a supervised module identity"
+    );
+    let binary = std::env::var_os("CALLOSUM_OPERATOR_TEST_DAEMON")
+        .expect("set CALLOSUM_OPERATOR_TEST_DAEMON to ck-subc-under-test built with --features test-support");
+    let subc = ckdev_binary(PathBuf::from(binary));
+    let keys = unique_temp_dir("qr-management-keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let local = DeviceKeypair::generate().unwrap();
+    let key_path = keys.join("local.key");
+    local.save(&key_path).unwrap();
+    let credential = keys.join("account.json");
+    let body = URL_SAFE_NO_PAD.encode(json!({"account_id":"qr-management","x25519_pubkey_hex":local.public().to_hex(),"token_id":"seeded","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
+    let cred = serde_json::from_value(json!({"device_token":format!("{body}.seeded"),"account_signing_key":{"key_id":"seeded","ed25519_pubkey_hex":"11".repeat(32)}})).unwrap();
+    fed_module::rdv_control::write_credential(&credential, &cred).unwrap();
+    let profile = keys.join("profile.json");
+    std::fs::write(&profile, rig_profile(json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}})).to_string()).unwrap();
+    let script = keys.join("operator-script");
+    std::fs::write(&script, "decline\nunavailable\nhang\napprove\napprove\n").unwrap();
+    let events = keys.join("operator-events");
+    let mut daemon = start_daemon_in_with_env(&subc, unique_temp_dir("qr-management-daemon"), None,
+        json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}}),
+        Duration::from_secs(90), &[
+            ("SUBC_TEST_OPERATOR_SCRIPT", script.into_os_string()),
+            ("SUBC_TEST_OPERATOR_EVENTS", events.clone().into_os_string()),
+            ("SUBC_TEST_OPERATOR_TIMEOUT_MS", "1000".into()),
+        ]).await;
+    let address = wait_for_callosum_listener(&daemon, Duration::from_secs(90)).await;
+    let store = daemon_store(&daemon.rig.join("data")).unwrap();
+    let phone =
+        PublicKey::from_hex("8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f")
+            .unwrap();
+    let cred = load_credential(&credential).unwrap();
+    let binding = blake3::hash(
+        &serde_json::to_vec(&(
+            decode_device_token_account_id(&cred.device_token).unwrap(),
+            &cred.account_signing_key,
+        ))
+        .unwrap(),
+    )
+    .to_hex()
+    .to_string();
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute("INSERT INTO qr_account_snapshot VALUES (1,?1)", [binding])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO qr_account_devices VALUES (?1,'iPhone')",
+        [phone.to_hex()],
+    )
+    .unwrap();
+    let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let target = RouteTarget::ManagementSurface {
+        module_id: "callosum".into(),
+    };
+    let identity = BindIdentity::new(keys.clone(), "qr-management-e2e", "session");
+    let options = CallOptions {
+        timeout: Duration::from_secs(300),
+        ..CallOptions::default()
+    };
+    let secret = [0x83; 32];
+    let psk = derive_psk(local.public(), &secret);
+    let mut all_notices = Vec::new();
+    for grant in [false, true] {
+        // Seeding the window avoids depending on a LAN interface in a loopback
+        // rig. The open operation's payload and validation have unit coverage.
+        let id = qr_cli_open(&store, &psk, "phone", "mobile", &credential, now_ms()).unwrap();
+        let watch_request = json!({"method":PAIRING_QR_WATCH_OPERATION,"params":{"window_id":id}})
+            .to_string()
+            .into_bytes();
+        let mut watch = consumer
+            .subscribe(
+                target.clone(),
+                identity.clone(),
+                watch_request,
+                SubscribeOptions::default(),
+            )
+            .await
+            .unwrap();
+        let open = management_notice(&mut watch).await;
+        assert_eq!(open, json!({"state":"open"}));
+        all_notices.push(open);
+        let (mut socket, mut transport, words) =
+            management_phone(&address, local.public(), &psk).await;
+        let claimed = management_notice(&mut watch).await;
+        assert_eq!(claimed["state"], "claimed");
+        assert_eq!(claimed["fingerprint"], phone.fingerprint());
+        all_notices.push(claimed);
+        let request = |words: &str| {
+            json!({"method":PAIRING_QR_CONFIRM_OPERATION,"params":{"window_id":id,"words":words}})
+                .to_string()
+                .into_bytes()
+        };
+        if !grant {
+            for outcome in ["decline", "unavailable", "hang"] {
+                let result = consumer
+                    .call(
+                        target.clone(),
+                        identity.clone(),
+                        request(&words),
+                        options.clone(),
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(CallError::Module(ref e)) if e.code == "fed_operator_confirmation_refused"),
+                    "{outcome}: {result:?}"
+                );
+                assert_eq!(
+                    fed_module::store::qr_cli_window(&store, id, now_ms())
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    "pending"
+                );
+                let grants: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM roster WHERE provenance='local_verified'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(grants, 0, "operator refusal grants nothing");
+            }
+        }
+        let typed = if grant {
+            words.as_str()
+        } else {
+            "wrong four words here"
+        };
+        let result = consumer
+            .call(
+                target.clone(),
+                identity.clone(),
+                request(typed),
+                options.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result).unwrap(),
+            json!({"result":if grant {"granted"} else {"mismatch"}})
+        );
+        let terminal = management_notice(&mut watch).await;
+        assert_eq!(
+            terminal,
+            json!({"state":if grant {"granted"} else {"declined"}})
+        );
+        all_notices.push(terminal);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), watch.ended())
+                .await
+                .unwrap(),
+            SubscriptionEnd::StreamEnd
+        ));
+        assert!(
+            watch.events().recv().await.is_none(),
+            "one terminal notice then end"
+        );
+        // SDK 0.30.1 does not distinguish subscribe from call on the wire.
+        // Even a unary caller's held request must finish at a terminal window.
+        let unary = consumer
+            .call(
+                target.clone(),
+                identity.clone(),
+                json!({"method":PAIRING_QR_WATCH_OPERATION,"params":{"window_id":id}})
+                    .to_string()
+                    .into_bytes(),
+                CallOptions {
+                    timeout: Duration::from_secs(5),
+                    ..CallOptions::default()
+                },
+            )
+            .await;
+        assert!(
+            unary.is_ok(),
+            "terminal window must bound a unary watch: {unary:?}"
+        );
+        for notice in &all_notices {
+            assert!(notice.get("words").is_none() && notice.get("words_hash").is_none());
+            assert!(!notice.to_string().contains(&words));
+        }
+        let len = tokio::time::timeout(Duration::from_secs(5), socket.read_u32_le())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ciphertext = vec![0; len as usize];
+        socket.read_exact(&mut ciphertext).await.unwrap();
+        let mut plain = vec![0; len as usize];
+        let n = transport.read_message(&ciphertext, &mut plain).unwrap();
+        assert_eq!(
+            &plain[..n],
+            if grant {
+                granted_frame()
+            } else {
+                fed_core::pairing::declined_frame()
+            }
+        );
+        let retry = consumer
+            .call(
+                target.clone(),
+                identity.clone(),
+                request(&words),
+                options.clone(),
+            )
+            .await;
+        assert!(
+            matches!(retry, Err(CallError::Module(ref e)) if e.code == "fed_pairing_not_pending")
+        );
+    }
+    let grants: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM fed_audit WHERE decision='granted'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(grants, 1, "the approved transcript grants exactly once");
+    let events = std::fs::read_to_string(events).unwrap();
+    assert!(
+        !events.contains("wrong four words here"),
+        "operator audit never carries words"
+    );
+    drop(conn);
+    consumer.close().await;
+    daemon.shutdown(Duration::from_secs(20)).await.unwrap();
+    drop(daemon);
+    std::fs::remove_dir_all(keys).unwrap();
+}
+
+async fn management_notice(watch: &mut subc_client_rs::Subscription) -> serde_json::Value {
+    let bytes = tokio::time::timeout(Duration::from_secs(5), watch.events().recv())
+        .await
+        .unwrap()
+        .expect("QR notice");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn management_phone(
+    address: &str,
+    computer: PublicKey,
+    psk: &[u8; 32],
+) -> (TcpStream, snow::TransportState, String) {
+    let private: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let mut hs = snow::Builder::new(PAIRING_PATTERN.parse().unwrap())
+        .prologue(b"subc-fed/1")
+        .unwrap()
+        .local_private_key(&private)
+        .unwrap()
+        .remote_public_key(&computer.0)
+        .unwrap()
+        .psk(1, psk)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut msg = [0; 96];
+    hs.write_message(&[], &mut msg).unwrap();
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    socket.write_u32_le(96).await.unwrap();
+    socket.write_all(&msg).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), socket.read_u32_le())
+            .await
+            .unwrap()
+            .unwrap(),
+        48
+    );
+    let mut msg2 = [0; 48];
+    socket.read_exact(&mut msg2).await.unwrap();
+    hs.read_message(&msg2, &mut []).unwrap();
+    let words = confirmation_words(hs.get_handshake_hash().try_into().unwrap()).join(" ");
+    (socket, hs.into_transport_mode().unwrap(), words)
+}

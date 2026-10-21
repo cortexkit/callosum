@@ -57,39 +57,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         ));
     }
     let path = registry_pair::default_profile_path()?;
-    let loaded = load_profile(&path)?;
-    registry_pair::validate_exposure(&loaded, &options.group)?;
-    let credential = loaded.profile.rendezvous.as_ref().ok_or_else(|| failure("no account device list; enroll with rendezvous, or use ck callosum pair with the typed code"))?;
     let store = resolve_store_path(options.store)
         .or_else(|| data_home().map(|path| path.join("cortexkit/callosum/store.db")))
         .ok_or_else(|| failure("set FED_STORE_PATH"))?;
-    let hints =
-        crate::rdv_control::qr_lan_hints(loaded.profile.listen_addr.as_deref()).map_err(failure)?;
-    if hints.is_empty() {
-        return Err(failure(
-            "no LAN IPv4 listener address is available; check the listener or use the typed code",
-        ));
-    }
-    let secret: [u8; 32] = rand::random();
-    let now = unix_now_ms();
-    let payload = QrPayload {
-        computer_key: loaded.own_public_key,
-        secret,
-        expiry_unix: u32::try_from((now + QR_WINDOW_MS) / 1000).map_err(failure)?,
-        name: computer_name(),
-        hints,
-    };
-    let text = payload.encode().map_err(failure)?;
+    let opened = open_window(&path, &store, &options.class, &options.group, None)?;
+    let id = opened.window_id;
+    let text = opened.qr_payload;
     let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
-    let id = qr_cli_open(
-        &store,
-        &derive_psk(loaded.own_public_key, &secret),
-        &options.class,
-        &options.group,
-        &credential.device_token_path,
-        now,
-    )
-    .map_err(failure)?;
     let mut output = io::stdout().lock();
     let result = (|| {
         writeln!(
@@ -110,6 +84,62 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         warn_consumed(&row, &mut output)?;
     }
     result
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct OpenedWindow {
+    pub window_id: i64,
+    pub qr_payload: String,
+    pub expires_at_ms: u64,
+}
+
+/// Validate and encode the QR payload before replacing a live pairing window.
+pub(crate) fn open_window(
+    profile: &Path,
+    store: &Path,
+    class: &str,
+    group: &str,
+    listen_addr: Option<&str>,
+) -> Result<OpenedWindow, CliError> {
+    if !matches!(class, "phone" | "sim") {
+        return Err(CliError::usage("class must be phone or sim"));
+    }
+    let loaded = load_profile(profile)?;
+    registry_pair::validate_exposure(&loaded, group)?;
+    let credential = loaded.profile.rendezvous.as_ref().ok_or_else(|| failure("no account device list; enroll with rendezvous, or use ck callosum pair with the typed code"))?;
+    let hints =
+        crate::rdv_control::qr_lan_hints(listen_addr.or(loaded.profile.listen_addr.as_deref()))
+            .map_err(failure)?;
+    if hints.is_empty() {
+        return Err(failure(
+            "no LAN IPv4 listener address is available; check the listener or use the typed code",
+        ));
+    }
+    let secret: [u8; 32] = rand::random();
+    let now = unix_now_ms();
+    let payload = QrPayload {
+        computer_key: loaded.own_public_key,
+        secret,
+        expiry_unix: u32::try_from((now + QR_WINDOW_MS) / 1000).map_err(failure)?,
+        name: computer_name(),
+        hints,
+    };
+    let text = payload.encode().map_err(failure)?;
+    qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
+    let id = qr_cli_open(
+        store,
+        &derive_psk(loaded.own_public_key, &secret),
+        class,
+        group,
+        &credential.device_token_path,
+        now,
+    )
+    .map_err(failure)?;
+    Ok(OpenedWindow {
+        window_id: id,
+        qr_payload: text,
+        expires_at_ms: now + QR_WINDOW_MS,
+    })
 }
 
 fn foreign_notices(
@@ -226,6 +256,24 @@ fn complete(
     typed: &str,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
+    if !confirm_window(profile, store, row, typed)? {
+        writeln!(
+            output,
+            "Those words didn't match, or the window is no longer current. Nothing was paired."
+        )
+        .map_err(failure)?;
+    }
+    Ok(())
+}
+
+/// Publish the profile's pending peer before committing trust, then remove only
+/// the marker owned by QR pairing, just as the terminal ceremony does.
+pub(crate) fn confirm_window(
+    profile: &Path,
+    store: &Path,
+    row: &QrWindow,
+    typed: &str,
+) -> Result<bool, CliError> {
     let key = row.peer.ok_or_else(|| failure("pending device missing"))?;
     let mut loaded = load_profile(profile)?;
     let device = RegistryPairingDevice {
@@ -260,14 +308,9 @@ fn complete(
         peers.retain(|peer| {
             peer["public_key_hex"].as_str() != Some(&key.to_hex()) || peer.get(PENDING).is_none()
         });
-        writeln!(
-            output,
-            "Those words didn't match, or the window is no longer current. Nothing was paired."
-        )
-        .map_err(failure)?;
     }
     write_validated_profile(profile, &latest.document, latest.own_public_key)?;
-    granted.map(|_| ())
+    granted
 }
 
 #[cfg(test)]

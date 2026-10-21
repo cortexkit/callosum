@@ -195,6 +195,19 @@ pub(crate) async fn start_daemon_in(
     subc_jsonc: Value,
     setup_timeout: Duration,
 ) -> DaemonRig {
+    start_daemon_in_with_env(subc_core, rig, previous, subc_jsonc, setup_timeout, &[]).await
+}
+
+/// Give only the child daemon its scripted operator configuration, so tests
+/// running in parallel cannot change each other's process environment.
+pub(crate) async fn start_daemon_in_with_env(
+    subc_core: &Path,
+    rig: PathBuf,
+    previous: Option<DaemonRig>,
+    subc_jsonc: Value,
+    setup_timeout: Duration,
+    environment: &[(&str, std::ffi::OsString)],
+) -> DaemonRig {
     assert_ckdev_programs(subc_core, &subc_jsonc);
     let deadline = Instant::now() + setup_timeout;
     if let Some(previous) = previous {
@@ -225,6 +238,7 @@ pub(crate) async fn start_daemon_in(
     std::fs::create_dir_all(&data_dir).unwrap();
     let mut command = Command::new(subc_core);
     command
+        .envs(environment.iter().map(|(key, value)| (*key, value)))
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         // Isolate managed storage per daemon: the sqlite data_home default

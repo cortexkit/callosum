@@ -1194,6 +1194,137 @@ queries marked `watch` in the current local catalog; it is omitted when no
 successful catalog is available, rather than inventing a zero. There is no
 existing aggregate relay-connection source, so `relay_connected` is omitted.
 
+## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
+
+These operations let the `ck` terminal pair a phone without spawning the
+interactive CLI. All three require the daemon-stamped `Principal::Direct`;
+module, unverified and absent principals receive `fed_not_authorized`. A JSON
+`principal` is not authority. All three are never federated (`fed_not_exposed`),
+even when explicitly exposed. Params are objects with exactly the fields below;
+missing fields, wrong types and unknown fields receive `fed_bad_request`.
+
+### Open (mutate)
+
+Request and reply bodies on callosum's local management surface:
+
+```json
+{"method":"callosum.pairing_qr_open","params":{"class":"phone","expose_profile":"mobile"}}
+```
+
+```json
+{"window_id":42,"qr_payload":"<exact QR text>","expires_at_ms":1792500300000}
+```
+
+`class` is `phone|sim`, and `expose_profile` must name an existing profile group,
+exactly as for `ck callosum pair --qr`. A signed, account-bound device snapshot
+and a LAN IPv4 listener are required. The payload is the exact encoded string
+the CLI renders, accepted by the existing QR decoder, not an image or a second
+envelope. It contains a fresh pairing secret: render it locally, never log it.
+`window_id` is a positive JSON integer, and `expires_at_ms` is Unix milliseconds.
+Opening expires any existing open, claimed or pending window. Invalid options
+do not replace the existing window. The QR expires after five minutes; a
+claimed handshake has the existing two-minute confirmation deadline.
+
+### Watch (subscription)
+
+```json
+{"method":"callosum.pairing_qr_watch","params":{"window_id":42}}
+```
+
+Use `SubcConsumer::subscribe` with `RouteTarget::ManagementSurface` for
+`callosum`, not `call`. The manifest declares a query plus
+`operation_delivery["callosum.pairing_qr_watch"] = "watch"`. In SDK 0.30.1 a subscription is a held request:
+the module emits `StreamData` through `RequestCtx::emit`, then returns
+`HandlerOutcome::Streamed` to send `StreamEnd`. Consumers read JSON bodies from
+`Subscription::events()` and observe `SubscriptionEnd::StreamEnd` at completion.
+
+SDK limitation: 0.30.1 sends no subscription flag, and `RequestCtx` exposes no
+request-kind distinction or way to detect whether a caller consumes events.
+The daemon does not refuse a direct unary call to this watch. The handler
+therefore emits the current state immediately and ends at the window's terminal
+state for every caller; it cannot give a special unary refusal. A plain `call`
+does not expose notices and may wait until terminal state (at most the window's
+remaining lifetime), or hit its own shorter deadline. Clients must use
+`subscribe`, not rely on a unary reply or interpret a timeout as pairing refusal.
+
+Notices are current state followed by changes, not a replay log:
+
+```json
+{"state":"open"}
+{"state":"foreign_attempt","source_addr":"192.168.1.9:49152"}
+{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8:49153","fingerprint":"a6d3b1040123456789abcdef01234567"}
+{"state":"granted"}
+```
+
+`claimed` is emitted only once the store is **pending confirmation**, not during
+the intermediate handshake claim. `fingerprint` is the full 32-character key
+fingerprint. Device names and source labels pass through `display_safe`.
+Each foreign source is reported at most once per subscription. The only terminal
+notices are `granted`, `declined`, and `expired`; exactly one is emitted, then the
+subscription ends. A late subscriber receives the state currently observable in
+the store, so rapid transitions between polls can be coalesced. Words, word
+hashes and PSKs are never notice fields. Store polling is every 200 ms, only
+while a watch request remains open. Unsubscribe, route loss or connection loss
+cancels the handler and stops polling without declining the window.
+
+### Confirm (mutate)
+
+```json
+{"method":"callosum.pairing_qr_confirm","params":{"window_id":42,"words":"river apple cloud lamp"}}
+```
+
+```json
+{"result":"granted"}
+```
+
+The window must first be pending. Before checking the words, callosum requests
+per-call operator approval via `ModuleHandle::confirm_operator` on the original
+caller route. The prompt is `Pair "iPhone" (key 4744 56dd) with this Mac?`; its
+registry device name passes through `fed_core::pairing::display_safe` and its
+short key is the first eight fingerprint characters. The prompt never includes
+the words. Set a consumer call timeout of at least 300 seconds for this operation
+(the SDK's operator-confirm deadline is 290 seconds).
+
+Decline, unavailable presence, unsupported confirmation and other confirmation
+errors return `fed_operator_confirmation_refused` without consuming the window
+or granting trust. Its existing expiry still applies. On approval, callosum
+rechecks pending state and uses the CLI's profile publication and transactional
+word/roster checks. Matching words return `{"result":"granted"}` once; a
+mismatch returns `{"result":"mismatch"}` and declines the window. The store
+also refuses stale/revoked transcripts; these use the same mismatch result as
+the CLI's failed comparison and grant nothing. Repeating confirmation on a
+terminal window returns `fed_pairing_not_pending`, without prompting again.
+Words are never logged or reflected in errors.
+
+Other typed refusals: `fed_not_ready` during startup or without a listener,
+`fed_target_unavailable` on store/profile/encoding failures (including an unknown
+exposure group or unavailable LAN hints), `fed_pairing_not_found` when watching
+an unknown window, and `fed_pairing_not_pending` before confirming any window
+that is not currently pending.
+
+### Scripted-operator daemon verification
+
+The ignored integration test
+`qr_pairing::pairing_qr_management_scripted_operator_and_subscription` needs a
+daemon built with `subc-core/test-support`. Supply its binary as
+`CALLOSUM_OPERATOR_TEST_DAEMON`; the rig copies it under a `ckdev-` filename,
+configures the child's `SUBC_TEST_OPERATOR_SCRIPT`, and tests decline,
+unavailable, hang/timeout, approved mismatch and approved matching words. It
+also checks terminal-window unary completion, SDK stream termination, no words in notices,
+and exactly one grant. No live operator prompt or rendezvous service is used.
+
+Build the test daemon in the sibling subconscious checkout, then run from
+callosum (both commands on Linux, not on the operator's Mac):
+
+```sh
+cargo build --locked --manifest-path ../subconscious/Cargo.toml -p subc-core --features test-support --bin ck-subc-under-test
+CALLOSUM_OPERATOR_TEST_DAEMON="$(realpath ../subconscious/target/debug/ck-subc-under-test)" \
+  cargo test --locked -p fed-module --test it qr_pairing::pairing_qr_management_scripted_operator_and_subscription -- --ignored --exact --nocapture
+```
+
+If `CARGO_TARGET_DIR` is set, use the actual daemon artifact path instead. Run
+without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
+
 ## Local target discovery: `callosum.push_targets_read`
 
 Before each send, prefrontal-core requests

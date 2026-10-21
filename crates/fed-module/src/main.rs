@@ -36,6 +36,7 @@ use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
     cli, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION, IDENTITY_READ_OPERATION,
+    PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION,
     PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
 };
 mod push_submit;
@@ -342,7 +343,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         );
     }
 
-    ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
+    let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .trust_tier(Some(TrustTier::FirstParty))
         .provenance(Some(provenance))
         .self_signals(Some(self_signals))
@@ -389,6 +390,21 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Returns paired devices and local connectivity to the direct operator; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
+                ManagementOperation {
+                    name: PAIRING_QR_OPEN_OPERATION.to_string(),
+                    description: Some("Opens a local phone pairing window and returns its QR payload; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: PAIRING_QR_WATCH_OPERATION.to_string(),
+                    description: Some("Watches a local QR pairing window without disclosing confirmation words; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: PAIRING_QR_CONFIRM_OPERATION.to_string(),
+                    description: Some("Confirms a pending QR pairing after operator approval and word verification; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
             ],
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
@@ -407,7 +423,12 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             of: fed_core::profile::CONSUMED_SERVICES.iter().map(|name| (*name).to_string()).collect(),
         },
     ])
-    .build()
+    .build();
+    manifest.operation_delivery.insert(
+        PAIRING_QR_WATCH_OPERATION.into(),
+        subc_protocol::manifest::OperationDelivery::Watch,
+    );
+    manifest
 }
 
 /// The supervised module: HELLO under the daemon-supplied id, then run
@@ -467,6 +488,8 @@ async fn run_module() -> Result<Stop, String> {
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
         listen_addr: std::sync::OnceLock::new(),
+        pairing_qr: std::sync::OnceLock::new(),
+        module_handle: std::sync::OnceLock::new(),
         health: Arc::clone(&health),
     });
     let handler = FedModuleHandler {
@@ -475,6 +498,7 @@ async fn run_module() -> Result<Stop, String> {
     let (handle, serve_future) = serve_with_handle(&connection_file, manifest, handler)
         .await
         .map_err(|e| format!("module registration failed: {e}"))?;
+    let _ = handler_state.module_handle.set(handle.clone());
     let serve_task = tokio::spawn(serve_future);
 
     let storage_value = storage_rx
@@ -670,6 +694,16 @@ async fn run_module() -> Result<Stop, String> {
         match listener.local_addr() {
             Ok(listen_addr) => {
                 let _ = handler_state.listen_addr.set(listen_addr);
+                if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend
+                {
+                    let _ = handler_state
+                        .pairing_qr
+                        .set(fed_module::pairing_qr::PairingQr::new(
+                            PathBuf::from(&profile_path),
+                            PathBuf::from(path),
+                            listen_addr,
+                        ));
+                }
                 tracing::info!(target: "callosum", "fed listener on {listen_addr}");
             }
             Err(error) => {
@@ -840,6 +874,8 @@ struct FedModuleHandlerState {
     /// once the peer runtimes are built.
     peer_keys: std::sync::Mutex<Option<Arc<RendezvousRuntime>>>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
+    pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
+    module_handle: std::sync::OnceLock<subc_client_rs::ModuleHandle>,
     health: Arc<HealthState>,
 }
 
@@ -905,6 +941,51 @@ impl ModuleHandler for FedModuleHandler {
                 tokio::task::spawn_blocking(move || handle_local_peer_keys_read(runtime.as_deref()))
                     .await
                     .expect("peer keys lookup task panicked")
+            }
+            PAIRING_QR_OPEN_OPERATION
+            | PAIRING_QR_WATCH_OPERATION
+            | PAIRING_QR_CONFIRM_OPERATION => {
+                let route = ctx.route_handle();
+                let caller = self
+                    .state
+                    .push_callers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&(route.channel, route.epoch))
+                    .cloned();
+                if let Err(refusal) = fed_module::pairing_qr::authorize(caller.as_ref()) {
+                    return refusal;
+                }
+                let Some(pairing) = self.state.pairing_qr.get() else {
+                    return HandlerOutcome::Error {
+                        code: "fed_not_ready".into(),
+                        message: "QR pairing listener is not ready".into(),
+                    };
+                };
+                match request.method.as_str() {
+                    PAIRING_QR_OPEN_OPERATION => {
+                        pairing.open(caller.as_ref(), &request.value).await
+                    }
+                    PAIRING_QR_WATCH_OPERATION => {
+                        pairing.watch(caller.as_ref(), &request.value, &ctx).await
+                    }
+                    _ => {
+                        let Some(handle) = self.state.module_handle.get() else {
+                            return HandlerOutcome::Error {
+                                code: "fed_not_ready".into(),
+                                message: "operator confirmation is not ready".into(),
+                            };
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = ctx.cancelled() => HandlerOutcome::Error {
+                                code: "fed_operator_confirmation_refused".into(),
+                                message: "confirmation request was cancelled".into(),
+                            },
+                            outcome = pairing.confirm(caller.as_ref(), &request.value, handle, &route) => outcome,
+                        }
+                    }
+                }
             }
             PUSH_SUBMIT_OPERATION | PUSH_TARGETS_READ_OPERATION | DEVICES_READ_OPERATION => {
                 let handle = ctx.route_handle();
@@ -1796,6 +1877,27 @@ mod tests {
     }
 
     #[test]
+    fn pairing_qr_manifest_declares_mutations_and_watch() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        for (name, kind) in [
+            (PAIRING_QR_OPEN_OPERATION, "mutate"),
+            (PAIRING_QR_WATCH_OPERATION, "query"),
+            (PAIRING_QR_CONFIRM_OPERATION, "mutate"),
+        ] {
+            assert_eq!(
+                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
+                kind
+            );
+        }
+        assert_eq!(
+            wire["operation_delivery"][PAIRING_QR_WATCH_OPERATION],
+            "watch"
+        );
+        assert!(local_manifest("callosum").is_watch_operation(PAIRING_QR_WATCH_OPERATION));
+    }
+
+    #[test]
     fn push_targets_manifest_is_query() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         let operations = wire["provides"][0]["operations"].as_array().unwrap();
@@ -1858,6 +1960,8 @@ mod tests {
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),
                 listen_addr: std::sync::OnceLock::new(),
+                pairing_qr: std::sync::OnceLock::new(),
+                module_handle: std::sync::OnceLock::new(),
                 health: Arc::new(HealthState::default()),
             }),
         }

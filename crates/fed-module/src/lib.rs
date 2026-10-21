@@ -13,6 +13,10 @@ pub const ACCOUNT_READ_OPERATION: &str = "callosum.account_read";
 /// Local management inventory for the operator's Devices and Home screens.
 pub const DEVICES_READ_OPERATION: &str = "callosum.devices_read";
 
+pub const PAIRING_QR_OPEN_OPERATION: &str = "callosum.pairing_qr_open";
+pub const PAIRING_QR_WATCH_OPERATION: &str = "callosum.pairing_qr_watch";
+pub const PAIRING_QR_CONFIRM_OPERATION: &str = "callosum.pairing_qr_confirm";
+
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
@@ -27,6 +31,7 @@ pub mod effect_status_list;
 pub mod forwarder;
 pub mod ledger;
 mod listener_rate;
+pub mod pairing_qr;
 mod profile_health;
 mod qr_pairing;
 pub mod rdv_control;

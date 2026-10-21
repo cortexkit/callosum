@@ -1,0 +1,683 @@
+//! QR pairing for direct callers, reusing the CLI's store and profile-pairing flow.
+
+use crate::{
+    cli::qr_pair,
+    qr_pairing::now_ms,
+    store::{qr_cli_foreign_sources, qr_cli_window, QrWindow},
+};
+use fed_core::pairing::display_safe;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::HashSet, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, RequestCtx, RouteHandle};
+use subc_protocol::Principal;
+use tokio::sync::Mutex;
+
+pub struct PairingQr {
+    profile: PathBuf,
+    store: PathBuf,
+    listen_addr: SocketAddr,
+    // Profile updates are not transactional with the store. Serialize local
+    // confirmations so competing requests cannot publish duplicate peers.
+    confirms: Mutex<()>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenParams {
+    class: String,
+    expose_profile: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowParams {
+    window_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmParams {
+    window_id: i64,
+    words: String,
+}
+
+fn error(code: &str, message: &str) -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn response(value: Value) -> HandlerOutcome {
+    HandlerOutcome::Response(serde_json::to_vec(&value).expect("JSON response"))
+}
+
+pub fn authorize(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
+    if !matches!(caller, Some(Principal::Direct)) {
+        return Err(error(
+            "fed_not_authorized",
+            "QR pairing requires a direct caller",
+        ));
+    }
+    Ok(())
+}
+
+fn params<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, HandlerOutcome> {
+    // Do not return serde's diagnostic: invalid words must never be reflected
+    // into a response or a caller's diagnostic log.
+    serde_json::from_value(value["params"].clone())
+        .map_err(|_| error("fed_bad_request", "invalid QR pairing params"))
+}
+
+fn watch_id(caller: Option<&Principal>, value: &Value) -> Result<i64, HandlerOutcome> {
+    authorize(caller)?;
+    Ok(params::<WindowParams>(value)?.window_id)
+}
+
+impl PairingQr {
+    pub fn new(profile: PathBuf, store: PathBuf, listen_addr: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            profile,
+            store,
+            listen_addr,
+            confirms: Mutex::new(()),
+        })
+    }
+
+    pub async fn open(
+        self: &Arc<Self>,
+        caller: Option<&Principal>,
+        value: &Value,
+    ) -> HandlerOutcome {
+        if let Err(refusal) = authorize(caller) {
+            return refusal;
+        }
+        let p: OpenParams = match params(value) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if !matches!(p.class.as_str(), "phone" | "sim") {
+            return error("fed_bad_request", "class must be phone or sim");
+        }
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || {
+            qr_pair::open_window(
+                &this.profile,
+                &this.store,
+                &p.class,
+                &p.expose_profile,
+                Some(&this.listen_addr.to_string()),
+            )
+        })
+        .await
+        {
+            Ok(Ok(opened)) => response(serde_json::to_value(opened).expect("QR window reply")),
+            Ok(Err(e)) => error("fed_target_unavailable", &e.to_string()),
+            Err(_) => error("fed_target_unavailable", "could not open QR window"),
+        }
+    }
+
+    async fn pending(&self, id: i64) -> Result<QrWindow, HandlerOutcome> {
+        let store = self.store.clone();
+        match tokio::task::spawn_blocking(move || qr_cli_window(&store, id, now_ms())).await {
+            Ok(Ok(Some(row))) if row.state == "pending" => Ok(row),
+            Ok(Ok(_)) => Err(error(
+                "fed_pairing_not_pending",
+                "QR window is not pending confirmation",
+            )),
+            _ => Err(error("fed_target_unavailable", "could not read QR window")),
+        }
+    }
+
+    pub async fn watch(
+        self: &Arc<Self>,
+        caller: Option<&Principal>,
+        value: &Value,
+        ctx: &RequestCtx,
+    ) -> HandlerOutcome {
+        let id = match watch_id(caller, value) {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+        // The SDK serves subscriptions as held Requests: emit StreamData until
+        // the terminal notice, then Streamed sends StreamEnd. Unsubscribe and
+        // route loss cancel the request; no polling task survives that cancel.
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => HandlerOutcome::Streamed,
+            outcome = self.watch_loop(id, |notice| async move {
+                ctx.emit(serde_json::to_vec(&notice).expect("QR notice")).await.is_ok()
+            }) => outcome,
+        }
+    }
+
+    async fn watch_loop<F, Fut>(&self, id: i64, mut emit: F) -> HandlerOutcome
+    where
+        F: FnMut(Value) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let mut notices = Notices::default();
+        let mut poll = tokio::time::interval(std::time::Duration::from_millis(200));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            poll.tick().await;
+            let store = self.store.clone();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let row = qr_cli_window(&store, id, now_ms())?;
+                let sources = qr_cli_foreign_sources(&store, id)?;
+                Ok::<_, cortexkit_store::StoreError>((row, sources))
+            })
+            .await;
+            let (row, sources) = match snapshot {
+                Ok(Ok((Some(row), sources))) => (row, sources),
+                Ok(Ok((None, _))) => return error("fed_pairing_not_found", "QR window not found"),
+                _ => return error("fed_target_unavailable", "could not watch QR window"),
+            };
+            for notice in notices.update(&row, sources) {
+                if !emit(notice).await {
+                    return HandlerOutcome::Streamed;
+                }
+            }
+            if notices.ended {
+                return HandlerOutcome::Streamed;
+            }
+        }
+    }
+
+    pub async fn confirm(
+        self: &Arc<Self>,
+        caller: Option<&Principal>,
+        value: &Value,
+        handle: &ModuleHandle,
+        caller_route: &RouteHandle,
+    ) -> HandlerOutcome {
+        self.confirm_with(caller, value, |summary| async move {
+            handle
+                .confirm_operator(&summary, caller_route)
+                .await
+                .map_err(|_| ())
+        })
+        .await
+    }
+
+    async fn confirm_with<F, Fut>(
+        self: &Arc<Self>,
+        caller: Option<&Principal>,
+        value: &Value,
+        operator: F,
+    ) -> HandlerOutcome
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), ()>>,
+    {
+        if let Err(refusal) = authorize(caller) {
+            return refusal;
+        }
+        let p: ConfirmParams = match params(value) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let row = match self.pending(p.window_id).await {
+            Ok(row) => row,
+            Err(e) => return e,
+        };
+        let Some(key) = row.peer else {
+            return error("fed_target_unavailable", "pending device missing");
+        };
+        let fingerprint = key.fingerprint();
+        let summary = format!(
+            "Pair \"{}\" (key {} {}) with this Mac?",
+            display_safe(row.name.as_deref().unwrap_or("Phone")),
+            &fingerprint[..4],
+            &fingerprint[4..8]
+        );
+        if operator(summary).await.is_err() {
+            return error(
+                "fed_operator_confirmation_refused",
+                "operator confirmation declined or unavailable; QR window remains pending",
+            );
+        }
+        let _guard = self.confirms.lock().await;
+        // Approval may outlive this window or race another confirmation. Read
+        // again before publishing a profile entry or consuming the transcript.
+        let row = match self.pending(p.window_id).await {
+            Ok(row) => row,
+            Err(e) => return e,
+        };
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || {
+            qr_pair::confirm_window(&this.profile, &this.store, &row, &p.words)
+        })
+        .await
+        {
+            Ok(Ok(true)) => response(json!({"result":"granted"})),
+            Ok(Ok(false)) => response(json!({"result":"mismatch"})),
+            _ => error("fed_target_unavailable", "could not commit QR confirmation"),
+        }
+    }
+}
+
+/// A per-subscription projection, not a serialization of the store row: the
+/// row contains the PSK and words hash, neither of which belongs on the wire.
+#[derive(Default)]
+struct Notices {
+    last: Option<String>,
+    foreign: HashSet<String>,
+    ended: bool,
+}
+
+impl Notices {
+    fn update(&mut self, row: &QrWindow, sources: Vec<String>) -> Vec<Value> {
+        if self.ended {
+            return vec![];
+        }
+        let mut notices = Vec::new();
+        for source in sources {
+            if self.foreign.insert(source.clone()) {
+                notices
+                    .push(json!({"state":"foreign_attempt", "source_addr": display_safe(&source)}));
+            }
+        }
+        let state = row.state.as_str();
+        if self.last.as_deref() == Some(state) {
+            return notices;
+        }
+        let notice = match state {
+            "open" => json!({"state":"open"}),
+            "pending" => {
+                json!({"state":"claimed", "device_name":display_safe(row.name.as_deref().unwrap_or("Phone")),
+                "source_addr":display_safe(row.source.as_deref().unwrap_or("unknown address")),
+                "fingerprint":row.peer.map(|key| key.fingerprint())})
+            }
+            "granted" | "declined" | "expired" => {
+                self.ended = true;
+                json!({"state":state})
+            }
+            // The handshake has claimed the window but has not committed the
+            // confirmation hash yet. Do not invite confirmation until pending.
+            _ => return notices,
+        };
+        self.last = Some(state.into());
+        notices.push(notice);
+        notices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::qr_pairing_tests::Fixture;
+    use fed_core::pairing::{derive_psk, typed_words_audit_hash, QrPayload};
+
+    fn setup(f: &Fixture) -> Arc<PairingQr> {
+        let profile = f.dir.join("profile.json");
+        std::fs::write(
+            &profile,
+            json!({
+                "device_key_path":f.dir.join("key.json"), "listen_addr":"192.168.1.20:43123",
+                "peers":[], "expose_profiles":{"mobile":{"expose":[]}},
+                "rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9",
+                    "relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":f.credential}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        PairingQr::new(
+            profile,
+            f.path.clone(),
+            "192.168.1.20:43123".parse().unwrap(),
+        )
+    }
+
+    fn reply(outcome: HandlerOutcome) -> Value {
+        match outcome {
+            HandlerOutcome::Response(body) => serde_json::from_slice(&body).unwrap(),
+            other => panic!("expected response, got {other:?}"),
+        }
+    }
+
+    fn code(outcome: HandlerOutcome) -> String {
+        match outcome {
+            HandlerOutcome::Error { code, .. } => code,
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+
+    const WORDS: &str = "river apple cloud lamp";
+
+    fn pending(f: &Fixture) -> i64 {
+        let id = f.open();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        f.store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn open_payload_decodes_and_replaces_prior_window() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let old = pending(&f);
+        let value = json!({"params":{"class":"phone", "expose_profile":"mobile"}});
+        let opened = reply(service.open(Some(&Principal::Direct), &value).await);
+        let payload =
+            QrPayload::parse(opened["qr_payload"].as_str().unwrap(), now_ms() / 1000).unwrap();
+        assert_eq!(payload.computer_key, f.local.public());
+        let id = opened["window_id"].as_i64().unwrap();
+        let row = f.row(id);
+        assert_eq!(row.psk, derive_psk(f.local.public(), &payload.secret));
+        assert_eq!(row.expires_at_ms, opened["expires_at_ms"]);
+        assert_eq!(u64::from(payload.expiry_unix), row.expires_at_ms / 1000);
+        assert_eq!(row.class, "phone");
+        assert_eq!(row.group, "mobile");
+        assert_eq!(f.row(old).state, "expired");
+        assert_eq!(row.state, "open");
+        for params in [
+            json!({"class":"mac","expose_profile":"mobile"}),
+            json!({"class":"phone","expose_profile":"absent"}),
+            json!({}),
+            json!({"class":"phone","expose_profile":"mobile","extra":true}),
+        ] {
+            assert!(matches!(
+                service
+                    .open(Some(&Principal::Direct), &json!({"params":params}))
+                    .await,
+                HandlerOutcome::Error { .. }
+            ));
+            assert_eq!(
+                f.row(id).state,
+                "open",
+                "invalid open must not cancel a window"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_and_confirm_refuse_non_direct_callers() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        for caller in [
+            None,
+            Some(Principal::Unverified),
+            Some(Principal::Reserved {
+                module_id: "ck".into(),
+            }),
+        ] {
+            assert_eq!(
+                code(watch_id(caller.as_ref(), &json!({"params":{"window_id":id}})).unwrap_err()),
+                "fed_not_authorized"
+            );
+            assert_eq!(code(service.open(caller.as_ref(), &json!({"params":{"class":"phone", "expose_profile":"mobile"}, "principal":"direct"})).await), "fed_not_authorized");
+            assert_eq!(
+                code(
+                    service
+                        .confirm_with(
+                            caller.as_ref(),
+                            &json!({"params":{"window_id":id,"words":WORDS}}),
+                            |_| async { panic!("unauthorized caller must not prompt") }
+                        )
+                        .await
+                ),
+                "fed_not_authorized"
+            );
+        }
+        assert_eq!(f.row(id).state, "pending");
+        assert!(f.store.roster_entry(f.phone).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn confirm_decline_or_unavailable_leaves_pending_and_approval_grants_once() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let request = json!({"params":{"window_id":id,"words":WORDS}});
+        for _ in 0..2 {
+            assert_eq!(
+                code(
+                    service
+                        .confirm_with(Some(&Principal::Direct), &request, |_| async { Err(()) })
+                        .await
+                ),
+                "fed_operator_confirmation_refused"
+            );
+            assert_eq!(f.row(id).state, "pending");
+            assert!(f.store.roster_entry(f.phone).unwrap().is_none());
+        }
+        let result = service
+            .confirm_with(Some(&Principal::Direct), &request, |summary| async move {
+                assert!(summary.contains("Test phone"));
+                assert!(!summary.contains(WORDS));
+                Ok(())
+            })
+            .await;
+        assert_eq!(reply(result), json!({"result":"granted"}));
+        assert_eq!(f.row(id).state, "granted");
+        assert!(f.store.roster_entry(f.phone).unwrap().is_some());
+        assert_eq!(
+            code(
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, |_| async {
+                        panic!("terminal window must not prompt")
+                    })
+                    .await
+            ),
+            "fed_pairing_not_pending"
+        );
+        let conn = rusqlite::Connection::open(&f.path).unwrap();
+        let grants: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fed_audit WHERE decision='granted'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grants, 1);
+    }
+
+    #[tokio::test]
+    async fn watch_in_process_pairing_grants_or_declines_without_words() {
+        use crate::{qr_pairing::TrialLimits, runtime::qr_pairing_tests::Phone};
+        use fed_core::pairing::{declined_frame, granted_frame};
+        for approve_words in [true, false] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = f.open();
+            let (addr, shutdown, listener, _) = f.listener(TrialLimits::default()).await;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let watch_service = service.clone();
+            let watch = tokio::spawn(async move {
+                watch_service
+                    .watch_loop(id, |notice| {
+                        let tx = tx.clone();
+                        async move { tx.send(notice).await.is_ok() }
+                    })
+                    .await
+            });
+            let mut notices = vec![next_notice(&mut rx).await];
+            assert_eq!(notices[0], json!({"state":"open"}));
+            let mut phone = Phone::dial(&f, addr).await;
+            notices.push(next_notice(&mut rx).await);
+            assert_eq!(notices[1]["state"], "claimed");
+            assert_eq!(notices[1]["device_name"], "Test phone");
+            assert_eq!(notices[1]["fingerprint"], f.phone.fingerprint());
+            let words = if approve_words {
+                &phone.words
+            } else {
+                "wrong four words here"
+            };
+            let result = reply(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":words}}),
+                        |_| async { Ok(()) },
+                    )
+                    .await,
+            );
+            assert_eq!(
+                result["result"],
+                if approve_words { "granted" } else { "mismatch" }
+            );
+            notices.push(next_notice(&mut rx).await);
+            assert_eq!(
+                notices[2],
+                json!({"state":if approve_words { "granted" } else { "declined" }})
+            );
+            assert!(matches!(watch.await.unwrap(), HandlerOutcome::Streamed));
+            assert!(
+                rx.recv().await.is_none(),
+                "exactly one terminal notice then end"
+            );
+            assert_no_words(&notices, &phone.words);
+            if approve_words {
+                phone.result(&granted_frame()).await;
+            } else {
+                phone.result(&declined_frame()).await;
+            }
+            shutdown.cancel();
+            listener.await.unwrap();
+        }
+    }
+
+    async fn next_notice(rx: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn assert_no_words(notices: &[Value], words: &str) {
+        for notice in notices {
+            let text = notice.to_string();
+            assert!(!text.contains(words), "confirmation words must not be sent");
+            assert!(notice.get("words").is_none());
+            assert!(notice.get("words_hash").is_none());
+            assert!(notice.get("psk").is_none());
+            let fields: Vec<_> = notice
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let expected = if notice["state"] == "claimed" {
+                vec!["device_name", "fingerprint", "source_addr", "state"]
+            } else if notice["state"] == "foreign_attempt" {
+                vec!["source_addr", "state"]
+            } else {
+                vec!["state"]
+            };
+            assert_eq!(
+                fields, expected,
+                "notice fields are an explicit public projection"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_deduplicates_foreign_sources_and_hides_intermediate_claim() {
+        let f = Fixture::new();
+        let id = f.open();
+        let mut notices = Notices::default();
+        assert_eq!(
+            notices.update(&f.row(id), vec![]),
+            vec![json!({"state":"open"})]
+        );
+        assert!(notices.update(&f.row(id), vec![]).is_empty());
+        let source = "192.0.2.9:7000".to_string();
+        assert_eq!(
+            notices.update(&f.row(id), vec![source.clone(), source.clone()]),
+            vec![json!({"state":"foreign_attempt","source_addr":source})]
+        );
+        assert!(notices.update(&f.row(id), vec![source]).is_empty());
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        assert!(notices.update(&f.row(id), vec![]).is_empty());
+        let mut terminal = f.row(id);
+        terminal.state = "expired".into();
+        assert_eq!(
+            notices.update(&terminal, vec![]),
+            vec![json!({"state":"expired"})]
+        );
+        assert!(notices.update(&terminal, vec![]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_summary_filters_account_device_name() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET device_name=?1 WHERE id=?2",
+                rusqlite::params!["i\u{202e}Phone\n\u{1b}[31m", id],
+            )
+            .unwrap();
+        let key = f.phone.fingerprint();
+        assert_eq!(
+            code(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":WORDS}}),
+                        |summary| async move {
+                            assert_eq!(
+                                summary,
+                                format!(
+                                    "Pair \"iPhone[31m\" (key {} {}) with this Mac?",
+                                    &key[..4],
+                                    &key[4..8]
+                                )
+                            );
+                            Err(())
+                        }
+                    )
+                    .await
+            ),
+            "fed_operator_confirmation_refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatch_declines_and_non_pending_never_prompts() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = f.open();
+        let request = json!({"params":{"window_id":id,"words":"wrong four words here"}});
+        assert_eq!(
+            code(
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, |_| async {
+                        panic!("open window must not prompt")
+                    })
+                    .await
+            ),
+            "fed_pairing_not_pending"
+        );
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        f.store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap();
+        assert_eq!(
+            reply(
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, |_| async { Ok(()) })
+                    .await
+            ),
+            json!({"result":"mismatch"})
+        );
+        assert_eq!(f.row(id).state, "declined");
+        assert!(f.store.roster_entry(f.phone).unwrap().is_none());
+    }
+}

@@ -132,7 +132,7 @@ impl Fixture {
         qr_cli_window(&self.path, id, now_ms()).unwrap().unwrap()
     }
 
-    async fn listener(
+    pub(crate) async fn listener(
         &self,
         limits: TrialLimits,
     ) -> (
@@ -206,13 +206,13 @@ async fn zero_bytes(addr: SocketAddr, msg: &[u8]) {
     );
 }
 
-struct Phone {
+pub(crate) struct Phone {
     stream: TcpStream,
     transport: snow::TransportState,
-    words: String,
+    pub(crate) words: String,
 }
 impl Phone {
-    async fn dial(fixture: &Fixture, addr: SocketAddr) -> Self {
+    pub(crate) async fn dial(fixture: &Fixture, addr: SocketAddr) -> Self {
         let (mut state, msg) = first(fixture);
         let mut stream = TcpStream::connect(addr).await.unwrap();
         send_record(&mut stream, &msg).await;
@@ -242,7 +242,7 @@ impl Phone {
             .unwrap();
         send_record(&mut self.stream, &ciphertext[..n]).await;
     }
-    async fn result(&mut self, expected: &[u8]) {
+    pub(crate) async fn result(&mut self, expected: &[u8]) {
         let ciphertext = tokio::time::timeout(Duration::from_secs(5), record(&mut self.stream))
             .await
             .unwrap()
