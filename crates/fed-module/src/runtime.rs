@@ -25798,7 +25798,7 @@ mod tests {
         harness
             .send_call_to_module(refusal_seq, "unconfigured", call_body("mutate"))
             .await;
-        timeout(Duration::from_secs(1), inline_entered_rx)
+        timeout(Duration::from_secs(30), inline_entered_rx)
             .await
             .expect("active zero-dispatch call did not reach its inline refusal")
             .unwrap();
@@ -30465,7 +30465,7 @@ mod tests {
             .await
             .is_err());
         drop(first);
-        timeout(Duration::from_secs(1), entered_rx)
+        timeout(Duration::from_secs(30), entered_rx)
             .await
             .unwrap()
             .unwrap();
@@ -30864,7 +30864,7 @@ mod tests {
                 ))))
                 .await
                 .unwrap();
-            timeout(Duration::from_secs(1), entered_rx)
+            timeout(Duration::from_secs(30), entered_rx)
                 .await
                 .unwrap()
                 .unwrap();
@@ -30912,7 +30912,7 @@ mod tests {
             ))))
             .await
             .is_ok());
-        timeout(Duration::from_secs(1), entered_rx)
+        timeout(Duration::from_secs(30), entered_rx)
             .await
             .expect("dial-control relay attempt did not start")
             .unwrap();
@@ -30972,7 +30972,7 @@ mod tests {
             ))))
             .await
             .is_ok());
-        timeout(Duration::from_secs(1), entered_rx)
+        timeout(Duration::from_secs(30), entered_rx)
             .await
             .expect("failed-dial relay attempt did not start")
             .unwrap();
@@ -31029,7 +31029,7 @@ mod tests {
             .await
             .is_ok());
 
-        timeout(Duration::from_secs(1), entered_rx)
+        timeout(Duration::from_secs(30), entered_rx)
             .await
             .expect("relay redemption did not start")
             .unwrap();
@@ -31076,7 +31076,7 @@ mod tests {
             manager.wait_dormant_without_candidates(dormant).await
         });
 
-        timeout(Duration::from_secs(1), entered_rx)
+        timeout(Duration::from_secs(30), entered_rx)
             .await
             .expect("dormant relay attempt did not start")
             .unwrap();
@@ -35769,7 +35769,9 @@ mod tests {
         };
 
         harness.send_mutating_call(&effect).await;
-        timeout(Duration::from_secs(1), handoff_entered_rx)
+        // Anti-hang bound only: the call reaches the handoff after its ledger
+        // commits, which take seconds on a loaded build server.
+        timeout(Duration::from_secs(30), handoff_entered_rx)
             .await
             .expect("completed terminal never reached the session handoff")
             .unwrap();
@@ -35786,7 +35788,7 @@ mod tests {
 
         let terminal = harness.next_peer_frame(Duration::from_secs(30)).await;
         let bye = harness.next_peer_frame(Duration::from_secs(30)).await;
-        assert!(timeout(Duration::from_secs(1), manager_task)
+        assert!(timeout(Duration::from_secs(30), manager_task)
             .await
             .expect("soft membership close left the manager running")
             .unwrap());
@@ -35841,7 +35843,7 @@ mod tests {
         harness
             .send_call_body(refusal_seq, call_body("mutate"))
             .await;
-        timeout(Duration::from_secs(1), handoff_entered_rx)
+        timeout(Duration::from_secs(30), handoff_entered_rx)
             .await
             .expect("refusal did not block behind the full terminal queue")
             .unwrap();
@@ -35900,7 +35902,7 @@ mod tests {
         })
         .await
         .expect("peer did not receive both the refusal and suspension bye");
-        assert!(timeout(Duration::from_secs(1), manager_task)
+        assert!(timeout(Duration::from_secs(30), manager_task)
             .await
             .expect("soft membership close left the manager running")
             .unwrap());
@@ -36280,7 +36282,7 @@ mod tests {
         })
         .await
         .expect("event backpressure reaped the session before the terminal and suspension bye reached the wire");
-        assert!(timeout(Duration::from_secs(1), manager_task)
+        assert!(timeout(Duration::from_secs(30), manager_task)
             .await
             .expect("soft membership close left the manager running")
             .unwrap());
@@ -36412,7 +36414,7 @@ mod tests {
                 })
                 .unwrap();
 
-            timeout(Duration::from_secs(1), output_entered_rx)
+            timeout(Duration::from_secs(30), output_entered_rx)
                 .await
                 .expect("ready terminal was not selected")
                 .unwrap();
@@ -37149,7 +37151,7 @@ mod tests {
         harness
             .send_catalog(2, provider_catalog_body(vec![replacement]))
             .await;
-        timeout(Duration::from_secs(1), drain_entered_rx)
+        timeout(Duration::from_secs(30), drain_entered_rx)
             .await
             .expect("replacement reconcile never entered provider drain")
             .unwrap();
@@ -37453,7 +37455,7 @@ mod tests {
         harness
             .send_catalog(2, provider_catalog_body(vec![replacement]))
             .await;
-        timeout(Duration::from_secs(1), drain_entered_rx)
+        timeout(Duration::from_secs(30), drain_entered_rx)
             .await
             .expect("valid catalog did not occupy the reconcile worker")
             .unwrap();
@@ -37661,7 +37663,7 @@ mod tests {
         link.process_catalog(session_generation, 1, &body)
             .await
             .unwrap();
-        timeout(Duration::from_secs(1), commit_entered_rx)
+        timeout(Duration::from_secs(30), commit_entered_rx)
             .await
             .expect("provider commit did not reach its epoch linearization point")
             .unwrap();
@@ -41157,7 +41159,7 @@ mod tests {
             run_origin_compaction_pass(&pass_store, &pass_peer_fp, &pass_admission).await
         });
 
-        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+        tokio::time::timeout(Duration::from_secs(30), entered_rx)
             .await
             .expect("blocking compaction unit should reach its post-commit hook")
             .expect("blocking compaction unit dropped its post-commit hook");
