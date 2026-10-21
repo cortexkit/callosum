@@ -332,8 +332,10 @@ is running, so it records the key's public half; then enroll again
 Check the callosum log for `recorded this machine's push-notification key
 from the vault` (recorded) or `no push-notification key recorded from the
 vault` (the vault answered `not_found`: it holds no such key, or callosum
-lacks the grant). A `not_found` answer clears any key recorded earlier, so
-enroll refuses rather than register a key whose private half is gone. A
+lacks the grant). A `not_found` answer clears any key recorded earlier (if
+that store write fails, the old record stays and the log says so), so enroll
+refuses rather than register a key whose private half callosum can no longer
+use. A
 vault that does not answer (`no vault answered for the push-notification
 key`), an error reply or a malformed reply keeps whatever was recorded
 before.

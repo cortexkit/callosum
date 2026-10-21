@@ -1172,8 +1172,8 @@ pub enum PushSealKeyRead {
     /// have recorded is usable any more.
     NotFound,
     /// No vault answered: none is installed, it is not running, or the route
-    /// failed. The two look the same from here, so this says nothing about
-    /// the key.
+    /// failed. These cases look the same from here, so this answer says
+    /// nothing about the key.
     Unreachable(String),
 }
 

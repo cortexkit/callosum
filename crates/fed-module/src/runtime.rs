@@ -1312,11 +1312,12 @@ impl VaultOwnKeyRecord {
 /// its key id are recorded.
 ///
 /// A read that finds a key records it (writing only when it changed). A
-/// `not_found` answer from the vault clears the record, so enrollment refuses
-/// rather than register a key nothing can use. A vault that does not answer,
-/// or a read that fails, keeps whatever was recorded before. Each outcome is
-/// logged when it differs from the previous one, so a state that repeats on
-/// every refresh is logged once.
+/// `not_found` answer from the vault clears the record (if the store write
+/// fails, the old record stays and a warning names the failure), so
+/// enrollment refuses rather than register a key callosum cannot use. A
+/// vault that does not answer, or a read that fails, keeps whatever was
+/// recorded before. Each outcome is logged when it differs from the previous
+/// one, so a state that repeats on every refresh is logged once.
 pub struct PushSealKeyRecorder {
     store: Arc<FedStore>,
     last_outcome: std::sync::Mutex<Option<String>>,
@@ -1361,8 +1362,9 @@ impl PushSealKeyRecorder {
             },
             Ok(PushSealKeyRead::NotFound) => {
                 // A running vault says the key is gone or callosum's grant
-                // was removed. Either way nothing can open payloads sealed to
-                // the recorded key, so enrollment must stop registering it.
+                // was removed. Either way callosum can no longer use the
+                // private half of the recorded key, so enrollment must stop
+                // registering it.
                 let cleared = self.store.clear_vault_push_seal_key();
                 let outcome = match &cleared {
                     Ok(_) => "not_found".to_string(),

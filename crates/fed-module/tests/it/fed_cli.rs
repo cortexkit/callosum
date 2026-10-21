@@ -3459,7 +3459,7 @@ impl LocalManagementCall for PushKeyNotFoundVault {
 
 /// A recorded vault key that the vault later reports `not_found` is cleared
 /// by the running module, and enroll then refuses rather than register a
-/// public key whose private half nothing can use.
+/// public key whose private half callosum can no longer access.
 #[test]
 fn fed_cli_enroll_refuses_after_the_vault_reports_its_push_key_not_found() {
     let temp = TempDir::new("enroll-vault-key-gone");
