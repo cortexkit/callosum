@@ -301,6 +301,7 @@ ck account human-token --output ~/.local/state/cortexkit/account/enroll.jwt
 ck callosum enroll <device-token-path> --key <device-key-path> \
   --control-url https://rdv.cortexkit.io \
   --account-file ~/.local/state/cortexkit/account/enroll.jwt \
+  --store <callosum-store-path> \
   --device-name "<name the phone shows>" --platform macos
 ```
 
@@ -308,6 +309,47 @@ The profile's `rendezvous` block must point `device_token_path` at the same
 file the enroll writes. After the next control connection, the log shows
 `rendezvous lists this device's capabilities: ["fed-serve"]`, which is what
 makes the computer appear in the phone's "Add a computer" list.
+
+**The push notification key is the vault's.** Enrollment registers the
+X25519 key phones seal notifications to, and that key lives in claustrum as
+`kem:mac-push:1`: minted there, never exported, with an exact `read` grant
+for `reserved:callosum`. The running module reads its public half with
+`credential.public_key` at startup and whenever the vault's key watch reports
+a change, and records the public key and its `key_id` in its store. Enroll
+reads that record from the store named by `--store` (or `FED_STORE_PATH`;
+read-only, so the daemon may keep running) and sends it as
+`push_seal_pubkey_hex`; the output names it as `push_seal_key:`.
+
+Enroll never generates a push key of its own. When nothing is recorded it
+refuses before contacting the rendezvous and writes nothing:
+
+```
+no vault push notification key is recorded in '<store>'; ensure claustrum
+holds kem:mac-push:1 (with a read grant for reserved:callosum) and callosum
+is running, so it records the key's public half; then enroll again
+```
+
+Check the callosum log for `recorded this machine's push-notification key
+from the vault` (recorded) or `no push-notification key recorded from the
+vault` (the vault answered `not_found`: it holds no such key, or callosum
+lacks the grant). A `not_found` answer clears any key recorded earlier (if
+that store write fails, the old record stays and the log says so), so enroll
+refuses rather than register a key whose private half callosum can no longer
+use. A
+vault that does not answer (`no vault answered for the push-notification
+key`), an error reply or a malformed reply keeps whatever was recorded
+before.
+
+Earlier builds generated the push key themselves and kept the private half
+beside the device key, as `<device key stem>.push-seal.key` plus
+`<device key stem>.push-seal.<public hex>.key` for staged attempts (for
+`/etc/fed/device.key`, `/etc/fed/device.push-seal.key`). After an
+enrollment registers the vault key, enroll deletes those files and prints
+each path (`removed old push notification key file: ...`). A refused or
+failed enroll leaves them. A half-finished enrollment transition file
+(`<credential>.enroll-transition.json`) from such a build is still finished
+by the next enroll: its credential is written and its push-key fields are
+ignored.
 
 ## 4. Daemon config
 
@@ -497,13 +539,11 @@ account (`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-
 There is no standing box: create one for the drill, and delete it when the
 drill is done. A powered-off cloud server is usually still billed, so stopping
 it is not enough.
-Enrollment also creates a second 0600 key file beside the device key: a device
-key at `/etc/fed/device.key` gets `/etc/fed/device.push-seal.key`. It is the
-private X25519 key for decrypting notification payloads, not the device's
-federation transport identity. Every enrollment, re-enrollment included,
-generates a fresh one and replaces the file. Losing it costs notification
-authorship until the device is re-enrolled, but does not change the federation
-identity pinned by peers.
+Enrollment registers the push notification key the machine's vault holds
+(`kem:mac-push:1`, recorded by the running callosum; see "Enrolling a
+computer in the account"), so each rig machine needs claustrum holding that
+key and callosum running before it enrolls; enroll refuses otherwise. No
+private push key file is written beside the device key any more.
 The box has no IPv6 route the laptop can reach, so give the laptop's
 origin-profile the box peer a static `"address": "<box public IPv4>:7841"` for a
 non-degenerate DIRECT baseline (hand-edit the JSON — `ck callosum add-peer` refuses
