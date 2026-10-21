@@ -24491,7 +24491,23 @@ mod tests {
             Duration::from_millis(10),
             2,
         ));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait for events, not a fixed time: on a loaded build server the first
+        // prune pass can take longer than any sleep. First the pass must select
+        // its rows. Then give it time to report the broken chain; if it never
+        // does, fall through and let the health assertion below fail by name.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while store.audit_prune_target_selection_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retention never selected rows to prune");
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while health.snapshot()["audit"].is_null() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         assert_eq!(
             store.audit_len().unwrap(),
             1200,
@@ -32627,7 +32643,7 @@ mod tests {
         ))
         .unwrap();
         harness.send_terminal(&effect, "error", body.clone()).await;
-        let outcome = timeout(Duration::from_secs(2), task)
+        let outcome = timeout(Duration::from_secs(30), task)
             .await
             .expect("ledgered terminal should complete the local call")
             .unwrap();

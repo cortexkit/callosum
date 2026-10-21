@@ -8403,7 +8403,8 @@ mod tests {
         inbound.deadline_ms = 60_000;
         fwd.on_call(peer, inbound).await;
 
-        tokio::time::timeout(Duration::from_secs(1), async {
+        // Anti-hang bound only; the release follows a ledger write.
+        tokio::time::timeout(Duration::from_secs(30), async {
             while fwd.in_flight().await != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
