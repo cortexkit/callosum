@@ -133,6 +133,24 @@ fn same_non_exposure(baseline: &Profile, candidate: &Profile) -> bool {
     format!("{left:?}") == format!("{right:?}")
 }
 
+/// Each expose profile as (name, operation count, peers using it), sorted by name.
+pub(crate) fn expose_profile_summaries(profile: &Profile) -> Vec<(String, usize, usize)> {
+    let mut summaries = profile
+        .expose_profiles
+        .iter()
+        .map(|(name, expose)| {
+            let peers_using = profile
+                .peers
+                .iter()
+                .filter(|peer| peer.expose_profile.as_deref() == Some(name.as_str()))
+                .count();
+            (name.clone(), expose.len(), peers_using)
+        })
+        .collect::<Vec<_>>();
+    summaries.sort_by(|left, right| left.0.cmp(&right.0));
+    summaries
+}
+
 impl ProfileHealthGauge {
     pub(crate) fn new(path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) -> Self {
         let state = Arc::new(ProfileHealthState::new(path, boot_bytes, own_public_key));
@@ -192,21 +210,7 @@ impl ProfileHealthGauge {
     /// Project profiles from the last profile accepted by the live applier.
     pub(crate) fn expose_profiles(&self) -> Vec<(String, usize, usize)> {
         let cached = self.state.cached.lock().unwrap_or_else(|p| p.into_inner());
-        let profile = &cached.baseline;
-        let mut summaries = profile
-            .expose_profiles
-            .iter()
-            .map(|(name, expose)| {
-                let peers_using = profile
-                    .peers
-                    .iter()
-                    .filter(|peer| peer.expose_profile.as_deref() == Some(name.as_str()))
-                    .count();
-                (name.clone(), expose.len(), peers_using)
-            })
-            .collect::<Vec<_>>();
-        summaries.sort_by(|left, right| left.0.cmp(&right.0));
-        summaries
+        expose_profile_summaries(&cached.baseline)
     }
 
     pub(crate) fn check(&self) -> ProfileHealthReport {

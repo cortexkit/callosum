@@ -4442,23 +4442,6 @@ impl ExposureApplier for RendezvousRuntime {
     }
 }
 
-fn expose_profile_summaries(profile: &Profile) -> Vec<(String, usize, usize)> {
-    let mut summaries = profile
-        .expose_profiles
-        .iter()
-        .map(|(name, expose)| {
-            let peers_using = profile
-                .peers
-                .iter()
-                .filter(|peer| peer.expose_profile.as_deref() == Some(name.as_str()))
-                .count();
-            (name.clone(), expose.len(), peers_using)
-        })
-        .collect::<Vec<_>>();
-    summaries.sort_by(|left, right| left.0.cmp(&right.0));
-    summaries
-}
-
 impl RendezvousRuntime {
     fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
         Self {
@@ -4986,7 +4969,10 @@ impl RendezvousRuntime {
             .shared
             .health
             .expose_profiles()
-            .unwrap_or_else(|| expose_profile_summaries(&self.shared.profile));
+            // Before a profile gauge is installed, report the boot profile.
+            .unwrap_or_else(|| {
+                crate::profile_health::expose_profile_summaries(&self.shared.profile)
+            });
         own["expose_profiles"] = serde_json::json!(expose_profiles
             .into_iter()
             .map(|(name, operation_count, peers_using)| {
