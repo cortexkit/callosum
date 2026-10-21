@@ -1311,11 +1311,12 @@ impl VaultOwnKeyRecord {
 /// holds. The private half never leaves the vault; only the public key and
 /// its key id are recorded.
 ///
-/// A read that finds a key records it (writing only when it changed). A read
-/// that finds none, or no vault at all, records nothing. A read that fails
-/// keeps whatever was recorded before. Each outcome is logged when it differs
-/// from the previous one, so a state that repeats on every refresh is logged
-/// once.
+/// A read that finds a key records it (writing only when it changed). A
+/// `not_found` answer from the vault clears the record, so enrollment refuses
+/// rather than register a key nothing can use. A vault that does not answer,
+/// or a read that fails, keeps whatever was recorded before. Each outcome is
+/// logged when it differs from the previous one, so a state that repeats on
+/// every refresh is logged once.
 pub struct PushSealKeyRecorder {
     store: Arc<FedStore>,
     last_outcome: std::sync::Mutex<Option<String>>,
@@ -1358,13 +1359,38 @@ impl PushSealKeyRecorder {
                     *last = Some(outcome);
                 }
             },
-            Ok(PushSealKeyRead::Absent(reason)) => {
-                let outcome = format!("absent: {reason}");
+            Ok(PushSealKeyRead::NotFound) => {
+                // A running vault says the key is gone or callosum's grant
+                // was removed. Either way nothing can open payloads sealed to
+                // the recorded key, so enrollment must stop registering it.
+                let cleared = self.store.clear_vault_push_seal_key();
+                let outcome = match &cleared {
+                    Ok(_) => "not_found".to_string(),
+                    Err(error) => format!("not_found, store error: {error}"),
+                };
+                if last.as_deref() != Some(outcome.as_str()) {
+                    match cleared {
+                        Ok(_) => tracing::info!(target: "runtime",
+                            "no push-notification key recorded from the vault: it holds no \
+                             {PUSH_SEAL_CREDENTIAL_ID} readable by callosum (not_found); \
+                             `ck callosum enroll` refuses until claustrum holds it"
+                        ),
+                        Err(error) => tracing::warn!(target: "runtime",
+                            "the vault holds no {PUSH_SEAL_CREDENTIAL_ID} readable by callosum \
+                             (not_found), but the recorded push-notification key could not be \
+                             cleared: {error}"
+                        ),
+                    }
+                }
+                *last = Some(outcome);
+            }
+            Ok(PushSealKeyRead::Unreachable(reason)) => {
+                let outcome = format!("unreachable: {reason}");
                 if last.as_deref() != Some(outcome.as_str()) {
                     tracing::info!(target: "runtime",
-                        "no push-notification key recorded from the vault: {reason}; \
-                         `ck callosum enroll` refuses until claustrum holds \
-                         {PUSH_SEAL_CREDENTIAL_ID}"
+                        "no vault answered for the push-notification key ({reason}); keeping \
+                         the previous record, if any. `ck callosum enroll` refuses while none \
+                         is recorded"
                     );
                 }
                 *last = Some(outcome);
@@ -1847,8 +1873,8 @@ mod push_seal_record_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A failed read and a vault that no longer answers both keep the key
-    /// recorded before; so does a vault that reports no such key.
+    /// A failed read, a malformed reply and a vault that does not answer all
+    /// keep the key recorded before.
     #[tokio::test]
     async fn push_key_read_error_keeps_the_previous_record() {
         let recorded = "33".repeat(32);
@@ -1861,16 +1887,40 @@ mod push_seal_record_tests {
             PushReply::Refused("internal"),
             PushReply::Key("not-hex".repeat(8)),
             PushReply::Unreachable,
-            PushReply::Refused("not_found"),
         ] {
             vault.set_push(reply);
             recorder.refresh(vault.as_ref()).await;
             assert_eq!(
                 store.vault_push_seal_key().unwrap(),
                 Some(key(&recorded)),
-                "a failed or empty read must keep the previous record"
+                "a failed read must keep the previous record"
             );
         }
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `not_found` from a running vault means the key is gone or callosum's
+    /// grant was removed, so the recorded key is cleared; a later key is
+    /// recorded again.
+    #[tokio::test]
+    async fn push_key_not_found_clears_the_previous_record() {
+        let recorded = "55".repeat(32);
+        let (store, dir) = temp_store("not-found");
+        let recorder = PushSealKeyRecorder::new(Arc::clone(&store));
+        let (vault, _tx) = PushVault::new(PushReply::Key(recorded.clone()));
+        recorder.refresh(vault.as_ref()).await;
+        assert_eq!(store.vault_push_seal_key().unwrap(), Some(key(&recorded)));
+        vault.set_push(PushReply::Refused("not_found"));
+        recorder.refresh(vault.as_ref()).await;
+        assert_eq!(
+            store.vault_push_seal_key().unwrap(),
+            None,
+            "not_found must clear the recorded push key"
+        );
+        vault.set_push(PushReply::Key(recorded.clone()));
+        recorder.refresh(vault.as_ref()).await;
+        assert_eq!(store.vault_push_seal_key().unwrap(), Some(key(&recorded)));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

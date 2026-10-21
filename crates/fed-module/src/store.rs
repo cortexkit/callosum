@@ -5046,6 +5046,14 @@ impl FedStore {
         })
     }
 
+    /// Forget the recorded vault push key. Returns whether a row was removed.
+    pub fn clear_vault_push_seal_key(&self) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let removed = conn.execute("DELETE FROM vault_push_seal_key WHERE id = 0", [])?;
+            Ok(removed > 0)
+        })
+    }
+
     /// The push-notification sealing key last recorded from the vault, if any.
     pub fn vault_push_seal_key(&self) -> Result<Option<VaultPushSealKey>, StoreError> {
         self.store.with_conn(recorded_vault_push_seal_key_conn)

@@ -1166,21 +1166,22 @@ const PUSH_SEAL_ALGORITHM: &str = "x25519";
 pub enum PushSealKeyRead {
     /// The vault holds the key and described its public half.
     Held(crate::store::VaultPushSealKey),
-    /// The vault has no such key for this caller: it answers `not_found` both
-    /// when the credential does not exist and when callosum holds no grant on
-    /// it. Also used when no vault answers at all, as on a machine without
-    /// claustrum. The string says which.
-    Absent(String),
+    /// The vault answered `not_found`: the credential does not exist, or
+    /// callosum holds no grant on it (the vault does not say which). This is
+    /// an authoritative answer from a running vault, so no key callosum could
+    /// have recorded is usable any more.
+    NotFound,
+    /// No vault answered: none is installed, it is not running, or the route
+    /// failed. The two look the same from here, so this says nothing about
+    /// the key.
+    Unreachable(String),
 }
 
 /// Read the public half of this machine's push-notification sealing key from
 /// the vault with `credential.public_key`.
 ///
 /// `Err` is a read that went wrong (a refusal other than `not_found`, or a
-/// reply that is not a well-formed X25519 public key); the caller keeps what
-/// it recorded before. A vault that does not answer is reported as
-/// [`PushSealKeyRead::Absent`], since a missing vault and a stopped one look
-/// the same from here; the caller keeps its record in that case too.
+/// reply that is not a well-formed X25519 public key).
 pub async fn read_push_seal_key(
     vault: &dyn LocalManagementCall,
 ) -> Result<PushSealKeyRead, String> {
@@ -1188,14 +1189,10 @@ pub async fn read_push_seal_key(
     let result = match vault_credential_operation(vault, method, PUSH_SEAL_CREDENTIAL_ID).await {
         Ok(result) => result,
         Err(VaultOperationError::Unreachable(reason)) => {
-            return Ok(PushSealKeyRead::Absent(format!(
-                "no vault answered: {reason}"
-            )))
+            return Ok(PushSealKeyRead::Unreachable(reason))
         }
         Err(VaultOperationError::Refused { code }) if code == "not_found" => {
-            return Ok(PushSealKeyRead::Absent(format!(
-                "the vault holds no {PUSH_SEAL_CREDENTIAL_ID} readable by callosum (not_found)"
-            )))
+            return Ok(PushSealKeyRead::NotFound)
         }
         Err(VaultOperationError::Refused { code }) => {
             return Err(format!(

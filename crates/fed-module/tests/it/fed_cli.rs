@@ -17,8 +17,11 @@ use fed_core::rdv::{
 };
 use fed_module::rdv_control::load_credential;
 use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
+use fed_module::runtime::PushSealKeyRecorder;
 use fed_module::store::{FedStore, VaultPushSealKey};
+use fed_module::subc::LocalManagementCall;
 use serde_json::Value;
+use std::sync::Arc;
 
 // The operator CLI is the same binary subc supervises: `ck-callosum <cmd>` with
 // no `--subc` runs in CLI mode. Tests run it under its `ckdev-callosum` name.
@@ -3429,6 +3432,84 @@ fn fed_cli_enroll_refuses_without_a_recorded_vault_push_key() {
     for path in &legacy {
         assert!(path.exists());
     }
+}
+
+/// A vault that is up and answers `not_found` for the push key, as claustrum
+/// does once `kem:mac-push:1` is deleted or callosum's grant on it is removed.
+struct PushKeyNotFoundVault;
+
+#[async_trait::async_trait]
+impl LocalManagementCall for PushKeyNotFoundVault {
+    async fn call_management(
+        &self,
+        module_id: &str,
+        body: Vec<u8>,
+        _deadline: Duration,
+    ) -> Result<Vec<u8>, String> {
+        assert_eq!(module_id, "claustrum");
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["method"], "credential.public_key");
+        assert_eq!(request["params"]["credential_id"], "kem:mac-push:1");
+        Ok(serde_json::to_vec(
+            &serde_json::json!({"result": {"error": {"code": "not_found", "class": "permanent"}}}),
+        )
+        .unwrap())
+    }
+}
+
+/// A recorded vault key that the vault later reports `not_found` is cleared
+/// by the running module, and enroll then refuses rather than register a
+/// public key whose private half nothing can use.
+#[test]
+fn fed_cli_enroll_refuses_after_the_vault_reports_its_push_key_not_found() {
+    let temp = TempDir::new("enroll-vault-key-gone");
+    let key_path = temp.path.join("device.key");
+    keygen(&key_path);
+    let store_path = temp.path.join("store.db");
+    store_with_vault_push_key(&store_path, &vault_push_public_hex());
+    {
+        let store = Arc::new(FedStore::open(&store_descriptor(&store_path)).unwrap());
+        assert!(store.vault_push_seal_key().unwrap().is_some());
+        let recorder = PushSealKeyRecorder::new(Arc::clone(&store));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(recorder.refresh(&PushKeyNotFoundVault));
+        assert_eq!(
+            store.vault_push_seal_key().unwrap(),
+            None,
+            "not_found must clear the recorded push key"
+        );
+    }
+    let credential_path = temp.path.join("rendezvous.json");
+    // A port nothing listens on: an enroll that went ahead would fail on the
+    // connection rather than with the refusal asserted below.
+    let closed_url = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let refused = run(&[
+        "enroll",
+        credential_path.to_str().unwrap(),
+        "--key",
+        key_path.to_str().unwrap(),
+        "--control-url",
+        &closed_url,
+        "--account",
+        "acct-example",
+        "--store",
+        store_path.to_str().unwrap(),
+        "--fake-verifier",
+    ]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(
+        stderr.contains("no vault push notification key is recorded"),
+        "enroll must refuse once the vault key is gone: {stderr}"
+    );
+    assert!(!credential_path.exists());
+    assert!(push_seal_file_names(&temp.path).is_empty());
 }
 
 /// After an enrollment that registered the vault key, the private push key

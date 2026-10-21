@@ -331,8 +331,12 @@ is running, so it records the key's public half; then enroll again
 
 Check the callosum log for `recorded this machine's push-notification key
 from the vault` (recorded) or `no push-notification key recorded from the
-vault` (the vault holds no such key, callosum lacks the grant, or no vault
-answered). A failed read keeps whatever was recorded before.
+vault` (the vault answered `not_found`: it holds no such key, or callosum
+lacks the grant). A `not_found` answer clears any key recorded earlier, so
+enroll refuses rather than register a key whose private half is gone. A
+vault that does not answer (`no vault answered for the push-notification
+key`), an error reply or a malformed reply keeps whatever was recorded
+before.
 
 Earlier builds generated the push key themselves and kept the private half
 beside the device key, as `<device key stem>.push-seal.key` plus
