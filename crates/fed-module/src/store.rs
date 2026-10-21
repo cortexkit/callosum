@@ -2084,7 +2084,8 @@ const ENGRAM_CATALOG: &str = "engram-catalog.json";
 /// Engram's backup catalog for this module: which files it backs up and how.
 /// The store is copied whole through SQLite's online backup API while the
 /// daemon runs. The retirement journal goes with it, because a restored store
-/// replays it on trust import, so it must never be older than the store.
+/// replays it on trust import, so it must never be older than the store:
+/// `capture: after_databases` makes engram copy it only after the store.
 /// Logs, lease files and staged deploy copies are rebuildable and left out.
 /// Device keys and tokens live under ~/.config, not in this folder.
 /// The bytes must stay identical between runs; engram validates the shape.
@@ -2104,7 +2105,8 @@ const ENGRAM_CATALOG_BYTES: &str = r#"{
    "class": "portable",
    "mechanism": "filetree",
    "path": "roster-retirements.jsonl",
-   "writer_interaction": "none"
+   "writer_interaction": "none",
+   "capture": "after_databases"
   }
  ]
 }
@@ -2197,6 +2199,23 @@ mod engram_catalog_tests {
         // Engram refuses a portable path that is missing at capture time, so
         // each one must be a file the store guarantees to exist.
         assert_eq!(paths, ["store.db", ROSTER_RETIREMENTS_JOURNAL]);
+    }
+
+    /// Trust import replays the retirement journal over a restored store. A
+    /// journal copied before the store can end on a retirement that a re-pair
+    /// recorded in the store has since superseded, and replay would retire
+    /// that peer again. Engram must copy the journal after the database.
+    #[test]
+    fn catalog_captures_the_retirement_journal_after_the_store() {
+        let catalog: serde_json::Value = serde_json::from_str(ENGRAM_CATALOG_BYTES).unwrap();
+        let journal = catalog["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == ROSTER_RETIREMENTS_JOURNAL)
+            .unwrap();
+        assert_eq!(journal["mechanism"], "filetree");
+        assert_eq!(journal["capture"], "after_databases");
     }
 }
 
