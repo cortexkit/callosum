@@ -189,6 +189,26 @@ impl ProfileHealthGauge {
         self.state.install_applier(applier);
     }
 
+    /// Project profiles from the last profile accepted by the live applier.
+    pub(crate) fn expose_profiles(&self) -> Vec<(String, usize, usize)> {
+        let cached = self.state.cached.lock().unwrap_or_else(|p| p.into_inner());
+        let profile = &cached.baseline;
+        let mut summaries = profile
+            .expose_profiles
+            .iter()
+            .map(|(name, expose)| {
+                let peers_using = profile
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.expose_profile.as_deref() == Some(name.as_str()))
+                    .count();
+                (name.clone(), expose.len(), peers_using)
+            })
+            .collect::<Vec<_>>();
+        summaries.sort_by(|left, right| left.0.cmp(&right.0));
+        summaries
+    }
+
     pub(crate) fn check(&self) -> ProfileHealthReport {
         self.state
             .cached

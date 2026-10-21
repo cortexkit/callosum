@@ -309,9 +309,7 @@ pub(super) fn ensure_available(
 
 pub(super) fn validate_exposure(loaded: &LoadedProfile, exposure: &str) -> Result<(), CliError> {
     if !loaded.profile.expose_profiles.contains_key(exposure) {
-        return Err(CliError::usage(format!(
-            "unknown expose profile {exposure:?}"
-        )));
+        return Err(CliError::unknown_expose_profile(exposure));
     }
     Ok(())
 }

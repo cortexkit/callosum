@@ -2821,6 +2821,28 @@ impl HealthState {
         }
     }
 
+    fn expose_profiles(&self) -> Option<Vec<(String, usize, usize)>> {
+        let gauge = self
+            .profile
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .cloned()?;
+        Some(gauge.expose_profiles())
+    }
+
+    #[cfg(test)]
+    fn reconcile_profile_now_for_test(&self) {
+        if let Some(gauge) = self
+            .profile
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            gauge.reconcile_now();
+        }
+    }
+
     fn profile_snapshot(&self) -> Option<crate::profile_health::ProfileHealthReport> {
         #[cfg(test)]
         if let Some(hook) = self.before_profile_snapshot.lock().unwrap().take() {
@@ -4420,6 +4442,23 @@ impl ExposureApplier for RendezvousRuntime {
     }
 }
 
+fn expose_profile_summaries(profile: &Profile) -> Vec<(String, usize, usize)> {
+    let mut summaries = profile
+        .expose_profiles
+        .iter()
+        .map(|(name, expose)| {
+            let peers_using = profile
+                .peers
+                .iter()
+                .filter(|peer| peer.expose_profile.as_deref() == Some(name.as_str()))
+                .count();
+            (name.clone(), expose.len(), peers_using)
+        })
+        .collect::<Vec<_>>();
+    summaries.sort_by(|left, right| left.0.cmp(&right.0));
+    summaries
+}
+
 impl RendezvousRuntime {
     fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
         Self {
@@ -4943,6 +4982,21 @@ impl RendezvousRuntime {
             "wan_reachability": health["wan_reachability"],
             "wan_port_mapping": health["wan_port_mapping"],
         });
+        let expose_profiles = self
+            .shared
+            .health
+            .expose_profiles()
+            .unwrap_or_else(|| expose_profile_summaries(&self.shared.profile));
+        own["expose_profiles"] = serde_json::json!(expose_profiles
+            .into_iter()
+            .map(|(name, operation_count, peers_using)| {
+                serde_json::json!({
+                    "name": name,
+                    "operation_count": operation_count,
+                    "peers_using": peers_using,
+                })
+            })
+            .collect::<Vec<_>>());
         if let Some(Ok(catalog)) = self.shared.catalog_tx.borrow().as_ref() {
             let count: usize = catalog
                 .modules
@@ -30224,6 +30278,68 @@ mod tests {
             "transient tombstone is visible before durability"
         );
         shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn devices_read_profiles_follow_successful_live_reload_without_restart() {
+        let (root, _store, manager, _prepared, _wire, health) =
+            first_clean_activation_fixture().await;
+        let shared = Arc::clone(&manager.runtime.shared);
+        let (_, _, inventory) = build_runtimes_with_control(Arc::clone(&shared));
+        let key = manager.peer().public_key;
+        let boot = serde_json::json!({
+            "device_key_path": "/tmp/fed-test.key",
+            "listen_addr": "127.0.0.1:7841",
+            "expose_profiles": {
+                "test": {"expose": [{"module": "remote", "tool": "mutate"}]}
+            },
+            "peers": [{
+                "name": "peer",
+                "public_key_hex": key.to_hex(),
+                "expose_profile": "test",
+                "bind_identity": {"project_root": ".", "session": "first-clean-activation"}
+            }]
+        })
+        .to_string();
+        let profile_path = root.join("profile.json");
+        std::fs::write(&profile_path, &boot).unwrap();
+        health.set_profile(
+            profile_path.clone(),
+            boot.as_bytes(),
+            shared.keypair.public(),
+        );
+        health.install_exposure_applier(Arc::clone(&inventory));
+        assert_eq!(
+            inventory.devices_read().unwrap()["self"]["expose_profiles"],
+            serde_json::json!([
+                {"name":"test","operation_count":1,"peers_using":1}
+            ])
+        );
+
+        let mut reloaded: serde_json::Value = serde_json::from_str(&boot).unwrap();
+        reloaded["expose_profiles"]["reloaded"] = serde_json::json!({
+            "expose": [
+                {"module": "remote", "tool": "read"},
+                {"module": "remote", "tool": "write"}
+            ]
+        });
+        std::fs::write(&profile_path, reloaded.to_string()).unwrap();
+        health.reconcile_profile_now_for_test();
+
+        assert_eq!(
+            inventory.devices_read().unwrap()["self"]["expose_profiles"],
+            serde_json::json!([
+                {"name":"reloaded","operation_count":2,"peers_using":0},
+                {"name":"test","operation_count":1,"peers_using":1}
+            ]),
+            "the same runtime reports the profile accepted by live reload"
+        );
+        shared.shutdown.cancel();
+        drop(inventory);
+        drop(health);
+        drop(manager);
+        drop(shared);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1162,7 +1162,11 @@ Example reply (timestamps and addresses are illustrative):
     "rendezvous": "disabled",
     "wan_reachability": null,
     "wan_port_mapping": "unsupported",
-    "watch_ops_offered": 3
+    "watch_ops_offered": 3,
+    "expose_profiles": [
+      {"name":"mobile","operation_count":3,"peers_using":1},
+      {"name":"tablet","operation_count":1,"peers_using":0}
+    ]
   }
 }
 ```
@@ -1194,6 +1198,11 @@ queries marked `watch` in the current local catalog; it is omitted when no
 successful catalog is available, rather than inventing a zero. There is no
 existing aggregate relay-connection source, so `relay_connected` is omitted.
 
+`self.expose_profiles` is ordered by profile name and reflects the latest profile
+successfully accepted by the live exposure applier, not just the boot-time
+profile or an edit that has not yet been applied. `operation_count` is the number
+of entries in that profile's `expose` list; `peers_using` counts configured peers
+whose `expose_profile` names it.
 ## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
 
 These operations let the `ck` terminal pair a phone without spawning the
@@ -1216,7 +1225,8 @@ Request and reply bodies on callosum's local management surface:
 ```
 
 `class` is `phone|sim`, and `expose_profile` must name an existing profile group,
-exactly as for `ck callosum pair --qr`. A signed, account-bound device snapshot
+exactly as for `ck callosum pair --qr`; an unknown group returns `fed_bad_request`
+without replacing the current window. A signed, account-bound device snapshot
 and a LAN IPv4 listener are required. The payload is the exact encoded string
 the CLI renders, accepted by the existing QR decoder, not an image or a second
 envelope. It contains a fresh pairing secret: render it locally, never log it.
@@ -1281,11 +1291,13 @@ cancels the handler and stops polling without declining the window.
 
 The window must first be pending. Before checking the words, callosum requests
 per-call operator approval via `ModuleHandle::confirm_operator` on the original
-caller route. The prompt is `Pair "iPhone" (key 4744 56dd) with this Mac?`; its
-registry device name passes through `fed_core::pairing::display_safe` and its
-short key is the first eight fingerprint characters. The prompt never includes
-the words. Set a consumer call timeout of at least 300 seconds for this operation
-(the SDK's operator-confirm deadline is 290 seconds).
+caller route. The prompt is
+`Pair "iPhone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
+device name and operator-chosen profile group pass through
+`fed_core::pairing::display_safe`, and its short key is the first eight
+fingerprint characters. The prompt never includes the words. Set a consumer call
+timeout of at least 300 seconds for this operation (the SDK's operator-confirm
+deadline is 290 seconds).
 
 Decline, unavailable presence, unsupported confirmation and other confirmation
 errors return `fed_operator_confirmation_refused` without consuming the window
@@ -1322,10 +1334,10 @@ detail. All other operator declines and unavailable confirmation still use
 from another refusal and use the supplied remaining duration before retrying.
 
 Other typed refusals: `fed_not_ready` during startup or without a listener,
-`fed_target_unavailable` on store/profile/encoding failures (including an unknown
-exposure group or unavailable LAN hints), `fed_pairing_not_found` when watching
-an unknown window, and `fed_pairing_not_pending` before confirming any window
-that is not currently pending.
+`fed_target_unavailable` on store/profile/encoding failures or unavailable LAN
+hints, `fed_bad_request` for an unknown exposure group, `fed_pairing_not_found`
+when watching an unknown window, and `fed_pairing_not_pending` before confirming
+any window that is not currently pending.
 
 ### Scripted-operator daemon verification
 
