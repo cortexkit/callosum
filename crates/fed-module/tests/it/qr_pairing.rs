@@ -305,6 +305,36 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
                     .unwrap();
                 assert_eq!(grants, 0, "operator refusal grants nothing");
                 if outcome == "decline" {
+                    let backoff = consumer
+                        .call(
+                            target.clone(),
+                            identity.clone(),
+                            request(&words),
+                            options.clone(),
+                        )
+                        .await;
+                    match backoff {
+                        Err(CallError::Module(error)) => {
+                            assert_eq!(error.code, "fed_operator_confirmation_backoff");
+                            if let Some(detail) = error.detail {
+                                let ms = detail["retry_after_ms"]
+                                    .as_u64()
+                                    .expect("retry-after milliseconds");
+                                assert!(ms <= 30_000, "backoff is bounded by daemon policy");
+                            }
+                        }
+                        other => {
+                            panic!("expected immediate operator backoff refusal, got {other:?}")
+                        }
+                    }
+                    expect_operator_result(&events, prompts, "declined").await;
+                    assert_eq!(
+                        fed_module::store::qr_cli_window(&store, id, now_ms())
+                            .unwrap()
+                            .unwrap()
+                            .state,
+                        "pending"
+                    );
                     // SUBC backs off prompts for the same module and principal
                     // for 30 seconds after a person declines. Wait from receipt
                     // of that refusal, with a margin, before consuming the next
@@ -349,7 +379,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
             watch.events().recv().await.is_none(),
             "one terminal notice then end"
         );
-        // SDK 0.30.1 does not distinguish subscribe from call on the wire.
+        // The SDK serves subscriptions and unary calls as held requests.
         // Even a unary caller's held request must finish at a terminal window.
         let unary = consumer
             .call(
@@ -506,14 +536,11 @@ async fn expect_operator_result(path: &Path, prompts: usize, expected: &str) {
             .filter(|event| event["event"] == "provider_returned")
             .collect();
         if returned.len() >= prompts {
-            assert_eq!(
-                shown, prompts,
-                "one operator prompt per confirmation request: {text}"
-            );
+            assert_eq!(shown, prompts, "scripted provider prompt count: {text}");
             assert_eq!(
                 returned.len(),
                 prompts,
-                "one consumed script entry per prompt: {text}"
+                "one consumed script entry per shown prompt: {text}"
             );
             assert_eq!(
                 returned[prompts - 1]["result"],

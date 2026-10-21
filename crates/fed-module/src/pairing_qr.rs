@@ -9,7 +9,7 @@ use fed_core::pairing::display_safe;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashSet, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
-use subc_client_rs::{HandlerOutcome, ModuleHandle, RequestCtx, RouteHandle};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx, RouteHandle};
 use subc_protocol::Principal;
 use tokio::sync::Mutex;
 
@@ -51,6 +51,27 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
 
 fn response(value: Value) -> HandlerOutcome {
     HandlerOutcome::Response(serde_json::to_vec(&value).expect("JSON response"))
+}
+
+fn operator_refusal(refusal: OperatorConfirmError) -> HandlerOutcome {
+    match refusal {
+        OperatorConfirmError::Backoff { retry_after_ms } => {
+            let code = "fed_operator_confirmation_backoff";
+            let message = "operator confirmation is backed off; QR window remains pending";
+            match retry_after_ms {
+                Some(ms) => HandlerOutcome::ErrorWithDetail {
+                    code: code.into(),
+                    message: message.into(),
+                    detail: json!({"retry_after_ms": ms}),
+                },
+                None => error(code, message),
+            }
+        }
+        _ => error(
+            "fed_operator_confirmation_refused",
+            "operator confirmation declined or unavailable; QR window remains pending",
+        ),
+    }
 }
 
 pub fn authorize(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
@@ -193,10 +214,7 @@ impl PairingQr {
         caller_route: &RouteHandle,
     ) -> HandlerOutcome {
         self.confirm_with(caller, value, |summary| async move {
-            handle
-                .confirm_operator(&summary, caller_route)
-                .await
-                .map_err(|_| ())
+            handle.confirm_operator(&summary, caller_route).await
         })
         .await
     }
@@ -209,7 +227,7 @@ impl PairingQr {
     ) -> HandlerOutcome
     where
         F: FnOnce(String) -> Fut,
-        Fut: Future<Output = Result<(), ()>>,
+        Fut: Future<Output = Result<(), OperatorConfirmError>>,
     {
         if let Err(refusal) = authorize(caller) {
             return refusal;
@@ -232,11 +250,8 @@ impl PairingQr {
             &fingerprint[..4],
             &fingerprint[4..8]
         );
-        if operator(summary).await.is_err() {
-            return error(
-                "fed_operator_confirmation_refused",
-                "operator confirmation declined or unavailable; QR window remains pending",
-            );
+        if let Err(refusal) = operator(summary).await {
+            return operator_refusal(refusal);
         }
         let _guard = self.confirms.lock().await;
         // Approval may outlive this window or race another confirmation. Read
@@ -339,7 +354,9 @@ mod tests {
 
     fn code(outcome: HandlerOutcome) -> String {
         match outcome {
-            HandlerOutcome::Error { code, .. } => code,
+            HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => {
+                code
+            }
             other => panic!("expected refusal, got {other:?}"),
         }
     }
@@ -437,11 +454,16 @@ mod tests {
         let service = setup(&f);
         let id = pending(&f);
         let request = json!({"params":{"window_id":id,"words":WORDS}});
-        for _ in 0..2 {
+        for refusal in [
+            OperatorConfirmError::Declined,
+            OperatorConfirmError::PresenceUnavailable,
+        ] {
             assert_eq!(
                 code(
                     service
-                        .confirm_with(Some(&Principal::Direct), &request, |_| async { Err(()) })
+                        .confirm_with(Some(&Principal::Direct), &request, |_| async {
+                            Err(refusal)
+                        })
                         .await
                 ),
                 "fed_operator_confirmation_refused"
@@ -478,6 +500,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(grants, 1);
+    }
+
+    #[tokio::test]
+    async fn backoff_refusal_retains_pending_and_optional_retry_after() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let request = json!({"params":{"window_id":id,"words":WORDS}});
+        for retry_after_ms in [Some(12_345), Some(0), None] {
+            let outcome = service
+                .confirm_with(Some(&Principal::Direct), &request, |_| async {
+                    Err(OperatorConfirmError::Backoff { retry_after_ms })
+                })
+                .await;
+            match (retry_after_ms, outcome) {
+                (Some(ms), HandlerOutcome::ErrorWithDetail { code, detail, .. }) => {
+                    assert_eq!(code, "fed_operator_confirmation_backoff");
+                    assert_eq!(detail, json!({"retry_after_ms":ms}));
+                }
+                (None, HandlerOutcome::Error { code, .. }) => {
+                    assert_eq!(code, "fed_operator_confirmation_backoff");
+                }
+                (_, other) => {
+                    panic!("expected distinct backoff with optional detail, got {other:?}")
+                }
+            }
+            assert_eq!(f.row(id).state, "pending");
+            assert!(f.store.roster_entry(f.phone).unwrap().is_none());
+            let document: Value =
+                serde_json::from_str(&std::fs::read_to_string(&service.profile).unwrap()).unwrap();
+            assert!(document["peers"].as_array().unwrap().is_empty());
+        }
+        assert_eq!(
+            reply(
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, |_| async { Ok(()) })
+                    .await
+            ),
+            json!({"result":"granted"})
+        );
     }
 
     #[tokio::test]
@@ -637,7 +699,7 @@ mod tests {
                                     &key[4..8]
                                 )
                             );
-                            Err(())
+                            Err(OperatorConfirmError::Declined)
                         }
                     )
                     .await

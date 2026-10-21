@@ -24,7 +24,7 @@ members = ["crates/fed-core", "crates/fed-module"]
 # cortexkit-store provides the managed sqlite (incarnation uuid, seq/generation
 # block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
-subc-protocol = "=0.32.5"
+subc-protocol = "=0.32.8"
 subc-transport = "0.13.0"
 subc-control = "0.32.1"
 subc-client-rs = "0.30.1"

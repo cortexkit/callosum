@@ -1233,12 +1233,12 @@ claimed handshake has the existing two-minute confirmation deadline.
 
 Use `SubcConsumer::subscribe` with `RouteTarget::ManagementSurface` for
 `callosum`, not `call`. The manifest declares a query plus
-`operation_delivery["callosum.pairing_qr_watch"] = "watch"`. In SDK 0.30.1 a subscription is a held request:
+`operation_delivery["callosum.pairing_qr_watch"] = "watch"`. A subscription is a held request:
 the module emits `StreamData` through `RequestCtx::emit`, then returns
 `HandlerOutcome::Streamed` to send `StreamEnd`. Consumers read JSON bodies from
 `Subscription::events()` and observe `SubscriptionEnd::StreamEnd` at completion.
 
-SDK limitation: 0.30.1 sends no subscription flag, and `RequestCtx` exposes no
+SDK limitation: the original 0.30.1 probe sent no subscription flag, and `RequestCtx` exposes no
 request-kind distinction or way to detect whether a caller consumes events.
 The daemon does not refuse a direct unary call to this watch. The handler
 therefore emits the current state immediately and ends at the window's terminal
@@ -1305,10 +1305,21 @@ route or QR window. Unavailable presence and prompt timeouts do not start this
 backoff. Callosum still leaves the window pending; its confirmation deadline
 continues running. If the person just declined, `ck` should tell them to wait
 30 seconds before trying again, not automatically retry in a tight loop.
-The daemon's raw error detail distinguishes `person` from `backoff`, but SDK
-0.30.1 maps both to `OperatorConfirmError::Declined` and discards that detail;
-callosum cannot give `ck` a reliable distinction or retry-after value through
-this SDK. Both therefore use `fed_operator_confirmation_refused`.
+SDK 0.30.5 preserves the daemon's backoff reason as
+`OperatorConfirmError::Backoff`, distinct from a person decline. Callosum maps
+it to `fed_operator_confirmation_backoff` and still leaves the window pending.
+When the SDK supplies a remaining duration, the error detail contains that exact
+unsigned `retry_after_ms` value, including zero:
+
+```json
+{"code":"fed_operator_confirmation_backoff","message":"operator confirmation is backed off; QR window remains pending","detail":{"retry_after_ms":29000}}
+```
+
+Older daemons may supply the backoff reason without a duration. In that case
+`retry_after_ms` is absent, not null or an invented default; the refusal has no
+detail. All other operator declines and unavailable confirmation still use
+`fed_operator_confirmation_refused`. `ck` can now distinguish a policy backoff
+from another refusal and use the supplied remaining duration before retrying.
 
 Other typed refusals: `fed_not_ready` during startup or without a listener,
 `fed_target_unavailable` on store/profile/encoding failures (including an unknown
@@ -1326,7 +1337,9 @@ configures the child's `SUBC_TEST_OPERATOR_SCRIPT`, and tests decline,
 unavailable, hang/timeout, approved mismatch and approved matching words. It
 waits out the daemon's real 30-second backoff after the scripted person decline
 and asserts the provider's prompt/result counts, rather than treating an
-unprompted daemon refusal as a consumed script entry. It
+unprompted daemon refusal as a consumed script entry. Before waiting, it checks
+that an immediate retry returns `fed_operator_confirmation_backoff`, leaves the
+window pending and consumes no additional provider prompt. It
 also checks terminal-window unary completion, SDK stream termination, no words in notices,
 and exactly one grant. No live operator prompt or rendezvous service is used.
 
