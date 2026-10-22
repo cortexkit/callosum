@@ -566,6 +566,7 @@ mod tests {
     impl LocalDispatch for CountingDispatch {
         async fn call(
             &self,
+            _effect: &fed_core::frame::EffectRef,
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
@@ -574,7 +575,7 @@ mod tests {
             DispatchOutcome::Response(b"dispatched".to_vec())
         }
 
-        async fn cancel(&self, _module: &str) {}
+        async fn cancel(&self, _effect: &fed_core::frame::EffectRef) {}
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {

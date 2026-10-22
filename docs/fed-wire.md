@@ -525,6 +525,11 @@ merely admission decisions. Precisely:
   (`ledger_complete:false` — the module MAY still be running); process-loss orphans
   are the same class. These abandonment cases are explicit exceptions so an
   implementer never holds a permit forever chasing a literal "all work" ceiling.
+  What the wire sees at the bound: if no advisory has gone out for the effect yet
+  (its `deadline_ms` is longer than the bound), the serving side sends the
+  non-settling advisory `fed_dispatch_ambiguous` for it then, so the origin is not
+  left waiting for its own deadline. If a `fed_deadline` or `fed_cancelled` advisory
+  already went out, or the session is gone, nothing more is sent.
 - The origin side SHOULD apply the peer's advertised limit locally (refuse or queue
   at its own edge) so `fed_busy` is the exception, not the regulator.
 
