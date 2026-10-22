@@ -7351,15 +7351,15 @@ pub(crate) const LISTENER_HALF_OPEN_CAP: usize = 32;
 pub(crate) const LISTENER_SOURCE_HALF_OPEN_CAP: u32 = 5;
 /// How long an accepted connection may take to deliver its first 32 bytes
 /// (Noise msg1, or a reachability-probe preface) before it is closed
-/// unanswered. A dialer writes msg1 as soon as its TCP connect completes
-/// (`initiate` in fed-core's transport), so a legitimate first record
-/// arrives one network trip after accept; 2 s also covers a retransmitted
-/// first segment on a slow mobile path. It stays well inside the fed-wire
-/// §3.4 budget of 10 s from accept to handshake completion
-/// (`HANDSHAKE_TIMEOUT`), which still bounds the rest of the handshake. It
-/// matches this crate's own dialer, which gives up on a candidate whose
-/// handshake has not finished 2 s after connect (`DIRECT_CANDIDATE_BUDGET`).
-pub(crate) const LISTENER_PREFACE_TIMEOUT: Duration = Duration::from_secs(2);
+/// unanswered. Dialers write msg1 as soon as their TCP connect completes
+/// (this crate's `initiate` in fed-core's transport; the iOS client within a
+/// millisecond), so a legitimate first record arrives one network trip after
+/// accept. On a lossy cellular path a lost msg1 segment waits for TCP's
+/// retransmission timeout, which can approach a second; 3 s leaves room for
+/// that. It stays well inside the fed-wire §3.4 budget of 10 s from accept
+/// to handshake completion (`HANDSHAKE_TIMEOUT`), which still bounds the rest
+/// of the handshake.
+pub(crate) const LISTENER_PREFACE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Sustained handshake rate allowed per source: fed-wire §3.4 "msg1 rate
 /// limit: 6/min, burst 12 per source IP", enforced by the responder when the
 /// first record arrives.

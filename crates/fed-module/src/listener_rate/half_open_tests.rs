@@ -216,17 +216,18 @@ async fn silent_sources_release_every_slot_at_the_preface_timeout() {
     );
 }
 
-/// A legitimate msg1 that arrives late, here 1.5 s after accept (a slow
-/// mobile path with a retransmitted first segment), still reaches the
-/// handshake and completes: the preface timeout must exceed any plausible
-/// msg1 arrival, and stays well inside the 10 s handshake budget.
+/// A legitimate msg1 that arrives late, here 2.5 s after accept (a lossy
+/// cellular path where the first segment waited for TCP's retransmission
+/// timeout), still reaches the handshake and completes: the preface timeout
+/// must exceed any plausible msg1 arrival, and stays well inside the 10 s
+/// handshake budget.
 #[tokio::test(start_paused = true)]
 async fn late_but_legitimate_msg1_still_completes_the_handshake() {
     assert!(
-        LISTENER_PREFACE_TIMEOUT * 4 <= HANDSHAKE_TIMEOUT,
+        LISTENER_PREFACE_TIMEOUT * 2 < HANDSHAKE_TIMEOUT,
         "the preface timeout must stay well inside the handshake timeout"
     );
-    let late_msg1 = Duration::from_millis(1500);
+    let late_msg1 = Duration::from_millis(2500);
     let limits = production_limits();
     let half_open = Arc::new(Semaphore::new(LISTENER_HALF_OPEN_CAP));
     let local = DeviceKeypair::generate().unwrap();
