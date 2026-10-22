@@ -1,0 +1,198 @@
+use super::*;
+
+#[test]
+#[ignore = "production-sized retention timing probe"]
+fn measure_retention_noop() {
+    let root = temp_dir("retention-noop-measure");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    let events: Vec<_> = (0..480_000)
+        .map(|seq| audit_event(seq, 1_000_000))
+        .collect();
+    store.append_audit_batch(&events).unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..20 {
+        assert_eq!(
+            store
+                .fed_audit_prune_batch(1, 500_000, 375_000, 512, None)
+                .unwrap()
+                .deleted_rows,
+            0
+        );
+    }
+    eprintln!(
+        "480000 rows, 20 idle batches: {:.3} ms/batch",
+        start.elapsed().as_secs_f64() * 1000.0 / 20.0
+    );
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn idle_batch_avoids_target_selection_and_write_transaction() {
+    use rusqlite::hooks::AuthAction;
+    let root = temp_dir("idle-retention");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    append_audit_rows(&store, 20, 1000);
+    let transactions = prepared_actions(
+        &store,
+        |a| matches!(a, AuthAction::Transaction { .. }),
+        || {
+            let outcome = store.fed_audit_prune_batch(1, 100, 75, 10, None).unwrap();
+            assert_eq!(outcome.deleted_rows, 0);
+        },
+    );
+    assert_eq!(
+        transactions, 0,
+        "idle audit retention must not open a transaction"
+    );
+    assert_eq!(store.audit_prune_target_selection_count(), 0);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn append_notifications_are_batched_and_failed_appends_do_not_wake() {
+    let root = temp_dir("append-wakes");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&wakes);
+    store.register_audit_prune_wake(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    for seq in 0..1024 {
+        store.append_audit(&audit_event(seq, 1000)).unwrap();
+    }
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        3,
+        "audit wakes must be batched"
+    );
+    store.fault_hooks.arm(FaultPoint::BeforeAuditBatchCommit);
+    assert!(store
+        .append_audit_batch(&[audit_event(1025, 1000)])
+        .is_err());
+    assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cached_relay_noop_does_not_wait_for_connection() {
+    let root = temp_dir("relay-lock-fastpath");
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    assert_eq!(
+        store.rdv_relay_attempt_prune_batch(1, 100, 75, 10).unwrap(),
+        0
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_store = Arc::clone(&store);
+    let handle = store
+        .store
+        .with_conn(|_| {
+            let handle = std::thread::spawn(move || {
+                tx.send(worker_store.rdv_relay_attempt_prune_batch(1, 100, 75, 10))
+                    .unwrap();
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+            assert!(
+                matches!(result, Ok(Ok(0))),
+                "cached relay noop must not wait for the connection mutex"
+            );
+            Ok(handle)
+        })
+        .unwrap();
+    handle.join().unwrap();
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cap_warning_signal_is_exact_and_checkpoint_is_read_once() {
+    use rusqlite::hooks::AuthAction;
+    let root = temp_dir("cap-warning");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    append_audit_rows(&store, 20, 1000);
+    let reads = prepared_actions(
+        &store,
+        |a| {
+            matches!(
+                a,
+                AuthAction::Read {
+                    table_name: "fed_audit_checkpoint",
+                    ..
+                }
+            )
+        },
+        || {
+            let outcome = store.fed_audit_prune_batch(1, 10, 5, 10, None).unwrap();
+            assert!(
+                outcome.cap_pruned_within_window,
+                "cap removal inside the age window must be reported"
+            );
+        },
+    );
+    assert_eq!(
+        reads, 5,
+        "checkpoint read prepares three fields plus two UPSERT reads, without repeated SELECTs"
+    );
+    assert_eq!(store.audit_retention_snapshot().unwrap(), (10, Some(1010)));
+    let age = store
+        .fed_audit_prune_batch(2000, 100, 75, 10, None)
+        .unwrap();
+    assert!(!age.cap_pruned_within_window);
+    assert_eq!(store.audit_retention_snapshot().unwrap(), (0, None));
+    assert_eq!(
+        store.verify_audit_chain().unwrap(),
+        AuditChainState::CheckpointOnly
+    );
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pairing_retention_preserves_obligations_and_recent_diagnostics() {
+    let root = temp_dir("pairing-retention");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    store.store.with_conn(|conn| {
+        for (id, ack) in [("old", Some(1)), ("recent", Some(300000)), ("pending", None), ("outbox", Some(1))] {
+            conn.execute("INSERT INTO rdv_join_notices (join_event_id, device_pubkey, platform, device_name, issued_at_ms, acked_at_ms) VALUES (?1, 'key', 'linux', 'name', '1', ?2)", rusqlite::params![id, ack])?;
+        }
+        conn.execute("INSERT INTO rdv_ack_outbox (join_event_id, requested_at_ms) VALUES ('outbox', 1), ('pending', 1)", [])?;
+        for (state, stamp) in [("granted", 1), ("declined", 1), ("expired", 1), ("granted", 300000), ("pending", 1)] {
+            conn.execute("INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state) VALUES (zeroblob(32), 'phone', 'group', ?1, ?1 + 100, ?2)", rusqlite::params![stamp, state])?;
+            conn.execute("INSERT INTO qr_foreign_attempts (window_id, source) VALUES (last_insert_rowid(), 'source')", [])?;
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 2).unwrap(), 3);
+    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 2).unwrap(), 1);
+    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 2).unwrap(), 0);
+    store
+        .store
+        .with_conn(|conn| {
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM rdv_join_notices", [], |r| r
+                    .get::<_, i64>(0))?,
+                3
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM rdv_ack_outbox", [], |r| r
+                    .get::<_, i64>(0))?,
+                2
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM qr_pairing_windows", [], |r| r
+                    .get::<_, i64>(0))?,
+                2
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM qr_foreign_attempts", [], |r| r
+                    .get::<_, i64>(0))?,
+                2
+            );
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
