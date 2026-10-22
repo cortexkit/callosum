@@ -533,6 +533,19 @@ across sizes because the mode is unauthenticated-sender HPKE with a fixed-length
 encapsulated key: 1 version byte + 32 encapsulated key + 16 AEAD tag = 49, with
 the version byte carried as associated data rather than as additional ciphertext.
 
+**Version `0x02`: the derived cap is 2105 bytes.** The frame is 1 version byte
+(`0x02`), then an 8-byte sender key id, then the encapsulated key and
+ciphertext. The plaintext cap is unchanged at 2048 bytes; the key id is the only
+addition to the frame, so the overhead is 49 + 8 = 57 bytes and the cap is
+2048 + 57 = 2105. A v2 frame shorter than 10 bytes cannot hold the version
+byte, the key id and any encapsulated key, and is refused as too short. How v2 is
+sealed is specified with the sealer in core, not here; this surface checks only
+the layout above and forwards the frame unchanged. A maximum-size v2 frame
+base64s to 2808 bytes.
+
+**Version `0x01` remains accepted until the phone build that no longer opens v1
+ships; from then on it is refused as an unknown version.**
+
 An earlier revision of this section said 2112 and 64 bytes of overhead. That was
 an estimate written before the format froze, and it was wrong in the permissive
 direction — it would have accepted 15 bytes of plaintext past the normative cap,
@@ -1413,11 +1426,19 @@ HTTP client used for the device read.
 The local request is `{"method":"callosum.push_submit","params":{...}}`.
 Params are exactly `target_x25519_pubkey_hex` (64 lowercase hex), `environment`
 (`sandbox` or `production`), `sealed_payload_base64` (nonempty standard base64,
-optional padding, decoded version 1, at most 2,097 bytes), `kind` (`delivery`,
+optional padding; decoded, either version 1 at most 2,097 bytes, or version 2
+at least 10 and at most 2,105 bytes — the version byte, an 8-byte sender key
+id, then the encapsulated key and ciphertext; see §4.1), `kind` (`delivery`,
 `thread_update`, `retraction`, `resolved`), `collapse_id` (1–64 printable ASCII
 bytes), and `interruption_level` (`active` or `time-sensitive`). Silent kinds
 `retraction` and `resolved` cannot use `time-sensitive`. Invalid params return
-`fed_bad_request`, naming the field, before any HTTP request. The HTTP JSON
+`fed_bad_request`, naming the field, before any HTTP request. Sealed-payload
+refusals read `params.sealed_payload_base64 has unknown version` for any first
+byte other than 1 or 2, `params.sealed_payload_base64 is too short for version 2`,
+or `params.sealed_payload_base64 exceeds N decoded bytes`, where N is the cap of
+the frame's version. Callosum checks only the frame's version byte and decoded
+length; it never opens the frame, and forwards `sealed_payload_base64` unchanged. Version 1 is still accepted until
+the phone build without v1 support ships, and is refused after that. The HTTP JSON
 contains exactly those six fields, with the target renamed `x25519_pubkey_hex`;
 there are no `title` or `body` fields.
 
@@ -1452,5 +1473,6 @@ first eight hex characters of the target fingerprint, never payload or token.
 
 Local-operation vectors live in `test-vectors/push-submit/`.
 `worker-replies.json` vendors the exact route replies produced in cortexkit-cloud;
-the generated `responses.json` holds only callosum-produced outcomes. This
-contract is published as `push-submit-vectors-v2.0` after review.
+the generated `responses.json` holds only callosum-produced outcomes, and
+`sealed-versions.json` holds the version 1 and version 2 size boundaries. This
+contract is published as `push-submit-vectors-v2.1` after review.
