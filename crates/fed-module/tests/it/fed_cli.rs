@@ -17,11 +17,8 @@ use fed_core::rdv::{
 };
 use fed_module::rdv_control::load_credential;
 use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
-use fed_module::runtime::PushSealKeyRecorder;
-use fed_module::store::{FedStore, VaultPushSealKey};
-use fed_module::subc::LocalManagementCall;
+use fed_module::store::FedStore;
 use serde_json::Value;
-use std::sync::Arc;
 
 // The operator CLI is the same binary subc supervises: `ck-callosum <cmd>` with
 // no `--subc` runs in CLI mode. Tests run it under its `ckdev-callosum` name.
@@ -3144,11 +3141,15 @@ fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
         .effective_verified());
 }
 
-/// A challenge and a confirmed enrollment the fake rendezvous answers with.
-fn enroll_fixture(challenge_id: &str, nonce_byte: &str) -> (ChallengeBody, EnrollmentResponse) {
+#[test]
+fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
+    let temp = TempDir::new("enroll");
+    let key_path = temp.path.join("device.key");
+    let (_, fingerprint) = keygen(&key_path);
+    let device = DeviceKeypair::load(&key_path).unwrap();
     let challenge = ChallengeBody {
-        challenge_id: challenge_id.to_string(),
-        nonce: nonce_byte.repeat(32),
+        challenge_id: "01HYENROLLCHALLENGE7Q59P7R1F".to_string(),
+        nonce: "11".repeat(32),
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
@@ -3171,65 +3172,6 @@ fn enroll_fixture(challenge_id: &str, nonce_byte: &str) -> (ChallengeBody, Enrol
         .to_raw()
         .unwrap(),
     };
-    (challenge, enrollment)
-}
-
-/// A store in which the running module has recorded the vault's push key,
-/// as callosum does after reading `kem:mac-push:1` from claustrum.
-fn store_with_vault_push_key(store_path: &Path, public_key_hex: &str) {
-    let store = FedStore::open(&store_descriptor(store_path)).unwrap();
-    assert!(store
-        .record_vault_push_seal_key(&VaultPushSealKey {
-            credential_id: "kem:mac-push:1".to_string(),
-            public_key_hex: public_key_hex.to_string(),
-            key_id: public_key_hex[..16].to_string(),
-            algorithm: "x25519".to_string(),
-        })
-        .unwrap());
-}
-
-/// The vault public key the enroll tests record: a real X25519 public key.
-fn vault_push_public_hex() -> String {
-    DeviceKeypair::generate().unwrap().public().to_hex()
-}
-
-/// The push key files an older build kept beside `device.key`.
-fn legacy_push_seal_files(dir: &Path) -> [PathBuf; 2] {
-    [
-        dir.join("device.push-seal.key"),
-        dir.join(format!("device.push-seal.{}.key", "ee".repeat(32))),
-    ]
-}
-
-fn write_legacy_push_seal_files(dir: &Path) -> [PathBuf; 2] {
-    let files = legacy_push_seal_files(dir);
-    for path in &files {
-        PushSealKeypair::generate().save(path).unwrap();
-    }
-    files
-}
-
-fn push_seal_file_names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains("push-seal"))
-        .collect();
-    names.sort();
-    names
-}
-
-#[test]
-fn fed_cli_enroll_registers_the_recorded_vault_push_key() {
-    let temp = TempDir::new("enroll");
-    let key_path = temp.path.join("device.key");
-    let (_, fingerprint) = keygen(&key_path);
-    let device = DeviceKeypair::load(&key_path).unwrap();
-    let store_path = temp.path.join("store.db");
-    let vault_public = vault_push_public_hex();
-    store_with_vault_push_key(&store_path, &vault_public);
-    let (challenge, enrollment) = enroll_fixture("01HYENROLLCHALLENGE7Q59P7R1F", "11");
-    let account_signing_key = enrollment.account_signing_key.clone();
     let (control_url, server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
     let credential_path = temp.path.join("rendezvous.json");
     let secret_path = temp.path.join("dev-secret.txt");
@@ -3244,8 +3186,6 @@ fn fed_cli_enroll_registers_the_recorded_vault_push_key() {
         &control_url,
         "--account",
         "acct-example",
-        "--store",
-        store_path.to_str().unwrap(),
         "--device-name",
         "Alice Laptop",
         "--platform",
@@ -3261,10 +3201,6 @@ fn fed_cli_enroll_registers_the_recorded_vault_push_key() {
     )));
     assert!(stdout.contains("account_signing_key_id: acct-key-01"));
     assert!(stdout.contains(&format!("fingerprint:            {fingerprint}")));
-    assert!(stdout.contains(&format!(
-        "push_seal_key:          kem:mac-push:1 key_id {}",
-        &vault_public[..16]
-    )));
 
     let credential = load_credential(&credential_path).unwrap();
     assert_eq!(credential.device_token, enrollment.device_token);
@@ -3304,15 +3240,16 @@ fn fed_cli_enroll_registers_the_recorded_vault_push_key() {
         challenge_request.ed25519_pubkey_hex,
         device.cloud_signing_public_hex().unwrap()
     );
-    assert_eq!(
-        challenge_request.push_seal_pubkey_hex.as_deref(),
-        Some(vault_public.as_str()),
-        "enrollment must register the vault's recorded push key"
-    );
-    assert!(
-        push_seal_file_names(&temp.path).is_empty(),
-        "enrollment must not write a push key file"
-    );
+    let push_seal_pubkey_hex = challenge_request
+        .push_seal_pubkey_hex
+        .clone()
+        .expect("enrollment sends a push sealing public key");
+    assert_eq!(push_seal_pubkey_hex.len(), 64);
+    assert!(PublicKey::from_hex(&push_seal_pubkey_hex).is_ok());
+    assert_ne!(push_seal_pubkey_hex, device.public().to_hex());
+    let persisted_push_seal =
+        PushSealKeypair::load(&key_path.with_extension("push-seal.key")).unwrap();
+    assert_eq!(persisted_push_seal.public().to_hex(), push_seal_pubkey_hex);
     assert_eq!(challenge_request.device_name, "Alice Laptop");
     assert_eq!(challenge_request.platform, "macos");
     assert_eq!(challenge_request.capabilities, ["fed-serve"]);
@@ -3336,8 +3273,7 @@ fn fed_cli_enroll_registers_the_recorded_vault_push_key() {
     assert!(is_lower_hex(&enroll_request.x25519_proof_hex));
 
     // Build the context the way the server does: from the challenge request it
-    // stored, so every member the device sent there must be bound in the proof,
-    // the vault's push key included.
+    // stored, so every member the device sent there must be bound in the proof.
     let context = EnrollPopContext::new(
         &device,
         "acct-example",
@@ -3360,217 +3296,150 @@ fn fed_cli_enroll_registers_the_recorded_vault_push_key() {
     );
 }
 
-/// With no vault push key recorded, enroll refuses before contacting the
-/// rendezvous, names the repair, writes no file of its own, and leaves the
-/// push key files an older build kept.
 #[test]
-fn fed_cli_enroll_refuses_without_a_recorded_vault_push_key() {
-    let temp = TempDir::new("enroll-no-vault-key");
+fn fed_cli_reenrollment_mints_fresh_push_seal_key() {
+    let temp = TempDir::new("reenroll-push-seal");
     let key_path = temp.path.join("device.key");
     keygen(&key_path);
-    let legacy = write_legacy_push_seal_files(&temp.path);
-    let legacy_names = push_seal_file_names(&temp.path);
-    let store_path = temp.path.join("store.db");
-    initialize_store(&store_path);
-    let credential_path = temp.path.join("rendezvous.json");
-    // A port nothing listens on: an enroll that went ahead would fail on the
-    // connection rather than with the refusal asserted below.
-    let closed_url = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
+    let challenge = ChallengeBody {
+        challenge_id: "01HYREENROLLPUSHSEAL7Q59P7".to_string(),
+        nonce: "22".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let enroll = |store: Option<&Path>| {
-        let mut args = vec![
-            "enroll".to_string(),
-            credential_path.to_str().unwrap().to_string(),
-            "--key".to_string(),
-            key_path.to_str().unwrap().to_string(),
-            "--control-url".to_string(),
-            closed_url.clone(),
-            "--account".to_string(),
-            "acct-example".to_string(),
-            "--fake-verifier".to_string(),
-        ];
-        if let Some(store) = store {
-            args.push("--store".to_string());
-            args.push(store.to_str().unwrap().to_string());
+    let account_signing_key = AccountSigningKeyPin {
+        key_id: "acct-key-01".to_string(),
+        ed25519_pubkey_hex: "ab".repeat(32),
+    };
+    let enrollment = EnrollmentResponse {
+        device_token: "device-token-abc".to_string(),
+        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
+        account_signing_key: account_signing_key.clone(),
+        registry_snapshot: SignedEnvelope {
+            key_id: account_signing_key.key_id.clone(),
+            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::new("1").unwrap(),
+                devices: Vec::new(),
+            }),
+            sig_hex: "cd".repeat(64),
         }
-        cli_command()
-            .env_remove("FED_STORE_PATH")
-            .args(&args)
-            .output()
-            .unwrap()
+        .to_raw()
+        .unwrap(),
     };
 
-    let refused = enroll(Some(&store_path));
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success());
-    assert!(
-        stderr.contains("no vault push notification key is recorded")
-            && stderr.contains("kem:mac-push:1")
-            && stderr.contains("callosum is running"),
-        "enroll must refuse and name the repair: {stderr}"
-    );
+    let first_credential = temp.path.join("first-rendezvous.json");
+    let (first_url, first_server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
+    run_fake_enroll(&first_credential, &key_path, &first_url);
+    let first_requests = first_server.join().unwrap();
+    let first_push_seal = parse_enroll_challenge_request(&first_requests[0].body)
+        .unwrap()
+        .push_seal_pubkey_hex
+        .expect("first enrollment sends push sealing key");
 
-    let no_store = enroll(None);
-    let stderr = String::from_utf8_lossy(&no_store.stderr);
-    assert!(!no_store.status.success());
-    assert!(
-        stderr.contains("--store <store-path>"),
-        "enroll without a store must say how to name it: {stderr}"
-    );
+    let second_credential = temp.path.join("second-rendezvous.json");
+    let (second_url, second_server) = spawn_enroll_server(challenge, enrollment);
+    run_fake_enroll(&second_credential, &key_path, &second_url);
+    let second_requests = second_server.join().unwrap();
+    let second_push_seal = parse_enroll_challenge_request(&second_requests[0].body)
+        .unwrap()
+        .push_seal_pubkey_hex
+        .expect("re-enrollment sends push sealing key");
 
-    assert!(!credential_path.exists());
-    assert!(!credential_path
-        .with_extension("enroll-transition.json")
-        .exists());
-    assert_eq!(
-        push_seal_file_names(&temp.path),
-        legacy_names,
-        "a refused enroll writes no push key file and removes none"
-    );
-    for path in &legacy {
-        assert!(path.exists());
-    }
+    assert_ne!(second_push_seal, first_push_seal);
 }
 
-/// A vault that is up and answers `not_found` for the push key, as claustrum
-/// does once `kem:mac-push:1` is deleted or callosum's grant on it is removed.
-struct PushKeyNotFoundVault;
-
-#[async_trait::async_trait]
-impl LocalManagementCall for PushKeyNotFoundVault {
-    async fn call_management(
-        &self,
-        module_id: &str,
-        body: Vec<u8>,
-        _deadline: Duration,
-    ) -> Result<Vec<u8>, String> {
-        assert_eq!(module_id, "claustrum");
-        let request: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(request["method"], "credential.public_key");
-        assert_eq!(request["params"]["credential_id"], "kem:mac-push:1");
-        Ok(serde_json::to_vec(
-            &serde_json::json!({"result": {"error": {"code": "not_found", "class": "permanent"}}}),
-        )
-        .unwrap())
-    }
-}
-
-/// A recorded vault key that the vault later reports `not_found` is cleared
-/// by the running module, and enroll then refuses rather than register a
-/// public key whose private half callosum can no longer access.
 #[test]
-fn fed_cli_enroll_refuses_after_the_vault_reports_its_push_key_not_found() {
-    let temp = TempDir::new("enroll-vault-key-gone");
+fn fed_cli_enrollment_replaces_existing_push_seal_key_on_disk() {
+    let temp = TempDir::new("replace-push-seal");
     let key_path = temp.path.join("device.key");
     keygen(&key_path);
-    let store_path = temp.path.join("store.db");
-    store_with_vault_push_key(&store_path, &vault_push_public_hex());
-    {
-        let store = Arc::new(FedStore::open(&store_descriptor(&store_path)).unwrap());
-        assert!(store.vault_push_seal_key().unwrap().is_some());
-        let recorder = PushSealKeyRecorder::new(Arc::clone(&store));
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(recorder.refresh(&PushKeyNotFoundVault));
-        assert_eq!(
-            store.vault_push_seal_key().unwrap(),
-            None,
-            "not_found must clear the recorded push key"
-        );
-    }
-    let credential_path = temp.path.join("rendezvous.json");
-    // A port nothing listens on: an enroll that went ahead would fail on the
-    // connection rather than with the refusal asserted below.
-    let closed_url = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
+    let push_seal_path = key_path.with_extension("push-seal.key");
+    let old_push_seal = PushSealKeypair::generate();
+    old_push_seal.save(&push_seal_path).unwrap();
+
+    let challenge = ChallengeBody {
+        challenge_id: "01HYREPLACEPUSHSEAL7Q59P7R1F".to_string(),
+        nonce: "33".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let refused = run(&[
-        "enroll",
-        credential_path.to_str().unwrap(),
-        "--key",
-        key_path.to_str().unwrap(),
-        "--control-url",
-        &closed_url,
-        "--account",
-        "acct-example",
-        "--store",
-        store_path.to_str().unwrap(),
-        "--fake-verifier",
-    ]);
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success());
-    assert!(
-        stderr.contains("no vault push notification key is recorded"),
-        "enroll must refuse once the vault key is gone: {stderr}"
-    );
-    assert!(!credential_path.exists());
-    assert!(push_seal_file_names(&temp.path).is_empty());
-}
-
-/// After an enrollment that registered the vault key, the private push key
-/// files an older build kept beside the device key are deleted, each named.
-#[test]
-fn fed_cli_enroll_removes_legacy_push_seal_key_files_after_success() {
-    let temp = TempDir::new("enroll-legacy-cleanup");
-    let key_path = temp.path.join("device.key");
-    keygen(&key_path);
-    let legacy = write_legacy_push_seal_files(&temp.path);
-    let store_path = temp.path.join("store.db");
-    let vault_public = vault_push_public_hex();
-    store_with_vault_push_key(&store_path, &vault_public);
-    let (challenge, enrollment) = enroll_fixture("01HYREPLACEPUSHSEAL7Q59P7R1F", "33");
+    let account_signing_key = AccountSigningKeyPin {
+        key_id: "acct-key-01".to_string(),
+        ed25519_pubkey_hex: "ab".repeat(32),
+    };
+    let enrollment = EnrollmentResponse {
+        device_token: "device-token-abc".to_string(),
+        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
+        account_signing_key: account_signing_key.clone(),
+        registry_snapshot: SignedEnvelope {
+            key_id: account_signing_key.key_id.clone(),
+            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::new("1").unwrap(),
+                devices: Vec::new(),
+            }),
+            sig_hex: "cd".repeat(64),
+        }
+        .to_raw()
+        .unwrap(),
+    };
     let credential_path = temp.path.join("rendezvous.json");
     let (control_url, server) = spawn_enroll_server(challenge, enrollment);
-    let output = run_fake_enroll(&credential_path, &key_path, &control_url, &store_path);
+    run_fake_enroll(&credential_path, &key_path, &control_url);
 
     let requests = server.join().unwrap();
-    assert_eq!(
-        parse_enroll_challenge_request(&requests[0].body)
-            .unwrap()
-            .push_seal_pubkey_hex,
-        Some(vault_public)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for path in &legacy {
-        assert!(!path.exists(), "{} must be deleted", path.display());
-        assert!(
-            stdout.contains(&format!(
-                "removed old push notification key file: {}",
-                path.display()
-            )),
-            "each deletion is logged: {stdout}"
-        );
-    }
-    assert!(push_seal_file_names(&temp.path).is_empty());
-    assert!(key_path.exists(), "the device key itself is kept");
+    let new_push_seal = parse_enroll_challenge_request(&requests[0].body)
+        .unwrap()
+        .push_seal_pubkey_hex
+        .expect("enrollment sends push sealing key");
+    assert_ne!(new_push_seal, old_push_seal.public().to_hex());
+
+    let persisted_push_seal = PushSealKeypair::load(&push_seal_path).unwrap();
+    assert_eq!(persisted_push_seal.public().to_hex(), new_push_seal);
+    let push_seal_files: Vec<_> = std::fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name == "device.push-seal.key")
+        .collect();
+    assert_eq!(push_seal_files, vec!["device.push-seal.key"]);
 }
 
-/// A re-enrollment that fails at the rendezvous keeps the credential and the
-/// push key files an older build kept: nothing is cleaned up until an
-/// enrollment has registered the vault key.
 #[test]
-fn failed_reenrollment_keeps_credential_and_legacy_push_seal_key_files() {
+fn failed_reenrollment_preserves_active_push_seal_key() {
     let temp = TempDir::new("failed-reenroll");
     let key = temp.path.join("device.key");
     keygen(&key);
-    let store_path = temp.path.join("store.db");
-    store_with_vault_push_key(&store_path, &vault_push_public_hex());
+    let active = key.with_extension("push-seal.key");
     let credential = temp.path.join("credential.json");
-    let (challenge, enrollment) = enroll_fixture("first-challenge", "22");
+    let challenge = ChallengeBody {
+        challenge_id: "first-challenge".into(),
+        nonce: "22".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::from(1710000000000u64),
+    };
+    let pin = AccountSigningKeyPin {
+        key_id: "acct-key".into(),
+        ed25519_pubkey_hex: "ab".repeat(32),
+    };
+    let enrollment = EnrollmentResponse {
+        device_token: "old-token".into(),
+        token_expires_at_ms: DecimalString::from(1710003600000u64),
+        account_signing_key: pin.clone(),
+        registry_snapshot: SignedEnvelope {
+            key_id: pin.key_id,
+            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1u64),
+                devices: vec![],
+            }),
+            sig_hex: "cd".repeat(64),
+        }
+        .to_raw()
+        .unwrap(),
+    };
     let (url, server) = spawn_enroll_server(challenge, enrollment);
-    run_fake_enroll(&credential, &key, &url, &store_path);
+    run_fake_enroll(&credential, &key, &url);
     server.join().unwrap();
     let old_credential = std::fs::read(&credential).unwrap();
-    let legacy = write_legacy_push_seal_files(&temp.path);
-    let legacy_bytes: Vec<_> = legacy
-        .iter()
-        .map(|path| std::fs::read(path).unwrap())
-        .collect();
+    let old_key = std::fs::read(&active).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
@@ -3590,19 +3459,15 @@ fn failed_reenrollment_keeps_credential_and_legacy_push_seal_key_files() {
         &url,
         "--account",
         "acct-example",
-        "--store",
-        store_path.to_str().unwrap(),
         "--fake-verifier",
     ]);
     server.join().unwrap();
     assert!(!output.status.success());
-    for (path, bytes) in legacy.iter().zip(&legacy_bytes) {
-        assert_eq!(
-            std::fs::read(path).ok().as_ref(),
-            Some(bytes),
-            "failed enrollment must keep old push key files"
-        );
-    }
+    assert_eq!(
+        std::fs::read(&active).unwrap(),
+        old_key,
+        "failed enrollment must preserve active push sealing key"
+    );
     assert_eq!(std::fs::read(&credential).unwrap(), old_credential);
 }
 
@@ -4032,12 +3897,7 @@ fn stdout(args: &[&str]) -> String {
         .to_string()
 }
 
-fn run_fake_enroll(
-    credential_path: &Path,
-    key_path: &Path,
-    control_url: &str,
-    store_path: &Path,
-) -> std::process::Output {
+fn run_fake_enroll(credential_path: &Path, key_path: &Path, control_url: &str) {
     run_ok(&[
         "enroll",
         credential_path.to_str().unwrap(),
@@ -4047,10 +3907,8 @@ fn run_fake_enroll(
         control_url,
         "--account",
         "acct-example",
-        "--store",
-        store_path.to_str().unwrap(),
         "--fake-verifier",
-    ])
+    ]);
 }
 
 fn run_ok(args: &[&str]) -> std::process::Output {
