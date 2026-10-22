@@ -7422,19 +7422,21 @@ pub(crate) enum ListenerHandshakeError {
     Pairing(String),
 }
 
-pub(crate) async fn inspect_listener_stream(
-    mut stream: TcpStream,
+pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     keypair: &DeviceKeypair,
     pins: &[PublicKey],
     probe_watch: &ProbeWatch,
     source_slot: &SourceSlot,
     pairing: Option<(Arc<FedStore>, &crate::qr_pairing::TrialLimits, SocketAddr)>,
-) -> Result<Option<(PrefixedStream<TcpStream>, crate::qr_pairing::Accepted)>, ListenerHandshakeError>
-{
+) -> Result<Option<(PrefixedStream<S>, crate::qr_pairing::Accepted)>, ListenerHandshakeError> {
+    // A connection that has not delivered its first record within
+    // `LISTENER_PREFACE_TIMEOUT` is closed, releasing its half-open slots long
+    // before the 10 s handshake timeout would.
     let mut preface = [0u8; PROBE_PREFACE_BYTES];
-    stream
-        .read_exact(&mut preface)
+    tokio::time::timeout(LISTENER_PREFACE_TIMEOUT, stream.read_exact(&mut preface))
         .await
+        .map_err(|_| ListenerHandshakeError::Preface(std::io::ErrorKind::TimedOut.into()))?
         .map_err(ListenerHandshakeError::Preface)?;
     // A matching single-use nonce proves this is our requested probe, not a
     // Noise attempt. Accept-time caps still bound the socket and preface read.
@@ -7442,7 +7444,7 @@ pub(crate) async fn inspect_listener_stream(
         return Ok(None);
     }
     // A nonmatching first record has arrived: charge it to the source's
-    // fed-wire §11 msg1 rate here,
+    // fed-wire §3.4 msg1 rate here,
     // not at accept, so a connection that sends nothing costs nothing, and
     // before any Noise work is spent on an over-rate source.
     if !source_slot.charge_msg1(tokio::time::Instant::now()) {
@@ -7494,15 +7496,30 @@ pub(crate) async fn inspect_listener_stream(
 pub(crate) const LISTENER_HALF_OPEN_CAP: usize = 32;
 /// Per-source cap on connections in their preface/handshake phase. This, not
 /// the msg1 rate, is what stops one source parking silent connections in
-/// every process-wide slot. 8 leaves room for a phone dialer that TCP-probes
-/// up to 5 candidate addresses in parallel.
-pub(crate) const LISTENER_SOURCE_HALF_OPEN_CAP: u32 = 8;
-/// Sustained handshake rate allowed per source: fed-wire §11 "msg1 rate
+/// every process-wide slot. 5 is exactly the fan-out of a phone dialer that
+/// TCP-probes up to 5 candidate addresses in parallel from one source address.
+/// It is kept a small fraction of `LISTENER_HALF_OPEN_CAP`: filling all 32
+/// slots takes 7 sources (4 sources hold at most 20), and each silent
+/// connection is closed after `LISTENER_PREFACE_TIMEOUT`, so they must keep
+/// reconnecting to hold the slots.
+pub(crate) const LISTENER_SOURCE_HALF_OPEN_CAP: u32 = 5;
+/// How long an accepted connection may take to deliver its first 32 bytes
+/// (Noise msg1, or a reachability-probe preface) before it is closed
+/// unanswered. Dialers write msg1 as soon as their TCP connect completes
+/// (this crate's `initiate` in fed-core's transport; the iOS client within a
+/// millisecond), so a legitimate first record arrives one network trip after
+/// accept. On a lossy cellular path a lost msg1 segment waits for TCP's
+/// retransmission timeout, which can approach a second; 3 s leaves room for
+/// that. It stays well inside the fed-wire §3.4 budget of 10 s from accept
+/// to handshake completion (`HANDSHAKE_TIMEOUT`), which still bounds the rest
+/// of the handshake.
+pub(crate) const LISTENER_PREFACE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Sustained handshake rate allowed per source: fed-wire §3.4 "msg1 rate
 /// limit: 6/min, burst 12 per source IP", enforced by the responder when the
 /// first record arrives.
 pub(crate) const MSG1_RATE_PER_MINUTE: u32 = 6;
 /// msg1s a source may send back to back before the per-minute rate applies
-/// (fed-wire §11).
+/// (fed-wire §3.4).
 pub(crate) const MSG1_RATE_BURST: u32 = 12;
 /// Most sources the listener tracks at once. Each entry is a few dozen bytes,
 /// so 4096 entries stay well under a megabyte, while far exceeding the number
@@ -7544,10 +7561,12 @@ where
 ///
 /// Handshake failures and attributed probes close without sending a wire
 /// response, as required by the transport protocol. Each accept runs in its own
-/// task so a slow-loris preface or handshake cannot block the accept loop; one
-/// timeout and the global half-open cap bound both. Before the global cap, each
-/// source is held to its own half-open cap so one source cannot occupy every
-/// slot, and each first record is charged to the fed-wire §11 msg1 rate.
+/// task so a slow-loris preface or handshake cannot block the accept loop. A
+/// connection that has not sent its first record within
+/// `LISTENER_PREFACE_TIMEOUT` is closed; the whole handshake is bounded by
+/// `HANDSHAKE_TIMEOUT`, and both by the global half-open cap. Before the global cap, each source is held to its own
+/// half-open cap so a few sources cannot occupy every slot, and each first
+/// record is charged to the fed-wire §3.4 msg1 rate.
 pub async fn run_listener(
     listener: TcpListener,
     keypair: Arc<DeviceKeypair>,

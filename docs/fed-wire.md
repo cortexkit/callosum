@@ -735,8 +735,11 @@ Notices the serving side wrote before it read the `unsubscribe` may still arrive
 | catalog processing bytes process-wide (r6) | documented bound across all peers; excess backpressured | receiver-local (§7.2 Class B) |
 | aggregate re-exported modules across peers (r6) | receiver-local budget; incumbents preserved | receiver-local (§7.2 Class B) |
 | handshake timeout | 10 s | constant |
-| msg1 rate limit | 6/min, burst 12 per source IP | responder |
+| first-record (preface) timeout | 3 s from accept to the connection's first 32 bytes; dialers send msg1 as soon as the TCP connect completes, so this closes only silent or trickling connections, unanswered | responder |
+| msg1 rate limit | 6/min, burst 12 per source (an IPv4 address, or an IPv6 /64; an IPv4-mapped IPv6 address is its IPv4 address) | responder |
 | concurrent half-open handshakes | 32 global | responder |
+| concurrent half-open handshakes per source | 5, same source keying, checked before the global cap | responder |
+| sources tracked for the per-source limits | 4096, of which at most 64 IPv6 /64s from one /48; at the cap a new source is refused unless an idle source with a full msg1 bucket can be forgotten | responder |
 | established sessions per peer key | 2 (simultaneous dial or a successor arriving while a rotation-byed session closes; the byed session is not established) | both |
 | pre-auth memory | 1 outer-record buffer per half-open conn | responder |
 | fed-frame assembly timeout | 60 s per frame | both |
