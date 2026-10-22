@@ -1,6 +1,7 @@
 //! Listener-side attribution for externally requested WAN reachability probes.
 
 use std::{
+    future::Future,
     io,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -30,13 +31,40 @@ pub struct ProbeWatch {
     armed: Arc<Mutex<Option<ArmedProbe>>>,
 }
 
+/// One armed attribution window. Awaiting it resolves when the listener sees
+/// the matching knock. Dropping it ends the window, so a caller that is
+/// cancelled or times out mid-probe can never leave the listener's only slot
+/// armed: nothing else expires an arm, and a stuck slot would refuse every
+/// later probe until the process restarts.
+pub struct ProbeArm {
+    watch: ProbeWatch,
+    nonce: [u8; PROBE_NONCE_BYTES],
+    knocked: oneshot::Receiver<()>,
+}
+
+impl Future for ProbeArm {
+    type Output = Result<(), oneshot::error::RecvError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.knocked).poll(cx)
+    }
+}
+
+impl Drop for ProbeArm {
+    fn drop(&mut self) {
+        self.watch.disarm(&self.nonce);
+    }
+}
+
 impl ProbeWatch {
     /// Arms one nonce. A listener cannot attribute overlapping probe windows.
+    /// The window stays open until the returned arm is dropped or the
+    /// matching knock arrives.
     pub fn arm(
         &self,
         nonce: [u8; PROBE_NONCE_BYTES],
         armed_at: Instant,
-    ) -> Result<oneshot::Receiver<()>, String> {
+    ) -> Result<ProbeArm, String> {
         let (tx, rx) = oneshot::channel();
         let mut armed = self
             .armed
@@ -50,7 +78,11 @@ impl ProbeWatch {
             armed_at,
             tx,
         });
-        Ok(rx)
+        Ok(ProbeArm {
+            watch: self.clone(),
+            nonce,
+            knocked: rx,
+        })
     }
 
     /// Ends this nonce's attribution window without disturbing a later arm.
@@ -76,7 +108,7 @@ impl ProbeWatch {
         let Some(probe) = armed.as_ref() else {
             return false;
         };
-        if preface[PROBE_MAGIC.len()..] != probe.nonce {
+        if !nonce_matches(&preface[PROBE_MAGIC.len()..], &probe.nonce) {
             return false;
         }
         let probe = armed.take().expect("armed probe was checked");
@@ -88,6 +120,20 @@ impl ProbeWatch {
         );
         true
     }
+}
+
+/// Compares a received nonce with the armed one in time that does not depend
+/// on where the first differing byte is, so response timing cannot be used to
+/// guess the nonce byte by byte. The fold visits every byte; `black_box` keeps
+/// the optimizer from turning it back into an early-exit comparison.
+fn nonce_matches(received: &[u8], armed: &[u8; PROBE_NONCE_BYTES]) -> bool {
+    if received.len() != armed.len() {
+        return false;
+    }
+    let difference = received.iter().zip(armed).fold(0u8, |acc, (left, right)| {
+        acc | std::hint::black_box(left ^ right)
+    });
+    std::hint::black_box(difference) == 0
 }
 
 /// Replays bytes consumed for probe attribution before delegating to the

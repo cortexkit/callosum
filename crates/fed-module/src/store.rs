@@ -7183,7 +7183,21 @@ impl FedStore {
         let port = i64::from(*port);
         let verified_unix_ms = decimal_sql_value(*verified_unix_ms, "verified_unix_ms")?;
         let expires_unix_ms = decimal_sql_value(*expires_unix_ms, "expires_unix_ms")?;
+        // One day past expiry: a restart within a day still finds the row.
+        const WAN_VERDICT_EXPIRED_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+        // An expired verdict is still read for a while: after a restart its
+        // lifetime tells the mapping controller how many probes had already
+        // missed. Past that use it is dead weight, one row per network ever
+        // joined, so each upsert deletes rows that expired more than
+        // `WAN_VERDICT_EXPIRED_RETENTION_MS` before this verdict. The table is
+        // tiny, so the unindexed scan costs nothing.
+        let stale_before = verified_unix_ms.saturating_sub(WAN_VERDICT_EXPIRED_RETENTION_MS);
         self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM wan_reachability_verdicts
+                 WHERE expires_unix_ms < ?1 AND fingerprint != ?2",
+                rusqlite::params![stale_before, fingerprint.as_slice()],
+            )?;
             conn.execute(
                 "INSERT INTO wan_reachability_verdicts
                     (fingerprint, verdict, observed_ip, port, verified_unix_ms, expires_unix_ms)
