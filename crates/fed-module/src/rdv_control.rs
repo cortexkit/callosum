@@ -2567,6 +2567,15 @@ impl CandidateSet {
             .collect()
     }
 
+    /// LAN addresses for the local inventory, preferring the OS default-route interface.
+    pub fn devices_read_lan_addrs(&self) -> Vec<String> {
+        let addrs = self.lan_addrs();
+        let Ok(table) = enumerate_interface_table() else {
+            return addrs;
+        };
+        prioritize_default_route_addresses(addrs, &table.default_interface, &table.interfaces)
+    }
+
     fn empty() -> Self {
         Self {
             listen_port: 0,
@@ -3343,6 +3352,41 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
         interfaces,
         default_net::get_default_interface().map(|i| i.name),
     )
+}
+
+fn prioritize_default_route_addresses(
+    addresses: Vec<String>,
+    default_interface: &str,
+    interfaces: &[InterfaceRecord],
+) -> Vec<String> {
+    if default_interface.is_empty() {
+        return addresses;
+    }
+    let Some(default_addresses) = interfaces
+        .iter()
+        .find(|interface| interface.name == default_interface)
+        .map(|interface| interface.addresses.iter().copied().collect::<HashSet<_>>())
+    else {
+        return addresses;
+    };
+    if default_addresses.is_empty() {
+        return addresses;
+    }
+
+    let mut preferred = Vec::new();
+    let mut remaining = Vec::new();
+    for address in addresses {
+        if address
+            .parse::<SocketAddr>()
+            .is_ok_and(|socket_addr| default_addresses.contains(&socket_addr.ip()))
+        {
+            preferred.push(address);
+        } else {
+            remaining.push(address);
+        }
+    }
+    preferred.extend(remaining);
+    preferred
 }
 
 fn interface_table_with_optional_default(
@@ -4311,6 +4355,10 @@ pub(crate) use tests::{install_test_logger, test_records_since};
 
 #[cfg(test)]
 mod tests {
+    mod devices_read_lan_order {
+        include!("rdv_control_devices_read_tests.rs");
+    }
+
     mod snapshot_retention {
         include!("rdv_snapshot_retention_tests.rs");
     }

@@ -1198,15 +1198,21 @@ Tunnel, carrier, transition time and live subscription count use the same
 `fed_suspended` membership labels become closed reasons); `carrier` (`direct|relay`) is
 absent without an active session. A roster-only peer without a runtime reports
 `closed:not_running`, transition time `0` (no recorded transition), no carrier,
-and zero subscriptions. `last_seen_unix_ms` is null until the session driver
+and zero subscriptions. `since_unix_ms` is the live tunnel transition time, not a
+pairing date; the roster does not persist a per-peer pairing timestamp.
+`last_seen_unix_ms` is null until the session driver
 authenticates a nonempty inbound record; it updates even when that record's
 plaintext ends partway through a Fed frame, excludes idle/outbound/empty/rejected
 records, and survives reconnects and tunnel
 state changes in memory. It is not persisted across process restarts.
 
 `self.listen_addr` is the actual bound socket (null without a listener), and
-`lan_addrs` comes from the existing candidate-advertisement watch. Rendezvous and
-WAN values preserve health's JSON types. `watch_ops_offered` counts management
+`lan_addrs` comes from the existing candidate-advertisement watch. In this reply
+only, addresses on the OS-reported default-route interface come first; all other
+addresses retain their existing order. If the default route or its interface
+cannot be read, the existing order is preserved. This presentation order does
+not change candidate advertisement or mDNS publication. Rendezvous and WAN
+values preserve health's JSON types. `watch_ops_offered` counts management
 queries marked `watch` in the current local catalog; it is omitted when no
 successful catalog is available, rather than inventing a zero. There is no
 existing aggregate relay-connection source, so `relay_connected` is omitted.
