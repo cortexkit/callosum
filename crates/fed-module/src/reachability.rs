@@ -50,6 +50,13 @@ impl Future for ProbeArm {
     }
 }
 
+impl ProbeArm {
+    /// Whether the matching knock has already arrived, without waiting.
+    pub fn try_recv(&mut self) -> Result<(), oneshot::error::TryRecvError> {
+        self.knocked.try_recv()
+    }
+}
+
 impl Drop for ProbeArm {
     fn drop(&mut self) {
         self.watch.disarm(&self.nonce);
