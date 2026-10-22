@@ -3453,6 +3453,7 @@ mod tests {
     // the drain open.
     #[tokio::test]
     async fn the_daemon_drain_ends_every_subscription_draining() {
+        let mark = crate::rdv_control::install_test_logger();
         let mut fixture = Fixture::new(16);
         fixture.open(1).await;
         fixture.open(2).await;
@@ -3468,6 +3469,19 @@ mod tests {
         }
         ended.sort_unstable();
         assert_eq!(ended, [1, 2]);
+        let mut draining_logs: Vec<_> = fixture
+            .log_lines(mark)
+            .into_iter()
+            .filter(|line| line.contains("reason=draining"))
+            .collect();
+        draining_logs.sort();
+        assert_eq!(
+            draining_logs,
+            vec![
+                fixture.end_line(1, END_DRAINING),
+                fixture.end_line(2, END_DRAINING)
+            ]
+        );
         fixture.subscribe(3).await;
         fixture.expect_refused(3, FED_TARGET_UNAVAILABLE).await;
         fixture.cleanup();

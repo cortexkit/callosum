@@ -6987,6 +6987,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_closed_unary_dispatch_is_reported_at_its_callsite() {
+        let mark = crate::rdv_control::install_test_logger();
+        let (consumer, mut daemon) =
+            crate::subc::scripted_daemon::start("route-close-callsite").await;
+        consumer.spawn_control_push_logger();
+        let identity = subc_protocol::BindIdentity::new(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            "fed".to_string(),
+            "route-close-callsite-test".to_string(),
+        );
+        let dispatch = Arc::new(crate::subc::PeerDispatch::new(consumer, identity));
+        let module = "route-close-callsite-771902";
+        let profile = profile_with_expose(&format!(
+            r#"{{ "module": "{module}", "tool": "stub_echo" }}"#
+        ));
+        let peer = &profile.peers[0];
+        let (store, dir) = temp_store("route-close-callsite");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        let mut inbound = call(1, module, "stub_echo");
+        inbound.authority_snapshot.static_expose = Arc::from([ExposeEntry::Tool {
+            module: module.to_string(),
+            tool: "stub_echo".to_string(),
+        }]);
+        fwd.on_call(peer, inbound).await;
+        let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+        assert_eq!(
+            request.header.channel,
+            crate::subc::scripted_daemon::FIRST_ROUTE_CHANNEL
+        );
+
+        let marker = "route-close-callsite-warning-771902";
+        let closed = json!({
+            "abandoned": 0,
+            "channels": [request.header.channel],
+            "drained": false,
+            "module_id": module,
+            "op": "route.closed",
+            "reason": "restart",
+            "terminal": false,
+            "test_marker": marker
+        });
+        daemon.send(crate::subc::scripted_daemon::reply(
+            subc_protocol::FrameType::Push,
+            0,
+            0,
+            0,
+            serde_json::to_vec(&closed).unwrap(),
+        ));
+        let close_record = tokio::time::timeout(TERMINAL_HANG_GUARD, async {
+            loop {
+                if let Some(record) = crate::rdv_control::test_records_since(mark)
+                    .into_iter()
+                    .find(|record| record.target == "subc" && record.message.contains(marker))
+                {
+                    break record;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the route.closed notice is logged while the call is pending");
+        assert_eq!(close_record.level, tracing::Level::INFO);
+        assert!(rx.try_recv().is_err(), "the call has not ended yet");
+
+        daemon.send(crate::subc::scripted_daemon::reply(
+            subc_protocol::FrameType::Goodbye,
+            request.header.channel,
+            request.header.epoch,
+            0,
+            Vec::new(),
+        ));
+        let terminal = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
+            .await
+            .expect("the route-close outcome reaches the peer")
+            .expect("the forwarder writes one terminal");
+        assert_eq!(error_code(&terminal), FED_DISPATCH_AMBIGUOUS);
+        let audit = audit_records(&dir, &effect(1));
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].0, "allowed");
+        assert_eq!(audit[0].1.as_deref(), Some(FED_DISPATCH_AMBIGUOUS));
+
+        let records = crate::rdv_control::test_records_since(mark);
+        let warning = records
+            .iter()
+            .find(|record| {
+                record.target == "forwarder"
+                    && record
+                        .message
+                        .contains(&format!("dispatch outcome ambiguous for {module}"))
+            })
+            .expect("the route-close loss is reported at the dispatch site");
+        assert_eq!(warning.level, tracing::Level::WARN);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn ledgered_dispatch_unavailable_is_non_settling_ambiguous() {
         assert_ledgered_dispatch_failure_is_ambiguous(
             "ledger-unavailable",

@@ -733,31 +733,6 @@ impl DroppedFrameReport {
     }
 }
 
-/// Whether a daemon route-lifecycle push reports work that did not finish.
-///
-/// A `route.closed` body carries the daemon's own account of the drain
-/// (subc-control `ControlPush::RouteClosed`). `drained` is the result of the
-/// wait for requests on live routes to finish: false means requests in flight
-/// on those routes may have been lost. `abandoned` counts something else:
-/// pending `route.bind` relays forced down before that wait, which `drained`
-/// does not cover. Either means a caller's work did not finish (a request lost
-/// mid-flight, or a route that never got bound), so the line deserves to stand
-/// out from the ordinary clean restart that produces
-/// `abandoned: 0, drained: true`.
-///
-/// Absent fields read as "not reported", never as a problem: `route.closing`
-/// carries neither field, and refusing to interpret a shape this code does not
-/// recognise is what keeps a future op from being logged as a failure because
-/// it omitted a key.
-fn control_push_lost_work(body: &serde_json::Value) -> bool {
-    let abandoned_work = body
-        .get("abandoned")
-        .and_then(serde_json::Value::as_u64)
-        .is_some_and(|abandoned| abandoned > 0);
-    let closed_without_draining = body.get("drained") == Some(&serde_json::Value::Bool(false));
-    abandoned_work || closed_without_draining
-}
-
 /// Whether a daemon control push announces that routes are ending.
 ///
 /// The daemon sends `route.closing` when it starts taking a module's routes
@@ -803,11 +778,11 @@ impl ConsumerDispatchShared {
                 if is_route_ending_notice(&push.op) {
                     route_endings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if control_push_lost_work(&push.body) {
-                    tracing::warn!(target: "subc", "daemon control push: op={} body={}", push.op, push.body);
-                } else {
-                    tracing::info!(target: "subc", "daemon control push: op={} body={}", push.op, push.body);
-                }
+                // `drained` covers every caller's requests, and `abandoned`
+                // covers only unanswered route binds, so neither attributes a
+                // loss to callosum. A request cut on our route is reported at
+                // its call site; keep the daemon's full account here as context.
+                tracing::info!(target: "subc", "daemon control push: op={} body={}", push.op, push.body);
             }
         });
     }
@@ -1658,68 +1633,6 @@ pub(crate) mod scripted_daemon {
 
 #[cfg(test)]
 mod tests {
-
-    /// The two bodies below are verbatim from a live daemon restart, so the
-    /// field names and types are observed rather than assumed.
-    ///
-    /// A clean restart must stay quiet. Escalating it would put a WARN in the
-    /// log every time any module reloads, and a warning that fires on the
-    /// ordinary case is one nobody reads on the day it means something.
-    ///
-    /// MUTATION: test `.is_some()` instead of `> 0` on `abandoned`.
-    #[test]
-    fn a_clean_route_close_is_not_lost_work() {
-        let closing = serde_json::json!({
-            "module_id": "prefrontal-core",
-            "op": "route.closing",
-            "reason": "restart"
-        });
-        let closed_clean = serde_json::json!({
-            "abandoned": 0,
-            "drained": true,
-            "excluded_subscriptions": 0,
-            "module_id": "prefrontal-core",
-            "op": "route.closed",
-            "reason": "restart",
-            "terminal": false
-        });
-        assert!(!control_push_lost_work(&closing));
-        assert!(!control_push_lost_work(&closed_clean));
-    }
-
-    /// Either signal alone means a caller's work did not finish: `abandoned`
-    /// counts pending `route.bind` relays forced down, and `drained: false`
-    /// means requests in flight on live routes may have been lost.
-    ///
-    /// MUTATION: drop either arm of the disjunction; one case stops escalating.
-    #[test]
-    fn abandoned_work_or_an_undrained_close_escalates() {
-        let abandoned = serde_json::json!({
-            "abandoned": 3, "drained": true, "op": "route.closed"
-        });
-        let undrained = serde_json::json!({
-            "abandoned": 0, "drained": false, "op": "route.closed"
-        });
-        assert!(control_push_lost_work(&abandoned));
-        assert!(control_push_lost_work(&undrained));
-    }
-
-    /// An op this code does not recognise must not be reported as a failure
-    /// merely for omitting keys. The daemon may add ops before this reader is
-    /// updated, and "shape I cannot interpret" is not evidence of lost work --
-    /// treating absence as `drained: false` would escalate every one of them.
-    ///
-    /// MUTATION: read absent `drained` as false (`!= Some(&Value::Bool(true))`).
-    #[test]
-    fn an_unrecognised_body_is_not_reported_as_lost_work() {
-        assert!(!control_push_lost_work(&serde_json::json!({
-            "op": "route.something_new",
-            "module_id": "prefrontal-core"
-        })));
-        assert!(!control_push_lost_work(&serde_json::json!({})));
-        assert!(!control_push_lost_work(&serde_json::Value::Null));
-    }
-
     /// The delta must be per-counter and must not report a cumulative value as
     /// a fresh drop. A reader that logs `current` instead of `current.since(previous)`
     /// re-reports every historical drop on every tick, which reads as a storm
@@ -1900,9 +1813,110 @@ mod tests {
         assert_eq!(levels(&report), vec![tracing::Level::WARN]);
     }
 
-    /// Through the real SDK: the daemon's `route.closed` notice is a route
-    /// ending, so a frame dropped for one of the routes it closed is late,
-    /// not a warning.
+    /// Through the real SDK, a module-wide undrained close stays INFO when
+    /// callosum has no request on any of the channels in the notice.
+    #[tokio::test]
+    async fn route_closed_with_module_wide_loss_is_info_when_callosum_has_no_request() {
+        let mark = crate::rdv_control::install_test_logger();
+        let (dispatch, daemon) = scripted_daemon::start("route-closed-no-callosum-request").await;
+        dispatch.spawn_control_push_logger();
+        let marker = "route-closed-module-wide-drain-91937";
+        let closed = json!({
+            "abandoned": 2,
+            "channels": [5],
+            "drained": false,
+            "module_id": "callosum",
+            "op": "route.closed",
+            "reason": marker,
+            "terminal": false
+        });
+        daemon.send(scripted_daemon::reply(
+            FrameType::Push,
+            0,
+            0,
+            0,
+            serde_json::to_vec(&closed).unwrap(),
+        ));
+        let record = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(record) = crate::rdv_control::test_records_since(mark)
+                    .into_iter()
+                    .find(|record| record.target == "subc" && record.message.contains(marker))
+                {
+                    break record;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the route.closed notice is logged");
+        assert_eq!(record.level, tracing::Level::INFO);
+        assert!(record.message.contains("\"drained\":false"));
+        assert!(record.message.contains("\"abandoned\":2"));
+    }
+
+    #[tokio::test]
+    async fn route_closed_after_an_ended_subscription_stays_info() {
+        let mark = crate::rdv_control::install_test_logger();
+        let (dispatch, mut daemon) =
+            scripted_daemon::start("route-closed-after-ended-subscription").await;
+        dispatch.spawn_control_push_logger();
+        let mut subscription = dispatch
+            .subscribe_management(
+                "subc-ended-watch-test",
+                own_key_bind_identity(),
+                b"{}".to_vec(),
+            )
+            .await
+            .expect("the scripted management subscription opens");
+        let request = daemon.next_of(FrameType::Request).await;
+        daemon.send(scripted_daemon::reply(
+            FrameType::StreamEnd,
+            request.header.channel,
+            request.header.epoch,
+            request.header.corr,
+            Vec::new(),
+        ));
+        assert!(matches!(
+            subscription.closed().await,
+            crate::subscription::ModuleWatchEnd::Completed
+        ));
+        drop(subscription);
+
+        let marker = "route-closed-after-ended-watch-621044";
+        let closed = json!({
+            "abandoned": 0,
+            "channels": [request.header.channel],
+            "drained": false,
+            "module_id": "subc-ended-watch-test",
+            "op": "route.closed",
+            "reason": "restart",
+            "terminal": false,
+            "test_marker": marker
+        });
+        daemon.send(scripted_daemon::reply(
+            FrameType::Push,
+            0,
+            0,
+            0,
+            serde_json::to_vec(&closed).unwrap(),
+        ));
+        let record = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(record) = crate::rdv_control::test_records_since(mark)
+                    .into_iter()
+                    .find(|record| record.target == "subc" && record.message.contains(marker))
+                {
+                    break record;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the route.closed notice is logged after the subscription end");
+        assert_eq!(record.level, tracing::Level::INFO);
+    }
+
     #[tokio::test]
     async fn a_daemon_route_closed_notice_explains_a_late_route_frame() {
         let (dispatch, daemon) = scripted_daemon::start("route-closed").await;
