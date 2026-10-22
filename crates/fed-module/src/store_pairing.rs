@@ -17,10 +17,165 @@ fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Stri
         .optional()?
         .flatten();
     match path {
-        Some(path) => crate::rdv_control::selected_qr_credential_binding(Path::new(&path))
+        Some(path) => credential_binding(Path::new(&path))
             .map_err(|error| sql_error(StoreError::Backend(error))),
         None => Ok(None),
     }
+}
+
+/// A credential file modified more recently than this is read again on every
+/// lookup.
+/// File timestamps are coarse (one kernel tick on Linux, up to two seconds on
+/// some filesystems), so two writes in the same tick can leave the size and
+/// timestamps identical. Once the file has been still for longer than that,
+/// any later write must change a timestamp, and the stamp comparison sees it.
+const CREDENTIAL_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// The daemon and the CLI each select one credential; the bound only keeps a
+/// process that is handed many paths (a test binary) from growing the map.
+const CREDENTIAL_CACHE_PATHS: usize = 64;
+
+/// What the file system says about a credential file without reading it. Any
+/// rewrite, replacement (rename gives a new inode), chmod or chown changes at
+/// least one field.
+#[derive(Clone, PartialEq, Eq)]
+struct CredentialStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64, u32, u32),
+    #[cfg(unix)]
+    changed: std::time::SystemTime,
+}
+
+impl CredentialStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.uid(),
+            ),
+            #[cfg(unix)]
+            changed: std::time::UNIX_EPOCH
+                + std::time::Duration::new(
+                    u64::try_from(metadata.ctime()).unwrap_or(0),
+                    u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
+                ),
+        })
+    }
+
+    /// True when the modification time is old enough, measured at `read_at`,
+    /// that a content write after `read_at` can't reproduce it. The change
+    /// time needs no such wait: the content write that would reuse it also
+    /// moves the modification time.
+    fn settled(&self, read_at: std::time::SystemTime) -> bool {
+        self.modified.is_some_and(|modified| {
+            read_at
+                .duration_since(modified)
+                .is_ok_and(|age| age >= CREDENTIAL_SETTLE)
+        })
+    }
+}
+
+struct CachedBinding {
+    stamp: CredentialStamp,
+    binding: Option<String>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct CredentialBindings {
+    uses: u64,
+    paths: std::collections::HashMap<std::path::PathBuf, CachedBinding>,
+}
+
+static CREDENTIAL_BINDINGS: std::sync::LazyLock<Mutex<CredentialBindings>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn credential_bindings() -> std::sync::MutexGuard<'static, CredentialBindings> {
+    CREDENTIAL_BINDINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The account binding of the selected credential. Every QR lookup needs it,
+/// including each failed trial and each poll of a watched window; deriving it
+/// means reading, parsing and hashing the file. The derived value is reused
+/// while the file's stamp is unchanged and settled, so a lookup costs one
+/// `stat`. The stamp is taken before the read: a write racing the read leaves
+/// the old stamp on the entry, and the next lookup reads again.
+fn credential_binding(path: &Path) -> Result<Option<String>, String> {
+    let Some(stamp) = CredentialStamp::read(path) else {
+        // Missing or unreadable: the uncached path decides which, as before.
+        return read_credential_binding(path);
+    };
+    {
+        let mut cache = credential_bindings();
+        cache.uses += 1;
+        let uses = cache.uses;
+        if let Some(entry) = cache.paths.get_mut(path) {
+            if entry.stamp == stamp {
+                entry.last_used = uses;
+                return Ok(entry.binding.clone());
+            }
+        }
+    }
+    let read_at = std::time::SystemTime::now();
+    let binding = read_credential_binding(path)?;
+    let mut cache = credential_bindings();
+    if !stamp.settled(read_at) {
+        cache.paths.remove(path);
+        return Ok(binding);
+    }
+    if !cache.paths.contains_key(path) && cache.paths.len() >= CREDENTIAL_CACHE_PATHS {
+        let oldest = cache
+            .paths
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(path, _)| path.clone());
+        if let Some(oldest) = oldest {
+            cache.paths.remove(&oldest);
+        }
+    }
+    let last_used = cache.uses;
+    cache.paths.insert(
+        path.to_path_buf(),
+        CachedBinding {
+            stamp,
+            binding: binding.clone(),
+            last_used,
+        },
+    );
+    Ok(binding)
+}
+
+fn read_credential_binding(path: &Path) -> Result<Option<String>, String> {
+    #[cfg(test)]
+    CREDENTIAL_READS.with(|reads| reads.set(reads.get() + 1));
+    crate::rdv_control::selected_qr_credential_binding(path)
+}
+
+/// Selecting a credential always derives its binding from the file again.
+fn forget_credential_binding(path: &Path) {
+    credential_bindings().paths.remove(path);
+}
+
+#[cfg(test)]
+thread_local! {
+    static CREDENTIAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Credential files this thread has read and parsed to derive a binding.
+#[cfg(test)]
+pub(crate) fn credential_reads_for_test() -> usize {
+    CREDENTIAL_READS.with(std::cell::Cell::get)
 }
 
 fn bound(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
@@ -118,39 +273,51 @@ fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Opti
     query_window(conn, id, None)
 }
 
+/// The columns `window_row` maps, in its order.
+macro_rules! window_columns {
+    () => {
+        "id, psk, device_class, expose_group, expires_at_ms, state,
+         peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials"
+    };
+}
+
+fn window_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QrWindow> {
+    let hex: Option<String> = row.get(6)?;
+    let peer = hex
+        .map(|hex| PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose()?;
+    let psk: Vec<u8> = row.get(1)?;
+    Ok(QrWindow {
+        id: row.get(0)?,
+        psk: psk.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        class: row.get(2)?,
+        group: row.get(3)?,
+        expires_at_ms: row.get(4)?,
+        state: row.get(5)?,
+        peer,
+        source: row.get(7)?,
+        name: row.get(8)?,
+        claimed_at_ms: row.get(9)?,
+        words_hash: row.get(10)?,
+        failed_trials: row.get(11)?,
+    })
+}
+
 fn query_window(
     conn: &rusqlite::Connection,
     id: Option<i64>,
     usable_after: Option<u64>,
 ) -> rusqlite::Result<Option<QrWindow>> {
     conn.query_row(
-        "SELECT id, psk, device_class, expose_group, expires_at_ms, state,
-                peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials
-         FROM qr_pairing_windows WHERE id = COALESCE(?1, (SELECT MAX(id) FROM qr_pairing_windows))
+        concat!(
+            "SELECT ",
+            window_columns!(),
+            " FROM qr_pairing_windows WHERE id = COALESCE(?1, (SELECT MAX(id) FROM qr_pairing_windows))
              AND (?2 IS NULL OR (state = 'open' AND expires_at_ms > ?2))
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY id DESC LIMIT 1"
+        ),
         rusqlite::params![id, usable_after],
-        |row| {
-            let hex: Option<String> = row.get(6)?;
-            let peer = hex
-                .map(|hex| PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery))
-                .transpose()?;
-            let psk: Vec<u8> = row.get(1)?;
-            Ok(QrWindow {
-                id: row.get(0)?,
-                psk: psk.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                class: row.get(2)?,
-                group: row.get(3)?,
-                expires_at_ms: row.get(4)?,
-                state: row.get(5)?,
-                peer,
-                source: row.get(7)?,
-                name: row.get(8)?,
-                claimed_at_ms: row.get(9)?,
-                words_hash: row.get(10)?,
-                failed_trials: row.get(11)?,
-            })
-        },
+        window_row,
     )
     .optional()
 }
@@ -195,21 +362,101 @@ fn audit(
     Ok(())
 }
 
+/// Active windows that `expire` retires: every one when `?2` (a replacement or
+/// a lost account binding) is true, otherwise those past their lifetime or
+/// their 120 s pending deadline at `?1`. The read-only due check runs the same
+/// text, so a poll escalates to a write exactly when `expire` has work.
+macro_rules! due_windows {
+    () => {
+        "state IN ('open','claimed','pending') AND
+        (?2 OR (state = 'open' AND expires_at_ms <= ?1) OR (state IN ('claimed','pending') AND claimed_at_ms + 120000 <= ?1))"
+    };
+}
+
 fn expire(tx: &rusqlite::Transaction<'_>, now: u64, replace: bool) -> rusqlite::Result<()> {
-    let mut statement = tx.prepare("SELECT id FROM qr_pairing_windows WHERE state IN ('open','claimed','pending') AND
-        (?2 OR (state = 'open' AND expires_at_ms <= ?1) OR (state IN ('claimed','pending') AND claimed_at_ms + 120000 <= ?1))")?;
-    let ids = statement
-        .query_map(rusqlite::params![now, replace], |row| row.get::<_, i64>(0))?
+    // One statement retires and returns every due window. `audit` reads only
+    // the peer and source, which the update leaves as they were.
+    let mut expired = tx
+        .prepare_cached(concat!(
+            "UPDATE qr_pairing_windows SET state = 'expired', psk = zeroblob(32) WHERE ",
+            due_windows!(),
+            " RETURNING ",
+            window_columns!()
+        ))?
+        .query_map(rusqlite::params![now, replace], window_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        let row = window(tx, Some(id))?.ok_or(rusqlite::Error::InvalidQuery)?;
-        tx.execute(
-            "UPDATE qr_pairing_windows SET state = 'expired', psk = zeroblob(32) WHERE id = ?1",
-            [id],
-        )?;
-        audit(tx, &row, "expired", &typed_words_audit_hash(""), now)?;
+    // RETURNING order is unspecified; chain the audit rows by window id.
+    expired.sort_by_key(|row| row.id);
+    for row in &expired {
+        audit(tx, row, "expired", &typed_words_audit_hash(""), now)?;
     }
     Ok(())
+}
+
+/// Whether `invalidate` followed by `expire` would change anything at `now`:
+/// the account binding no longer matches and there is still a snapshot or an
+/// active window to retire, or some active window is due. Only reads.
+fn retirement_due(conn: &rusqlite::Connection, now: u64) -> rusqlite::Result<bool> {
+    let unbound = !bound(conn)?;
+    if unbound
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM qr_account_snapshot)
+                 OR EXISTS(SELECT 1 FROM qr_account_devices)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
+    conn.prepare_cached(concat!(
+        "SELECT EXISTS(SELECT 1 FROM qr_pairing_windows WHERE ",
+        due_windows!(),
+        ")"
+    ))?
+    .query_row(rusqlite::params![now, unbound], |row| row.get(0))
+}
+
+/// Read a window as `invalidate`, `expire` and `window` would leave it,
+/// without taking the write lock unless that retirement has work to do.
+/// Pollers call this every 200 ms for as long as a window is watched; nearly
+/// every tick finds nothing due, and a write transaction per tick would make
+/// each one queue behind the store's writers. `then` runs in the same
+/// transaction, so its reads see the same snapshot as the window.
+fn settled_window<T>(
+    conn: &rusqlite::Connection,
+    id: i64,
+    now: u64,
+    then: impl Fn(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<(Option<QrWindow>, T)> {
+    {
+        let read = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+        if !retirement_due(&read, now)? {
+            let row = window(&read, Some(id))?;
+            let extra = then(&read)?;
+            read.commit()?;
+            return Ok((row, extra));
+        }
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    invalidate(&tx, now)?;
+    expire(&tx, now, false)?;
+    let row = window(&tx, Some(id))?;
+    let extra = then(&tx)?;
+    tx.commit()?;
+    #[cfg(test)]
+    SETTLING_WRITES.with(|writes| writes.set(writes.get() + 1));
+    Ok((row, extra))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SETTLING_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Write transactions this thread's window polls have taken to retire windows.
+#[cfg(test)]
+pub(crate) fn settling_writes_for_test() -> usize {
+    SETTLING_WRITES.with(std::cell::Cell::get)
 }
 
 pub fn qr_cli_open(
@@ -236,27 +483,59 @@ pub fn qr_cli_open(
     })())
 }
 
+/// One window as its owner sees it, retiring due windows first. Watch loops
+/// use `QrWindowWatch`, which keeps one connection instead of opening one per
+/// read.
 pub fn qr_cli_window(path: &Path, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
-    let mut conn = open_daemon_migrated_store(path)?;
-    db((|| {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        invalidate(&tx, now)?;
-        expire(&tx, now, false)?;
-        let row = window(&tx, Some(id))?;
-        tx.commit()?;
-        Ok(row)
-    })())
+    let conn = open_daemon_migrated_store(path)?;
+    db(settled_window(&conn, id, now, |_| Ok(()))).map(|(row, ())| row)
+}
+
+/// A watched window and the sources of foreign devices that tried it.
+pub struct QrWindowPoll {
+    pub window: Option<QrWindow>,
+    pub foreign_sources: Vec<String>,
+}
+
+/// Polls one window for as long as an operator watches it. The connection is
+/// opened once, and each poll is one read transaction; it takes the write
+/// lock only when a window is due to be retired.
+pub struct QrWindowWatch {
+    conn: rusqlite::Connection,
+    id: i64,
+}
+
+impl QrWindowWatch {
+    pub fn open(path: &Path, id: i64) -> Result<Self, StoreError> {
+        Ok(Self {
+            conn: open_daemon_migrated_store(path)?,
+            id,
+        })
+    }
+
+    pub fn poll(&mut self, now: u64) -> Result<QrWindowPoll, StoreError> {
+        let id = self.id;
+        let (window, foreign_sources) = db(settled_window(&self.conn, id, now, |conn| {
+            foreign_sources(conn, id)
+        }))?;
+        Ok(QrWindowPoll {
+            window,
+            foreign_sources,
+        })
+    }
+}
+
+fn foreign_sources(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT source FROM qr_foreign_attempts WHERE window_id = ?1 ORDER BY source",
+    )?
+    .query_map([id], |row| row.get(0))?
+    .collect()
 }
 
 pub fn qr_cli_foreign_sources(path: &Path, id: i64) -> Result<Vec<String>, StoreError> {
     let conn = open_daemon_migrated_store(path)?;
-    db((|| {
-        let mut statement = conn.prepare(
-            "SELECT source FROM qr_foreign_attempts WHERE window_id = ?1 ORDER BY source",
-        )?;
-        let rows = statement.query_map([id], |row| row.get(0))?.collect();
-        rows
-    })())
+    db(foreign_sources(&conn, id))
 }
 
 fn decline(
@@ -479,12 +758,12 @@ impl FedStore {
         self.store.with_conn(|conn| Ok(conn.execute("UPDATE qr_pairing_windows SET state = 'pending', words_hash = ?2 WHERE id = ?1 AND state = 'claimed'", rusqlite::params![id, hash.as_slice()])? == 1))
     }
 
+    /// The quarantined session's view of its window, polled every 200 ms. It
+    /// runs on the daemon's shared connection, so it takes the write lock
+    /// only when a window is due to be retired.
     pub fn qr_session_window(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
-        with_write_transaction(self, |tx| {
-            invalidate(tx, now)?;
-            expire(tx, now, false)?;
-            window(tx, Some(id))
-        })
+        self.store
+            .with_conn(|conn| Ok(settled_window(conn, id, now, |_| Ok(()))?.0))
     }
 
     pub fn qr_select_credential(&self, path: Option<&Path>, now: u64) -> Result<(), StoreError> {
@@ -510,6 +789,9 @@ fn select_credential(
     path: Option<&Path>,
     now: u64,
 ) -> rusqlite::Result<()> {
+    if let Some(path) = path {
+        forget_credential_binding(path);
+    }
     tx.execute("INSERT INTO qr_credential_selector VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET path = excluded.path", [path.map(|p| p.to_string_lossy().into_owned())])?;
     invalidate(tx, now)
 }
