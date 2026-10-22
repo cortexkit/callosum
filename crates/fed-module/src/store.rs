@@ -7877,8 +7877,72 @@ impl FedStore {
     /// stale summary opens admission only when the append-only history and its
     /// durable revision are also absent; every other inconsistency remains banned.
     pub fn rdv_is_tombstoned(&self, pubkey: PublicKey) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        RDV_TOMBSTONE_CHECKOUTS.with(|count| count.set(count.get() + 1));
         self.store
             .with_conn(|conn| rdv_is_tombstoned_conn(conn, &pubkey.to_hex()))
+    }
+
+    /// [`Self::rdv_is_tombstoned`] for many keys under one connection checkout,
+    /// so an inventory of N devices takes the store mutex once instead of N
+    /// times. Each key keeps its own result: one key whose history cannot be
+    /// evaluated must not hide the answer for the others, and the caller
+    /// decides how that key fails closed. The outer error means the connection
+    /// itself was unusable and no key was evaluated. No keys, no checkout.
+    pub fn rdv_tombstoned_many(
+        &self,
+        pubkeys: &[PublicKey],
+    ) -> Result<RdvTombstoneLookups, StoreError> {
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        RDV_TOMBSTONE_CHECKOUTS.with(|count| count.set(count.get() + 1));
+        self.store.with_conn(|conn| {
+            Ok(pubkeys
+                .iter()
+                .map(|pubkey| {
+                    let tombstoned = rdv_is_tombstoned_conn(conn, &pubkey.to_hex())
+                        .map_err(|error| StoreError::Backend(error.to_string()));
+                    (*pubkey, tombstoned)
+                })
+                .collect())
+        })
+    }
+
+    /// How many connection checkouts this thread's tombstone lookups
+    /// ([`Self::rdv_is_tombstoned`] and [`Self::rdv_tombstoned_many`]) have
+    /// made. Per thread, so tests running in parallel do not count each
+    /// other's lookups.
+    #[cfg(test)]
+    pub(crate) fn rdv_tombstone_checkouts_for_test() -> usize {
+        RDV_TOMBSTONE_CHECKOUTS.with(std::cell::Cell::get)
+    }
+
+    /// Leave `peer` with a tombstone history whose supersession watermark is
+    /// not a number, so every tombstone lookup for that key returns an error
+    /// while lookups for other keys still succeed.
+    #[cfg(test)]
+    pub(crate) fn corrupt_rdv_supersession_for_test(&self, peer: PublicKey) {
+        self.rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: "old".to_string(),
+            generation: fed_core::rdv::DecimalString::from(1),
+            supersession_generation: Some(fed_core::rdv::DecimalString::from(2)),
+            issued_at_ms: fed_core::rdv::DecimalString::from(1_000),
+        })
+        .unwrap();
+        self.store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO rdv_supersession
+                     (peer_pubkey_hex, superseded_through_generation,
+                      reenrollment_enrollment_id, authoritative_server_seq)
+                     VALUES (?1, 'not-decimal', 'new', '1')",
+                    rusqlite::params![peer.to_hex()],
+                )
+            })
+            .unwrap();
     }
 
     /// Persist a supersession watermark from a verified authoritative registry
@@ -13146,6 +13210,16 @@ fn stored_key_record(keys: BTreeMap<String, VersionedKey>) -> rusqlite::Result<O
         .map(Some)
         .map_err(|error| counter_error(&format!("stored peer keys: {error}")))
 }
+/// Per-key answers from [`FedStore::rdv_tombstoned_many`], in input order.
+pub type RdvTombstoneLookups = Vec<(PublicKey, Result<bool, StoreError>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Connection checkouts made by the public tombstone lookups on this thread;
+    /// read through `FedStore::rdv_tombstone_checkouts_for_test`.
+    static RDV_TOMBSTONE_CHECKOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`FedStore::rdv_is_tombstoned`] on a caller's connection, so a transaction
 /// can evaluate it alongside the rows it re-reads.
 fn rdv_is_tombstoned_conn(conn: &rusqlite::Connection, pubkey_hex: &str) -> rusqlite::Result<bool> {
@@ -16383,6 +16457,9 @@ mod tests {
 
     mod schema_indexes {
         include!("store_schema_index_tests.rs");
+    }
+    mod tombstoned_many {
+        include!("store_tombstoned_many_tests.rs");
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {

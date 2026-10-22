@@ -3598,6 +3598,22 @@ fn serve_peer_keys(
     peer: PublicKey,
     admission: &PeerAdmission,
 ) -> Option<PeerKeys> {
+    serve_peer_keys_with(store, peer, admission, || store.rdv_registry_platform(peer))
+}
+
+/// [`serve_peer_keys`] with the registry-platform read passed in, so tests
+/// can count and interleave it.
+///
+/// The platform hint is read only after the facts and the gate have already
+/// admitted the peer: a peer that will be refused anyway costs one store
+/// read, not two. The gate is evaluated again after the platform read, so
+/// every durable read still precedes the gate decision that is acted on.
+fn serve_peer_keys_with(
+    store: &FedStore,
+    peer: PublicKey,
+    admission: &PeerAdmission,
+    read_registry_platform: impl FnOnce() -> Result<Option<String>, StoreError>,
+) -> Option<PeerKeys> {
     let facts = match store.learned_facts_read(peer) {
         Ok(Some(facts)) => facts,
         Ok(None) => return None,
@@ -3609,18 +3625,27 @@ fn serve_peer_keys(
             return None;
         }
     };
-    let registry_platform = match store.rdv_registry_platform(peer) {
+    if !facts.row_verified || facts.row_tombstoned || !admission.serves_learned_facts() {
+        return None;
+    }
+    let registry_platform = match read_registry_platform() {
         Ok(platform) => platform.filter(|value| !value.is_empty()),
         Err(error) => {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(target: "runtime", "reading cloud-reported registry platform failed; omitting hint: {error}");
+            let now = std::time::Instant::now();
+            let should_log = REGISTRY_PLATFORM_WARNING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .decide(now);
+            if let Some(suppressed) = should_log {
+                tracing::warn!(target: "runtime",
+                    "reading cloud-reported registry platform failed; omitting hint \
+                     ({suppressed} more failures since the last warning): {error}"
+                );
             }
             None
         }
     };
-    if !facts.row_verified || facts.row_tombstoned || !admission.serves_learned_facts() {
+    if !admission.serves_learned_facts() {
         return None;
     }
     let machine_id = facts.bound_machine_id.filter(|_| !facts.name_withheld);
@@ -3633,6 +3658,41 @@ fn serve_peer_keys(
         key_record: facts.key_record,
         registry_platform,
     })
+}
+
+/// At most one warning in this interval about failed registry-platform reads.
+/// The hint is optional, so a failing read must not flood the log on every
+/// accessor call, but a failure that persists must keep showing up rather
+/// than being reported once per process.
+const REGISTRY_PLATFORM_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+static REGISTRY_PLATFORM_WARNING: StdMutex<WarningRateLimit> = StdMutex::new(WarningRateLimit {
+    last_logged_at: None,
+    suppressed: 0,
+});
+
+/// Rate limit for one recurring warning: the first occurrence is logged, then
+/// at most one per [`REGISTRY_PLATFORM_WARN_INTERVAL`], each carrying the
+/// number of occurrences it stood in for.
+struct WarningRateLimit {
+    last_logged_at: Option<std::time::Instant>,
+    suppressed: usize,
+}
+
+impl WarningRateLimit {
+    /// Returns the number of unlogged occurrences since the previous warning
+    /// when this one should be logged, or `None` when it is only counted. The
+    /// caller passes the time so tests can use exact instants.
+    fn decide(&mut self, now: std::time::Instant) -> Option<usize> {
+        if let Some(last) = self.last_logged_at {
+            if now.saturating_duration_since(last) < REGISTRY_PLATFORM_WARN_INTERVAL {
+                self.suppressed += 1;
+                return None;
+            }
+        }
+        self.last_logged_at = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
 }
 
 /// Per-peer state machine handle.
@@ -4223,7 +4283,29 @@ impl AcceptRouter {
                 true
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().push_back(request);
+                let queue = entry.get_mut();
+                // A request that observed the same durable predecessor as the
+                // one queued just before it replaces that one: both were
+                // computed against the same row, so only the later intent can
+                // matter once the store recovers, and applying the earlier one
+                // first would only add an intermediate row. Without this, a
+                // long write outage queues one request per transition, without
+                // bound. Only the newest queued request is compared, so the
+                // order of requests with different predecessors is unchanged.
+                match queue.back_mut() {
+                    Some(last) if last.expected_predecessor == request.expected_predecessor => {
+                        // A freshness mark the replaced request would have set
+                        // stays in effect after the later one applied, so keep
+                        // it when the later request carries none.
+                        let freshness_generation =
+                            request.freshness_generation.or(last.freshness_generation);
+                        *last = RosterRetryRequest {
+                            freshness_generation,
+                            ..request
+                        };
+                    }
+                    _ => queue.push_back(request),
+                }
                 false
             }
         }
@@ -5136,10 +5218,54 @@ impl RendezvousRuntime {
     /// Read durable operator changes on every discovery request, not the poller's snapshot.
     pub fn push_targets_read(&self) -> Result<Vec<PushTarget>, StoreError> {
         let entries = self.shared.store.roster_entries()?;
+        // Only verified phones reach `select_push_targets`' tombstone check,
+        // so only they are looked up, all in one store checkout. A key left
+        // out here by mistake still fails closed below.
+        let candidates: Vec<PublicKey> = entries
+            .iter()
+            .filter(|(key, entry)| {
+                entry.device_class == Some(crate::roster::DeviceClass::Phone)
+                    && entry.effective_verified()
+                    && !self.router.transiently_tombstoned(*key)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        let durable = self.durable_tombstones_failing_closed(&candidates);
         Ok(select_push_targets(entries, &self.shared.profile, |key| {
-            self.router.transiently_tombstoned(key)
-                || self.shared.store.rdv_is_tombstoned(key).unwrap_or(true)
+            self.router.transiently_tombstoned(key) || durable.get(&key).copied().unwrap_or(true)
         }))
+    }
+
+    /// Durable tombstone state for `keys`, read in one store checkout. A key
+    /// whose state cannot be read counts as tombstoned, so a push or similar
+    /// best-effort read never reaches a device it could not clear; each such
+    /// failure is logged, because an excluded device is otherwise
+    /// indistinguishable from a retired one.
+    fn durable_tombstones_failing_closed(&self, keys: &[PublicKey]) -> HashMap<PublicKey, bool> {
+        match self.shared.store.rdv_tombstoned_many(keys) {
+            Ok(results) => results
+                .into_iter()
+                .map(|(key, result)| {
+                    let tombstoned = result.unwrap_or_else(|error| {
+                        tracing::warn!(target: "runtime",
+                            "reading the tombstone state of {} failed; treating it as \
+                             tombstoned: {error}",
+                            key.fingerprint()
+                        );
+                        true
+                    });
+                    (key, tombstoned)
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "reading the tombstone state of {} devices failed; treating them all as \
+                     tombstoned: {error}",
+                    keys.len()
+                );
+                keys.iter().map(|key| (*key, true)).collect()
+            }
+        }
     }
 
     /// Fresh durable eligibility and pairing identities for local interface approvals.
@@ -5169,6 +5295,20 @@ impl RendezvousRuntime {
             .collect();
         let mut entries = self.shared.roster.entries();
         entries.sort_by_key(|(key, _)| key.fingerprint());
+        // Every listed device that is not already transiently tombstoned needs
+        // its durable tombstone state; read them all in one store checkout. A
+        // failed lookup still fails the whole read, as a single lookup did.
+        let durable_keys: Vec<PublicKey> = entries
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| {
+                *key != self.shared.keypair.public() && !self.router.transiently_tombstoned(*key)
+            })
+            .collect();
+        let mut durable_tombstones = HashMap::with_capacity(durable_keys.len());
+        for (key, result) in self.shared.store.rdv_tombstoned_many(&durable_keys)? {
+            durable_tombstones.insert(key, result?);
+        }
         let mut devices = Vec::new();
         for (key, entry) in entries {
             if key == self.shared.keypair.public() {
@@ -5186,7 +5326,7 @@ impl RendezvousRuntime {
                 })
                 .unwrap_or_else(|| fingerprint.clone());
             let tombstoned = self.router.transiently_tombstoned(key)
-                || self.shared.store.rdv_is_tombstoned(key)?
+                || durable_tombstones.get(&key).copied().unwrap_or(true)
                 || matches!(
                     entry.provenance,
                     Provenance::OrgGrant(OrgMembership::Tombstoned)
@@ -21022,6 +21162,9 @@ mod tests {
     mod profile_deferred_health {
         include!("profile_deferred_health_tests.rs");
     }
+    mod roster_retry_coalescing {
+        include!("roster_retry_coalescing_tests.rs");
+    }
     use std::{
         collections::VecDeque,
         path::{Path, PathBuf},
@@ -35782,7 +35925,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn roster_retry_chains_every_transition_from_one_write_outage() {
+    async fn roster_retry_coalesces_the_transitions_of_one_write_outage() {
         let (root, shared) = catalog_test_shared("roster-retry-three-transition-chain", Vec::new());
         let router = AcceptRouter::new(Arc::clone(&shared.store));
         let runtime = RendezvousRuntime::new(Arc::clone(&shared), router.clone());
@@ -35823,21 +35966,24 @@ mod tests {
         }
 
         {
+            // The active retry owns epoch 2. Epochs 3 and 4 observed the same
+            // durable row, so epoch 4 replaces epoch 3 in the queue.
             let retries = router.inner.roster_retries.lock().unwrap();
             let queued = retries.get(&peer).expect("active retry queue");
-            assert_eq!(queued.len(), 2);
-            assert!(queued
-                .iter()
-                .all(|request| request.expected_predecessor.as_ref() == Some(&initial)));
+            assert_eq!(queued.len(), 1);
+            let only = queued.front().unwrap();
+            assert_eq!(only.expected_predecessor.as_ref(), Some(&initial));
+            assert_eq!(only.desired.membership_epoch, Some(4));
         }
 
-        advance_one_roster_retry(&runtime.router).await;
         advance_one_roster_retry(&runtime.router).await;
         advance_one_roster_retry(&runtime.router).await;
 
         let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(recovered.membership_epoch, Some(4));
-        assert_eq!(recovered.roster_version, initial.roster_version + 3);
+        // Epoch 2 was applied on the initial row, then epoch 4 chained onto it;
+        // the coalesced epoch 3 never became a durable row.
+        assert_eq!(recovered.roster_version, initial.roster_version + 2);
         assert!(matches!(
             recovered.provenance,
             Provenance::OrgGrant(OrgMembership::Dissolved)
@@ -47856,6 +48002,10 @@ mod n1_identity_tests {
         node_b.stop();
         std::fs::remove_dir_all(root_a).ok();
         std::fs::remove_dir_all(root_b).ok();
+    }
+
+    mod peer_key_reads {
+        include!("peer_key_reads_tests.rs");
     }
 }
 
