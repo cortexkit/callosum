@@ -543,25 +543,46 @@ pub struct ConsumerDispatchShared {
     scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
     #[cfg(test)]
     dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Routes ended that callosum knows about: watch routes it closed itself,
+    /// and the daemon's `route.closing` / `route.closed` notices. Frames still
+    /// in flight when a route ends reach the SDK after it let the route go,
+    /// and are counted as dropped route frames; this count is how the
+    /// dropped-frame report tells those apart from drops nothing explains.
+    route_endings: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// Frames the SDK received for a route and could not deliver.
+/// Frames the SDK received and could not deliver.
 ///
-/// A federated call is a unary request: this layer opens no subscription and
-/// registers no push receiver, so a module that emits `Push` or `StreamData`
-/// toward a federated caller has those frames counted here and dropped. The
-/// terminal still arrives, so the call SUCCEEDS with part of the module's
-/// output missing and nothing in the reply saying so.
+/// The four counters mean different things, and only the push counters can
+/// stand for output a caller went without:
+///
+/// - `route_frames` counts frames on a route channel the SDK no longer holds
+///   (or never held): the route was closed by callosum, ended by the daemon's
+///   GOODBYE, or belonged to an earlier connection. The SDK settles every
+///   request on a route before it lets the route go, so these frames reach
+///   no caller that is still waiting for a success: a request still pending
+///   on such a route has already ended, or ends, with an error. Most are
+///   frames that were in flight when the route ended, such as a module's
+///   answer to the Cancel of a subscription callosum ended.
+/// - `pushes_no_receiver` counts `Push` frames on a live route with no push
+///   receiver. Callosum registers none on the routes it holds, so a module
+///   that pushes toward a federated caller has those pushes dropped here
+///   while the call's own result still arrives.
+///
+/// Not counted at all: `StreamData` for a unary call (the SDK discards it
+/// without a count) and any frame for a request the SDK already settled on a
+/// route it still holds.
 ///
 /// These are the SDK's own lifetime counters, cumulative and monotonic. They
 /// are sampled rather than reset, so a reader must compare against its
 /// previous sample; the value alone says nothing about when the loss happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DroppedFrameCounts {
-    /// Route frames the SDK could not match to a live route.
+    /// Frames on a route channel the SDK no longer holds, plus `route.poll`
+    /// answers that name a different route than the one asked about.
     pub route_frames: u64,
-    /// `Push` frames whose route had no registered receiver -- the case this
-    /// layer produces, because it never registers one.
+    /// `Push` frames on a live route that had no registered receiver -- the
+    /// case callosum produces, because it never registers one.
     pub pushes_no_receiver: u64,
     /// `Push` frames dropped because a registered receiver's buffer was full.
     pub pushes_receiver_full: u64,
@@ -596,6 +617,122 @@ impl DroppedFrameCounts {
     }
 }
 
+/// Samples the dropped-frame counters once per catalog poll and sorts the
+/// route-frame drops into the ones a route ending explains and the rest.
+///
+/// The SDK does not say which channel a dropped frame was on, so the match
+/// is by time: a route frame dropped in a poll period in which, or right
+/// after which, a route ended is taken to be a frame that was still in
+/// flight when that route closed. The previous period counts too, because a
+/// frame sent just before a route closed can arrive after the next sample.
+#[derive(Debug, Clone, Copy)]
+pub struct DroppedFrameWatch {
+    counts: DroppedFrameCounts,
+    route_endings: u64,
+    /// Routes that ended in the period before the latest sample.
+    endings_last_period: u64,
+}
+
+/// One poll period's dropped frames, sorted by what callosum can say about
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DroppedFrameReport {
+    /// Route frames dropped while a route ending explains them: frames still
+    /// in flight when callosum or the daemon closed a route.
+    pub late_route_frames: u64,
+    /// Route frames dropped with no route ending in this period or the one
+    /// before it.
+    pub unexplained_route_frames: u64,
+    /// Routes that ended in this period and the one before it.
+    pub route_endings: u64,
+    pub pushes_no_receiver: u64,
+    pub pushes_receiver_full: u64,
+    pub control_pushes: u64,
+}
+
+impl DroppedFrameWatch {
+    /// Start from the current counters, so drops from before this point are
+    /// never reported as new.
+    pub fn new(counts: DroppedFrameCounts, route_endings: u64) -> Self {
+        Self {
+            counts,
+            route_endings,
+            endings_last_period: 0,
+        }
+    }
+
+    /// What was dropped since the previous sample.
+    pub fn sample(&mut self, counts: DroppedFrameCounts, route_endings: u64) -> DroppedFrameReport {
+        let delta = counts.since(self.counts);
+        let endings_this_period = route_endings.saturating_sub(self.route_endings);
+        let recent_endings = endings_this_period.saturating_add(self.endings_last_period);
+        self.counts = counts;
+        self.route_endings = route_endings;
+        self.endings_last_period = endings_this_period;
+        let (late_route_frames, unexplained_route_frames) = if recent_endings > 0 {
+            (delta.route_frames, 0)
+        } else {
+            (0, delta.route_frames)
+        };
+        DroppedFrameReport {
+            late_route_frames,
+            unexplained_route_frames,
+            route_endings: recent_endings,
+            pushes_no_receiver: delta.pushes_no_receiver,
+            pushes_receiver_full: delta.pushes_receiver_full,
+            control_pushes: delta.control_pushes,
+        }
+    }
+}
+
+impl DroppedFrameReport {
+    /// The log lines for this report, each with its level. Frames a route
+    /// ending explains are routine and go to DEBUG; route frames nothing
+    /// explains, and any dropped push, are WARN.
+    pub fn log_lines(&self) -> Vec<(tracing::Level, String)> {
+        let mut lines = Vec::new();
+        if self.late_route_frames > 0 {
+            lines.push((
+                tracing::Level::DEBUG,
+                format!(
+                    "subc dropped {} frame(s) for routes it had already let go, while {} route \
+                     ending(s) by callosum or the daemon happened in this or the previous catalog \
+                     poll period. Frames still in flight when a route closes, such as a module's \
+                     answer to the cancel of a subscription callosum ended, are dropped this way; \
+                     the calls and subscriptions on those routes had already ended.",
+                    self.late_route_frames, self.route_endings
+                ),
+            ));
+        }
+        if self.unexplained_route_frames > 0 {
+            lines.push((
+                tracing::Level::WARN,
+                format!(
+                    "subc dropped {} frame(s) for routes it no longer holds, and neither callosum \
+                     nor the daemon ended a route in this or the previous catalog poll period, so \
+                     where they came from is not known. A request still waiting on such a route \
+                     ends with an error; no call returns a success with these frames missing.",
+                    self.unexplained_route_frames
+                ),
+            ));
+        }
+        if self.pushes_no_receiver > 0 || self.pushes_receiver_full > 0 || self.control_pushes > 0 {
+            lines.push((
+                tracing::Level::WARN,
+                format!(
+                    "subc dropped pushes since the last catalog poll: {} module push(es) with \
+                     no receiver, {} module push(es) with a full receiver, {} daemon control \
+                     push(es) the control-push log did not take in time. Callosum relays no \
+                     module pushes, so a federated call whose module pushed returned without \
+                     those pushes.",
+                    self.pushes_no_receiver, self.pushes_receiver_full, self.control_pushes
+                ),
+            ));
+        }
+        lines
+    }
+}
+
 /// Whether a daemon route-lifecycle push reports work that did not finish.
 ///
 /// A `route.closed` body carries the daemon's own account of the drain
@@ -619,6 +756,16 @@ fn control_push_lost_work(body: &serde_json::Value) -> bool {
         .is_some_and(|abandoned| abandoned > 0);
     let closed_without_draining = body.get("drained") == Some(&serde_json::Value::Bool(false));
     abandoned_work || closed_without_draining
+}
+
+/// Whether a daemon control push announces that routes are ending.
+///
+/// The daemon sends `route.closing` when it starts taking a module's routes
+/// down and `route.closed` when it has. Frames still in flight on those
+/// routes can reach the SDK after it let them go; this is what lets the
+/// dropped-frame report explain them.
+fn is_route_ending_notice(op: &str) -> bool {
+    matches!(op, "route.closing" | "route.closed")
 }
 
 impl ConsumerDispatchShared {
@@ -650,8 +797,12 @@ impl ConsumerDispatchShared {
         #[cfg(not(test))]
         let consumer = &self.consumer;
         let mut pushes = consumer.control_pushes(16);
+        let route_endings = Arc::clone(&self.route_endings);
         tokio::spawn(async move {
             while let Some(push) = pushes.recv().await {
+                if is_route_ending_notice(&push.op) {
+                    route_endings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if control_push_lost_work(&push.body) {
                     tracing::warn!(target: "subc", "daemon control push: op={} body={}", push.op, push.body);
                 } else {
@@ -659,6 +810,14 @@ impl ConsumerDispatchShared {
                 }
             }
         });
+    }
+
+    /// How many route endings callosum knows about so far: watch routes it
+    /// closed itself, and the daemon's route-closing notices. Cumulative; the
+    /// dropped-frame report compares samples.
+    pub fn route_endings(&self) -> u64 {
+        self.route_endings
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sample the SDK's dropped-frame counters.
@@ -723,6 +882,7 @@ impl ConsumerDispatchShared {
             scripted_outcome: std::sync::Mutex::new(None),
             #[cfg(test)]
             dispatch_gate: std::sync::Mutex::new(None),
+            route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }))
     }
 }
@@ -736,6 +896,7 @@ impl ConsumerDispatchShared {
             dispatched_identities: std::sync::Mutex::new(Vec::new()),
             scripted_outcome: std::sync::Mutex::new(None),
             dispatch_gate: std::sync::Mutex::new(None),
+            route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -919,6 +1080,10 @@ impl ConsumerDispatchShared {
 
     /// Close a peer's watch route to a module after its last subscription.
     pub(crate) async fn close_management_route(&self, module_id: &str, identity: BindIdentity) {
+        // Counted before the close, so any frame the SDK drops because this
+        // route is gone is counted no earlier than the ending that explains it.
+        self.route_endings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         let Some(consumer) = self.consumer.as_ref() else {
             return;
@@ -1320,6 +1485,178 @@ impl LocalDispatch for PeerDispatch {
 }
 
 #[cfg(test)]
+/// A daemon stand-in on a real loopback socket, for tests that need the real
+/// SDK consumer between callosum and a module: it authenticates the
+/// consumer, answers `route.open` and `Ping`, hands every other frame the
+/// consumer sends to the test, and writes whatever frames the test gives it.
+pub(crate) mod scripted_daemon {
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+
+    use subc_control::{ClientControlRequest, ClientControlResponse};
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+    use subc_transport::{connection_file, read_frame, write_frame};
+    use tokio::sync::mpsc;
+
+    use super::ConsumerDispatchShared;
+
+    const KEY: [u8; connection_file::MIN_KEY_LEN] = [7; connection_file::MIN_KEY_LEN];
+    const DAEMON_ID: [u8; connection_file::DAEMON_ID_LEN] = [0; connection_file::DAEMON_ID_LEN];
+    /// The first route channel this stand-in hands out; later opens count up.
+    pub(crate) const FIRST_ROUTE_CHANNEL: u16 = 5;
+    pub(crate) const ROUTE_EPOCH: u32 = 1;
+
+    pub(crate) struct ScriptedDaemon {
+        received: mpsc::UnboundedReceiver<Frame>,
+        send: mpsc::UnboundedSender<Frame>,
+        dir: PathBuf,
+    }
+
+    impl Drop for ScriptedDaemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Start the stand-in and connect a real consumer dispatch to it.
+    pub(crate) async fn start(label: &str) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "fed-scripted-daemon-{label}-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let connection_path = dir.join("connection.json");
+        connection_file::write_atomic(
+            &connection_path,
+            &connection_file::ConnectionInfo {
+                schema: connection_file::SCHEMA_VERSION,
+                wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+                endpoints: vec![connection_file::Endpoint {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                }],
+                key: KEY.to_vec(),
+                daemon_id: DAEMON_ID,
+                pid: std::process::id(),
+                daemon_ver: "test".to_string(),
+            },
+        )
+        .unwrap();
+
+        let (received_tx, received) = mpsc::unbounded_channel();
+        let (send, mut outgoing) = mpsc::unbounded_channel::<Frame>();
+        let replies = send.clone();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            subc_transport::authenticate_server(
+                &mut stream,
+                &KEY,
+                &DAEMON_ID,
+                "test",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            tokio::spawn(async move {
+                while let Some(frame) = outgoing.recv().await {
+                    if write_frame(&mut writer, &frame).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut next_channel = FIRST_ROUTE_CHANNEL;
+            while let Ok(Some(frame)) = read_frame(&mut reader).await {
+                let header = frame.header;
+                if header.channel == 0 && header.ty == FrameType::Ping {
+                    let pong = reply(FrameType::Pong, 0, 0, header.corr, Vec::new());
+                    let _ = replies.send(pong);
+                    continue;
+                }
+                if header.channel == 0 && header.ty == FrameType::Request {
+                    if let Ok(ClientControlRequest::RouteOpen { .. }) =
+                        serde_json::from_slice::<ClientControlRequest>(&frame.body)
+                    {
+                        let body = serde_json::to_vec(&ClientControlResponse::RouteOpen {
+                            route_channel: next_channel,
+                            route_epoch: ROUTE_EPOCH,
+                        })
+                        .unwrap();
+                        next_channel += 1;
+                        let _ = replies.send(reply(FrameType::Response, 0, 0, header.corr, body));
+                        continue;
+                    }
+                }
+                let _ = received_tx.send(frame);
+            }
+        });
+
+        let dispatch = ConsumerDispatchShared::connect(&connection_path)
+            .await
+            .expect("the consumer connects to the scripted daemon");
+        (
+            dispatch,
+            ScriptedDaemon {
+                received,
+                send,
+                dir,
+            },
+        )
+    }
+
+    /// A frame as the daemon would write it.
+    pub(crate) fn reply(
+        ty: FrameType,
+        channel: u16,
+        epoch: u32,
+        corr: u64,
+        body: Vec<u8>,
+    ) -> Frame {
+        Frame::build(
+            ty,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            epoch,
+            corr,
+            body,
+        )
+        .unwrap()
+    }
+
+    impl ScriptedDaemon {
+        /// The next frame the consumer sent of type `ty`, skipping others.
+        pub(crate) async fn next_of(&mut self, ty: FrameType) -> Frame {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let frame = self
+                        .received
+                        .recv()
+                        .await
+                        .expect("the scripted daemon's connection closed");
+                    if frame.header.ty == ty {
+                        return frame;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the consumer sent no {ty:?} frame"))
+        }
+
+        /// Write `frame` to the consumer.
+        pub(crate) fn send(&self, frame: Frame) {
+            self.send
+                .send(frame)
+                .expect("the scripted daemon's writer is gone");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     /// The two bodies below are verbatim from a live daemon restart, so the
@@ -1442,6 +1779,173 @@ mod tests {
             control_pushes: 0,
         };
         assert!(after_reconnect.since(before).is_empty());
+    }
+
+    fn route_frames(route_frames: u64) -> DroppedFrameCounts {
+        DroppedFrameCounts {
+            route_frames,
+            ..DroppedFrameCounts::default()
+        }
+    }
+
+    fn levels(report: &DroppedFrameReport) -> Vec<tracing::Level> {
+        report
+            .log_lines()
+            .into_iter()
+            .map(|(level, _)| level)
+            .collect()
+    }
+
+    /// A route frame dropped in the same poll period as a route ending is a
+    /// frame that was in flight when the route closed: DEBUG, never WARN.
+    #[test]
+    fn route_frames_dropped_with_a_route_ending_are_late_and_debug_only() {
+        let mut watch = DroppedFrameWatch::new(route_frames(0), 0);
+        let report = watch.sample(route_frames(3), 1);
+        assert_eq!(report.late_route_frames, 3);
+        assert_eq!(report.unexplained_route_frames, 0);
+        assert_eq!(report.route_endings, 1);
+        assert_eq!(levels(&report), vec![tracing::Level::DEBUG]);
+    }
+
+    /// A frame sent just before a route closed can arrive after the next
+    /// sample, so an ending in the previous period still explains it.
+    #[test]
+    fn a_route_ending_in_the_previous_period_still_explains_route_frames() {
+        let mut watch = DroppedFrameWatch::new(route_frames(0), 0);
+        assert_eq!(
+            watch.sample(route_frames(0), 2),
+            DroppedFrameReport {
+                route_endings: 2,
+                ..DroppedFrameReport::default()
+            }
+        );
+        let report = watch.sample(route_frames(1), 2);
+        assert_eq!(report.late_route_frames, 1);
+        assert_eq!(report.unexplained_route_frames, 0);
+        assert_eq!(levels(&report), vec![tracing::Level::DEBUG]);
+    }
+
+    /// Route frames with no route ending in this period or the one before
+    /// have no known source and stay WARN; an ending two periods back does not
+    /// explain them.
+    #[test]
+    fn route_frames_with_no_recent_route_ending_are_unexplained_and_warn() {
+        let mut watch = DroppedFrameWatch::new(route_frames(0), 0);
+        let report = watch.sample(route_frames(1), 0);
+        assert_eq!(report.late_route_frames, 0);
+        assert_eq!(report.unexplained_route_frames, 1);
+        assert_eq!(levels(&report), vec![tracing::Level::WARN]);
+
+        let mut watch = DroppedFrameWatch::new(route_frames(0), 0);
+        watch.sample(route_frames(0), 1);
+        watch.sample(route_frames(0), 1);
+        let report = watch.sample(route_frames(2), 1);
+        assert_eq!(report.unexplained_route_frames, 2);
+        assert_eq!(report.late_route_frames, 0);
+    }
+
+    /// A route ending explains route frames only. A push dropped on a live
+    /// route is output a caller went without, so it stays WARN whatever
+    /// routes ended around it.
+    #[test]
+    fn dropped_pushes_warn_even_beside_a_route_ending() {
+        let mut watch = DroppedFrameWatch::new(DroppedFrameCounts::default(), 0);
+        let report = watch.sample(
+            DroppedFrameCounts {
+                pushes_no_receiver: 1,
+                ..DroppedFrameCounts::default()
+            },
+            1,
+        );
+        assert_eq!(report.pushes_no_receiver, 1);
+        assert_eq!(levels(&report), vec![tracing::Level::WARN]);
+        assert!(watch
+            .sample(
+                DroppedFrameCounts {
+                    pushes_no_receiver: 1,
+                    ..DroppedFrameCounts::default()
+                },
+                1
+            )
+            .log_lines()
+            .is_empty());
+    }
+
+    /// Through the real SDK: a frame on a route channel the consumer never
+    /// opened is counted as a dropped route frame, and with no route ending
+    /// to explain it the report keeps its WARN.
+    #[tokio::test]
+    async fn a_frame_on_a_route_nobody_opened_is_an_unexplained_warning() {
+        let (dispatch, daemon) = scripted_daemon::start("unknown-route").await;
+        let mut watch =
+            DroppedFrameWatch::new(dispatch.dropped_frame_counts(), dispatch.route_endings());
+        daemon.send(scripted_daemon::reply(
+            FrameType::StreamData,
+            9,
+            scripted_daemon::ROUTE_EPOCH,
+            1,
+            b"{}".to_vec(),
+        ));
+        timeout(Duration::from_secs(30), async {
+            while dispatch.dropped_frame_counts().route_frames == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the SDK counts the frame as a dropped route frame");
+        let report = watch.sample(dispatch.dropped_frame_counts(), dispatch.route_endings());
+        assert_eq!(report.unexplained_route_frames, 1);
+        assert_eq!(report.late_route_frames, 0);
+        assert_eq!(levels(&report), vec![tracing::Level::WARN]);
+    }
+
+    /// Through the real SDK: the daemon's `route.closed` notice is a route
+    /// ending, so a frame dropped for one of the routes it closed is late,
+    /// not a warning.
+    #[tokio::test]
+    async fn a_daemon_route_closed_notice_explains_a_late_route_frame() {
+        let (dispatch, daemon) = scripted_daemon::start("route-closed").await;
+        dispatch.spawn_control_push_logger();
+        let mut watch =
+            DroppedFrameWatch::new(dispatch.dropped_frame_counts(), dispatch.route_endings());
+        // Verbatim shape of a live prefrontal-core restart notice.
+        let closed = json!({
+            "abandoned": 0,
+            "channels": [5],
+            "drained": true,
+            "module_id": "prefrontal-core",
+            "op": "route.closed",
+            "reason": "restart",
+            "terminal": false
+        });
+        daemon.send(scripted_daemon::reply(
+            FrameType::Push,
+            0,
+            0,
+            0,
+            serde_json::to_vec(&closed).unwrap(),
+        ));
+        daemon.send(scripted_daemon::reply(
+            FrameType::StreamEnd,
+            5,
+            scripted_daemon::ROUTE_EPOCH,
+            1,
+            Vec::new(),
+        ));
+        timeout(Duration::from_secs(30), async {
+            while dispatch.dropped_frame_counts().route_frames == 0 || dispatch.route_endings() == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the notice is counted as an ending and the frame as dropped");
+        assert_eq!(dispatch.route_endings(), 1);
+        let report = watch.sample(dispatch.dropped_frame_counts(), dispatch.route_endings());
+        assert_eq!(report.late_route_frames, 1);
+        assert_eq!(report.unexplained_route_frames, 0);
+        assert_eq!(levels(&report), vec![tracing::Level::DEBUG]);
     }
     use super::*;
     use serde_json::json;

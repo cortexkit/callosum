@@ -4141,4 +4141,225 @@ mod tests {
         );
         fixture.cleanup();
     }
+
+    /// A relay whose watch routes go through a real SDK consumer to the
+    /// scripted daemon, so the subscription ending path runs end to end:
+    /// the relay unsubscribes (a Cancel frame), the last subscription's slot
+    /// closes the watch route (a route GOODBYE), and the SDK lets the route go.
+    struct RealRouteRelay {
+        relay: Arc<SubscriptionRelay>,
+        sent: mpsc::UnboundedReceiver<Sent>,
+        dispatch: Arc<ConsumerDispatchShared>,
+        daemon: crate::subc::scripted_daemon::ScriptedDaemon,
+        drain: Arc<ServingDrain>,
+        /// Held so the relay's catalog watch stays open.
+        _catalog: watch::Sender<CatalogWatchValue>,
+        limits: Arc<SubscriptionLimits>,
+        peer_fp: String,
+        store: Arc<FedStore>,
+        dir: PathBuf,
+        /// The subscription request the module side received.
+        request: subc_protocol::Frame,
+    }
+
+    impl RealRouteRelay {
+        /// Open subscription 1 on the real route.
+        async fn open(label: &str) -> Self {
+            let (dispatch, mut daemon) = crate::subc::scripted_daemon::start(label).await;
+            let expose = vec![operation(MODULE, WATCH)];
+            let peer = peer(&expose, 16);
+            let peer_fp = peer.public_key.fingerprint();
+            let limits = SubscriptionLimits::new();
+            let (store, dir) = temp_store();
+            let (sent_tx, mut sent) = mpsc::unbounded_channel();
+            let wire: Arc<dyn SubscriptionWire> = Arc::new(RecordingWire {
+                sent: sent_tx,
+                dir: dir.clone(),
+                limits: Arc::clone(&limits),
+                peer_fp: peer_fp.clone(),
+            });
+            let routes: Arc<dyn WatchRoutes> = Arc::new(PeerWatchRoutes::new(
+                Arc::clone(&dispatch),
+                Arc::new(|| {
+                    BindIdentity::new(
+                        PathBuf::from("/a"),
+                        "fed".to_string(),
+                        format!("s{WATCH_ROUTE_SESSION_SUFFIX}"),
+                    )
+                }),
+            ));
+            let drain = ServingDrain::new();
+            let (catalog, catalog_rx) =
+                watch::channel(quota_catalog(WireConcurrency::ModuleManaged));
+            let health = Arc::new(HealthState::default());
+            health.set(&peer.name, "established");
+            let relay = SubscriptionRelay::new(RelayParts {
+                peer,
+                incarnation: INCARNATION.to_string(),
+                peer_max_body_bytes: PEER_MAX_BODY_BYTES,
+                wire,
+                store: Arc::clone(&store),
+                authority: ScriptedAuthority::verified(expose),
+                drain: Arc::clone(&drain),
+                catalog: catalog_rx,
+                limits: Arc::clone(&limits),
+                health,
+                routes,
+            });
+            relay
+                .on_subscribe(1, MODULE.to_string(), WATCH.to_string(), BODY.to_vec())
+                .await;
+            let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+            assert_eq!(
+                request.header.channel,
+                crate::subc::scripted_daemon::FIRST_ROUTE_CHANNEL,
+                "the subscription travels on the watch route"
+            );
+            let opened = tokio::time::timeout(Duration::from_secs(30), sent.recv())
+                .await
+                .expect("the relay sent no open")
+                .expect("the relay's wire is gone");
+            assert_eq!(opened.header, FedHeader::Open { id: 1 });
+            Self {
+                relay,
+                sent,
+                dispatch,
+                daemon,
+                drain,
+                _catalog: catalog,
+                limits,
+                peer_fp,
+                store,
+                dir,
+                request,
+            }
+        }
+
+        async fn expect_end(&mut self, reason: &str) {
+            let ended = tokio::time::timeout(Duration::from_secs(30), self.sent.recv())
+                .await
+                .expect("the relay sent no end")
+                .expect("the relay's wire is gone");
+            assert_eq!(
+                ended.header,
+                FedHeader::End {
+                    id: 1,
+                    reason: reason.to_string()
+                }
+            );
+        }
+
+        /// Wait for the module side to be cancelled and the watch route to be
+        /// closed and let go by the SDK.
+        async fn expect_route_released(&mut self) {
+            let cancel = self.daemon.next_of(subc_protocol::FrameType::Cancel).await;
+            assert_eq!(
+                (cancel.header.channel, cancel.header.corr),
+                (self.request.header.channel, self.request.header.corr),
+                "the held request is cancelled"
+            );
+            let goodbye = self.daemon.next_of(subc_protocol::FrameType::Goodbye).await;
+            assert_eq!(goodbye.header.channel, self.request.header.channel);
+            // The relay forgets the route only after the SDK's close returned,
+            // which is after the SDK let the route go.
+            let limits = Arc::clone(&self.limits);
+            let peer_fp = self.peer_fp.clone();
+            eventually(move || !limits.route_open(&peer_fp, MODULE)).await;
+        }
+
+        /// A frame on the subscription's route, as the daemon would relay it.
+        fn send_on_route(&self, ty: subc_protocol::FrameType) {
+            self.daemon.send(crate::subc::scripted_daemon::reply(
+                ty,
+                self.request.header.channel,
+                self.request.header.epoch,
+                self.request.header.corr,
+                Vec::new(),
+            ));
+        }
+
+        async fn wait_route_frames(&self, count: u64) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while self.dispatch.dropped_frame_counts().route_frames < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the SDK did not count the dropped route frames");
+        }
+
+        fn cleanup(self) {
+            drop(self.relay);
+            drop(self.store);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The daemon's drain ends the subscription `draining`, callosum closes
+    /// the watch route, and the daemon's own drain GOODBYE for that route
+    /// crosses callosum's: the SDK no longer holds the route and counts the
+    /// GOODBYE as a dropped route frame. That frame is explained by the route
+    /// callosum closed, so it is a late frame logged at DEBUG, not a WARN.
+    #[tokio::test]
+    async fn the_daemons_goodbye_crossing_callosums_drain_close_is_a_late_frame() {
+        let mut fixture = RealRouteRelay::open("drain-goodbye").await;
+        let mut watch = crate::subc::DroppedFrameWatch::new(
+            fixture.dispatch.dropped_frame_counts(),
+            fixture.dispatch.route_endings(),
+        );
+        assert!(fixture.drain.begin_draining());
+        fixture.expect_end(END_DRAINING).await;
+        fixture.expect_route_released().await;
+        fixture.send_on_route(subc_protocol::FrameType::Goodbye);
+        fixture.wait_route_frames(1).await;
+        let report = watch.sample(
+            fixture.dispatch.dropped_frame_counts(),
+            fixture.dispatch.route_endings(),
+        );
+        assert_eq!(report.late_route_frames, 1);
+        assert_eq!(report.unexplained_route_frames, 0);
+        assert!(
+            report
+                .log_lines()
+                .iter()
+                .all(|(level, _)| *level == tracing::Level::DEBUG),
+            "a frame for a route callosum closed must not warn: {:?}",
+            report.log_lines()
+        );
+        fixture.cleanup();
+    }
+
+    /// The phone unsubscribes; callosum cancels the held request and closes
+    /// the watch route. The module's answer to the cancel was already on its
+    /// way, reaches the SDK after it let the route go, and is counted as a
+    /// dropped route frame. The subscription had already ended, so nothing is
+    /// lost, and the report explains the frame instead of warning.
+    #[tokio::test]
+    async fn a_module_answer_to_a_cancelled_subscription_is_a_late_frame() {
+        let mut fixture = RealRouteRelay::open("cancel-answer").await;
+        let mut watch = crate::subc::DroppedFrameWatch::new(
+            fixture.dispatch.dropped_frame_counts(),
+            fixture.dispatch.route_endings(),
+        );
+        fixture.relay.on_unsubscribe(1).await;
+        fixture.expect_end(END_UNSUBSCRIBED).await;
+        fixture.expect_route_released().await;
+        fixture.send_on_route(subc_protocol::FrameType::StreamEnd);
+        fixture.wait_route_frames(1).await;
+        let report = watch.sample(
+            fixture.dispatch.dropped_frame_counts(),
+            fixture.dispatch.route_endings(),
+        );
+        assert_eq!(report.late_route_frames, 1);
+        assert_eq!(report.unexplained_route_frames, 0);
+        assert!(
+            report
+                .log_lines()
+                .iter()
+                .all(|(level, _)| *level == tracing::Level::DEBUG),
+            "a frame for a route callosum closed must not warn: {:?}",
+            report.log_lines()
+        );
+        fixture.cleanup();
+    }
 }
