@@ -5557,6 +5557,32 @@ impl RendezvousRuntime {
         committed
     }
 
+    /// Adds `add` to, then returns, this thread's count of blocking-pool
+    /// passes taken to evaluate re-enrollment reset requirements. Tests use it
+    /// to pin how many passes a registry snapshot costs. Tokio's default test
+    /// runtime runs every async step on the test's own thread, so the count
+    /// belongs to one test even when tests run in parallel.
+    #[cfg(test)]
+    fn reenrollment_preflight_passes(add: usize) -> usize {
+        thread_local!(static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        PASSES.with(|passes| {
+            passes.set(passes.get() + add);
+            passes.get()
+        })
+    }
+
+    /// Adds `add` to, then returns, this thread's count of blocking-pool
+    /// passes taken by the durable roster refresh paths. Same thread-local
+    /// scheme as `reenrollment_preflight_passes`.
+    #[cfg(test)]
+    fn roster_refresh_passes(add: usize) -> usize {
+        thread_local!(static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        PASSES.with(|passes| {
+            passes.set(passes.get() + add);
+            passes.get()
+        })
+    }
+
     async fn prepare_reenrollment_reset(
         &self,
         pubkey: PublicKey,
@@ -5564,6 +5590,74 @@ impl RendezvousRuntime {
         enrollment_id: &str,
         reenrolled_after_tombstone: bool,
     ) -> Result<bool, StoreError> {
+        let (_, _, requirement) = self
+            .reenrollment_reset_requirements(vec![(
+                pubkey,
+                supersession_generation,
+                enrollment_id.to_owned(),
+                reenrolled_after_tombstone,
+            )])
+            .await
+            .pop()
+            .expect("one re-enrollment requirement per row");
+        self.complete_reenrollment_reset(pubkey, enrollment_id, requirement)
+            .await
+    }
+
+    /// Decide for each `(pubkey, supersession generation, enrollment_id,
+    /// reenrolled_after_tombstone)` row whether the device's trust must be
+    /// reset before its supersession watermark may advance. Every store read
+    /// happens in one blocking pass, so a registry snapshot with many
+    /// re-enrolled devices costs one hop to the blocking pool, not one per
+    /// row. Results come back in row order, each with its key and enrollment.
+    async fn reenrollment_reset_requirements(
+        &self,
+        rows: Vec<(PublicKey, Option<u64>, String, bool)>,
+    ) -> Vec<(
+        PublicKey,
+        String,
+        Result<RdvReenrollmentResetRequirement, StoreError>,
+    )> {
+        let store = Arc::clone(&self.shared.store);
+        let evaluate = move |rows: Vec<(PublicKey, Option<u64>, String, bool)>| {
+            rows.into_iter()
+                .map(|(pubkey, generation, enrollment_id, sticky)| {
+                    let requirement = Self::reenrollment_reset_requirement_blocking(
+                        &store,
+                        pubkey,
+                        generation,
+                        &enrollment_id,
+                        sticky,
+                    );
+                    (pubkey, enrollment_id, requirement)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Rows without supersession data are decided without reading the
+        // store, so a snapshot made only of them never leaves this thread.
+        if rows
+            .iter()
+            .all(|(_, generation, _, _)| generation.is_none())
+        {
+            return evaluate(rows);
+        }
+        #[cfg(test)]
+        Self::reenrollment_preflight_passes(1);
+        tokio::task::spawn_blocking(move || evaluate(rows))
+            .await
+            .expect("re-enrollment preflight task panicked")
+    }
+
+    /// The store-reading half of the re-enrollment preflight for one row.
+    /// Reads the store when the row carries a supersession generation and
+    /// passes validation; otherwise it answers without a read.
+    fn reenrollment_reset_requirement_blocking(
+        store: &FedStore,
+        pubkey: PublicKey,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+        reenrolled_after_tombstone: bool,
+    ) -> Result<RdvReenrollmentResetRequirement, StoreError> {
         if reenrolled_after_tombstone
             && (supersession_generation.is_none() || enrollment_id.is_empty())
         {
@@ -5573,21 +5667,25 @@ impl RendezvousRuntime {
             ));
         }
         let Some(generation) = supersession_generation else {
-            return Ok(true);
+            return Ok(RdvReenrollmentResetRequirement::NotRequired);
         };
-        let store = Arc::clone(&self.shared.store);
-        let enrollment = enrollment_id.to_owned();
-        let requirement = tokio::task::spawn_blocking(move || {
-            store.rdv_reenrollment_reset_requirement(
-                pubkey,
-                generation,
-                &enrollment,
-                reenrolled_after_tombstone,
-            )
-        })
-        .await
-        .expect("re-enrollment preflight task panicked")?;
-        match requirement {
+        store.rdv_reenrollment_reset_requirement(
+            pubkey,
+            generation,
+            enrollment_id,
+            reenrolled_after_tombstone,
+        )
+    }
+
+    /// Act on one row's preflight result: reset the device's trust when the
+    /// row requires it. Returns whether the row may now be applied.
+    async fn complete_reenrollment_reset(
+        &self,
+        pubkey: PublicKey,
+        enrollment_id: &str,
+        requirement: Result<RdvReenrollmentResetRequirement, StoreError>,
+    ) -> Result<bool, StoreError> {
+        match requirement? {
             RdvReenrollmentResetRequirement::NotRequired => Ok(true),
             RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
                 // The authoritative transaction retains this peer's refusal and
@@ -6002,17 +6100,31 @@ impl RendezvousRuntime {
         let mut reset_ready = true;
         let authoritative_rows = match parsed_generations {
             Ok(parsed_generations) => {
-                for (pubkey, row, generation) in &parsed_generations {
-                    if *pubkey == self.shared.keypair.public() {
-                        continue;
-                    }
-                    match self
-                        .prepare_reenrollment_reset(
+                // Read every row's reset requirement first, in one blocking
+                // pass, then reset the rows that need it. Each requirement
+                // depends only on its own device's stored rows, and a reset
+                // writes only that device's roster row (the service never
+                // lists a device twice), so deciding them all before any reset
+                // gives the same answers as deciding each just before its own
+                // reset. The snapshot commit re-checks every reset-requiring
+                // row in its own transaction in any case.
+                let checks = parsed_generations
+                    .iter()
+                    .filter(|(pubkey, _, _)| *pubkey != self.shared.keypair.public())
+                    .map(|(pubkey, row, generation)| {
+                        (
                             *pubkey,
                             *generation,
-                            &row.enrollment_id,
+                            row.enrollment_id.clone(),
                             row.reenrolled_after_tombstone,
                         )
+                    })
+                    .collect::<Vec<_>>();
+                for (pubkey, enrollment_id, requirement) in
+                    self.reenrollment_reset_requirements(checks).await
+                {
+                    match self
+                        .complete_reenrollment_reset(pubkey, &enrollment_id, requirement)
                         .await
                     {
                         Ok(true) => {}
@@ -7304,19 +7416,6 @@ impl RendezvousRuntime {
         true
     }
 
-    async fn reconcile_refreshed_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
-        let runtime = self.clone();
-        let published = entry.clone();
-        let reconcile = tokio::task::spawn_blocking(move || {
-            runtime.reconcile_refreshed_roster_entry_blocking(pubkey, published)
-        })
-        .await
-        .expect("roster refresh publication task panicked");
-        if reconcile {
-            self.reconcile_exposure_for_roster(pubkey, &entry).await;
-        }
-    }
-
     fn reconcile_refreshed_roster_entry_blocking(
         &self,
         pubkey: PublicKey,
@@ -7388,16 +7487,32 @@ impl RendezvousRuntime {
     }
 
     /// Re-read one CLI-written roster row before deciding a sender's offer.
+    /// The read and the publication share one blocking pass.
     pub(crate) async fn refresh_roster_entry_from_store(&self, pubkey: PublicKey) {
-        let loaded = self.shared.roster.entry(pubkey);
-        let store = Arc::clone(&self.shared.store);
-        let durable = tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
-            .await
-            .expect("roster point refresh task panicked");
-        match durable {
-            Ok(Some(entry)) => self.reconcile_refreshed_roster_entry(pubkey, entry).await,
-            Ok(None) => {
-                if let Some(current) = loaded {
+        let runtime = self.clone();
+        #[cfg(test)]
+        Self::roster_refresh_passes(1);
+        // Yields the published row when its exposure must be reconciled, and
+        // the in-memory row when the durable one has gone and must be withdrawn.
+        let refreshed = tokio::task::spawn_blocking(move || {
+            let loaded = runtime.shared.roster.entry(pubkey);
+            Ok::<_, StoreError>(match runtime.shared.store.roster_entry(pubkey)? {
+                Some(entry) => {
+                    let reconcile =
+                        runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
+                    (reconcile.then_some(entry), None)
+                }
+                None => (None, loaded),
+            })
+        })
+        .await
+        .expect("roster point refresh task panicked");
+        match refreshed {
+            Ok((changed, missing)) => {
+                if let Some(entry) = changed {
+                    self.reconcile_exposure_for_roster(pubkey, &entry).await;
+                }
+                if let Some(current) = missing {
                     self.withdraw_missing_roster_entry(pubkey, current).await;
                 }
             }
@@ -7411,27 +7526,46 @@ impl RendezvousRuntime {
     }
 
     /// Re-read all CLI-written roster rows for the periodic quiet-WAN fallback.
+    ///
+    /// The read, the comparison with the installed rows and the publication of
+    /// every changed row share one blocking pass, so a quiet poll costs one
+    /// hop to the blocking pool however many peers there are. Exposure
+    /// reconciliation and withdrawals are async and follow it, for the changed
+    /// and the vanished rows only.
     pub async fn refresh_roster_from_store(&self) {
-        let loaded = self.shared.roster.entries();
-        let store = Arc::clone(&self.shared.store);
-        let durable = tokio::task::spawn_blocking(move || store.roster_entries())
-            .await
-            .expect("roster refresh task panicked");
-        let Ok(entries) = durable else {
+        let runtime = self.clone();
+        #[cfg(test)]
+        Self::roster_refresh_passes(1);
+        let refreshed = tokio::task::spawn_blocking(move || {
+            let loaded = runtime.shared.roster.entries();
+            let entries = runtime.shared.store.roster_entries()?;
+            let durable_pubkeys = entries
+                .iter()
+                .map(|(pubkey, _)| *pubkey)
+                .collect::<HashSet<_>>();
+            let changed = entries
+                .into_iter()
+                .filter(|(pubkey, entry)| {
+                    runtime.reconcile_refreshed_roster_entry_blocking(*pubkey, entry.clone())
+                })
+                .collect::<Vec<_>>();
+            let missing = loaded
+                .into_iter()
+                .filter(|(pubkey, _)| !durable_pubkeys.contains(pubkey))
+                .collect::<Vec<_>>();
+            Ok::<_, StoreError>((changed, missing))
+        })
+        .await
+        .expect("roster refresh task panicked");
+        let Ok((changed, missing)) = refreshed else {
             tracing::warn!(target: "runtime", "roster refresh failed; retaining current fail-closed authority");
             return;
         };
-        let durable_pubkeys = entries
-            .iter()
-            .map(|(pubkey, _)| *pubkey)
-            .collect::<HashSet<_>>();
-        for (pubkey, entry) in entries {
-            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+        for (pubkey, entry) in changed {
+            self.reconcile_exposure_for_roster(pubkey, &entry).await;
         }
-        for (pubkey, current) in loaded {
-            if !durable_pubkeys.contains(&pubkey) {
-                self.withdraw_missing_roster_entry(pubkey, current).await;
-            }
+        for (pubkey, current) in missing {
+            self.withdraw_missing_roster_entry(pubkey, current).await;
         }
     }
 
@@ -21164,6 +21298,9 @@ mod tests {
     }
     mod roster_retry_coalescing {
         include!("roster_retry_coalescing_tests.rs");
+    }
+    mod registry_batching {
+        include!("registry_batching_tests.rs");
     }
     use std::{
         collections::VecDeque,
