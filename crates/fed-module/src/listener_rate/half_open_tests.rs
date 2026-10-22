@@ -39,8 +39,7 @@ fn stream_pair() -> (DuplexStream, DuplexStream) {
 }
 
 /// Admit connections from `from` until the listener refuses one, keeping
-/// every admitted slot and permit (and the dialer's side) alive. Returns how
-/// many were admitted.
+/// every admitted slot and permit alive. Returns how many were admitted.
 fn fill_from(
     from: IpAddr,
     limits: &SourceLimits,
@@ -122,8 +121,8 @@ fn spawn_silent_inspection(
 
 /// Silent sources that take every half-open slot hold them only until the
 /// preface timeout: after that a well-behaved peer is admitted and completes
-/// its handshake, well inside the 10 s handshake timeout the slots were
-/// previously held for.
+/// its handshake, well inside the 10 s handshake timeout, which without the
+/// preface timeout is all that would bound how long the slots are held.
 #[tokio::test(start_paused = true)]
 async fn silent_sources_release_every_slot_at_the_preface_timeout() {
     let limits = production_limits();
@@ -212,7 +211,7 @@ async fn silent_sources_release_every_slot_at_the_preface_timeout() {
     dial.await.unwrap().expect("dialer completes the handshake");
     assert!(
         Instant::now().duration_since(start) < HANDSHAKE_TIMEOUT,
-        "the well-behaved peer was served before the old 10 s hold would have ended"
+        "the well-behaved peer must be served before a 10 s handshake-timeout hold would have ended"
     );
 }
 
