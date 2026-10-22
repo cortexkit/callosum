@@ -94,7 +94,7 @@
     },
     "refusal": {
       "code": "fed_bad_request",
-      "message": "params.sealed_payload_base64 has unknown version"
+      "message": "params.sealed_payload_base64 is too short for version 2"
     }
   },
   {
