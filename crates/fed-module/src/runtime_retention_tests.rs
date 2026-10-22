@@ -85,39 +85,38 @@ async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn cap_prune_warning_is_rate_limited_and_reports_when_it_stops() {
+    let hour = CAP_PRUNE_WARN_INTERVAL_MS;
+    let mut log = CapPruneLog::default();
+    assert_eq!(log.observe(false, 0), None, "no condition, no line");
+    assert_eq!(log.observe(true, 1_000), Some(CapPruneLogLine::Warn), "start warns");
+    assert_eq!(log.observe(true, 1_000 + hour - 1), None, "no repeat inside the hour");
+    assert_eq!(log.observe(true, 1_000 + hour), Some(CapPruneLogLine::Warn), "repeats hourly");
+    assert_eq!(log.observe(false, 2_000 + hour), Some(CapPruneLogLine::Stopped), "stop is logged once");
+    assert_eq!(log.observe(false, 3_000 + hour), None);
+    assert_eq!(
+        log.observe(true, 4_000 + hour),
+        Some(CapPruneLogLine::Warn),
+        "a restart of the condition warns at once"
+    );
+}
+
 #[tokio::test]
-async fn cap_pruning_emits_warning_and_gauge_handles_empty_and_future_rows() {
-    use tracing::instrument::WithSubscriber;
-    #[derive(Clone)]
-    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = Log(Arc::new(std::sync::Mutex::new(Vec::new())));
-    let output = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || log.clone())
-        .finish();
+async fn cap_pruning_is_reported_and_gauge_handles_empty_and_future_rows() {
     let root = temp_dir("retention-warning-log");
     let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
     append_audit_retention_rows(&store, 20, unix_now_ms());
     let shutdown = CancellationToken::new();
-    run_audit_retention_wake(&store, 2_592_000_000, 10, &shutdown, 8, None)
-        .with_subscriber(subscriber)
-        .await;
-    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let outcome = run_audit_retention_wake(&store, 2_592_000_000, 10, &shutdown, 8, None).await;
     assert!(
-        text.contains("WARN")
-            && text.contains("audit row cap pruned rows inside the configured age window"),
-        "in-window cap pruning must warn: {text}"
+        outcome.cap_pruned_within_window,
+        "pruning 20 fresh rows down to a cap of 10 is in-window cap pruning"
+    );
+    let outcome = run_audit_retention_wake(&store, 2_592_000_000, 10, &shutdown, 8, None).await;
+    assert!(
+        !outcome.cap_pruned_within_window,
+        "a wake with nothing over the cap must not report cap pruning"
     );
     let health = HealthState::default();
     *health.audit_oldest_retained_ms.lock().unwrap() = Some(unix_now_ms() + 60000);

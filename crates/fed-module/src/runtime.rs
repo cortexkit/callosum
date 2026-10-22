@@ -827,6 +827,49 @@ struct AuditRetentionWakeOutcome {
     continuation_target: Option<AuditPruneContinuation>,
     self_reschedule: bool,
     chain_broken_at: Option<i64>,
+    /// The row cap deleted rows still inside the age window during this wake.
+    /// The worker loop decides how often to say so (see `CapPruneLog`).
+    cap_pruned_within_window: bool,
+}
+
+/// Rate-limits the warning that the audit row cap is deleting rows younger
+/// than the configured age window. On a machine serving phones the cap prunes
+/// inside the window on nearly every wake, so a warning per wake would fill the
+/// log with one repeated line. Health already reports the effective retention;
+/// the log says when the condition starts, at most once an hour while it
+/// lasts, and once when it stops.
+#[derive(Debug, Default)]
+struct CapPruneLog {
+    active: bool,
+    last_warned_ms: Option<u64>,
+}
+
+const CAP_PRUNE_WARN_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CapPruneLogLine {
+    Warn,
+    Stopped,
+}
+
+impl CapPruneLog {
+    fn observe(&mut self, cap_pruned: bool, now_ms: u64) -> Option<CapPruneLogLine> {
+        if !cap_pruned {
+            let was_active = std::mem::replace(&mut self.active, false);
+            self.last_warned_ms = None;
+            return was_active.then_some(CapPruneLogLine::Stopped);
+        }
+        self.active = true;
+        let due = self
+            .last_warned_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= CAP_PRUNE_WARN_INTERVAL_MS);
+        if due {
+            self.last_warned_ms = Some(now_ms);
+            Some(CapPruneLogLine::Warn)
+        } else {
+            None
+        }
+    }
 }
 
 fn audit_low_water(max_rows: u64) -> u64 {
@@ -889,12 +932,14 @@ async fn run_audit_retention_wake_with_clock(
     // returned counts; this code only aggregates those values for observability.
     let mut wake_deleted_rows: u64 = 0;
     let mut wake_sealed_row_id: Option<i64> = None;
+    let mut wake_cap_pruned = false;
     for _ in 0..max_batches_per_wake {
         if shutdown.is_cancelled() {
             return AuditRetentionWakeOutcome {
                 continuation_target,
                 self_reschedule: false,
                 chain_broken_at: None,
+                cap_pruned_within_window: wake_cap_pruned,
             };
         }
         let batch_store = Arc::clone(store);
@@ -917,6 +962,7 @@ async fn run_audit_retention_wake_with_clock(
                     continuation_target,
                     self_reschedule: false,
                     chain_broken_at: None,
+                    cap_pruned_within_window: wake_cap_pruned,
                 };
             }
             Err(error) => {
@@ -925,6 +971,7 @@ async fn run_audit_retention_wake_with_clock(
                     continuation_target,
                     self_reschedule: false,
                     chain_broken_at: None,
+                    cap_pruned_within_window: wake_cap_pruned,
                 };
             }
         };
@@ -933,12 +980,10 @@ async fn run_audit_retention_wake_with_clock(
                 continuation_target: None,
                 self_reschedule: false,
                 chain_broken_at: Some(row_id),
+                cap_pruned_within_window: wake_cap_pruned,
             };
         }
-        if outcome.cap_pruned_within_window {
-            tracing::warn!(target: "runtime", retention_ms, max_rows,
-                "audit row cap pruned rows inside the configured age window");
-        }
+        wake_cap_pruned |= outcome.cap_pruned_within_window;
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
@@ -968,6 +1013,7 @@ async fn run_audit_retention_wake_with_clock(
         continuation_target,
         self_reschedule: continuation_target.is_some() && !shutdown.is_cancelled(),
         chain_broken_at: None,
+        cap_pruned_within_window: wake_cap_pruned,
     }
 }
 
@@ -1029,6 +1075,7 @@ async fn run_audit_retention_task(
     assert!(max_batches_per_wake > 0);
     let mut continuation_target: Option<AuditPruneContinuation> = None;
     let mut audit_pruning_disabled = false;
+    let mut cap_prune_log = CapPruneLog::default();
 
     loop {
         let notified = wake.notified();
@@ -1043,6 +1090,7 @@ async fn run_audit_retention_task(
                 continuation_target: None,
                 self_reschedule: false,
                 chain_broken_at: None,
+                cap_pruned_within_window: false,
             }
         } else {
             run_audit_retention_wake(
@@ -1066,6 +1114,13 @@ async fn run_audit_retention_task(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(row_id);
             audit_pruning_disabled = true;
+        }
+        match cap_prune_log.observe(outcome.cap_pruned_within_window, unix_now_ms()) {
+            Some(CapPruneLogLine::Warn) => tracing::warn!(target: "runtime", retention_ms, max_rows,
+                "audit row cap pruned rows inside the configured age window"),
+            Some(CapPruneLogLine::Stopped) => tracing::info!(target: "runtime", retention_ms, max_rows,
+                "audit row cap no longer prunes rows inside the configured age window"),
+            None => {}
         }
         continuation_target = outcome.continuation_target;
         let maintenance_store = Arc::clone(&store);
