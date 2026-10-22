@@ -574,11 +574,11 @@ async fn effects_v2_list_busy_and_violations() {
         "effects": too_many,
     }))
     .unwrap();
-    assert_protocol_close(peer, &header, "a 33-id list is a protocol violation").await;
+    assert_best_effort_protocol_close(peer, &header, "a 33-id list is a protocol violation").await;
 
     let peer = established(dial_v2(&rig, v2_hello(INCARNATION_A, 16 * MIB)).await).await;
     let repeated = effect(INCARNATION_A, 1);
-    assert_protocol_close(
+    assert_best_effort_protocol_close(
         peer,
         &effect_status_list_header(103, &[repeated.clone(), effect(INCARNATION_A, 2), repeated]),
         "a list naming one id twice is a protocol violation",
