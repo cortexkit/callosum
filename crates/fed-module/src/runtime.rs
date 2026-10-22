@@ -5511,7 +5511,8 @@ impl RendezvousRuntime {
     }
 
     /// The store-reading half of the re-enrollment preflight for one row.
-    /// Blocks on the store when the row carries a supersession generation.
+    /// Reads the store when the row carries a supersession generation and
+    /// passes validation; otherwise it answers without a read.
     fn reenrollment_reset_requirement_blocking(
         store: &FedStore,
         pubkey: PublicKey,

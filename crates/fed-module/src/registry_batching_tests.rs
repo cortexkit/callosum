@@ -44,9 +44,9 @@ fn row_with_generation(peer: PublicKey, generation: u64) -> RegistryRow {
 
 const BATCH: usize = 6;
 
-/// Every row with supersession data needs a store read to decide whether its
-/// trust must be reset. A snapshot reads them all in one blocking pass rather
-/// than one pass per row, because the rendezvous control handler applies the
+/// A row with supersession data needs a store read to decide whether its
+/// trust must be reset. A snapshot evaluates all such rows together in one
+/// blocking pass rather than one pass per row, because the rendezvous control handler applies the
 /// snapshot inline while holding the peer-lifecycle lock.
 #[tokio::test]
 async fn snapshot_evaluates_every_reenrollment_requirement_in_one_blocking_pass() {
@@ -142,7 +142,11 @@ async fn batched_snapshot_still_resets_each_reenrolled_device() {
 
     let before = reenrollment_passes();
     assert!(registry.apply_registry_snapshot(&rows, 10).await);
-    assert_eq!(reenrollment_passes() - before, 1);
+    assert_eq!(
+        reenrollment_passes() - before,
+        1,
+        "a snapshot must evaluate every re-enrollment requirement in one blocking pass"
+    );
     for (index, peer) in reenrolled.iter().enumerate() {
         let pending = shared.store.roster_entry(*peer).unwrap().unwrap();
         assert!(!pending.effective_verified());
