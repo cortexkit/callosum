@@ -2486,23 +2486,15 @@ const TAILNET_ULA_PREFIX: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
 /// well beyond the observed 90-second default-route outage.
 const CANDIDATE_ENUMERATION_FAILURE_BOUND: usize = 12;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CandidateEnumerationError {
-    DefaultRouteUnavailable(String),
     Other(String),
-}
-
-impl CandidateEnumerationError {
-    fn implies_unreachability(&self) -> bool {
-        matches!(self, Self::DefaultRouteUnavailable(_))
-    }
 }
 
 impl fmt::Display for CandidateEnumerationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DefaultRouteUnavailable(error) | Self::Other(error) => f.write_str(error),
+            Self::Other(error) => f.write_str(error),
         }
     }
 }
@@ -3047,6 +3039,11 @@ fn refresh_local_candidates_with<M, F>(
     M: MdnsPublisher,
     F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
 {
+    let previously_had_no_candidates = candidate_publication
+        .pending
+        .as_ref()
+        .or(candidate_publication.last_published.as_ref())
+        .is_some_and(configured_listener_has_no_candidates);
     match publish_changed_local_candidates(
         candidate_publication,
         mode,
@@ -3056,19 +3053,21 @@ fn refresh_local_candidates_with<M, F>(
         enumerate,
     ) {
         Ok(Some(candidates)) => {
-            if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
-                shared
-                    .health
-                    .set_candidate_publication(CandidatePublicationHealth::Healthy);
-            }
+            update_candidate_publication_health(shared, &candidates, previously_had_no_candidates);
             *consecutive_failures = 0;
             let _ = updates.send(candidates);
         }
         Ok(None) => {
-            if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
-                shared
-                    .health
-                    .set_candidate_publication(CandidatePublicationHealth::Healthy);
+            if let Some(candidates) = candidate_publication
+                .pending
+                .as_ref()
+                .or(candidate_publication.last_published.as_ref())
+            {
+                update_candidate_publication_health(
+                    shared,
+                    candidates,
+                    previously_had_no_candidates,
+                );
             }
             *consecutive_failures = 0;
         }
@@ -3081,26 +3080,40 @@ fn refresh_local_candidates_with<M, F>(
                     .set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
                 if *consecutive_failures == CANDIDATE_ENUMERATION_FAILURE_BOUND {
                     tracing::error!(target: "rdv-control",
-                        "local candidate enumeration reached the failure bound after {} consecutive failures; health is being escalated and route-unavailable candidates will be withdrawn",
+                        "local candidate enumeration reached the failure bound after {} consecutive failures; candidate publication health is being escalated",
                         CANDIDATE_ENUMERATION_FAILURE_BOUND
                     );
-                }
-                if error.implies_unreachability() {
-                    let empty = CandidateSet::empty();
-                    if let Ok(Some(candidates)) = publish_changed_local_candidates(
-                        candidate_publication,
-                        CandidatePublicationMode::Immediate,
-                        mdns_advertise,
-                        transport_pubkey,
-                        mdns,
-                        || Ok(empty),
-                    ) {
-                        let _ = updates.send(candidates);
-                    }
                 }
             }
         }
     }
+}
+
+fn configured_listener_has_no_candidates(candidates: &CandidateSet) -> bool {
+    candidates.listen_port != 0
+        && candidates.lan_candidates.is_empty()
+        && candidates.public_candidates.is_empty()
+}
+
+fn candidate_publication_health(candidates: &CandidateSet) -> CandidatePublicationHealth {
+    if configured_listener_has_no_candidates(candidates) {
+        CandidatePublicationHealth::NoCandidates
+    } else {
+        CandidatePublicationHealth::Healthy
+    }
+}
+
+fn update_candidate_publication_health(
+    shared: &Shared,
+    candidates: &CandidateSet,
+    previously_had_no_candidates: bool,
+) {
+    if configured_listener_has_no_candidates(candidates) && !previously_had_no_candidates {
+        tracing::warn!(target: "rdv-control", "configured listener has no usable candidates to advertise");
+    }
+    shared
+        .health
+        .set_candidate_publication(candidate_publication_health(candidates));
 }
 
 fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
@@ -4296,6 +4309,11 @@ pub(crate) use tests::{install_test_logger, test_records_since};
 mod tests {
     mod snapshot_retention {
         include!("rdv_snapshot_retention_tests.rs");
+    }
+    // Candidate availability has a separate suite because its health is distinct
+    // from both rendezvous control and interface-enumeration failures.
+    mod candidate_health {
+        include!("rdv_control_candidate_health_tests.rs");
     }
     // The service, not the device clock, decides credential expiry; failures
     // that retrying cannot fix reach health. Kept in its own file.
@@ -11540,7 +11558,7 @@ mod tests {
     #[test]
     fn candidate_enumeration_failures_below_bound_keep_last_set() {
         let (root, shared, _updates, receiver, last_published, mdns) = exercise_candidate_refresh(
-            CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+            CandidateEnumerationError::Other("no route".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND - 1,
         );
         assert_eq!(
@@ -11558,15 +11576,21 @@ mod tests {
     }
 
     #[test]
-    fn candidate_enumeration_failure_bound_sets_enumeration_health_without_touching_control_plane()
-    {
+    fn candidate_enumeration_failure_bound_sets_health_without_withdrawing_candidates() {
         let (root, shared, _updates, receiver, last_published, mdns) = exercise_candidate_refresh(
-            CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+            CandidateEnumerationError::Other("interface lookup failed".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND,
         );
-        assert_eq!(last_published.last_published, Some(CandidateSet::empty()));
+        assert_eq!(
+            last_published.last_published.as_ref().unwrap().listen_port,
+            7841
+        );
         assert_eq!(receiver.borrow().listen_port, 0);
-        assert_eq!(mdns.withdrawals, 1);
+        assert!(
+            !receiver.has_changed().unwrap(),
+            "enumeration errors must not publish a withdrawal"
+        );
+        assert_eq!(mdns.withdrawals, 0);
         let health = shared.health.snapshot();
         assert_eq!(health["rendezvous"].as_str(), Some("disabled"));
         assert_eq!(
@@ -11582,7 +11606,7 @@ mod tests {
     fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
         let (root, shared, updates, mut receiver, mut last_published, mut mdns) =
             exercise_candidate_refresh(
-                CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+                CandidateEnumerationError::Other("no route".to_string()),
                 CANDIDATE_ENUMERATION_FAILURE_BOUND,
             );
         let keypair = DeviceKeypair::generate().unwrap();
@@ -11631,7 +11655,7 @@ mod tests {
 
     #[test]
     fn account_key_mismatch_survives_candidate_enumeration_failure_and_recovery() {
-        let error = CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string());
+        let error = CandidateEnumerationError::Other("no route".to_string());
         let (root, shared, updates, mut receiver, mut last_published, mut mdns) =
             exercise_candidate_refresh_with_tag(
                 "candidate-refresh-account-mismatch",
@@ -11714,7 +11738,7 @@ mod tests {
         let log_mark = install_test_logger();
         let (root, shared, _updates, _receiver, _last_published, _mdns) =
             exercise_candidate_refresh(
-                CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+                CandidateEnumerationError::Other("no route".to_string()),
                 CANDIDATE_ENUMERATION_FAILURE_BOUND,
             );
         let logs = test_log_since(log_mark);

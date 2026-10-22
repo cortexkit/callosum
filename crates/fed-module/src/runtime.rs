@@ -2393,6 +2393,7 @@ pub enum RendezvousHealth {
 #[serde(rename_all = "snake_case")]
 pub enum CandidatePublicationHealth {
     Healthy,
+    NoCandidates,
     CannotEnumerate,
 }
 
