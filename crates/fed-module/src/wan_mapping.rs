@@ -207,12 +207,15 @@ fn windows_interface_binding_unavailable() -> Result<(), String> {
     Err("interface-bound rendezvous requests are unavailable: no safe Windows IP_UNICAST_IF API exists yet".to_string())
 }
 
+#[cfg(test)]
+type ParkedHook = Option<Box<dyn FnOnce() + Send>>;
+
 /// A test-only callback that blocking work runs before touching the disk or the
 /// store. Tests park it until an unrelated async task makes progress, which
 /// proves the work runs on the blocking pool and not on an async worker.
 #[cfg(test)]
 #[derive(Clone, Default)]
-struct BlockingHook(Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>);
+struct BlockingHook(Arc<std::sync::Mutex<ParkedHook>>);
 
 #[cfg(test)]
 impl BlockingHook {
@@ -1245,10 +1248,12 @@ pub(crate) struct PortMappingController<C, E, M> {
     unix_origin_ms: u64,
     last_network_ips: Vec<IpAddr>,
     gateway_route_failing: bool,
-    /// A mapping request in flight: the external port asked for and the
-    /// internal address it targets. The router may hold that mapping before
-    /// the request returns, so if the refresh budget cancels the request,
-    /// [`Self::shutdown`] still releases it instead of leaving it to its lease.
+    /// A first mapping request in flight: the external port asked for and
+    /// the internal address it targets. The router may hold that mapping
+    /// before the request returns, so if the refresh budget cancels the
+    /// request, [`Self::shutdown`] deletes the requested port when the router
+    /// lists it as ours. A router-chosen fallback port is not known until the
+    /// request returns, so it is not covered and expires with its lease.
     pending_mapping: Option<(u16, SocketAddr)>,
     /// Reads the wall clock in Unix milliseconds. Compared with the monotonic
     /// clock to notice that the machine slept; replaceable in tests.
