@@ -5,9 +5,9 @@
 //! scan of the whole table.
 //!
 //! Work is counted as table entries visited by `Table::evict_stateless`, the
-//! only code that walks the whole table, through a test-only counter, so the
-//! bounds hold on any machine. The tests that spray also print the wall time
-//! of each spray, visible with `--nocapture`.
+//! only production code that walks the whole table, through a test-only
+//! counter, so the bounds hold on any machine. The tests that spray also
+//! print the wall time of each spray, visible with `--nocapture`.
 //!
 //! The tests run on tokio's paused clock, so the refill interval passes only
 //! when a test advances it.

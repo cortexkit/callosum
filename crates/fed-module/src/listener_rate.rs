@@ -121,8 +121,13 @@ impl Table {
 
     /// Start tracking `key`, which must not be tracked yet.
     fn insert(&mut self, key: IpAddr, entry: Entry) {
-        let previous = self.entries.insert(key, entry);
-        debug_assert!(previous.is_none(), "{key} was already tracked");
+        // Checked before inserting, so a failed check leaves the table as it
+        // was rather than holding a replaced entry under a poisoned lock.
+        debug_assert!(
+            !self.entries.contains_key(&key),
+            "{key} was already tracked"
+        );
+        self.entries.insert(key, entry);
         if let Some(allocation) = ipv6_allocation(key) {
             *self.allocations.entry(allocation).or_insert(0) += 1;
         }
