@@ -3456,7 +3456,18 @@ impl PeerControlHandle {
     }
 
     fn try_send(&self, command: PeerControl) {
-        let _ = self.tx.try_send(command);
+        // Downgrades need manager teardown even though admission is already
+        // closed. Keep them reliable at this shared entry point so soft local
+        // revocations and assertion-grace refusals cannot use a lossy wake.
+        if matches!(&command, PeerControl::RosterChanged(entry) if !entry.effective_verified())
+            || matches!(&command, PeerControl::LocalMembershipChanged { .. })
+        {
+            self.send_terminal(command);
+            return;
+        }
+        if let Err(error) = self.tx.try_send(command) {
+            tracing::warn!(target: "runtime", "peer control notification dropped: {error}");
+        }
     }
 
     /// Terminal controls cannot be dropped after their synchronous admission
@@ -3464,11 +3475,16 @@ impl PeerControlHandle {
     /// publishing the authority fence that stops the session driver.
     fn send_terminal(&self, command: PeerControl) {
         match self.tx.try_send(command) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(target: "runtime", "peer control receiver closed before terminal notification");
+            }
             Err(mpsc::error::TrySendError::Full(command)) => {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx.send(command).await;
+                    if tx.send(command).await.is_err() {
+                        tracing::warn!(target: "runtime", "peer control receiver closed before terminal notification");
+                    }
                 });
             }
         }
@@ -6794,7 +6810,7 @@ impl RendezvousRuntime {
         if pubkey == self.shared.keypair.public() {
             let was_denied = !self.shared.local_membership.allows_new();
             let _ = self.shared.local_membership.publish_entry(entry);
-            if was_denied && !self.shared.local_membership.allows_new() {
+            if !was_denied && !self.shared.local_membership.allows_new() {
                 self.publish_local_membership_to_peers(
                     self.shared.local_membership.gate().hard_fenced,
                 );
@@ -6843,10 +6859,9 @@ impl RendezvousRuntime {
     ) -> bool {
         if pubkey == self.shared.keypair.public() {
             let current = self.shared.local_membership.snapshot().entry;
-            if current
-                .as_ref()
-                .is_some_and(|current| current.roster_version > entry.roster_version)
-            {
+            if current.as_ref().is_some_and(|current| {
+                current.roster_version > entry.roster_version || current == &entry
+            }) {
                 return false;
             }
             // The stored row may not yet be installed in LocalMembershipAuthority
@@ -20406,6 +20421,9 @@ mod tests {
     }
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
+    }
+    mod roster_notifications {
+        include!("roster_notification_tests.rs");
     }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
