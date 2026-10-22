@@ -1351,7 +1351,7 @@ impl SubscriptionRelay {
         self.finish(id, &served, reason).await
     }
 
-        async fn finish(&self, id: u64, served: &ServedSubscription, reason: &str) -> bool {
+    async fn finish(&self, id: u64, served: &ServedSubscription, reason: &str) -> bool {
         // `completed` and `module_error` are the module ending the
         // subscription itself, so every notice it sent is already queued; the
         // peer receives all of them before the `end`.
@@ -1534,7 +1534,7 @@ impl SubscriptionRelay {
         self.end_all(END_SESSION_CLOSED).await;
     }
 
-        /// Recheck every open subscription against the peer's current authority
+    /// Recheck every open subscription against the peer's current authority
     /// and the local catalog, after either changed, and end the ones that may
     /// no longer run: `revoked` when the peer itself lost standing (it is no
     /// longer verified, its membership no longer admits new work, or its
