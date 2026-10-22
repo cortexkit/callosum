@@ -8777,6 +8777,7 @@ struct PeerAdmissionState {
 /// The lock protects only in-memory state and is never held across I/O or await.
 pub(crate) struct PeerAdmission {
     state: StdMutex<PeerAdmissionState>,
+    poison_published: std::sync::atomic::AtomicBool,
     /// Distinct from the synchronous authority lock: this async lock spans
     /// durable exposure I/O without blocking admission or authority readers.
     reconcile_lock: Arc<Mutex<()>>,
@@ -8994,6 +8995,7 @@ impl PeerAdmission {
                 #[cfg(test)]
                 test_force_mint_busy: false,
             }),
+            poison_published: std::sync::atomic::AtomicBool::new(false),
             reconcile_lock: Arc::new(Mutex::new(())),
             reconcile_sequence: AtomicU64::new(1),
             #[cfg(test)]
@@ -11335,17 +11337,19 @@ impl PeerAdmission {
             entry.origin_reservation_bytes = 0;
             entry.local_live
         };
-        if let Some(obligations) = state.generations.get_mut(&generation) {
-            obligations.recovery_owned -= 1;
-        }
+        let valid = Self::transition_obligation_locked(
+            &mut state,
+            generation,
+            MutationGuardState::HandedOff,
+            MutationGuardState::Disarmed,
+        );
         if !local_live {
             state.guards.remove(&id);
         }
         Self::retire_generations(&mut state);
         let notify_compaction =
             Self::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
-        drop(state);
-        self.changed.notify_waiters();
+        self.publish_obligation_change(state, valid);
         if notify_compaction {
             self.compaction_quiescent.notify_one();
         }
@@ -11378,10 +11382,11 @@ impl PeerAdmission {
         if !state.rotating {
             return None;
         }
-        state.inbound_dispatches = state
-            .inbound_dispatches
-            .checked_add(1)
-            .expect("inbound dispatch count exhausted");
+        if !Self::checked_obligation_change(&mut state.inbound_dispatches, true) {
+            Self::fence_obligation_error_locked(&mut state);
+            self.publish_gate_state(state);
+            return None;
+        }
         Some(InboundDispatchGuard {
             authority: Arc::downgrade(self),
         })
@@ -11426,15 +11431,16 @@ impl PeerAdmission {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, PeerAdmissionState> {
         let (state, poisoned) = self.lock_for_drop();
-        if !poisoned {
+        if !poisoned || self.poison_published.swap(true, Ordering::AcqRel) {
             return state;
         }
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
         self.publish_authority_change();
-        // Never clear poison: every later acquisition must repeat the fence,
-        // even if a reversible roster or tombstone publisher tries to reopen it.
+        // Never clear poison: later acquisitions still repeat the fence, but
+        // publishing on every read would wake a quiescence waiter from its own
+        // predicate check and keep its loop from yielding to the scheduler.
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -11483,6 +11489,84 @@ impl PeerAdmission {
         }
     }
 
+    fn checked_obligation_change(counter: &mut usize, increment: bool) -> bool {
+        let next = if increment {
+            counter.checked_add(1)
+        } else {
+            counter.checked_sub(1)
+        };
+        if let Some(next) = next {
+            *counter = next;
+            true
+        } else {
+            // Unknown accounting must not look quiescent or wrap to zero.
+            *counter = usize::MAX;
+            false
+        }
+    }
+
+    fn fence_obligation_error_locked(state: &mut PeerAdmissionState) {
+        // Do not use close_locked here: it moves armed obligations and could
+        // recursively fail on the same corrupt counters.
+        state.gate = MutationGateState::Closed("peer admission obligation count invalid".into());
+        state.tombstoned = true;
+        state.tombstone_token.cancel();
+        state.exposure_indeterminate = true;
+        state.origin_send_log.ready = false;
+        for generation in state.generations.values_mut() {
+            generation.minting = false;
+        }
+        if let Some(session) = state.session.as_ref() {
+            session.handle.fence();
+            session.fence.cancel();
+        }
+    }
+
+    fn transition_obligation_locked(
+        state: &mut PeerAdmissionState,
+        generation: u64,
+        from: MutationGuardState,
+        to: MutationGuardState,
+    ) -> bool {
+        // A guard still owning a counter prevents its generation's retirement.
+        // Only disarmed local guards may outlive that entry; their later calls
+        // return or skip counter accounting before reaching this helper.
+        let valid = state
+            .generations
+            .get_mut(&generation)
+            .is_some_and(|counts| {
+                let mut valid = true;
+                for (kind, increment) in [(from, false), (to, true)] {
+                    let counter = match kind {
+                        MutationGuardState::Committing => &mut counts.committing,
+                        MutationGuardState::Armed => &mut counts.armed,
+                        MutationGuardState::HandedOff => &mut counts.recovery_owned,
+                        MutationGuardState::Disarmed => continue,
+                    };
+                    valid &= Self::checked_obligation_change(counter, increment);
+                }
+                valid
+            });
+        if !valid {
+            Self::fence_obligation_error_locked(state);
+        }
+        valid
+    }
+
+    fn publish_obligation_change(
+        &self,
+        state: std::sync::MutexGuard<'_, PeerAdmissionState>,
+        valid: bool,
+    ) {
+        if valid {
+            drop(state);
+            self.changed.notify_waiters();
+        } else {
+            self.publish_gate_state(state);
+            self.catalog_authority_changed.notify_waiters();
+        }
+    }
+
     /// Close only the mutation gate. The session remains alive so admitted
     /// serving dispatches can settle to terminals during the bounded drain.
     fn close_gate_locked(state: &mut PeerAdmissionState, reason: impl Into<GateCloseReason>) {
@@ -11496,10 +11580,12 @@ impl PeerAdmission {
             .collect();
         for (id, generation_id) in armed {
             state.guards.get_mut(&id).unwrap().state = MutationGuardState::HandedOff;
-            if let Some(generation) = state.generations.get_mut(&generation_id) {
-                generation.armed -= 1;
-                generation.recovery_owned += 1;
-            }
+            Self::transition_obligation_locked(
+                state,
+                generation_id,
+                MutationGuardState::Armed,
+                MutationGuardState::HandedOff,
+            );
         }
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
@@ -11585,15 +11671,24 @@ struct HandlerPermit {
 impl Drop for HandlerPermit {
     fn drop(&mut self) {
         let (mut state, poisoned) = self.authority.lock_for_drop();
-        if let Some(provider) = state.providers.get_mut(&self.provider_generation) {
-            provider.accepted_futures = provider.accepted_futures.saturating_sub(1);
+        let valid = state
+            .providers
+            .get_mut(&self.provider_generation)
+            .is_none_or(|provider| {
+                PeerAdmission::checked_obligation_change(&mut provider.accepted_futures, false)
+            });
+        if !valid {
+            PeerAdmission::fence_obligation_error_locked(&mut state);
         }
-        let gate = poisoned.then(|| state.gate.clone());
+        let gate = (poisoned || !valid).then(|| state.gate.clone());
         drop(state);
         if let Some(gate) = gate {
             self.authority.mirror_gate(&gate);
         }
         self.authority.changed.notify_waiters();
+        if !valid {
+            self.authority.catalog_authority_changed.notify_waiters();
+        }
     }
 }
 
@@ -11651,7 +11746,11 @@ impl InboundAdmissionPermit {
         if !admitted {
             return None;
         }
-        state.inbound_dispatches = state.inbound_dispatches.checked_add(1)?;
+        if !PeerAdmission::checked_obligation_change(&mut state.inbound_dispatches, true) {
+            PeerAdmission::fence_obligation_error_locked(&mut state);
+            authority.publish_obligation_change(state, false);
+            return None;
+        }
         Some(InboundDispatchGuard {
             authority: Arc::downgrade(&authority),
         })
@@ -11664,13 +11763,19 @@ impl Drop for InboundDispatchGuard {
             return;
         };
         let (mut state, poisoned) = authority.lock_for_drop();
-        state.inbound_dispatches = state.inbound_dispatches.saturating_sub(1);
-        let gate = poisoned.then(|| state.gate.clone());
+        let valid = PeerAdmission::checked_obligation_change(&mut state.inbound_dispatches, false);
+        if !valid {
+            PeerAdmission::fence_obligation_error_locked(&mut state);
+        }
+        let gate = (poisoned || !valid).then(|| state.gate.clone());
         drop(state);
         if let Some(gate) = gate {
             authority.mirror_gate(&gate);
         }
         authority.changed.notify_waiters();
+        if !valid {
+            authority.catalog_authority_changed.notify_waiters();
+        }
     }
 }
 
@@ -11822,20 +11927,28 @@ impl MutationGuard {
         let current = state.session.as_ref().is_some_and(|session| {
             session.generation == generation && !session.fence.is_cancelled()
         }) && matches!(state.gate, MutationGateState::Open);
-        let obligations = state
-            .generations
-            .get_mut(&generation)
-            .expect("guard generation must remain tracked");
-        obligations.committing -= 1;
-        if current {
-            obligations.armed += 1;
+        let next = if current {
+            MutationGuardState::Armed
+        } else {
+            MutationGuardState::HandedOff
+        };
+        let valid = PeerAdmission::transition_obligation_locked(
+            &mut state,
+            generation,
+            MutationGuardState::Committing,
+            next,
+        );
+        if current && valid {
             state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Armed;
             true
         } else {
-            obligations.recovery_owned += 1;
             state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
-            PeerAdmission::close_locked(&mut state, "intent committed on a stale session");
-            self.authority.publish_gate_state(state);
+            if valid {
+                PeerAdmission::close_locked(&mut state, "intent committed on a stale session");
+                self.authority.publish_gate_state(state);
+            } else {
+                self.authority.publish_obligation_change(state, false);
+            }
             false
         }
     }
@@ -11856,22 +11969,22 @@ impl MutationGuard {
         if guard_state != MutationGuardState::Committing {
             return;
         }
-        state
-            .generations
-            .get_mut(&generation)
-            .expect("guard generation must remain tracked")
-            .committing -= 1;
+        let valid = PeerAdmission::transition_obligation_locked(
+            &mut state,
+            generation,
+            MutationGuardState::Committing,
+            MutationGuardState::Disarmed,
+        );
         let entry = state.guards.get_mut(&self.id).unwrap();
         entry.state = MutationGuardState::Disarmed;
         entry.origin_reservation_bytes = 0;
         PeerAdmission::retire_generations(&mut state);
         let notify_compaction =
             PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
-        drop(state);
+        self.authority.publish_obligation_change(state, valid);
         if notify_compaction {
             self.authority.compaction_quiescent.notify_one();
         }
-        self.authority.changed.notify_waiters();
     }
 
     fn handoff(&mut self, reason: &str) {
@@ -11890,11 +12003,12 @@ impl MutationGuard {
         };
         match guard_state {
             MutationGuardState::Committing if effect.is_none() => {
-                state
-                    .generations
-                    .get_mut(&generation)
-                    .expect("guard generation must remain tracked")
-                    .committing -= 1;
+                let valid = PeerAdmission::transition_obligation_locked(
+                    &mut state,
+                    generation,
+                    MutationGuardState::Committing,
+                    MutationGuardState::Disarmed,
+                );
                 let entry = state.guards.get_mut(&self.id).unwrap();
                 entry.state = MutationGuardState::Disarmed;
                 entry.origin_reservation_bytes = 0;
@@ -11903,28 +12017,27 @@ impl MutationGuard {
                     &state,
                     guard_epoch.as_deref(),
                 );
-                drop(state);
+                self.authority.publish_obligation_change(state, valid);
                 if notify_compaction {
                     self.authority.compaction_quiescent.notify_one();
                 }
-                self.authority.changed.notify_waiters();
                 return;
             }
             MutationGuardState::Committing => {
-                let obligations = state
-                    .generations
-                    .get_mut(&generation)
-                    .expect("guard generation must remain tracked");
-                obligations.committing -= 1;
-                obligations.recovery_owned += 1;
+                PeerAdmission::transition_obligation_locked(
+                    &mut state,
+                    generation,
+                    MutationGuardState::Committing,
+                    MutationGuardState::HandedOff,
+                );
             }
             MutationGuardState::Armed => {
-                let obligations = state
-                    .generations
-                    .get_mut(&generation)
-                    .expect("guard generation must remain tracked");
-                obligations.armed -= 1;
-                obligations.recovery_owned += 1;
+                PeerAdmission::transition_obligation_locked(
+                    &mut state,
+                    generation,
+                    MutationGuardState::Armed,
+                    MutationGuardState::HandedOff,
+                );
             }
             MutationGuardState::HandedOff | MutationGuardState::Disarmed => return,
         }
@@ -11960,34 +12073,26 @@ impl MutationGuard {
             )
         };
         match guard_state {
-            MutationGuardState::Armed => {
-                state
-                    .generations
-                    .get_mut(&generation)
-                    .expect("guard generation must remain tracked")
-                    .armed -= 1;
-            }
-            MutationGuardState::HandedOff => {
-                state
-                    .generations
-                    .get_mut(&generation)
-                    .expect("guard generation must remain tracked")
-                    .recovery_owned -= 1;
-            }
+            MutationGuardState::Armed | MutationGuardState::HandedOff => {}
             MutationGuardState::Disarmed => return,
             MutationGuardState::Committing => {
                 panic!("cannot disarm a guard before intent completion")
             }
         }
+        let valid = PeerAdmission::transition_obligation_locked(
+            &mut state,
+            generation,
+            guard_state,
+            MutationGuardState::Disarmed,
+        );
         state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
         PeerAdmission::retire_generations(&mut state);
         let notify_compaction =
             PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
-        drop(state);
+        self.authority.publish_obligation_change(state, valid);
         if notify_compaction {
             self.authority.compaction_quiescent.notify_one();
         }
-        self.authority.changed.notify_waiters();
     }
 }
 
@@ -11995,30 +12100,35 @@ impl Drop for MutationGuard {
     fn drop(&mut self) {
         let (mut state, poisoned) = self.authority.lock_for_drop();
         let mut close_reason = None;
+        let mut valid = true;
         let mut guard_epoch = None;
         if let Some(mut entry) = state.guards.remove(&self.id) {
             guard_epoch = entry.peer_ledger_epoch.clone();
             let retain_recovery =
                 entry.effect.is_some() && entry.state != MutationGuardState::Disarmed;
-            if let Some(obligations) = state.generations.get_mut(&entry.generation) {
+            if state.generations.contains_key(&entry.generation) {
                 match entry.state {
                     MutationGuardState::Committing => {
-                        obligations.committing = obligations.committing.saturating_sub(1);
                         close_reason =
                             retain_recovery.then_some("mutation task ended during intent commit");
                     }
                     MutationGuardState::Armed => {
-                        obligations.armed = obligations.armed.saturating_sub(1);
                         close_reason = retain_recovery
                             .then_some("mutation task ended before durable settlement");
                     }
-                    MutationGuardState::HandedOff if !retain_recovery => {
-                        obligations.recovery_owned = obligations.recovery_owned.saturating_sub(1);
-                    }
                     MutationGuardState::HandedOff | MutationGuardState::Disarmed => {}
                 }
-                if retain_recovery && entry.state != MutationGuardState::HandedOff {
-                    obligations.recovery_owned = obligations.recovery_owned.saturating_add(1);
+                if entry.state != MutationGuardState::HandedOff || !retain_recovery {
+                    valid = PeerAdmission::transition_obligation_locked(
+                        &mut state,
+                        entry.generation,
+                        entry.state,
+                        if retain_recovery {
+                            MutationGuardState::HandedOff
+                        } else {
+                            MutationGuardState::Disarmed
+                        },
+                    );
                 }
             }
             if retain_recovery {
@@ -12027,7 +12137,7 @@ impl Drop for MutationGuard {
                 state.guards.insert(self.id, entry);
             }
         }
-        if let Some(reason) = close_reason.filter(|_| !poisoned) {
+        if let Some(reason) = close_reason.filter(|_| !poisoned && valid) {
             PeerAdmission::close_locked(&mut state, reason);
         }
         PeerAdmission::retire_generations(&mut state);
@@ -12040,6 +12150,9 @@ impl Drop for MutationGuard {
             self.authority.compaction_quiescent.notify_one();
         }
         self.authority.changed.notify_waiters();
+        if !valid {
+            self.authority.catalog_authority_changed.notify_waiters();
+        }
     }
 }
 
@@ -20455,6 +20568,9 @@ mod tests {
     }
     mod roster_notifications {
         include!("roster_notification_tests.rs");
+    }
+    mod poisoned_admission {
+        include!("poisoned_admission_tests.rs");
     }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
