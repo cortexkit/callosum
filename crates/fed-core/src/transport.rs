@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::BytesMut;
 use futures_util::{Sink, Stream};
 use snow::{Builder, HandshakeState, TransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -119,7 +120,11 @@ pub struct WsCarrier<S> {
     stream: S,
     read_buf: Bytes,
     read_pos: usize,
-    write_buf: Vec<u8>,
+    /// Bytes written since the last flush. A `BytesMut` rather than a `Vec`
+    /// so a flush can hand the record to the sink as `Bytes` without giving up
+    /// the storage: the sink copies the message into its own frame buffer and
+    /// drops it, after which the next record reuses the same allocation.
+    write_buf: BytesMut,
     eof: bool,
     close_code: Option<u16>,
 }
@@ -130,7 +135,7 @@ impl<S> WsCarrier<S> {
             stream,
             read_buf: Bytes::new(),
             read_pos: 0,
-            write_buf: Vec::new(),
+            write_buf: BytesMut::new(),
             eof: false,
             close_code: None,
         }
@@ -263,9 +268,12 @@ where
             }
             Poll::Pending => return Poll::Pending,
         }
-        let payload = std::mem::take(&mut self.write_buf);
+        // `split` leaves the buffer empty but sharing the payload's storage.
+        // Once the sink has copied and dropped the payload, the next write
+        // reclaims that storage instead of allocating a fresh buffer.
+        let payload = self.write_buf.split().freeze();
         Pin::new(&mut self.stream)
-            .start_send(Message::Binary(payload.into()))
+            .start_send(Message::Binary(payload))
             .map_err(|error| io::Error::other(error.to_string()))?;
         match Pin::new(&mut self.stream).poll_flush(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
