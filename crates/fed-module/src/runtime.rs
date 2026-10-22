@@ -17043,10 +17043,10 @@ impl PeerSession {
     /// by `next_catalog_generation()`. The daemon generation (`local.generation`)
     /// is the local catalog version from which the snapshot body is built.
     /// A failed send does not advance the remembered daemon generation in
-    /// `last_sent_catalog`, so the periodic tick retries it. A byte-cap rejection
-    /// caches the catalog/authority key: the cap is fixed for this session, so
-    /// rebuilding the same over-cap body cannot succeed until the local catalog
-    /// or the peer's exposure authority changes.
+    /// `last_sent_catalog`, so the periodic tick retries it. A snapshot over a
+    /// Class-A cap, including the catalog body-byte cap, is never sent: the
+    /// empty snapshot goes in its place, and the sent key then stops rebuilds
+    /// until the local catalog or the peer's exposure authority changes.
     async fn send_snapshot(
         &self,
         local: &LocalCatalog,
@@ -17091,15 +17091,28 @@ impl PeerSession {
         );
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
-        let class_a_violation = crate::reexport::validate_outbound_class_a(&body_value).err();
-        let suppressed = class_a_violation.is_some();
-        let suppression_reason = class_a_violation
-            .map(|violation| format!("catalog_sender_suppression:{violation}"))
+        // The receiver bounds a catalog body by the smaller of its announced
+        // body cap and the fixed 1 MiB catalog cap (fed-wire §7.2), and closes
+        // the session on anything larger. Both are Class-A caps: an over-cap
+        // body is suppressed exactly like a cardinality violation, so the peer
+        // gets the empty snapshot instead of a session-closing frame or a
+        // stale catalog.
+        let catalog_body_cap = self
+            .negotiated
+            .peer_max_body_bytes
+            .min(u64::from(MAX_CATALOG_BODY_BYTES));
+        let violation = crate::reexport::validate_outbound_class_a(&body_value)
+            .err()
             .or_else(|| {
-                (full_body.len() as u64 > self.negotiated.peer_max_body_bytes)
-                    .then(|| "catalog_sender_suppression:peer_byte_cap".to_string())
+                (full_body.len() as u64 > catalog_body_cap).then(|| CatalogCapViolation {
+                    dimension: "catalog_body_bytes",
+                    observed: full_body.len(),
+                    limit: usize::try_from(catalog_body_cap).unwrap_or(usize::MAX),
+                })
             });
-        if let Some(reason) = suppression_reason {
+        let suppressed = violation.is_some();
+        if let Some(violation) = violation {
+            let reason = format!("catalog_sender_suppression:{violation}");
             if self
                 .shared
                 .health
@@ -17132,15 +17145,6 @@ impl PeerSession {
         } else {
             full_body
         };
-        if body.len() as u64 > self.negotiated.peer_max_body_bytes {
-            *last_sent_catalog = Some(catalog_key);
-            return self
-                .link
-                .admission
-                .authority_snapshot()
-                .catalog_key(local.generation)
-                != catalog_key;
-        }
         let store = Arc::clone(&self.shared.store);
         #[cfg(test)]
         let before_mint = self.before_snapshot_mint.lock().unwrap().take();
@@ -20174,6 +20178,9 @@ mod tests {
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
     }
+    mod catalog_send_cap {
+        include!("catalog_send_cap_tests.rs");
+    }
     use std::{
         collections::VecDeque,
         path::{Path, PathBuf},
@@ -21138,11 +21145,17 @@ mod tests {
             1,
             "unchanged byte-over-cap catalog rebuilt"
         );
+        // The over-cap catalog is replaced by one empty snapshot, which takes
+        // exactly one wire generation; the repeats are deduplicated.
+        let (suppressed_generation, suppressed_body) =
+            catalog_frame(harness.next_peer_catalog_frame().await);
+        assert_eq!(suppressed_generation, before + 1);
+        assert_eq!(suppressed_body, serde_json::json!({"modules": []}));
         let after = harness.store.next_catalog_generation().unwrap();
         assert_eq!(
             after,
-            before + 1,
-            "byte rejection consumed a wire generation"
+            before + 2,
+            "byte suppression must send exactly one empty snapshot"
         );
         assert_eq!(
             session.shared.health.sender_catalog_suppression_log_count(),

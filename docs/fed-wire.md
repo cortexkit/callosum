@@ -351,7 +351,10 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
     a fresh-generation EMPTY snapshot instead — withdrawing its prior exposure,
     honest and wire-legal — and surfaces a stable local health reason naming the
     dimension, observed value, and limit. When the exposure fits again, the next
-    full snapshot resumes normally. No new wire error is introduced.
+    full snapshot resumes normally. No new wire error is introduced. The body-byte
+    cap is suppressed the same way: a snapshot whose serialized body would exceed
+    `min(peer's announced max_body_bytes, 1 MiB)` is replaced by the
+    fresh-generation EMPTY snapshot, never sent and never silently withheld.
   - This is observability + refusal, NOT an effect-ledger entry (the catalog has
     no ledger row).
 
