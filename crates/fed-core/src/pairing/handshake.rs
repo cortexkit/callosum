@@ -196,7 +196,11 @@ pub(super) fn read_first(mut state: HandshakeState, message1: &[u8]) -> Option<R
     if state.read_message(message1, &mut []).ok()? != 0 {
         return None;
     }
-    let initiator_static = PublicKey(state.get_remote_static()?.try_into().ok()?);
+    // A small-order static is refused as a failed read: snow accepts it
+    // without the sender knowing a matching static private key, so it proves
+    // no identity (even when the message does prove the pairing PSK).
+    let initiator_static =
+        PublicKey::try_from_bytes(state.get_remote_static()?.try_into().ok()?).ok()?;
     Some(ResponderHandshake {
         initiator_static,
         state,

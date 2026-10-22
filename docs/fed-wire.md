@@ -805,7 +805,7 @@ Per-peer fields:
 | field | type | default | constraint / meaning |
 |---|---|---|---|
 | `name` | string | required | display only; never identity |
-| `public_key_hex` | string | required | 64 hex chars, decodes to 32 bytes, MUST identify a non-small-order X25519 public key |
+| `public_key_hex` | string | required | 64 hex chars, decodes to 32 bytes, MUST identify a non-small-order X25519 public key (checked at load; the Noise library performs no such check) |
 | `address` | string | absent | omit if that peer dials us |
 | `expose` | array<object> | `[]` | each entry is `{module, tool}` or `{module, operation}`; exactly ONE axis per entry; duplicate `(module, axis, name)` entries are invalid; absent/empty = deny-all |
 | `verified` | bool | `false` when absent | **Fail-loud rule (r6.2, supersedes the phase-2 compatibility exception):** a peer with a non-empty `expose` list and no explicit `verified` field is a LOAD ERROR (the exposure would be dead weight at best and a silent trust promotion at worst); loaders MUST reject the profile, never default the field in either direction |
@@ -823,7 +823,7 @@ Per-peer fields:
 
 Validation and semantics:
 
-- **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST decode to 32 bytes; the profile is REJECTED if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected (the all-zero shared-secret check `snow` performs is required, not optional).
+- **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST decode to 32 bytes; the profile is REJECTED if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected. `snow` performs no all-zero or small-order check of its own (it completes a handshake whose Diffie-Hellman results are all zero), so rejecting them is the implementation's own job and is required, not optional: at profile load, and again for a remote static as it is received (callosum checks in the IK pin check and in both pairing trials).
 - Deny-all default: a peer with no `expose` list can connect, exchange catalogs (receiving an **empty** snapshot from us), and call nothing. `expose` entries are structured objects, not delimited strings — no split-character ambiguity, and both fields are validated against the §7.1 identifier rules at load.
 - **Verified gate (both directions):** `verified: false` does NOT block Noise session establishment or keepalive. It only makes the exposure set behave as empty in both directions: (1) the serving side advertises no tools or management operations to that peer and refuses every forwarded call at the exposure boundary, and (2) the receiving side builds no `fed:<fp>:*` loopback providers from that peer's advertised snapshot.
 - The device private key never leaves `device_key_path` (I4); keygen is explicit (`ck callosum keygen`), never implicit.

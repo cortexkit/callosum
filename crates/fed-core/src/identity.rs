@@ -42,6 +42,17 @@ impl PublicKey {
     pub fn from_hex(hex_str: &str) -> Result<Self, IdentityError> {
         let bytes = hex::decode(hex_str).map_err(|_| IdentityError::BadKeyHex)?;
         let bytes: [u8; KEY_LEN] = bytes.try_into().map_err(|_| IdentityError::BadKeyLen)?;
+        Self::try_from_bytes(bytes)
+    }
+
+    /// Wrap 32 raw bytes received from a peer, refusing a small-order point.
+    ///
+    /// Every place that turns untrusted bytes into a key (a Noise remote
+    /// static, a QR payload, a relay token, a server's ephemeral key) goes
+    /// through here, because nothing underneath repeats the check: `snow`
+    /// computes a Diffie-Hellman against any 32 bytes and returns the all-zero
+    /// result without complaint.
+    pub fn try_from_bytes(bytes: [u8; KEY_LEN]) -> Result<Self, IdentityError> {
         let key = Self(bytes);
         if key.is_small_order() {
             return Err(IdentityError::SmallOrderKey);
@@ -66,8 +77,10 @@ impl PublicKey {
 
     /// True for X25519 points of small order (identity/low-order subgroup),
     /// whose shared secret is all-zero with any peer key. fed-wire §13 requires
-    /// rejecting these at profile load; `snow`'s runtime all-zero check is the
-    /// second layer, this is the fail-loud config-time layer.
+    /// rejecting these at profile load. `snow` performs no all-zero or
+    /// small-order check of its own (its X25519 returns the all-zero secret as
+    /// success), so this blocklist, applied by [`PublicKey::from_hex`] and
+    /// [`PublicKey::try_from_bytes`], is the only layer.
     ///
     /// The blocklist is the canonical 7-point set (0, 1, the two order-8 points,
     /// p-1, p, p+1) plus their three high-bit variants for the final trio —
@@ -268,8 +281,7 @@ impl PushSealKeypair {
 
     /// Load a push-notification sealing key from a 0600 private-key file.
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
-        check_permissions(path)?;
-        let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        let raw = read_key_file(path)?;
         let parsed: PushSealKeyFile =
             serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
         let private = hex::decode(parsed.private_key_hex)
@@ -395,8 +407,7 @@ impl DeviceKeypair {
     /// ed25519_private_hex?}`, refused unless permissions are exactly 0600
     /// (fed-wire §13).
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
-        check_permissions(path)?;
-        let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        let raw = read_key_file(path)?;
         let parsed: KeyFile =
             serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
         Self::from_key_file(parsed)
@@ -404,12 +415,16 @@ impl DeviceKeypair {
 
     /// Write the key file with 0600 permissions, refusing to overwrite.
     ///
-    /// Creating a file publishes a new directory entry, so this needs the same
-    /// parent-directory sync as a rename does: without it the key bytes are on
-    /// disk but the entry naming them may not be, and a power cut leaves a
+    /// The key is written and synced under a temporary name, then published
+    /// at `path` with a hard link that fails if `path` already exists, so the
+    /// final name only ever holds a complete key: a crash or failed write
+    /// mid-way leaves no file there for a later `load` to trip over. Publishing
+    /// a name needs the parent-directory sync too: without it the key bytes are
+    /// on disk but the entry naming them may not be, and a power cut leaves a
     /// device whose key file does not exist despite a successful `keygen`. The
-    /// recovery path for a device key is re-enrolment, so the write is made
-    /// durable rather than left to the filesystem's own flush.
+    /// recovery path for a device key is re-enrolment, so on Unix the entry is
+    /// synced where the filesystem supports it; see [`sync_parent_directory`]
+    /// for the Windows gap.
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if path.exists() {
             return Err(IdentityError::KeyFileExists);
@@ -417,16 +432,14 @@ impl DeviceKeypair {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         }
-        write_new_key_file(path, &self.key_file())?;
-        sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))
+        atomic_write_key_file(path, &self.key_file(), true)
     }
 
     /// Append the rdv-wire Ed25519 companion key to an existing device-key file
     /// without changing the X25519 identity. The rewrite is atomic on the target
     /// path so a crash cannot leave a half-written key file behind.
     pub fn upgrade_with_signing_key(path: &Path) -> Result<Self, IdentityError> {
-        check_permissions(path)?;
-        let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        let raw = read_key_file(path)?;
         let mut parsed: KeyFile =
             serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
         Self::from_key_file(parsed.clone())?;
@@ -497,18 +510,53 @@ struct PushSealKeyFile {
     private_key_hex: String,
 }
 
-fn check_permissions(path: &Path) -> Result<(), IdentityError> {
+/// Read a private-key file. On Unix it is refused unless it is a regular file
+/// with mode exactly 0600 (fed-wire §13); on Windows the owner-only ACL from
+/// `protect_key_file` is applied before the read instead.
+///
+/// On Unix the checks and the read use one open handle. Checking the path and then
+/// opening it again would let the file be swapped between the two steps, and
+/// `fs::metadata` follows symlinks, so a link to some other 0600 file would
+/// pass the mode check on the link's target. On Unix a symlink in the final
+/// path component is therefore refused, as `O_NOFOLLOW` would refuse it (std
+/// has no portable spelling of that flag and this crate forbids unsafe code):
+/// the path itself is examined with `symlink_metadata`, and the opened handle
+/// must then be the same device and inode, so a file or link substituted
+/// between the two calls that leads to a different file is refused as well.
+/// (A link swapped in that points back at the very same inode is not caught,
+/// and reads the same bytes the check approved.)
+fn read_key_file(path: &Path) -> Result<String, IdentityError> {
+    let io_error = |e: io::Error| IdentityError::KeyFileIo(e.to_string());
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-        let mode = meta.permissions().mode() & 0o777;
+    let mut file = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let not_regular = || {
+            IdentityError::KeyFileIo(format!(
+                "'{}' must be a regular file, not a symlink or other special file",
+                path.display()
+            ))
+        };
+        let entry = fs::symlink_metadata(path).map_err(io_error)?;
+        if !entry.file_type().is_file() {
+            return Err(not_regular());
+        }
+        let file = fs::File::open(path).map_err(io_error)?;
+        let opened = file.metadata().map_err(io_error)?;
+        if !opened.is_file() || (opened.dev(), opened.ino()) != (entry.dev(), entry.ino()) {
+            return Err(not_regular());
+        }
+        let mode = opened.permissions().mode() & 0o777;
         if mode != 0o600 {
             return Err(IdentityError::KeyFilePermissions { mode });
         }
-    }
+        file
+    };
     protect_key_file(path)?;
-    Ok(())
+    #[cfg(not(unix))]
+    let mut file = fs::File::open(path).map_err(io_error)?;
+    let mut raw = String::new();
+    io::Read::read_to_string(&mut file, &mut raw).map_err(io_error)?;
+    Ok(raw)
 }
 
 // Restrict Windows ACLs before writing or reading secret bytes. Unix keeps its
@@ -541,11 +589,20 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
     let mut file = opts
         .open(path)
         .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-    protect_key_file(path)?;
-    file.write_all(contents.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-    Ok(())
+    // This call created the file, so a failure from here on tries to remove it
+    // again: an empty or half-written key file should not be left behind,
+    // whether it sits at a final name or at a temporary one nobody would clean
+    // up. Removal is best effort; its own error would hide the real one.
+    let written = protect_key_file(path).and_then(|()| {
+        file.write_all(contents.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| IdentityError::KeyFileIo(e.to_string()))
+    });
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 /// Sync the parent directory on Unix; Windows has an interim no-op policy.
@@ -672,7 +729,12 @@ fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), Identi
         random::<u64>()
     ));
     write_new_key_file(&temp_path, key_file)?;
-    fs::rename(&temp_path, path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    if let Err(error) = fs::rename(&temp_path, path) {
+        // The synced copy under the temporary name holds the private key; do
+        // not leave it behind when it could not take the final name.
+        let _ = fs::remove_file(&temp_path);
+        return Err(IdentityError::KeyFileIo(error.to_string()));
+    }
     sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
     Ok(())
 }
@@ -732,6 +794,9 @@ impl fmt::Display for IdentityError {
 }
 
 impl Error for IdentityError {}
+
+#[cfg(test)]
+pub(crate) mod key_hygiene_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1067,10 +1132,9 @@ mod tests {
             matches!(DeviceKeypair::upgrade_with_signing_key(&legacy_path), Err(error) if error == denial),
             "device upgrade must protect its temporary file before writing"
         );
-        assert_eq!(
-            fs::metadata(dir.join("new-device.key")).unwrap().len(),
-            0,
-            "failed device creation must leave no secret bytes"
+        assert!(
+            !dir.join("new-device.key").exists(),
+            "failed device creation must leave no key file at the final name"
         );
         assert!(!dir.join("new-push.key").exists());
         assert_eq!(fs::read(&push_path).unwrap(), push_before);
