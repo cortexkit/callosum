@@ -242,7 +242,7 @@ mod tests {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = Some(DeviceClass::Phone);
         runtime.publish_roster_entry_startup(peer, entry);
-        health.set("phone", "dialing");
+        health.set_for_peer(peer, "phone", "dialing");
         health.set_rendezvous(RendezvousHealth::Connected);
         let source = health.snapshot();
         let reply = response_value(

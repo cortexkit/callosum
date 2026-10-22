@@ -89,8 +89,10 @@ fn assert_configured(runtime: &RendezvousRuntime, key: PublicKey) -> Arc<PeerAdm
         &[exposure_entry("remote", "read")]
     );
     let health = runtime.shared.health.peers.lock().unwrap();
-    assert!(health.contains_key("iPhone"));
-    assert!(!health.contains_key("rdv-iPhone"));
+    assert_eq!(health.get(&key).unwrap().name, "iPhone");
+    assert!(!health
+        .values()
+        .any(|entry| entry.name == "rdv-iPhone"));
     admission
 }
 
@@ -288,7 +290,7 @@ async fn configured_peer_reload_before_discovery_keeps_owner_and_removes_without
     reload(gauge, path, BOOT.into()).await;
     assert_eq!(runtime.peer_count(), 0);
     assert!(!runtime.router.pinned_keys().contains(&key));
-    assert!(!shared.health.peers.lock().unwrap().contains_key("iPhone"));
+    assert!(shared.health.snapshot()["peers"].get("iPhone").is_none());
     assert_eq!(shared.store.roster_entry(key).unwrap(), trust);
     assert!(!shared.store.rdv_is_tombstoned(key).unwrap());
     stop_peers(&runtime).await;
