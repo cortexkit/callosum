@@ -1,0 +1,253 @@
+// Serving-ledger reads beside the writer, the capped lookup's query plan, and
+// audit rows written in a ledger record's own transaction.
+
+use super::*;
+use std::{
+    sync::{atomic::AtomicUsize, mpsc},
+    thread,
+    time::Duration,
+};
+
+const PEER: &str = "peer-ledger-read";
+const INC: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+
+fn effect(seq: u64) -> EffectRef {
+    EffectRef {
+        incarnation: INC.to_string(),
+        seq,
+    }
+}
+
+fn admit(store: &FedStore, effect: &EffectRef) {
+    let result = store
+        .ledger_admit_typed(PEER, effect, 4096, 1_000, u64::MAX, 0, None, &mut || true)
+        .unwrap();
+    assert_eq!(result.decision, LedgerAdmitDecision::Admit);
+}
+
+fn audit_event(seq: u64, decision: &str) -> AuditEvent {
+    AuditEvent {
+        ts_unix_ms: 1,
+        peer_fingerprint: PEER.to_string(),
+        incarnation: INC.to_string(),
+        seq,
+        module: "stub".to_string(),
+        tool: "stub_echo".to_string(),
+        decision: decision.to_string(),
+        outcome: None,
+        duration_ms: None,
+        detail: None,
+    }
+}
+
+fn decisions(store: &FedStore, seq: u64) -> Vec<String> {
+    store
+        .store
+        .with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT decision FROM fed_audit WHERE incarnation = ?1 AND seq = ?2
+                 ORDER BY row_id ASC",
+            )?;
+            let rows = statement
+                .query_map(rusqlite::params![INC, seq as i64], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>();
+            rows
+        })
+        .unwrap()
+}
+
+#[test]
+fn ledger_lookup_does_not_wait_for_a_writer_transaction() {
+    let dir = temp_dir("ledger-lookup-beside-writer");
+    let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+    admit(&store, &effect(1));
+    store
+        .ledger_record(PEER, &effect(1), "response", b"ok", 0)
+        .unwrap();
+
+    // Park the next ledger write inside its transaction. While it is parked
+    // it holds the writer connection, as a commit's fsync would.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    store
+        .fault_hooks()
+        .arm_callback(FaultPoint::BeforeLedgerCommit, move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        });
+    let writer = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            store.ledger_admit_typed(
+                PEER,
+                &effect(2),
+                4096,
+                1_000,
+                u64::MAX,
+                0,
+                None,
+                &mut || true,
+            )
+        })
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the writer must park inside its transaction");
+
+    let (answer_tx, answer_rx) = mpsc::channel();
+    let reader = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            let recorded = store.ledger_lookup(PEER, &effect(1));
+            let uncommitted = store.ledger_lookup(PEER, &effect(2));
+            let _ = answer_tx.send((recorded, uncommitted));
+        })
+    };
+    let answers = answer_rx.recv_timeout(Duration::from_secs(5));
+    release_tx.send(()).ok();
+    writer.join().unwrap().ok();
+    reader.join().unwrap();
+
+    let (recorded, uncommitted) =
+        answers.expect("ledger_lookup waited for the writer connection's transaction");
+    assert_eq!(
+        recorded.unwrap(),
+        LedgerAnswer::Recorded {
+            kind: "response".to_string(),
+            body: b"ok".to_vec(),
+        }
+    );
+    assert_eq!(
+        uncommitted.unwrap(),
+        LedgerAnswer::NotFound {
+            ledger_complete: true,
+        },
+        "a reader sees only committed rows"
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn capped_lookup_measures_the_body_without_loading_it() {
+    // SQLite marks a column read that only feeds length() with this flag and
+    // then reads the length from the record header (sqliteInt.h).
+    const OPFLAG_LENGTHARG: i64 = 0x40;
+    let dir = temp_dir("capped-lookup-plan");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let program: Vec<(String, i64)> = store
+        .store
+        .with_conn(|conn| {
+            let mut statement = conn.prepare(&format!("EXPLAIN {LEDGER_LOOKUP_CAPPED_SQL}"))?;
+            let rows = statement
+                .query_map(rusqlite::params![PEER, INC, 1i64, 4096i64], |row| {
+                    Ok((row.get::<_, String>(1)?, row.get::<_, i64>(6)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            rows
+        })
+        .unwrap();
+    assert!(
+        !program.iter().any(|(opcode, _)| opcode == "Cast"),
+        "a cast forces SQLite to load the whole outcome body: {program:?}"
+    );
+    let length_only_reads = program
+        .iter()
+        .filter(|(opcode, p5)| opcode == "Column" && p5 & OPFLAG_LENGTHARG != 0)
+        .count();
+    assert_eq!(
+        length_only_reads, 2,
+        "both body-length checks must read the length without the body: {program:?}"
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn audited_records_and_ordinary_appends_share_one_intact_chain() {
+    let dir = temp_dir("audited-record-chain");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    {
+        let wakes = Arc::clone(&wakes);
+        store.register_audit_prune_wake(move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    for seq in 1..=3 {
+        store.append_audit(&audit_event(seq, "fed_busy")).unwrap();
+        admit(&store, &effect(seq));
+        store
+            .ledger_record_audited(
+                PEER,
+                &effect(seq),
+                "response",
+                b"ok",
+                0,
+                &[audit_event(seq, "allowed"), audit_event(seq, "settled")],
+            )
+            .unwrap();
+        store
+            .append_audit_batch(&[audit_event(seq, "replayed")])
+            .unwrap();
+        assert_eq!(
+            decisions(&store, seq),
+            vec!["fed_busy", "allowed", "settled", "replayed"],
+            "allowed precedes settled, in commit order with ordinary appends"
+        );
+    }
+    assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        9,
+        "every committed append, the audited records included, wakes the pruner"
+    );
+
+    // A record that fails writes none of its audit rows, and wakes nothing.
+    admit(&store, &effect(4));
+    store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
+    assert!(store
+        .ledger_record_audited(
+            PEER,
+            &effect(4),
+            "response",
+            b"ok",
+            0,
+            &[audit_event(4, "allowed"), audit_event(4, "settled")],
+        )
+        .is_err());
+    assert!(decisions(&store, 4).is_empty());
+    assert_eq!(
+        store.ledger_lookup(PEER, &effect(4)).unwrap(),
+        LedgerAnswer::NotFound {
+            ledger_complete: false,
+        },
+        "the failed record leaves the admitted row in place"
+    );
+    assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+    assert_eq!(wakes.load(Ordering::SeqCst), 9);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn audited_record_commits_once() {
+    let dir = temp_dir("audited-record-commits");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    admit(&store, &effect(1));
+    let commits = store.count_writer_commits();
+    store
+        .ledger_record_audited(
+            PEER,
+            &effect(1),
+            "response",
+            b"ok",
+            0,
+            &[audit_event(1, "allowed"), audit_event(1, "settled")],
+        )
+        .unwrap();
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}

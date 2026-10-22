@@ -11,7 +11,7 @@ use crate::{
         AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, RingAdmission,
         TypedAdmissionResult,
     },
-    store::{FedStore, LedgerAdmitDecision, LedgerAnswer, LedgerRetentionResult},
+    store::{AuditEvent, FedStore, LedgerAdmitDecision, LedgerAnswer, LedgerRetentionResult},
 };
 
 /// Per-peer accumulator for time when a serving ledger is reachable.
@@ -21,6 +21,13 @@ use crate::{
 /// reachable-time value that was current when it was admitted or recorded. Time
 /// stays in memory until real ledger work can fold it into a commit; a crash can
 /// therefore only lose pending time and retain outcomes longer, never prune early.
+///
+/// A ledger write claims the pending time before its transaction starts and
+/// gives back whatever its commit did not spend. The lock is held only for that
+/// bookkeeping, never across the transaction and its fsync. Claiming is what
+/// keeps two concurrent writes from both spending the same milliseconds: a
+/// second write that starts while the first is in flight finds the pending
+/// time already taken, so it can fold in only time sampled after that claim.
 pub struct LedgerReachability {
     store: Arc<FedStore>,
     peer_fp: String,
@@ -43,6 +50,12 @@ impl ReachabilityState {
         self.pending_ms = self.pending_ms.saturating_add(elapsed_ms);
         self.last_sampled = now;
     }
+
+    /// Sample, then hand all pending time to one ledger write.
+    fn claim(&mut self, now: Instant) -> u64 {
+        self.sample(now);
+        std::mem::take(&mut self.pending_ms)
+    }
 }
 
 impl LedgerReachability {
@@ -58,60 +71,85 @@ impl LedgerReachability {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ReachabilityState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn claim_pending(&self) -> u64 {
+        self.lock_state().claim(Instant::now())
+    }
+
+    /// Return time a write claimed but did not persist, so a later write can.
+    fn give_back(&self, unspent_ms: u64) {
+        if unspent_ms > 0 {
+            let mut state = self.lock_state();
+            state.pending_ms = state.pending_ms.saturating_add(unspent_ms);
+        }
+    }
+
     pub fn accrue_within_committed<T, E>(
         &self,
         f: impl FnOnce(u64) -> Result<T, E>,
         committed: impl FnOnce(&T) -> bool,
     ) -> Result<T, E> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.sample(Instant::now());
-        let pending_ms = state.pending_ms;
-        let result = f(pending_ms);
-        if result.as_ref().is_ok_and(committed) {
-            state.pending_ms = 0;
+        let claimed_ms = self.claim_pending();
+        let result = f(claimed_ms);
+        if !result.as_ref().is_ok_and(committed) {
+            self.give_back(claimed_ms);
         }
         result
     }
 
     fn prune_due(&self, retention_grace_ms: u64) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.sample(Instant::now());
+        let claimed_ms = self.claim_pending();
         match self
             .store
-            .ledger_prune_due(&self.peer_fp, state.pending_ms, retention_grace_ms)
+            .ledger_prune_due(&self.peer_fp, claimed_ms, retention_grace_ms)
         {
             Ok(LedgerRetentionResult::Committed { accrued_ms, .. }) => {
-                state.pending_ms = state.pending_ms.saturating_sub(accrued_ms);
+                self.give_back(claimed_ms.saturating_sub(accrued_ms));
             }
-            Ok(LedgerRetentionResult::Noop) => {}
-            Err(error) => tracing::error!(target: "ledger",
-                "serving ledger retention pass failed for {}: {}",
-                self.peer_fp,
-                error
-            ),
+            Ok(LedgerRetentionResult::Noop) => self.give_back(claimed_ms),
+            Err(error) => {
+                self.give_back(claimed_ms);
+                tracing::error!(target: "ledger",
+                    "serving ledger retention pass failed for {}: {}",
+                    self.peer_fp,
+                    error
+                );
+            }
         }
     }
 
     pub fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.sample(Instant::now());
+        // Stop the clock in the same step that claims the pending time:
+        // disconnected time must never accrue, and that includes the time the
+        // flush below spends in its fsync.
+        let claimed_ms = {
+            let mut state = self.lock_state();
+            let claimed_ms = state.claim(Instant::now());
+            state.active = false;
+            claimed_ms
+        };
         match self
             .store
-            .ledger_flush_reachable_time(&self.peer_fp, state.pending_ms)
+            .ledger_flush_reachable_time(&self.peer_fp, claimed_ms)
         {
             Ok(LedgerRetentionResult::Committed { accrued_ms, .. }) => {
-                state.pending_ms = state.pending_ms.saturating_sub(accrued_ms);
+                self.give_back(claimed_ms.saturating_sub(accrued_ms));
             }
-            Ok(LedgerRetentionResult::Noop) => {}
-            Err(error) => tracing::error!(target: "ledger",
-                "serving ledger reachable-time close flush failed for {}: {}",
-                self.peer_fp,
-                error
-            ),
+            Ok(LedgerRetentionResult::Noop) => self.give_back(claimed_ms),
+            Err(error) => {
+                self.give_back(claimed_ms);
+                tracing::error!(target: "ledger",
+                    "serving ledger reachable-time close flush failed for {}: {}",
+                    self.peer_fp,
+                    error
+                );
+            }
         }
-        // A failed flush may lose only unpersisted reachable time. That delays
-        // pruning, which is conservative; disconnected time must never accrue.
-        state.active = false;
+        // A failed flush leaves the time in memory only, where a restart loses
+        // it. That delays pruning, which is conservative.
     }
 }
 
@@ -126,6 +164,9 @@ pub struct LedgerRetention {
     retention_grace_ms: u64,
     reachability: Arc<LedgerReachability>,
     confirmed_watermarks: StdMutex<HashMap<String, u64>>,
+    /// Stored-metadata reads made by the unconfirmed-watermark fallback.
+    #[cfg(test)]
+    meta_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl LedgerRetention {
@@ -146,6 +187,8 @@ impl LedgerRetention {
             retention_grace_ms,
             reachability,
             confirmed_watermarks: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            meta_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -222,19 +265,63 @@ impl LedgerRetention {
     }
 
     /// Persist a call-carried watermark only when admission did not already fold
-    /// it into the admitted-row transaction. The metadata read is the common path;
-    /// refusals and replayed calls use the standalone write as a fallback.
+    /// it into the admitted-row transaction. Refusals and replayed calls use the
+    /// standalone write as a fallback.
+    ///
+    /// The confirmed-watermark cache answers first, so a watermark this helper
+    /// already knows is confirmed costs no store access at all. Otherwise the
+    /// stored metadata decides, and a confirmation it reports is cached for the
+    /// next call. A failed metadata read is logged and treated as unconfirmed:
+    /// the write that follows is idempotent, so the only cost is one write.
     pub fn note_watermark_if_unconfirmed(&self, watermark: &fed_core::frame::EffectRef) {
-        let already_confirmed = self
+        if self
+            .cached_confirmed_seq(&watermark.incarnation)
+            .is_some_and(|seq| seq >= watermark.seq)
+        {
+            return;
+        }
+        #[cfg(test)]
+        self.meta_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let stored = match self
             .store
             .ledger_meta_get(&self.peer_fp, &watermark.incarnation)
-            .ok()
-            .flatten()
-            .and_then(|meta| meta.confirmed_watermark_seq)
-            .is_some_and(|seq| seq >= watermark.seq);
-        if !already_confirmed {
-            self.note_watermark(watermark);
+        {
+            Ok(meta) => meta.and_then(|meta| meta.confirmed_watermark_seq),
+            Err(error) => {
+                tracing::warn!(target: "ledger",
+                    "serving ledger watermark read failed for {}:{}; writing it instead: {}",
+                    self.peer_fp,
+                    watermark.seq,
+                    error
+                );
+                None
+            }
+        };
+        match stored {
+            Some(seq) if seq >= watermark.seq => {
+                self.cache_confirmed_seq(&watermark.incarnation, seq)
+            }
+            _ => self.note_watermark(watermark),
         }
+    }
+
+    fn cached_confirmed_seq(&self, incarnation: &str) -> Option<u64> {
+        self.confirmed_watermarks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(incarnation)
+            .copied()
+    }
+
+    /// Raise the cached confirmation for `incarnation`; never lowers it.
+    fn cache_confirmed_seq(&self, incarnation: &str, seq: u64) {
+        let mut cache = self
+            .confirmed_watermarks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = cache.entry(incarnation.to_string()).or_insert(seq);
+        *entry = (*entry).max(seq);
     }
 
     pub fn prune_due(&self) {
@@ -432,20 +519,35 @@ impl EffectAdmission for LedgerAdmission {
         outcome_kind: &str,
         body: &[u8],
     ) -> Result<(), String> {
+        self.settle_audited(peer_fp, call, outcome_kind, body, &[])
+            .map(|_| ())
+    }
+
+    fn settle_audited(
+        &self,
+        peer_fp: &str,
+        call: &CallMeta,
+        outcome_kind: &str,
+        body: &[u8],
+        audit: &[AuditEvent],
+    ) -> Result<bool, String> {
         if matches!(call.mutating, Some(true)) {
-            let result = if let Some(reachability) = &self.reachability {
-                reachability.accrue_within_committed(
-                    |delta| {
-                        self.store
-                            .ledger_record(peer_fp, &call.effect, outcome_kind, body, delta)
-                    },
-                    |result| result.committed(),
+            let record = |delta| {
+                self.store.ledger_record_audited(
+                    peer_fp,
+                    &call.effect,
+                    outcome_kind,
+                    body,
+                    delta,
+                    audit,
                 )
-            } else {
-                self.store
-                    .ledger_record(peer_fp, &call.effect, outcome_kind, body, 0)
             };
-            result.map(|_| ()).map_err(|error| {
+            let result = if let Some(reachability) = &self.reachability {
+                reachability.accrue_within_committed(record, |result| result.committed())
+            } else {
+                record(0)
+            };
+            result.map(|_| true).map_err(|error| {
                 format!(
                     "serving ledger outcome write failed for {}:{}: {error}",
                     call.effect.incarnation, call.effect.seq
@@ -453,7 +555,7 @@ impl EffectAdmission for LedgerAdmission {
             })
         } else {
             self.settle_pure(&call.effect);
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -557,6 +659,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const INCARNATION: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+
+    mod reachability_claims {
+        include!("ledger_claim_tests.rs");
+    }
 
     struct CountingDispatch {
         calls: AtomicUsize,
