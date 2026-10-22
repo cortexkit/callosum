@@ -6871,6 +6871,17 @@ impl RendezvousRuntime {
         }
     }
 
+    /// Enforce a rendezvous tombstone and try to store it durably.
+    ///
+    /// Returns true once the record is settled, so the control session may
+    /// acknowledge it: either it is stored, or the store refused it
+    /// permanently (a malformed record, or a different tombstone already
+    /// stored for the same public key and generation, which is kept). After a
+    /// permanent refusal the in-memory refusal stays in force and no retry
+    /// runs, because retrying cannot succeed and an unacknowledged record is
+    /// redelivered on every reconnect. Returns false after a storage failure
+    /// that a retry may fix: the refusal stays in force, a durable retry is
+    /// armed, and the record must not be acknowledged.
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) -> bool {
         let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
             return false;
@@ -6909,8 +6920,21 @@ impl RendezvousRuntime {
             return false;
         }
         self.publish_local_membership_to_peers(true);
-        match self.shared.store.rdv_append_tombstone(record) {
-            Ok(()) => {
+        match self.shared.store.rdv_append_tombstone_classified(record) {
+            Ok(crate::store::TombstoneAppend::Refused(refusal)) => {
+                // Retrying cannot change a permanent refusal, so no retry runs
+                // and the caller may acknowledge the record. The hard fence
+                // latched above stays in force for this process.
+                tracing::error!(target: "runtime",
+                    "store permanently refused the local rendezvous tombstone for {} \
+                     (generation {}): {refusal}; the in-memory refusal stays in force and the \
+                     record is not retried",
+                    pubkey.fingerprint(),
+                    record.generation.as_str()
+                );
+                true
+            }
+            Ok(crate::store::TombstoneAppend::Stored) => {
                 // The loudest event this daemon can experience, and until now the
                 // only silent one on this path: the failure arm below logs, while
                 // SUCCESS said nothing. A self-tombstone hard-fences local
@@ -7071,10 +7095,7 @@ fn apply_tombstone_blocking(
     };
     // Refusal is published synchronously before storage I/O. A failed append
     // therefore leaves both accepted and future peer authorities fail-closed.
-    let supersession_generation = record
-        .supersession_generation
-        .as_ref()
-        .and_then(|generation| generation.parse_u64().ok());
+    let supersession_generation = tombstone_supersession_generation(pubkey, record);
     let target = peers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7095,14 +7116,28 @@ fn apply_tombstone_blocking(
         router.publish_tombstone(pubkey, supersession_generation, &record.enrollment_id);
     }
 
-    let durable = match store.rdv_append_tombstone(record) {
-        Ok(()) => {
+    let settled = match store.rdv_append_tombstone_classified(record) {
+        Ok(crate::store::TombstoneAppend::Stored) => {
             router.confirm_tombstone_durable(
                 pubkey,
                 supersession_generation,
                 &record.enrollment_id,
             );
             reconcile_tombstone_inner(store, peers, router, pubkey);
+            true
+        }
+        Ok(crate::store::TombstoneAppend::Refused(refusal)) => {
+            // Retrying cannot change a permanent refusal, so no retry is
+            // armed and the caller may acknowledge the record. The refusal
+            // published above is never confirmed durable, so it stays in
+            // force for this process; on a conflict the first stored record
+            // also keeps the key refused after restart.
+            tracing::error!(target: "runtime",
+                "store permanently refused rendezvous tombstone for {} (generation {}): {refusal}; \
+                 refusal remains active and the record is not retried",
+                pubkey.fingerprint(),
+                record.generation.as_str()
+            );
             true
         }
         Err(error) => {
@@ -7127,7 +7162,29 @@ fn apply_tombstone_blocking(
         // reach the manager so the peer receives its reason before the fence.
         control.send_terminal(PeerControl::Tombstone);
     }
-    durable
+    settled
+}
+
+/// The record's supersession generation as a number. A value that does not
+/// fit a u64 is logged and treated as absent, which enforces the tombstone as
+/// a permanent legacy one: the stricter reading, never a weaker one.
+fn tombstone_supersession_generation(
+    pubkey: PublicKey,
+    record: &LocalTombstoneRecord,
+) -> Option<u64> {
+    let raw = record.supersession_generation.as_ref()?;
+    match raw.parse_u64() {
+        Ok(generation) => Some(generation),
+        Err(error) => {
+            tracing::error!(target: "runtime",
+                "rendezvous tombstone for {} carries an unusable supersession generation {}: \
+                 {error}; enforcing it as a permanent tombstone",
+                pubkey.fingerprint(),
+                raw.as_str()
+            );
+            None
+        }
+    }
 }
 
 fn spawn_tombstone_retry(
@@ -7157,14 +7214,25 @@ fn spawn_tombstone_retry(
             let publisher = router.clone();
             let pending = current.clone();
             let result = tokio::task::spawn_blocking(move || {
-                store.rdv_append_tombstone(&pending)?;
-                let generation = pending.supersession_generation.as_ref().and_then(|generation| generation.parse_u64().ok());
-                publisher.confirm_tombstone_durable(pubkey, generation, &pending.enrollment_id);
-                reconcile_tombstone_inner(&store, &peers, &publisher, pubkey);
-                if let Some(peer) = peers.lock().unwrap_or_else(|p| p.into_inner()).get(&pubkey) {
-                    peer.control.send_terminal(PeerControl::Tombstone);
+                match store.rdv_append_tombstone_classified(&pending)? {
+                    crate::store::TombstoneAppend::Stored => {
+                        let generation = tombstone_supersession_generation(pubkey, &pending);
+                        publisher.confirm_tombstone_durable(pubkey, generation, &pending.enrollment_id);
+                        reconcile_tombstone_inner(&store, &peers, &publisher, pubkey);
+                        if let Some(peer) = peers.lock().unwrap_or_else(|p| p.into_inner()).get(&pubkey) {
+                            peer.control.send_terminal(PeerControl::Tombstone);
+                        }
+                        tracing::info!(target: "runtime", "rendezvous tombstone retry persisted {} generation {}", pubkey.fingerprint(), pending.generation.as_str());
+                    }
+                    // A record the store refuses permanently (for example
+                    // because a different tombstone for the same generation
+                    // was stored while this one waited) can never succeed.
+                    // Drop it and move on to the next queued record; its
+                    // in-memory refusal stays in force.
+                    crate::store::TombstoneAppend::Refused(refusal) => {
+                        tracing::error!(target: "runtime", "rendezvous tombstone retry for {} generation {} stopped: store permanently refused it: {refusal}; refusal remains active", pubkey.fingerprint(), pending.generation.as_str());
+                    }
                 }
-                tracing::info!(target: "runtime", "rendezvous tombstone retry persisted {} generation {}", pubkey.fingerprint(), pending.generation.as_str());
                 Ok::<_, StoreError>(publisher.next_tombstone_retry(pubkey, &pending))
             }).await.expect("tombstone retry publication task panicked");
             #[cfg(test)]
@@ -20173,6 +20241,9 @@ mod tests {
     }
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
+    }
+    mod tombstone_durability {
+        include!("tombstone_durability_tests.rs");
     }
     use std::{
         collections::VecDeque,
