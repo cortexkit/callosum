@@ -183,7 +183,7 @@ impl PairingQr {
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(200));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // One store connection for the whole watch, moved into each tick's
-        // blocking read and back.
+        // blocking poll and back.
         let mut watch: Option<QrWindowWatch> = None;
         loop {
             poll.tick().await;

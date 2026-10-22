@@ -1,5 +1,6 @@
-// The in-memory failed-trial limiter: source keying, which calls create
-// entries, and the table's fixed allocation.
+// The in-memory failed-trial limiter: how sources are keyed, that only a
+// recorded failure (not the check before a trial) creates an entry, and that
+// the table is allocated at full size.
 use super::*;
 use std::net::Ipv4Addr;
 

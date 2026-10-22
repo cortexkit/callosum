@@ -34,9 +34,10 @@ const CREDENTIAL_SETTLE: std::time::Duration = std::time::Duration::from_secs(2)
 /// process that is handed many paths (a test binary) from growing the map.
 const CREDENTIAL_CACHE_PATHS: usize = 64;
 
-/// What the file system says about a credential file without reading it. Any
-/// rewrite, replacement (rename gives a new inode), chmod or chown changes at
-/// least one field.
+/// What the file system says about a credential file without reading it:
+/// length and modification time everywhere, and on Unix also device, inode,
+/// mode, owner and change time, so there any rewrite, replacement (rename
+/// gives a new inode), chmod or chown changes at least one field.
 #[derive(Clone, PartialEq, Eq)]
 struct CredentialStamp {
     len: u64,
@@ -364,8 +365,8 @@ fn audit(
 
 /// Active windows that `expire` retires: every one when `?2` (a replacement or
 /// a lost account binding) is true, otherwise those past their lifetime or
-/// their 120 s pending deadline at `?1`. The read-only due check runs the same
-/// text, so a poll escalates to a write exactly when `expire` has work.
+/// their 120 s pending deadline at `?1`. `retirement_due` runs the same text, so
+/// it agrees with `expire` about which windows are due.
 macro_rules! due_windows {
     () => {
         "state IN ('open','claimed','pending') AND
@@ -394,8 +395,9 @@ fn expire(tx: &rusqlite::Transaction<'_>, now: u64, replace: bool) -> rusqlite::
 }
 
 /// Whether `invalidate` followed by `expire` would change anything at `now`:
-/// the account binding no longer matches and there is still a snapshot or an
-/// active window to retire, or some active window is due. Only reads.
+/// the account binding no longer matches and account snapshot or device rows
+/// remain to clear, or some active window is due (every active window, when
+/// the binding no longer matches). Only reads.
 fn retirement_due(conn: &rusqlite::Connection, now: u64) -> rusqlite::Result<bool> {
     let unbound = !bound(conn)?;
     if unbound
@@ -499,7 +501,8 @@ pub struct QrWindowPoll {
 
 /// Polls one window for as long as an operator watches it. The connection is
 /// opened once, and each poll is one read transaction; it takes the write
-/// lock only when a window is due to be retired.
+/// lock only when a window is due to be retired or a lost account binding
+/// leaves account rows to clear.
 pub struct QrWindowWatch {
     conn: rusqlite::Connection,
     id: i64,
@@ -760,7 +763,8 @@ impl FedStore {
 
     /// The quarantined session's view of its window, polled every 200 ms. It
     /// runs on the daemon's shared connection, so it takes the write lock
-    /// only when a window is due to be retired.
+    /// only when a window is due to be retired or a lost account binding
+    /// leaves account rows to clear.
     pub fn qr_session_window(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
         self.store
             .with_conn(|conn| Ok(settled_window(conn, id, now, |_| Ok(()))?.0))

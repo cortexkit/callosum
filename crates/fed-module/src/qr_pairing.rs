@@ -28,8 +28,9 @@ pub(crate) struct TrialLimits {
     pub before_claim: Option<Arc<tokio::sync::Barrier>>,
 }
 
-/// How long a source's or the process's failed-trial count lives, from the
-/// first failure it records.
+/// How long a failed-trial count lives. A source's count starts at its first
+/// failure; the process-wide count starts at the first check after the
+/// previous period ended.
 const FAILED_TRIAL_PERIOD: Duration = Duration::from_secs(60);
 /// Failed trials one source may make in a period before its trials are tried
 /// only with the dummy PSK.

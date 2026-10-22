@@ -28,7 +28,7 @@ fn trial_lookups_reuse_a_settled_credential_binding() {
         1,
         "a settled credential is read and parsed once"
     );
-    // Same length, new account: only the modification time tells them apart.
+    // Same length, new account: only the file's stamp tells them apart.
     fixture.change_account("account-b", "11");
     let reads = credential_reads_for_test();
     for _ in 0..2 {
@@ -269,8 +269,8 @@ async fn deadline_answers_with_a_grant_the_store_reports_late() {
     task.await.unwrap();
 }
 
-/// One refused trial through `accept`, timed from the first byte to the
-/// refusal.
+/// One refused trial through `accept`, timed from the call (message 1 is
+/// already buffered) to the refusal.
 async fn refused_trial(
     fixture: &Fixture,
     limits: &TrialLimits,
