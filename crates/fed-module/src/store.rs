@@ -3327,6 +3327,10 @@ impl AuditPruneContinuation {
 /// checkpoint advance, so a crash leaves either both effects or neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditPruneOutcome {
+    /// A corrupt prefix is left untouched; callers must latch audit pruning off.
+    pub chain_broken_at: Option<i64>,
+    /// The row cap removed at least one row still inside the age window.
+    pub cap_pruned_within_window: bool,
     /// Rows removed by this batch (never more than `batch_rows`).
     pub deleted_rows: u64,
     /// The `row_id` the checkpoint was sealed to (the batch boundary row), or
@@ -4926,6 +4930,7 @@ pub struct FedStore {
     /// Optional best-effort callback used to wake the process-global audit
     /// retention worker after a committed audit append or relay retention change.
     audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    audit_append_wake_rows: std::sync::atomic::AtomicU64,
     relay_retention: Mutex<RelayRetentionSchedule>,
     #[cfg(any(test, feature = "fault-hooks"))]
     fault_hooks: FaultHooks,
@@ -5093,6 +5098,7 @@ impl FedStore {
             poisoned_epochs: Mutex::new(poisoned_epochs),
             orphan_releases: Mutex::new(orphan_releases),
             audit_prune_wake: Mutex::new(None),
+            audit_append_wake_rows: std::sync::atomic::AtomicU64::new(0),
             relay_retention: Mutex::new(RelayRetentionSchedule::default()),
             #[cfg(any(test, feature = "fault-hooks"))]
             fault_hooks: FaultHooks::default(),
@@ -7490,6 +7496,23 @@ impl FedStore {
         let max_rows = decimal_sql_value(max_rows, "relay-attempt max_rows")?;
         let low_water = decimal_sql_value(low_water, "relay-attempt low_water")?;
         let batch_rows = decimal_sql_value(batch_rows, "relay-attempt batch_rows")?;
+        {
+            let schedule = self
+                .relay_retention
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if schedule.policy == Some((max_rows, low_water))
+                && !schedule.dirty
+                && schedule.row_count.is_some_and(|count| {
+                    count <= max_rows || count <= low_water || schedule.oldest_terminal_ms.is_none()
+                })
+                && !schedule
+                    .oldest_terminal_ms
+                    .is_some_and(|stamp| stamp < cutoff_unix_ms)
+            {
+                return Ok(0);
+            }
+        }
         self.store.with_conn(|conn| {
             let mut schedule = self
                 .relay_retention
@@ -8200,6 +8223,17 @@ impl FedStore {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
     }
 
+    fn notify_audit_append(&self, rows: u64) {
+        // The timer backstops sparse traffic and audit writers in other
+        // transactions. Bursts need a wake per batch, not per served call.
+        let prior = self
+            .audit_append_wake_rows
+            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        if prior == 0 || prior / 512 != prior.wrapping_add(rows) / 512 {
+            self.notify_audit_prune_wake();
+        }
+    }
+
     /// Append an audit row, chaining its hash to the previous row's.
     pub fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
         let result = with_audit_write_transaction(self, |transaction| {
@@ -8229,7 +8263,7 @@ impl FedStore {
             Ok(())
         });
         if result.is_ok() {
-            self.notify_audit_prune_wake();
+            self.notify_audit_append(1);
         }
         result
     }
@@ -8273,7 +8307,7 @@ impl FedStore {
             Ok(())
         });
         if result.is_ok() {
-            self.notify_audit_prune_wake();
+            self.notify_audit_append(events.len() as u64);
         }
         result
     }
@@ -8375,6 +8409,76 @@ impl FedStore {
         })
     }
 
+    /// Positional age boundary and exact production row count in two B-tree
+    /// endpoint probes. Audit writers only append and retention deletes prefixes;
+    /// no timestamp scan or write transaction is needed for an idle wake.
+    pub(crate) fn audit_retention_snapshot(&self) -> Result<(u64, Option<u64>), StoreError> {
+        self.store.with_conn(|conn| {
+            let first: Option<(i64, i64)> = conn
+                .query_row(
+                    counted_sql("SELECT row_id, ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1"),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let last: Option<i64> = conn.query_row(
+                counted_sql("SELECT MAX(row_id) FROM fed_audit"),
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(match (first, last) {
+                (Some((id, stamp)), Some(last)) => {
+                    ((last - id + 1) as u64, Some(stamp.max(0) as u64))
+                }
+                _ => (0, None),
+            })
+        })
+    }
+
+    /// Reclaim acknowledged notices and terminal QR diagnostics, child rows
+    /// first. Pending notices and active ceremonies are obligations, not garbage.
+    pub(crate) fn prune_pairing_diagnostics_batch(
+        &self,
+        cutoff_ms: i64,
+        batch_rows: u64,
+    ) -> Result<u64, StoreError> {
+        let limit = decimal_sql_value(batch_rows, "pairing retention batch_rows")?;
+        with_maybe_write_transaction(self, |tx| {
+            let notices = tx.execute(
+                "DELETE FROM rdv_join_notices WHERE join_event_id IN (
+                    SELECT join_event_id FROM rdv_join_notices n
+                    WHERE acked_at_ms < ?1 AND NOT EXISTS (
+                        SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)
+                    ORDER BY acked_at_ms, join_event_id LIMIT ?2)",
+                rusqlite::params![cutoff_ms, limit],
+            )?;
+            // Pending confirmation can outlive the advertised open-window
+            // expiry. Use the later of expiry and the pending deadline so a
+            // recently completed ceremony retains its diagnostics for a window.
+            let ids = {
+                let mut select = tx.prepare(
+                    "SELECT id FROM qr_pairing_windows
+                     WHERE state IN ('granted','declined','expired')
+                     AND MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + ?3) < ?1
+                     ORDER BY id LIMIT ?2",
+                )?;
+                let rows = select
+                    .query_map(
+                        rusqlite::params![cutoff_ms, limit, QR_PENDING_MS as i64],
+                        |row| row.get::<_, i64>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for id in &ids {
+                tx.execute("DELETE FROM qr_foreign_attempts WHERE window_id = ?1", [id])?;
+                tx.execute("DELETE FROM qr_pairing_windows WHERE id = ?1", [id])?;
+            }
+            let deleted = notices as u64 + ids.len() as u64;
+            Ok((deleted, deleted > 0))
+        })
+    }
+
     /// Run ONE bounded retention-prune batch against `fed_audit`.
     ///
     /// Retention prunes the oldest audit rows in bounded batches; the
@@ -8432,6 +8536,22 @@ impl FedStore {
         let batch_rows_i64 = decimal_sql_value(batch_rows, "batch_rows")?;
         let max_rows_i64 = decimal_sql_value(max_rows, "max_rows")?;
         let low_water_i64 = decimal_sql_value(low_water, "low_water")?;
+
+        if continuation_target.is_none() {
+            let (count, oldest) = self.audit_retention_snapshot()?;
+            if count <= max_rows
+                && !oldest.is_some_and(|stamp| (stamp as i128) < i128::from(cutoff_unix_ms))
+            {
+                return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: None,
+                    target_exhausted: true,
+                });
+            }
+        }
 
         let mut chain_broken = None;
         with_audit_write_transaction(self, |transaction| {
@@ -8509,6 +8629,8 @@ impl FedStore {
             // without touching the checkpoint.
             let Some(k_target) = continuation_target.target_row_id() else {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: None,
@@ -8546,6 +8668,8 @@ impl FedStore {
             )?;
             let Some(k_batch) = k_batch else {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: Some(continuation_target),
@@ -8556,15 +8680,17 @@ impl FedStore {
             // --- Monotonic-seal guard: a checkpoint already sealed at or past
             // this batch's boundary means this is a stale duplicate (a racing
             // pruner already advanced the seal). No-op without deleting.
-            let current_seal: Option<i64> = transaction
+            let checkpoint: Option<(i64, String, i64)> = transaction
                 .query_row(
-                    "SELECT sealed_row_id FROM fed_audit_checkpoint WHERE id = 1",
+                    counted_sql("SELECT sealed_row_id, sealed_row_hash, pruned_rows FROM fed_audit_checkpoint WHERE id = 1"),
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if current_seal.is_some_and(|sealed| sealed >= k_batch) {
+            if checkpoint.as_ref().is_some_and(|(sealed, _, _)| *sealed >= k_batch) {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: Some(continuation_target),
@@ -8572,13 +8698,6 @@ impl FedStore {
                 });
             }
 
-            let checkpoint: Option<(i64, String)> = transaction
-                .query_row(
-                    "SELECT sealed_row_id, sealed_row_hash FROM fed_audit_checkpoint WHERE id = 1",
-                    [],
-                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?)),
-                )
-                .optional()?;
             // This transaction deletes the oldest audit rows and stores the hash
             // of the last deleted row as the new checkpoint, so later readers
             // trust the chain from that hash onward. Verify the rows about to be
@@ -8586,10 +8705,10 @@ impl FedStore {
             // erase the evidence and make the break invisible.
             let (_, broken_at) = verify_audit_rows_through(
                 transaction,
-                checkpoint.as_ref().map(|(id, _)| *id),
+                checkpoint.as_ref().map(|(id, _, _)| *id),
                 checkpoint
                     .as_ref()
-                    .map(|(_, hash)| hash.clone())
+                    .map(|(_, hash, _)| hash.clone())
                     .unwrap_or_else(|| GENESIS_HASH.to_string()),
                 Some(k_batch),
             )?;
@@ -8609,6 +8728,12 @@ impl FedStore {
                 |row| row.get(0),
             )?;
 
+            let cap_pruned_within_window = continuation_target.cap_target_row_id.is_some()
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fed_audit WHERE row_id <= ?1 AND ts_unix_ms >= ?2)",
+                    rusqlite::params![k_batch, cutoff_unix_ms], |row| row.get::<_, bool>(0),
+                )?;
+
             // --- Bounded prefix delete: <= batch_rows rows by construction.
             let deleted = transaction.execute(
                 "DELETE FROM fed_audit WHERE row_id <= ?1",
@@ -8620,6 +8745,8 @@ impl FedStore {
             // anchor the chain to a non-existent predecessor).
             if deleted == 0 {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: Some(continuation_target),
@@ -8641,11 +8768,7 @@ impl FedStore {
             // --- Checkpoint UPSERT (co-commit with the delete). Read the prior
             // pruned_rows in this same transaction so the cumulative count
             // advances atomically with the seal (0 when no prior checkpoint).
-            let prior_pruned: i64 = transaction.query_row(
-                "SELECT COALESCE((SELECT pruned_rows FROM fed_audit_checkpoint WHERE id = 1), 0)",
-                [],
-                |row| row.get(0),
-            )?;
+            let prior_pruned = checkpoint.as_ref().map_or(0, |(_, _, count)| *count);
             let new_pruned = prior_pruned.checked_add(deleted as i64).ok_or_else(|| {
                 rusqlite::Error::ToSqlConversionFailure(
                     "pruned_rows cumulative count overflow".into(),
@@ -8669,15 +8792,29 @@ impl FedStore {
             )?;
 
             Ok(AuditPruneOutcome {
+                chain_broken_at: None,
+                cap_pruned_within_window,
                 deleted_rows: deleted,
                 sealed_row_id: Some(k_batch),
                 continuation_target: Some(continuation_target),
                 target_exhausted: !target_has_more,
             })
         })
-        .map_err(|error| match chain_broken {
-            Some(row_id) => StoreError::Backend(format!("audit_chain_broken at row_id {row_id}")),
-            None => error,
+        .or_else(|error| match chain_broken {
+            Some(row_id) => Ok(AuditPruneOutcome {
+                chain_broken_at: Some(row_id),
+                cap_pruned_within_window: false,
+                deleted_rows: 0,
+                sealed_row_id: None,
+                continuation_target: None,
+                target_exhausted: true,
+            }),
+            None => Err(error),
+        })
+        .inspect_err(|_| {
+            // A failed batch needs a prompt retry after the next committed
+            // append, even when it falls between the usual burst wake marks.
+            self.audit_append_wake_rows.store(0, std::sync::atomic::Ordering::Relaxed);
         })
     }
 
@@ -12732,16 +12869,6 @@ fn verify_audit_rows(
     verify_audit_rows_through(transaction, sealed_row_id, expected_prev, None)
 }
 
-pub(crate) fn audit_chain_broken_row(error: &StoreError) -> Option<i64> {
-    match error {
-        StoreError::Backend(message) => message
-            .strip_prefix("audit_chain_broken at row_id ")?
-            .parse()
-            .ok(),
-        _ => None,
-    }
-}
-
 fn verify_audit_rows_through(
     transaction: &rusqlite::Transaction<'_>,
     sealed_row_id: Option<i64>,
@@ -16467,6 +16594,9 @@ mod tests {
     mod tombstoned_many {
         include!("store_tombstoned_many_tests.rs");
     }
+    mod retention_worker {
+        include!("store_retention_tests.rs");
+    }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
@@ -16828,8 +16958,9 @@ mod tests {
             })
             .unwrap();
         let result = store.fed_audit_prune_batch(10_000, 100, 75, 3, None);
-        assert!(
-            result.is_err(),
+        assert_eq!(
+            result.unwrap().chain_broken_at,
+            Some(2),
             "corrupt prefix must not be sealed or deleted"
         );
         assert_eq!(store.audit_len().unwrap(), 4);
@@ -16857,10 +16988,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(
+        assert_eq!(
             store
                 .fed_audit_prune_batch(10_000, 100, 75, 3, None)
-                .is_err(),
+                .unwrap()
+                .chain_broken_at,
+            Some(3),
             "broken deletion links must preserve the remaining evidence"
         );
         assert_eq!(stored_audit_rows(&dir).len(), 3);

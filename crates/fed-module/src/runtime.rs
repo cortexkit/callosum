@@ -822,12 +822,6 @@ pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct AuditRetentionStatus {
-    count: u64,
-    age_prefix_remains: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AuditRetentionWakeOutcome {
     continuation_target: Option<AuditPruneContinuation>,
@@ -843,25 +837,6 @@ fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
     now_unix_ms
         .saturating_sub(retention_ms)
         .min(i64::MAX as u64) as i64
-}
-
-async fn read_audit_retention_status(
-    store: &Arc<FedStore>,
-    cutoff_unix_ms: i64,
-) -> Result<AuditRetentionStatus, String> {
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || {
-        let count = store.audit_len().map_err(|error| error.to_string())?;
-        let age_prefix_remains = store
-            .fed_audit_age_prefix_remains(cutoff_unix_ms)
-            .map_err(|error| error.to_string())?;
-        Ok(AuditRetentionStatus {
-            count,
-            age_prefix_remains,
-        })
-    })
-    .await
-    .map_err(|error| format!("audit retention status task failed: {error}"))?
 }
 
 async fn run_audit_retention_wake(
@@ -898,26 +873,6 @@ async fn run_audit_retention_wake_with_clock(
     let low_water = audit_low_water(max_rows);
     let cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
     let mut continuation_target = continuation_target;
-    if continuation_target.is_none() {
-        let status = match read_audit_retention_status(store, cutoff_unix_ms).await {
-            Ok(status) => status,
-            Err(error) => {
-                tracing::error!(target: "runtime", "audit retention status read failed: {error}");
-                return AuditRetentionWakeOutcome {
-                    continuation_target: None,
-                    self_reschedule: false,
-                    chain_broken_at: None,
-                };
-            }
-        };
-        if status.count <= max_rows && !status.age_prefix_remains {
-            return AuditRetentionWakeOutcome {
-                continuation_target: None,
-                self_reschedule: false,
-                chain_broken_at: None,
-            };
-        }
-    }
 
     // Totals for the one summary line this wake emits. A prune deletes tens of
     // thousands of rows and advances the tamper-evident seal; before this, it
@@ -961,7 +916,7 @@ async fn run_audit_retention_wake_with_clock(
                 return AuditRetentionWakeOutcome {
                     continuation_target,
                     self_reschedule: false,
-                    chain_broken_at: crate::store::audit_chain_broken_row(&error),
+                    chain_broken_at: None,
                 };
             }
             Err(error) => {
@@ -973,6 +928,17 @@ async fn run_audit_retention_wake_with_clock(
                 };
             }
         };
+        if let Some(row_id) = outcome.chain_broken_at {
+            return AuditRetentionWakeOutcome {
+                continuation_target: None,
+                self_reschedule: false,
+                chain_broken_at: Some(row_id),
+            };
+        }
+        if outcome.cap_pruned_within_window {
+            tracing::warn!(target: "runtime", retention_ms, max_rows,
+                "audit row cap pruned rows inside the configured age window");
+        }
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
@@ -1062,6 +1028,7 @@ async fn run_audit_retention_task(
 ) {
     assert!(max_batches_per_wake > 0);
     let mut continuation_target: Option<AuditPruneContinuation> = None;
+    let mut audit_pruning_disabled = false;
 
     loop {
         let notified = wake.notified();
@@ -1071,15 +1038,23 @@ async fn run_audit_retention_task(
             () = notified => {},
         }
 
-        let outcome = run_audit_retention_wake(
-            &store,
-            retention_ms,
-            max_rows,
-            &shutdown,
-            max_batches_per_wake,
-            continuation_target,
-        )
-        .await;
+        let outcome = if audit_pruning_disabled {
+            AuditRetentionWakeOutcome {
+                continuation_target: None,
+                self_reschedule: false,
+                chain_broken_at: None,
+            }
+        } else {
+            run_audit_retention_wake(
+                &store,
+                retention_ms,
+                max_rows,
+                &shutdown,
+                max_batches_per_wake,
+                continuation_target,
+            )
+            .await
+        };
         if let Some(row_id) = outcome.chain_broken_at {
             // The audit hash chain failed verification at `row_id`. Stop pruning
             // for the rest of this process: pruning deletes old rows, and the
@@ -1090,10 +1065,37 @@ async fn run_audit_retention_task(
                 .audit_chain_broken
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(row_id);
-            shutdown.cancelled().await;
-            return;
+            audit_pruning_disabled = true;
         }
         continuation_target = outcome.continuation_target;
+        let maintenance_store = Arc::clone(&store);
+        let cutoff = audit_cutoff_unix_ms(unix_now_ms(), retention_ms);
+        let maintenance = tokio::task::spawn_blocking(move || {
+            for _ in 0..max_batches_per_wake {
+                if maintenance_store
+                    .prune_pairing_diagnostics_batch(cutoff, AUDIT_PRUNE_BATCH_ROWS)?
+                    == 0
+                {
+                    break;
+                }
+            }
+            maintenance_store.audit_retention_snapshot()
+        })
+        .await;
+        match maintenance {
+            Ok(Ok((_, oldest))) => {
+                *health
+                    .audit_oldest_retained_ms
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = oldest
+            }
+            Ok(Err(error)) => {
+                tracing::error!(target: "runtime", "operational retention failed: {error}")
+            }
+            Err(error) => {
+                tracing::error!(target: "runtime", "operational retention task failed: {error}")
+            }
+        }
         run_relay_attempt_retention_wake(
             &store,
             retention_ms,
@@ -1136,6 +1138,7 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<PublicKey, PeerHealthEntry>>,
     audit_chain_broken: std::sync::Mutex<Option<i64>>,
+    audit_oldest_retained_ms: std::sync::Mutex<Option<u64>>,
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     #[cfg(test)]
     before_profile_snapshot: StdMutex<Option<OneShotTestHook>>,
@@ -2356,6 +2359,7 @@ impl Default for HealthState {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
             audit_chain_broken: std::sync::Mutex::new(None),
+            audit_oldest_retained_ms: std::sync::Mutex::new(None),
             profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
@@ -3275,11 +3279,20 @@ impl HealthState {
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let profile = self.profile_snapshot();
-        let audit = self
+        let mut audit = self
             .audit_chain_broken
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}));
+            .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}))
+            .unwrap_or_else(|| serde_json::json!({}));
+        // Retention removes a positional prefix. Report the age of its first
+        // retained row, null for no retained row, and zero after clock rollback.
+        audit["effective_retention_ms"] = self
+            .audit_oldest_retained_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|stamp| unix_now_ms().saturating_sub(stamp))
+            .into();
         let peers = self.serialized_peers();
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let candidate_publication = *self
@@ -21309,6 +21322,9 @@ mod tests {
     mod registry_batching {
         include!("registry_batching_tests.rs");
     }
+    mod retention_worker {
+        include!("runtime_retention_tests.rs");
+    }
     use std::{
         collections::VecDeque,
         path::{Path, PathBuf},
@@ -25716,7 +25732,7 @@ mod tests {
         .await
         .expect("retention never selected rows to prune");
         let _ = tokio::time::timeout(Duration::from_secs(30), async {
-            while health.snapshot()["audit"].is_null() {
+            while health.snapshot()["audit"]["reason"] != "audit_chain_broken" {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
