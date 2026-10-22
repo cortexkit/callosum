@@ -19334,6 +19334,22 @@ fn parse_origin_call_metadata(body: &[u8], name_field: &str) -> OriginCallMetada
     parsed.unwrap_or_default()
 }
 
+#[derive(Default)]
+struct ProviderCallEffects {
+    ledgered: std::sync::OnceLock<EffectRef>,
+    pure: std::sync::OnceLock<(EffectRef, Arc<std::sync::OnceLock<u64>>)>,
+}
+
+impl ProviderCallEffects {
+    fn lost_effect(&self) -> Option<&EffectRef> {
+        self.ledgered.get().or_else(|| {
+            self.pure
+                .get()
+                .and_then(|(effect, written_on)| written_on.get().map(|_| effect))
+        })
+    }
+}
+
 /// The ModuleHandler for one re-export provider: a local consumer's request
 /// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1).
 struct ReexportHandler {
@@ -19422,7 +19438,7 @@ impl ReexportHandler {
         body: Vec<u8>,
         provider_generation: Option<u64>,
         provider_facts: Option<SessionFacts>,
-        ledgered_effect: Option<Arc<std::sync::OnceLock<EffectRef>>>,
+        provider_effects: Option<Arc<ProviderCallEffects>>,
     ) -> subc_client_rs::HandlerOutcome {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
@@ -19528,6 +19544,7 @@ impl ReexportHandler {
             let intent_effect = effect.clone();
             let module = self.remote_module.clone();
             let name = call_name.clone().unwrap_or_default();
+            let provider_effects = provider_effects.clone();
             let (admission, committed) = origin_store_unit(move || {
                 admission.guard.set_effect(intent_effect.clone());
                 if let Err(error) = store.send_log_intent(
@@ -19548,8 +19565,8 @@ impl ReexportHandler {
                     .check(FaultPoint::AfterIntentFsyncBeforeSend);
                 let committed = admission.guard.commit_succeeded();
                 if committed {
-                    if let Some(slot) = ledgered_effect {
-                        let _ = slot.set(intent_effect);
+                    if let Some(slots) = provider_effects.as_ref() {
+                        let _ = slots.ledgered.set(intent_effect);
                     }
                 }
                 (admission, Ok(committed))
@@ -19578,6 +19595,11 @@ impl ReexportHandler {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let written_on = Arc::new(std::sync::OnceLock::new());
+        if !mutating {
+            if let Some(slots) = provider_effects.as_ref() {
+                let _ = slots.pure.set((effect.clone(), Arc::clone(&written_on)));
+            }
+        }
         self.outbound.lock().await.insert(
             effect.clone(),
             OutboundEffect {
@@ -19786,18 +19808,16 @@ impl ReexportHandler {
         };
         let force_cancel = permit.force_cancel.clone();
         let facts = permit.facts.clone();
-        // Filled by the request path once a ledgered call's durable intent is
-        // committed. When the force-cancel arm wins, the request future is
-        // dropped; its `MutationGuard` drop hands the still-unsettled effect to
-        // recovery (the same handoff the session-lost path in `await_outcome`
-        // performs) and the send_log row is left untouched. This slot is how
-        // the cancel arm still reports which effect that was.
-        let ledgered_effect = Arc::new(std::sync::OnceLock::new());
+        // Durable intents must be named even before transmission; dropping the
+        // request hands them to recovery. Pure calls have no durable outcome,
+        // so name them only after the session queue accepted the call, using
+        // the same written_on stamp as session-close and rotation teardown.
+        let provider_effects = Arc::new(ProviderCallEffects::default());
         tokio::select! {
             biased;
             () = force_cancel.cancelled() => {
                 const MESSAGE: &str = "re-export provider generation was force-cancelled during drain";
-                match ledgered_effect.get() {
+                match provider_effects.lost_effect() {
                     Some(effect) => self.ambiguous_error(true, effect, "fed_partition", MESSAGE),
                     None => subc_client_rs::HandlerOutcome::Error {
                         code: "fed_partition".to_string(),
@@ -19815,7 +19835,7 @@ impl ReexportHandler {
                     body,
                     Some(permit.provider_generation),
                     Some(facts),
-                    Some(Arc::clone(&ledgered_effect)),
+                    Some(Arc::clone(&provider_effects)),
                 ).await
             } => outcome,
         }
@@ -20561,6 +20581,9 @@ mod tests {
     }
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
+    }
+    mod pure_call_force_cancel {
+        include!("pure_call_force_cancel_tests.rs");
     }
     mod profile_reload_withdraw {
         include!("profile_reload_withdraw_tests.rs");
@@ -39091,9 +39114,12 @@ mod tests {
             request.await.unwrap(),
             subc_client_rs::HandlerOutcome::Error {
                 code: "fed_partition".to_string(),
-                message: "re-export provider generation was force-cancelled during drain"
-                    .to_string(),
-            }
+                message: format!(
+                    "re-export provider generation was force-cancelled during drain [effect:{}:{}]",
+                    effect.incarnation, effect.seq
+                ),
+            },
+            "force-cancel must name the written pure call"
         );
         assert!(
             harness.admission.activate_provider(fresh_generation),
@@ -39248,42 +39274,6 @@ mod tests {
             }
             harness.cleanup();
         }
-    }
-
-    #[tokio::test]
-    async fn pure_call_force_cancelled_by_provider_drain_reports_no_effect_id() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let handler = harness.provider_handler(300_000);
-        let generation = handler.provider_generation;
-        let request = tokio::spawn({
-            let handler = Arc::clone(&handler);
-            async move {
-                handler
-                    .handle_provider_request(
-                        CancellationToken::new(),
-                        CallSurfaceKind::Tool,
-                        call_body("pure"),
-                    )
-                    .await
-            }
-        });
-        // Barrier: a seq was minted and transmitted, but a pure call has no
-        // durable row, so there is no effect for the consumer to reconcile.
-        let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
-        let (effect, mutating, _) = take_call(frame);
-        assert_eq!(mutating, Some(false));
-
-        harness.admission.force_cancel_provider(generation);
-        assert_eq!(
-            request.await.unwrap(),
-            subc_client_rs::HandlerOutcome::Error {
-                code: "fed_partition".to_string(),
-                message: "re-export provider generation was force-cancelled during drain"
-                    .to_string(),
-            }
-        );
-        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
-        harness.cleanup();
     }
 
     #[tokio::test]
