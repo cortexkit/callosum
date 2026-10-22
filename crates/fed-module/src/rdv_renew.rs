@@ -24,6 +24,12 @@ const RENEW_WINDOW_MS: u64 = 30 * DAY_MS;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// The longest server-requested delay the client honours. The service's own
+/// Retry-After values stay at or below one hour (its once-per-hour renewal
+/// limit), so a larger value is a fault in a proxy or CDN. Honouring it as-is
+/// would freeze renewal and credential-expired recovery for that long, because
+/// recovery waits for the same retry deadline.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 const MAX_CHALLENGES: usize = 3;
 
 /// The transport seam deliberately returns raw bodies, so malformed replies
@@ -165,6 +171,12 @@ impl RetryReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Failure {
     Terminal(String),
+    /// This device can never complete a renewal with its current credential
+    /// and configuration: the control URL has no usable renewal endpoint, or
+    /// the token is bound to a different key, or the device key has no signing
+    /// half. Retrying cannot help, so renewal stops until the credential
+    /// changes. The site names the cause for the log.
+    LocalTerminal(&'static str),
     FreshChallenge(RetryReason),
     Retry {
         delay: Option<Duration>,
@@ -339,14 +351,15 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
 }
 
 fn renewal_base(control_url: &str) -> Result<String, Failure> {
-    let mut url = reqwest::Url::parse(control_url).map_err(|_| retry("renewal_base.url"))?;
+    let mut url =
+        reqwest::Url::parse(control_url).map_err(|_| Failure::LocalTerminal("renewal_base.url"))?;
     let scheme = match url.scheme() {
         "wss" | "https" => "https",
         "ws" | "http" => "http",
-        _ => return Err(retry("renewal_base.scheme")),
+        _ => return Err(Failure::LocalTerminal("renewal_base.scheme")),
     };
     url.set_scheme(scheme)
-        .map_err(|_| retry("renewal_base.set_scheme"))?;
+        .map_err(|_| Failure::LocalTerminal("renewal_base.set_scheme"))?;
     url.set_path("/v1/device/token/renew");
     url.set_query(None);
     url.set_fragment(None);
@@ -429,12 +442,12 @@ impl Renewal {
     async fn exchange(&self, old_token: &str, old: &Claims) -> Result<(String, u64), Failure> {
         let base = self.base.as_ref().map_err(Clone::clone)?;
         if old.x25519_pubkey_hex != self.keypair.public().to_hex() {
-            return Err(retry("exchange.keypair_mismatch"));
+            return Err(Failure::LocalTerminal("exchange.keypair_mismatch"));
         }
         let signing = self
             .keypair
             .require_cloud_signing_key()
-            .map_err(|_| retry("exchange.missing_signing_key"))?;
+            .map_err(|_| Failure::LocalTerminal("exchange.missing_signing_key"))?;
         let signing = ed25519_dalek::SigningKey::from_bytes(&signing.private_key_bytes());
         let mut exhausted = RetryReason::at("exchange.challenge_attempts_exhausted");
         for _ in 0..MAX_CHALLENGES {
@@ -446,18 +459,16 @@ impl Renewal {
                         .map_err(|_| retry("challenge.transport"))?,
                     true,
                 )?;
-                if challenge
+                // The expiry is parsed only to check the reply's shape. It is
+                // never compared with local time: a device clock running more
+                // than the challenge's 300-second life ahead would otherwise
+                // discard every valid challenge and never renew. If the
+                // challenge really expired, the service answers the renew POST
+                // with 409 challenge_expired and the loop fetches a fresh one.
+                challenge
                     .expires_at_ms
                     .parse_u64()
-                    .map_err(|_| retry_http("challenge.expiry", 200))?
-                    <= self.clock.now_ms()
-                {
-                    return Err(Failure::FreshChallenge(RetryReason::http(
-                        "challenge.expired",
-                        200,
-                        None,
-                    )));
-                }
+                    .map_err(|_| retry_http("challenge.expiry", 200))?;
                 let bytes = transcript(old, &challenge)?;
                 let body = RenewRequest {
                     challenge_id: challenge.challenge_id,
@@ -485,9 +496,9 @@ impl Renewal {
                 if new.expires_at_ms != reply.token_expires_at_ms {
                     return Err(retry_http("renew_reply.expiry_mismatch", 200));
                 }
-                if expiry <= self.clock.now_ms() {
-                    return Err(retry_http("renew_reply.expired", 200));
-                }
+                // Only the service's own expiries are compared here, never
+                // local time: the replacement must outlast the token it
+                // replaces.
                 if expiry
                     <= old
                         .expires_at_ms
@@ -549,10 +560,14 @@ impl Renewal {
             Ok(expiry) => expiry,
             Err(_) => return self.retry_later(&mut state, retry("current_token.expiry")),
         };
+        // Local time only schedules the timer's renewal. A forced check comes
+        // from credential-expired recovery; it skips the service only when this
+        // instance has already renewed exactly this token, for example when
+        // the timer renewed it while the refused session was still open.
+        // Whether that token is still valid is not judged on the local clock:
+        // the next dial lets the service decide.
         if (!force && expiry.saturating_sub(self.clock.now_ms()) > RENEW_WINDOW_MS)
-            || (force
-                && state.renewed_token.as_ref() == Some(&token)
-                && expiry > self.clock.now_ms())
+            || (force && state.renewed_token.as_ref() == Some(&token))
         {
             return CheckOutcome::Usable;
         }
@@ -588,6 +603,14 @@ impl Renewal {
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
                 CheckOutcome::Terminal
             }
+            Err(Failure::LocalTerminal(site)) => {
+                // Stored like a service refusal: a changed credential resets
+                // the state above, so a re-enrolled device is evaluated again.
+                state.terminal = true;
+                state.failed_attempts = state.failed_attempts.saturating_add(1);
+                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.keypair.public().fingerprint());
+                CheckOutcome::Terminal
+            }
             Err(failure @ Failure::Retry { .. }) => self.retry_later(&mut state, failure),
             Err(Failure::FreshChallenge(reason)) => self.retry_later(
                 &mut state,
@@ -609,8 +632,12 @@ impl Renewal {
         };
         let backoff = state.backoff.unwrap_or(INITIAL_BACKOFF);
         state.backoff = Some((backoff * 2).min(MAX_BACKOFF));
-        // Retry-After is a lower bound, including when it exceeds our cap.
-        let delay = minimum.unwrap_or(backoff).max(Duration::from_secs(1));
+        // A server delay replaces our backoff, whether shorter or longer, as
+        // rdv-wire.md says ("take precedence"). It is capped at
+        // MAX_RETRY_AFTER, and even a zero delay waits one second.
+        let delay = minimum
+            .map_or(backoff, |delay| delay.min(MAX_RETRY_AFTER))
+            .max(Duration::from_secs(1));
         let now = Instant::now();
         let deadline = now.checked_add(delay).unwrap_or(now + CHECK_INTERVAL);
         state.next_attempt = Some(deadline);
@@ -692,6 +719,12 @@ pub(crate) mod tests {
     const NOW: u64 = 1_800_000_000_000;
     const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+    // Renewal must not depend on the device's wall clock, and local failures
+    // and server delays must not freeze it. Kept in its own file.
+    mod clock_and_recovery {
+        include!("rdv_renew_clock_tests.rs");
+    }
+
     fn isolated_renewal(mut renewal: Renewal) -> Arc<Renewal> {
         // Parallel unit tests represent independent daemon runs. Give each
         // harness its own warning history without changing production wiring.
@@ -707,7 +740,7 @@ pub(crate) mod tests {
     }
 
     impl FakeHttp {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 replies: StdMutex::new(VecDeque::new()),
                 requests: StdMutex::new(Vec::new()),
@@ -1439,26 +1472,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn renewal_retry_key_diagnostic_names_mismatch_and_missing_signing_key() {
-        let mark = crate::rdv_control::install_test_logger();
-        let mut h = Harness::new(-1);
-        h.original.device_token = token(&DeviceKeypair::generate().unwrap(), NOW - 1);
-        write_credential(&h.path, &h.original).unwrap();
-        assert_retry_log(&h, mark, "exchange.keypair_mismatch", "http_status=None").await;
-        let mark = crate::rdv_control::install_test_logger();
-        let mut h = Harness::new(-1);
-        let path = h.root.join("legacy-key.json");
-        h.keypair.save(&path).unwrap();
-        let mut key: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        key.as_object_mut().unwrap().remove("ed25519_private_hex");
-        std::fs::write(&path, serde_json::to_vec(&key).unwrap()).unwrap();
-        Arc::get_mut(&mut h.renewal).unwrap().keypair =
-            Arc::new(DeviceKeypair::load(&path).unwrap());
-        assert_retry_log(&h, mark, "exchange.missing_signing_key", "http_status=None").await;
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn renewal_retry_storage_diagnostic_names_read_and_write() {
         let mark = crate::rdv_control::install_test_logger();
         let h = Harness::new(-1);
@@ -1476,19 +1489,6 @@ pub(crate) mod tests {
             .unwrap();
         }));
         assert_retry_log(&h, mark, "credential.write", "http_status=None").await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn renewal_retry_configuration_diagnostic_names_reason() {
-        for (url, reason) in [
-            ("not a URL", "renewal_base.url"),
-            ("file:///unused", "renewal_base.scheme"),
-        ] {
-            let mark = crate::rdv_control::install_test_logger();
-            let mut h = Harness::new(-1);
-            Arc::get_mut(&mut h.renewal).unwrap().base = renewal_base(url);
-            assert_retry_log(&h, mark, reason, "http_status=None").await;
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1539,7 +1539,6 @@ pub(crate) mod tests {
             "fields",
             "binding",
             "mismatch",
-            "expired",
             "not_extended",
             "expiry",
         ] {
@@ -1576,11 +1575,6 @@ pub(crate) mod tests {
                 "mismatch" => {
                     expiry = (future + 1).to_string();
                     "renew_reply.expiry_mismatch"
-                }
-                "expired" => {
-                    expiry = (NOW - 1).to_string();
-                    replacement = token(&h.keypair, NOW - 1);
-                    "renew_reply.expired"
                 }
                 "not_extended" => {
                     let mut original = h.original.clone();

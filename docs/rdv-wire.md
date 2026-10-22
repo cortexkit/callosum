@@ -346,14 +346,18 @@ Part A. The client relies on these parts:
   validated before signing; transcript fields cannot contain `|`.
 - The success reply carries `device_token` and **decimal-string**
   `token_expires_at_ms` (a JSON number is refused). The replacement must retain
-  the token ID and account/device/version binding, have a later unexpired expiry,
-  and its body expiry must equal the reply expiry. A mismatch keeps the file.
+  the token ID and account/device/version binding, have an expiry later than
+  the current token's expiry (both are service times; neither is compared with
+  the device clock), and its body expiry must equal the reply expiry. A
+  mismatch keeps the file.
 
 One single-flight task checks at startup and every six hours, renewing with
 30 days or fewer remaining, including immediately on expiry. Local time is
 only a scheduling hint; the service accepts or refuses the proof. Retryable
 failures use exponential backoff (30 seconds to one hour); `Retry-After` seconds
-take precedence, with `retry_after_s` as fallback. `challenge_expired` and
+take precedence, with `retry_after_s` as fallback. The client caps a server
+delay at one hour, the service's own ceiling, so a larger value from a proxy
+cannot freeze renewal or credential-expired recovery. `challenge_expired` and
 `challenge_spent` (409, renew step) refetch immediately, at most three challenges
 per attempt. `rate_limited` / `challenge_limit` (429) and
 `account_check_unavailable` (503) honor the delay. `device_removed` (401),
