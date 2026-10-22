@@ -157,7 +157,7 @@ jobs:
   full:
     timeout-minutes: 45
     steps:
-      - run: ckdev-mutate run --all
+      - run: ckdev-mutate --catalogue mutations.d run --all
 """
 PLANTED["job full job is path-dependent"] = SCHEDULE_ONLY.replace(
     "  full:\n", "  full:\n    if: github.ref == 'refs/heads/master'\n"
