@@ -353,34 +353,63 @@ impl std::fmt::Display for CatalogClientError {
 
 impl std::error::Error for CatalogClientError {}
 
-fn decode_catalog_response(body: &[u8]) -> Result<ClientControlResponse, serde_json::Error> {
-    let mut response: serde_json::Value = serde_json::from_slice(body)?;
-    if let Some(modules) = response
-        .get_mut("modules")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for module in modules {
-            if let Some(roles) = module
-                .get_mut("roles")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for role in roles {
-                    if role.get("role").and_then(serde_json::Value::as_str)
-                        == Some("management_surface")
-                    {
-                        // The SDK defaults omitted concurrency to module_managed.
-                        // A missing management capacity must instead be serial,
-                        // before typed decoding loses the field's presence.
-                        if let Some(role) = role.as_object_mut() {
-                            role.entry("concurrency")
-                                .or_insert(serde_json::json!("serial"));
-                        }
+/// Decode a channel-0 response, reading an omitted management concurrency as
+/// serial.
+///
+/// The SDK's typed decode defaults an omitted management-surface concurrency
+/// to `module_managed`, but a missing management capacity must be serial
+/// here. The typed decode alone cannot say whether the field was present, so a
+/// second pass over the same bytes records only that, per role, without
+/// building a `serde_json::Value` tree of the whole catalog. The response runs
+/// to hundreds of kilobytes on a machine with many modules, and an owned tree
+/// copies every key and string in it once more on each catalog refresh.
+///
+/// Public, though hidden, only so an integration test can count its
+/// allocations with a counting global allocator.
+#[doc(hidden)]
+pub fn decode_catalog_response(body: &[u8]) -> Result<ClientControlResponse, serde_json::Error> {
+    let mut response: ClientControlResponse = serde_json::from_slice(body)?;
+    if let ClientControlResponse::CatalogList { modules, .. } = &mut response {
+        // Both passes read the same JSON arrays, so modules and roles line up
+        // by position.
+        let declared: CatalogConcurrencyPresence = serde_json::from_slice(body)?;
+        for (entry, declared) in modules.iter_mut().zip(declared.modules) {
+            for (role, declared) in entry.roles.iter_mut().zip(declared.roles) {
+                if let ProviderRole::ManagementSurface { concurrency, .. } = role {
+                    if !declared.concurrency {
+                        *concurrency = Concurrency::Serial;
                     }
                 }
             }
         }
     }
-    serde_json::from_value(response)
+    Ok(response)
+}
+
+/// Which provider roles in a `catalog.list` response declare `concurrency`.
+/// Every other field is skipped unread.
+#[derive(serde::Deserialize)]
+struct CatalogConcurrencyPresence {
+    #[serde(default)]
+    modules: Vec<ModuleConcurrencyPresence>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModuleConcurrencyPresence {
+    #[serde(default)]
+    roles: Vec<RoleConcurrencyPresence>,
+}
+
+#[derive(serde::Deserialize)]
+struct RoleConcurrencyPresence {
+    /// True when the role carries the field at all, whatever its value.
+    #[serde(default, deserialize_with = "field_is_present")]
+    concurrency: bool,
+}
+
+fn field_is_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(true)
 }
 
 fn map_concurrency(c: &Concurrency) -> WireConcurrency {

@@ -1790,18 +1790,30 @@ fn nonempty_never_restore_table(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Option<&'static str>> {
     for table in NEVER_RESTORE_TABLES {
-        if table_exists(conn, table)? {
-            let count: i64 =
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })?;
-            if count != 0 {
-                return Ok(Some(table));
-            }
+        if table_exists(conn, table)? && table_has_rows(conn, table)? {
+            return Ok(Some(table));
         }
     }
     Ok(None)
 }
+
+/// Whether `table` holds at least one row.
+///
+/// The import gates only need "empty or not", so they stop at the first row.
+/// `COUNT(*)` would walk every page of the table, and the tables these gates
+/// inspect include the audit log and send log, which can hold hundreds of
+/// thousands of rows on a store that has served.
+fn table_has_rows(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+        [],
+        |row| row.get(0),
+    )
+}
+
+#[cfg(test)]
+#[path = "store_import_gate_tests.rs"]
+mod import_gate_tests;
 
 /// The first trust table already carrying rows, if any.
 ///
@@ -1824,14 +1836,8 @@ fn nonempty_trust_table(conn: &rusqlite::Connection) -> rusqlite::Result<Option<
         if spec.name == "fed_migration_markers" {
             continue;
         }
-        if table_exists(conn, spec.name)? {
-            let count: i64 =
-                conn.query_row(&format!("SELECT COUNT(*) FROM {}", spec.name), [], |row| {
-                    row.get(0)
-                })?;
-            if count != 0 {
-                return Ok(Some(spec.name));
-            }
+        if table_exists(conn, spec.name)? && table_has_rows(conn, spec.name)? {
+            return Ok(Some(spec.name));
         }
     }
     Ok(None)
