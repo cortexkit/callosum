@@ -1238,15 +1238,18 @@ file on disk says, and is `null` when the daemon runs without a profile file:
 - `deferred`: the file parsed and changes only parts that reload live
   (exposure, peers added or removed), but the live exposure applier has not
   accepted it yet, for example because a peer could not apply it. The daemon
-  keeps serving the last accepted profile and retries every 30 seconds. These
+  keeps the last accepted profile and retries at the next check, every 30
+  seconds. The exception is a peer whose exposure generation counter is used
+  up: the applier closes that peer and stops retrying, and the profile reports
+  `deferred` with `restart_required: true` until callosum restarts. These
   cases reported `unreadable` before `deferred` existed.
 
 `error` explains `unreadable` and `deferred`, and is absent otherwise.
 `restart_required` is true for `drifted`, and for every status once an apply
-has reported that only a restart can recover (an exhausted authority
-generation, reported as `deferred`). Every status other than `current` makes
-health Degraded; the profile status alone never makes it Failing. Consumers
-should treat a status they do not know as degraded.
+has reported that only a restart can recover (the used-up generation counter
+above). Every status other than `current` makes health Degraded; the profile
+status alone never makes it Failing. Consumers should treat a status they do
+not know as degraded.
 
 ## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
 
