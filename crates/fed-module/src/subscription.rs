@@ -1415,7 +1415,7 @@ impl SubscriptionRelay {
         if ended.is_empty() {
             return;
         }
-        let events = ended
+        let events: Vec<AuditEvent> = ended
             .iter()
             .map(|served| {
                 served.count_ended(reason);
