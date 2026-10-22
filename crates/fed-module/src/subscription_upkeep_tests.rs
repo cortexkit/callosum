@@ -1,0 +1,302 @@
+use super::*;
+
+// Limits are kept per peer for the life of the process, but a peer that holds
+// nothing a new entry would not is forgotten when another peer first
+// subscribes, so the map does not keep every peer ever seen.
+#[test]
+fn idle_peers_with_refilled_buckets_are_forgotten() {
+    const PEERS: usize = 100;
+    let limits = SubscriptionLimits::new();
+    let start = Instant::now();
+    for peer in 0..PEERS {
+        assert!(limits.take_token(&format!("peer-{peer}"), 16, start));
+    }
+    assert_eq!(limits.tracked_peers(), PEERS);
+    // One token refills in two seconds, so every bucket is full again.
+    let later = start + Duration::from_secs(3);
+    assert!(limits.take_token("newcomer", 16, later));
+    assert_eq!(
+        limits.tracked_peers(),
+        1,
+        "only the peer that just subscribed is still tracked"
+    );
+}
+
+// Forgetting a peer must reset none of its limits: a peer whose bucket is
+// still partly spent keeps its entry, and stays refused.
+#[test]
+fn a_peer_with_a_spent_bucket_is_not_forgotten() {
+    let limits = SubscriptionLimits::new();
+    let now = Instant::now();
+    while limits.take_token("spender", 16, now) {}
+    assert!(limits.take_token("newcomer", 16, now));
+    assert_eq!(limits.tracked_peers(), 2);
+    assert!(
+        !limits.take_token("spender", 16, now),
+        "a newcomer must not refill another peer's bucket"
+    );
+}
+
+// A peer with a live subscription keeps its entry, and so its count, even
+// once its bucket has refilled.
+#[test]
+fn a_peer_with_a_live_subscription_is_not_forgotten() {
+    let limits = SubscriptionLimits::new();
+    let routes: Arc<dyn WatchRoutes> = test_support::ScriptedRoutes::new();
+    let start = Instant::now();
+    assert!(limits.take_token("holder", 16, start));
+    let slot = limits
+        .reserve("holder", MODULE, 16, 16, &routes)
+        .expect("under the caps");
+    assert!(limits.take_token("newcomer", 16, start + Duration::from_secs(3)));
+    assert_eq!(limits.live("holder"), 1);
+    assert!(limits.route_open("holder", MODULE));
+    drop(slot);
+    assert_eq!(limits.live("holder"), 0);
+}
+
+/// A notice lane that holds every notice it was handed, unwritten, until the
+/// test writes it: a session that stays up but does not get round to the
+/// notices.
+#[derive(Default)]
+struct HeldLane {
+    unwritten: StdMutex<VecDeque<oneshot::Sender<()>>>,
+    discarded: AtomicBool,
+}
+
+impl HeldLane {
+    fn held(&self) -> usize {
+        self.unwritten.lock().unwrap().len()
+    }
+
+    /// Write the oldest held notice.
+    fn write_one(&self) {
+        let written = self
+            .unwritten
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a notice is held");
+        let _ = written.send(());
+    }
+}
+
+impl NoticeLane for HeldLane {
+    fn try_send(&self, body: Vec<u8>) -> Result<oneshot::Receiver<()>, NoticeSendError> {
+        if self.discarded.load(Ordering::SeqCst) {
+            return Err(NoticeSendError::Ended(body));
+        }
+        let (written, receipt) = oneshot::channel();
+        self.unwritten.lock().unwrap().push_back(written);
+        Ok(receipt)
+    }
+
+    fn discard(&self) {
+        self.discarded.store(true, Ordering::SeqCst);
+        self.unwritten.lock().unwrap().clear();
+    }
+}
+
+struct HeldLaneWire {
+    inner: RecordingWire,
+    lane: Arc<HeldLane>,
+}
+
+#[async_trait::async_trait]
+impl SubscriptionWire for HeldLaneWire {
+    async fn send(&self, header: FedHeader, body: Vec<u8>) {
+        self.inner.send(header, body).await;
+    }
+
+    fn notice_lane(&self, _id: u64) -> Arc<dyn NoticeLane> {
+        Arc::clone(&self.lane) as Arc<dyn NoticeLane>
+    }
+}
+
+fn held_lane_fixture() -> (Fixture, Arc<HeldLane>) {
+    let expose = vec![operation(MODULE, WATCH)];
+    let peer = peer(&expose, 16);
+    let limits = SubscriptionLimits::new();
+    let (store, dir) = temp_store();
+    let (sent_tx, sent) = mpsc::unbounded_channel();
+    let lane = Arc::new(HeldLane::default());
+    let wire = Arc::new(HeldLaneWire {
+        inner: RecordingWire {
+            sent: sent_tx,
+            dir: dir.clone(),
+            limits: Arc::clone(&limits),
+            peer_fp: peer.public_key.fingerprint(),
+        },
+        lane: Arc::clone(&lane),
+    });
+    let fixture = Fixture::with_wire(
+        peer,
+        limits,
+        ScriptedAuthority::verified(expose),
+        quota_catalog(WireConcurrency::ModuleManaged),
+        (store, dir),
+        (wire, sent),
+        PEER_MAX_BODY_BYTES,
+    );
+    (fixture, lane)
+}
+
+/// The next frame, with no time limit of its own: in paused time a limit
+/// would expire before the relay's own, longer wait does.
+async fn next_frame(fixture: &mut Fixture) -> Sent {
+    fixture.sent.recv().await.expect("the relay's wire is gone")
+}
+
+/// Open subscription 1 and have its module send three notices that the
+/// session takes into its lane but never writes.
+async fn open_with_held_notices(
+    fixture: &mut Fixture,
+    lane: &HeldLane,
+) -> Arc<test_support::WatchProbe> {
+    let probe = fixture.open(1).await;
+    for seq in 0..3 {
+        probe.notify(format!("notice {seq}").into_bytes());
+    }
+    eventually(|| lane.held() == 3).await;
+    probe
+}
+
+// A `completed` or `module_error` end waits for the module's last notices,
+// but not forever: when none of them is written for the stall limit while
+// the session stays up, they are discarded and the subscription ends
+// `lagged`, once, with no body, and health counts a lagged end.
+#[tokio::test(start_paused = true)]
+async fn an_end_whose_notices_are_never_written_ends_lagged_after_the_stall_limit() {
+    for end in [
+        ModuleWatchEnd::Completed,
+        ModuleWatchEnd::ModuleError(module_error_body("quota_gone", "bye")),
+    ] {
+        let (mut fixture, lane) = held_lane_fixture();
+        let probe = open_with_held_notices(&mut fixture, &lane).await;
+        let ended_at = Instant::now();
+        probe.end(end);
+        let sent = next_frame(&mut fixture).await;
+        assert_eq!(
+            sent.header,
+            FedHeader::End {
+                id: 1,
+                reason: END_LAGGED.to_string()
+            }
+        );
+        assert!(sent.body.is_empty(), "a lagged end carries no body");
+        assert_eq!(
+            sent.audit.last(),
+            Some(&(DECISION_ENDED.to_string(), Some(END_LAGGED.to_string()))),
+            "the ended row records the reason that was sent"
+        );
+        assert!(
+            ended_at.elapsed() >= DRAIN_STALL_LIMIT,
+            "gave up after {:?}",
+            ended_at.elapsed()
+        );
+        assert_eq!(lane.held(), 0, "the unwritten notices were discarded");
+        assert_eq!(fixture.health_counts(), (0, 1, 0));
+        fixture.nothing_sent();
+        fixture.cleanup();
+    }
+}
+
+// The stall limit starts afresh with every notice written, so a phone that
+// takes the last notices slowly, a little faster than the limit each, still
+// gets all of them and `end {completed}`, however long that takes in total.
+#[tokio::test(start_paused = true)]
+async fn an_end_waits_for_a_slow_phone_that_keeps_taking_notices() {
+    let (mut fixture, lane) = held_lane_fixture();
+    let probe = open_with_held_notices(&mut fixture, &lane).await;
+    let ended_at = Instant::now();
+    probe.end(ModuleWatchEnd::Completed);
+    let gap = DRAIN_STALL_LIMIT - Duration::from_secs(40);
+    for _ in 0..3 {
+        tokio::time::sleep(gap).await;
+        lane.write_one();
+    }
+    let sent = next_frame(&mut fixture).await;
+    assert_eq!(
+        sent.header,
+        FedHeader::End {
+            id: 1,
+            reason: END_COMPLETED.to_string()
+        }
+    );
+    assert!(ended_at.elapsed() >= gap * 3);
+    assert!(ended_at.elapsed() > DRAIN_STALL_LIMIT);
+    assert_eq!(fixture.health_counts(), (0, 0, 0));
+    fixture.nothing_sent();
+    fixture.cleanup();
+}
+
+/// `peers.<name>.subscriptions_live` in `health`.
+fn live_in_health(health: &HealthState, peer: &Peer) -> u64 {
+    health.snapshot()["peers"][&peer.name]["subscriptions_live"]
+        .as_u64()
+        .expect("health counts the peer's subscriptions")
+}
+
+// A relay dropped without `close_session` (a session task that returned
+// early or was aborted) still takes its subscriptions off the peer's live
+// count in health.
+#[tokio::test]
+async fn a_relay_dropped_without_closing_its_session_gives_back_the_health_count() {
+    let mut fixture = Fixture::new(16);
+    let _first = fixture.open(1).await;
+    let _second = fixture.open(2).await;
+    assert_eq!(live_in_health(&fixture.health, &fixture.peer), 2);
+    let Fixture {
+        relay,
+        health,
+        peer,
+        store,
+        dir,
+        ..
+    } = fixture;
+    drop(relay);
+    eventually(|| live_in_health(&health, &peer) == 0).await;
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// Ending every subscription of a session together (rotation, the daemon's
+// drain, the session closing) writes all of their ended rows in a single
+// transaction, and still sends each `end` after its row, in id order.
+#[tokio::test]
+async fn ending_every_subscription_writes_their_rows_in_one_transaction() {
+    const OPEN: u64 = 8;
+    let mut fixture = Fixture::new(16);
+    let mut probes = Vec::new();
+    for id in 1..=OPEN {
+        probes.push(fixture.open(id).await);
+    }
+    let commits = fixture.store.durable_transaction_commit_count();
+    fixture.relay.end_all(END_DRAINING).await;
+    for id in 1..=OPEN {
+        fixture.expect_end(id, END_DRAINING).await;
+    }
+    assert_eq!(
+        fixture.store.durable_transaction_commit_count() - commits,
+        1,
+        "the {OPEN} ended rows are one commit"
+    );
+    for id in 1..=OPEN {
+        let decisions: Vec<_> = full_audit_rows(&fixture.dir, id)
+            .into_iter()
+            .map(|row| (row.decision, row.outcome))
+            .collect();
+        assert_eq!(
+            decisions,
+            vec![
+                (DECISION_OPENED.to_string(), None),
+                (DECISION_ENDED.to_string(), Some(END_DRAINING.to_string())),
+            ]
+        );
+    }
+    assert!(probes.iter().all(|probe| probe.unsubscribed()));
+    assert_eq!(fixture.limits.live(&fixture.fp()), 0);
+    assert_eq!(fixture.health_counts(), (0, 0, 0));
+    fixture.nothing_sent();
+    fixture.cleanup();
+}
