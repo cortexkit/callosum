@@ -12878,9 +12878,14 @@ impl PeerLink {
         generations
     }
 
+    // Test waits below are bounded by wall time, not a yield count: the
+    // reconcile worker's store work runs on the blocking pool, which a fixed
+    // number of yields does not cover on a loaded machine. 30 s is only a
+    // hang guard.
     #[cfg(test)]
     async fn wait_for_provider_reconcile_quiescence(&self) {
-        for _ in 0..4096 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             let quiescent = {
                 let state = self
                     .provider_reconcile_retry
@@ -12898,7 +12903,8 @@ impl PeerLink {
 
     #[cfg(test)]
     async fn wait_for_provider_reconcile_attempts(&self, expected: usize) {
-        for _ in 0..4096 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             if self.provider_reconcile_completed_attempts() >= expected {
                 return;
             }
@@ -38372,7 +38378,8 @@ mod tests {
             .expect("replacement session should bind without provider teardown");
         drain_release_tx.send(()).unwrap();
         link.wait_for_provider_reconcile_quiescence().await;
-        for _ in 0..4096 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             if harness.admission.provider_count() == 0 {
                 break;
             }
