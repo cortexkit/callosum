@@ -1216,6 +1216,38 @@ successfully accepted by the live exposure applier, not just the boot-time
 profile or an edit that has not yet been applied. `operation_count` is the number
 of entries in that profile's `expose` list; `peers_using` counts configured peers
 whose `expose_profile` names it.
+
+### Profile health in `health.check`
+
+The `ck` terminal also reads the `profile` object of callosum's `health.check`
+metrics payload. It says whether the running daemon serves what the profile
+file on disk says, and is `null` when the daemon runs without a profile file:
+
+```json
+{"status":"deferred","restart_required":false,"error":"exposure apply deferred: phone"}
+```
+
+`status` is one of:
+
+- `current`: the file matches the running profile.
+- `drifted`: a setting that sessions capture at startup changed (anything other
+  than exposure or adding and removing peers). `last_changed_unix_ms` is the
+  file's modification time when it is known.
+- `unreadable`: the file could not be read or parsed. The running profile is
+  unchanged.
+- `deferred`: the file parsed and changes only parts that reload live
+  (exposure, peers added or removed), but the live exposure applier has not
+  accepted it yet, for example because a peer could not apply it. The daemon
+  keeps serving the last accepted profile and retries every 30 seconds. These
+  cases reported `unreadable` before `deferred` existed.
+
+`error` explains `unreadable` and `deferred`, and is absent otherwise.
+`restart_required` is true for `drifted`, and for every status once an apply
+has reported that only a restart can recover (an exhausted authority
+generation, reported as `deferred`). Every status other than `current` makes
+health Degraded; the profile status alone never makes it Failing. Consumers
+should treat a status they do not know as degraded.
+
 ## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
 
 These operations let the `ck` terminal pair a phone without spawning the
