@@ -622,8 +622,8 @@ fn pin_check(hs: &HandshakeState, pinned: &[PublicKey]) -> Result<PinCheck, Tran
         .try_into()
         .map_err(|_| TransportError::MissingRemoteStatic)?;
     // snow completes IK against a small-order static without the initiator
-    // holding any private key, so such a key must never reach the pin set
-    // comparison, even if one were somehow pinned.
+    // knowing a matching static private key, so such a key must never reach
+    // the pin set comparison, even if one were somehow pinned.
     let key = PublicKey::try_from_bytes(remote)
         .map_err(|error| TransportError::Noise(format!("initiator static refused: {error}")))?;
     if pinned.contains(&key) {

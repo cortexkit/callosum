@@ -1,6 +1,7 @@
-//! Key hygiene: the raw-bytes key constructor refuses small-order points, and
-//! private-key files are never left half-written, never published before they
-//! are complete, and never read through a symlink.
+//! Key hygiene: the raw-bytes key constructor refuses small-order points; a
+//! failed private-key write removes the file it created; a device key is
+//! published only after its temporary copy is complete and synced; and on
+//! Unix a key file reached through a final-component symlink is refused.
 
 use std::{
     path::PathBuf,
@@ -12,8 +13,9 @@ use std::{
 use super::*;
 
 /// An order-8 X25519 point from the libsodium blocklist. Every honest private
-/// key computes an all-zero Diffie-Hellman result against it, so a peer
-/// claiming it needs no private key at all. Other modules' tests use it as
+/// key computes an all-zero Diffie-Hellman result against it, so a peer can
+/// claim it as its static key without knowing a matching private key. Other
+/// modules' tests use it as
 /// their small-order sample.
 pub(crate) const ORDER_EIGHT_POINT: [u8; KEY_LEN] = [
     0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,

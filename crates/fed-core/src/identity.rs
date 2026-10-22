@@ -422,8 +422,9 @@ impl DeviceKeypair {
     /// a name needs the parent-directory sync too: without it the key bytes are
     /// on disk but the entry naming them may not be, and a power cut leaves a
     /// device whose key file does not exist despite a successful `keygen`. The
-    /// recovery path for a device key is re-enrolment, so the write is made
-    /// durable rather than left to the filesystem's own flush.
+    /// recovery path for a device key is re-enrolment, so on Unix the entry is
+    /// synced where the filesystem supports it; see [`sync_parent_directory`]
+    /// for the Windows gap.
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if path.exists() {
             return Err(IdentityError::KeyFileExists);
@@ -509,18 +510,21 @@ struct PushSealKeyFile {
     private_key_hex: String,
 }
 
-/// Read a private-key file, refusing it unless it is a regular file with mode
-/// exactly 0600 (fed-wire §13).
+/// Read a private-key file. On Unix it is refused unless it is a regular file
+/// with mode exactly 0600 (fed-wire §13); on Windows the owner-only ACL from
+/// `protect_key_file` is applied before the read instead.
 ///
-/// The checks and the read use one open handle. Checking the path and then
+/// On Unix the checks and the read use one open handle. Checking the path and then
 /// opening it again would let the file be swapped between the two steps, and
 /// `fs::metadata` follows symlinks, so a link to some other 0600 file would
 /// pass the mode check on the link's target. On Unix a symlink in the final
 /// path component is therefore refused, as `O_NOFOLLOW` would refuse it (std
 /// has no portable spelling of that flag and this crate forbids unsafe code):
 /// the path itself is examined with `symlink_metadata`, and the opened handle
-/// must then be the same device and inode, so a link substituted between the
-/// two calls is refused as well.
+/// must then be the same device and inode, so a file or link substituted
+/// between the two calls that leads to a different file is refused as well.
+/// (A link swapped in that points back at the very same inode is not caught,
+/// and reads the same bytes the check approved.)
 fn read_key_file(path: &Path) -> Result<String, IdentityError> {
     let io_error = |e: io::Error| IdentityError::KeyFileIo(e.to_string());
     #[cfg(unix)]
@@ -585,9 +589,10 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
     let mut file = opts
         .open(path)
         .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-    // This call created the file, so a failure from here on removes it again:
-    // an empty or half-written key file must never be left behind, whether it
-    // sits at a final name or at a temporary one nobody would clean up.
+    // This call created the file, so a failure from here on tries to remove it
+    // again: an empty or half-written key file should not be left behind,
+    // whether it sits at a final name or at a temporary one nobody would clean
+    // up. Removal is best effort; its own error would hide the real one.
     let written = protect_key_file(path).and_then(|()| {
         file.write_all(contents.as_bytes())
             .and_then(|_| file.sync_all())

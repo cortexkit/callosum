@@ -1,5 +1,6 @@
 //! QR decoding refuses a small-order computer key, and display filtering
-//! removes every invisible or disguising character while keeping visible text.
+//! removes the characters `hides_or_disguises_text` names while keeping the
+//! rest of the text.
 
 use super::*;
 use crate::identity::key_hygiene_tests::ORDER_EIGHT_POINT;

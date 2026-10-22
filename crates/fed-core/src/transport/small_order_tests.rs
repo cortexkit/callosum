@@ -1,10 +1,10 @@
-//! A Noise initiator whose static key is a small-order point needs no private
-//! key: every honest Diffie-Hellman against it is all zero, and snow accepts
-//! that result. These tests build exactly that initiator and check that each
-//! place turning a remote static into a [`PublicKey`] refuses it, on the main
-//! IK accept path and on both pairing trials, while ordinary keys still
-//! complete with the 96-byte message 1 and 48-byte message 2 that phones send
-//! and expect.
+//! A Noise initiator can claim a small-order static key without knowing any
+//! matching private key: every honest Diffie-Hellman against it is all zero,
+//! and snow accepts that result. These tests build exactly that initiator and
+//! check that each place turning a remote static into a [`PublicKey`] refuses
+//! it, on the main IK accept path and on both pairing trials, while ordinary
+//! keys still complete with the 96-byte message 1 and 48-byte message 2 that
+//! phones send and expect.
 
 use snow::{
     params::{CipherChoice, DHChoice, HashChoice},
