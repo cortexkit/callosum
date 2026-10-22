@@ -869,6 +869,11 @@ impl ServeTasks {
 async fn await_serve_task(name: &str, mut task: tokio::task::JoinHandle<()>, bound: Duration) {
     match tokio::time::timeout(bound, &mut task).await {
         Ok(Ok(())) => {}
+        // Teardown cancels some of these tasks itself, so a cancellation
+        // here is expected; only a panic is an error.
+        Ok(Err(error)) if error.is_cancelled() => {
+            tracing::debug!(target: "callosum", "{name} cancelled during teardown")
+        }
         Ok(Err(error)) => tracing::error!(target: "callosum", "{name} stopped: {error}"),
         Err(_) => {
             tracing::warn!(target: "callosum", "{name} shutdown timed out; aborting");
