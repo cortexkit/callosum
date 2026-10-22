@@ -37,9 +37,20 @@ const REPORT_BYTES: usize = 512 * 1024;
 
 /// One `ps` row per process in the rig's process group, or descended from the
 /// daemon. Taken while the processes still run, before teardown signals them.
+///
+/// `WCHAN` names the kernel function a sleeping process waits in. For a
+/// process in state `D` (uninterruptible disk wait) it tells an fsync stall
+/// from a page fault on its executable.
 pub(crate) fn process_listing(daemon_pid: u32) -> String {
+    // procps cuts WCHAN to six characters unless given a width; BSD ps
+    // takes no width suffix.
+    let columns = if cfg!(target_os = "linux") {
+        "pid=,ppid=,pgid=,stat=,etime=,time=,wchan:32=,args="
+    } else {
+        "pid=,ppid=,pgid=,stat=,etime=,time=,wchan=,args="
+    };
     let output = std::process::Command::new("ps")
-        .args(["-eo", "pid=,ppid=,pgid=,stat=,etime=,time=,args="])
+        .args(["-eo", columns])
         .output();
     let output = match output {
         Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -69,7 +80,7 @@ pub(crate) fn process_listing(daemon_pid: u32) -> String {
             break;
         }
     }
-    let mut listing = String::from("PID PPID PGID STAT ELAPSED CPU COMMAND\n");
+    let mut listing = String::from("PID PPID PGID STAT ELAPSED CPU WCHAN COMMAND\n");
     let mut shown = 0;
     for (pid, _, _, line) in &rows {
         if members.contains(pid) {

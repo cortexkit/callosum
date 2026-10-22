@@ -10,9 +10,10 @@
 use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
 use crate::common::{
     conformance::serving::{
-        self, assert_not_duplicate_after_visible_close, close_session, dial, error_code,
-        next_snapshot, observe_closed, snapshot_or_close, terminal, tool_call, typed_close,
-        DISPATCH_KIND, PARTIAL_READ_TIMEOUT, PEER_KEEPALIVE_MS, PROTOCOL_VIOLATION, READ_TIMEOUT,
+        self, assert_best_effort_protocol_violation_outcome,
+        assert_not_duplicate_after_visible_close, best_effort_protocol_violation_close,
+        close_session, dial, error_code, next_snapshot, snapshot_or_close, terminal, tool_call,
+        typed_close, DISPATCH_KIND, PARTIAL_READ_TIMEOUT, PEER_KEEPALIVE_MS, READ_TIMEOUT,
         SETUP_TIMEOUT, STUB_RESULT,
     },
     serving_peer::{start_serving_peer_rig, ServingPeerRig},
@@ -38,38 +39,6 @@ async fn dial_established(rig: &ServingPeerRig, params: HelloParams) -> (Conform
             panic!("session closed during establishment: {code}")
         });
     (peer, snapshot)
-}
-
-async fn best_effort_protocol_violation_close(peer: &mut ConformancePeer, what: &str) {
-    // The protocol violation bye is best-effort: a pending outbound frame may
-    // prevent it. An untyped close must still be at a clean boundary, without
-    // any further frame; a response, truncation, reset or silence is not proof
-    // that the malformed input was refused.
-    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
-    let mut saw_frame = false;
-    loop {
-        match peer
-            .read(deadline.saturating_duration_since(tokio::time::Instant::now()))
-            .await
-        {
-            ReadOutcome::Bye(code) => {
-                assert_eq!(code, PROTOCOL_VIOLATION, "{what}");
-                observe_closed(peer).await;
-                return;
-            }
-            ReadOutcome::Eof => {
-                assert!(
-                    peer.eof_was_clean() && !saw_frame,
-                    "{what}: expected protocol violation close, got unclean EOF or an additional frame"
-                );
-                return;
-            }
-            ReadOutcome::Frame(frame) if matches!(frame.header, FedHeader::Keepalive { .. }) => {
-                saw_frame = true;
-            }
-            other => panic!("{what}: expected protocol violation close, got {other:?}"),
-        }
-    }
 }
 
 async fn exposed_call_succeeds(peer: &mut ConformancePeer, seq: u64) {
@@ -208,8 +177,9 @@ async fn serving_14_3_snapshot_omits_hidden() {
 /// read back from `NegotiatedSession` (control C22) before scoring. Partial
 /// write then read: the first plaintext carries the oversize `body_len` and a
 /// single body byte, strictly fewer than declared; the peer then reads before
-/// writing any further byte. Pass only if that read is a typed close with the
-/// quoted code. No byte total is used as an oracle.
+/// writing any further byte. Pass only if that read is the close: a typed bye
+/// with the quoted code, or a clean EOF, because a violation the session
+/// driver detects gets a best-effort bye. No byte total is used as an oracle.
 ///
 /// Negative control, same session shape and same construction on a
 /// separate session: a declaration under the cap is not closed on the read,
@@ -265,13 +235,13 @@ async fn serving_14_6_onwire_oversize() {
     assert_eq!(peer.limits_and_features().0, CAP);
     let oversize = vec![b' '; CAP as usize + 1];
     let header = call_header(incarnation, 2, "stub", None, None, None, 15_000);
-    match peer
+    let outcome = peer
         .partial_body_until_close(&header, &oversize[..1], &oversize[1..], READ_TIMEOUT)
-        .await
-    {
-        ReadOutcome::Bye(code) => assert_eq!(code, PROTOCOL_VIOLATION),
-        other => panic!("oversize declaration was not closed typed: {other:?}"),
-    }
+        .await;
+    // fed-core's frame assembler refuses the declaration, so the bye is
+    // best-effort: the stimulus can land while the snapshot read during
+    // establishment is still being flushed.
+    assert_best_effort_protocol_violation_outcome(&peer, outcome, "oversize declaration");
 }
 
 /// §14 8 — "a hello with unknown fields, an unknown feature string, and an
