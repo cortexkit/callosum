@@ -1289,11 +1289,14 @@ impl<D: LocalDispatch> Forwarder<D> {
         peer: &Peer,
         mut call: InboundCall,
     ) -> Option<OutboundCallFrame> {
-        // One authority lock acquisition produces the complete handoff used by
-        // every early authorization consumer. The final-start fence below
-        // deliberately reads the authority again after all await points.
+        // Refresh peer authority without adopting a replacement session's
+        // generation. The final-start fence rechecks this handoff before pure
+        // dispatch or ledger admission; durable admission may still await I/O.
         if let Some(authority) = &self.authority {
-            call.authority_snapshot = authority.authority_snapshot();
+            call.authority_snapshot = DispatchAuthoritySnapshot {
+                session_generation: call.authority_snapshot.session_generation,
+                ..authority.authority_snapshot()
+            };
         }
         let received_at = Instant::now();
         let effect = call.effect.clone();

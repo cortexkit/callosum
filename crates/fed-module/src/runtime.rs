@@ -20407,6 +20407,9 @@ mod tests {
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
     }
+    mod call_authority_fences {
+        include!("call_authority_fence_tests.rs");
+    }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
     }
