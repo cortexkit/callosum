@@ -19564,7 +19564,12 @@ impl ReexportHandler {
                             }
                         }
                         OutboundReply::RotationError(error_body) => {
-                            self.ambiguous_error(true, &effect, &error_body.code, &error_body.message)
+                            // `complete_rotation` sends this only to non-mutating
+                            // waiters, so `mutating` is false here. A pure call has
+                            // no send-log row, so its error must not carry the
+                            // `[effect:inc:seq]` suffix that points an operator at a
+                            // ledgered effect to reconcile.
+                            self.ambiguous_error(mutating, &effect, &error_body.code, &error_body.message)
                         }
                         OutboundReply::LocalError(error_body) => {
                             if let Some(admission) = mutation.as_mut() {
@@ -19860,6 +19865,19 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
 }
 
 fn terminal_to_handler_outcome(terminal: OutboundTerminal) -> subc_client_rs::HandlerOutcome {
+    // fed-wire allows `body_omitted:true` only on a recorded replay whose body
+    // exceeds the cap, and such a replay never settles anything. A mutating
+    // terminal with the bit set is stopped earlier, in `settle_terminal`, and a
+    // recovery settlement never sets it, so only a pure call can arrive here with
+    // it. Pure calls are never recorded, so an honest peer never sends it: treat
+    // it as a peer fault rather than turning the omitted body into an empty
+    // successful response.
+    if terminal.body_omitted {
+        return subc_client_rs::HandlerOutcome::Error {
+            code: "fed_internal".to_string(),
+            message: "peer omitted a pure-call body".to_string(),
+        };
+    }
     match terminal.kind {
         CallFrameKind::Response => subc_client_rs::HandlerOutcome::Response(terminal.body),
         CallFrameKind::Error => {
@@ -20180,6 +20198,9 @@ mod tests {
     }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
+    }
+    mod pure_call_terminal {
+        include!("pure_call_terminal_tests.rs");
     }
     use std::{
         collections::VecDeque,
