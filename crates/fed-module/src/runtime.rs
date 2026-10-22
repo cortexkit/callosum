@@ -1134,7 +1134,7 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
 /// Per-peer tunnel state for the health.check domain report (charter:
 /// health from day one — per-peer tunnel state, keepalive freshness proxy).
 pub struct HealthState {
-    peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
+    peers: std::sync::Mutex<HashMap<PublicKey, PeerHealthEntry>>,
     audit_chain_broken: std::sync::Mutex<Option<i64>>,
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     #[cfg(test)]
@@ -2409,10 +2409,66 @@ pub struct LedgerCapacityHealth {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TunnelState {
+    Dialing,
+    AwaitingDial,
+    Established,
+    Dormant,
+    Unpaired,
+    FedSuspended,
+    Closed(String),
+    Other(String),
+}
+
+impl TunnelState {
+    fn from_label(label: String) -> Self {
+        match label.as_str() {
+            "dialing" => Self::Dialing,
+            "awaiting_dial" => Self::AwaitingDial,
+            "established" => Self::Established,
+            "dormant" => Self::Dormant,
+            "unpaired" => Self::Unpaired,
+            "fed_suspended" => Self::FedSuspended,
+            value if value.starts_with("closed:") => Self::Closed(label),
+            _ => Self::Other(label),
+        }
+    }
+
+    fn as_label(&self) -> &str {
+        match self {
+            Self::Dialing => "dialing",
+            Self::AwaitingDial => "awaiting_dial",
+            Self::Established => "established",
+            Self::Dormant => "dormant",
+            Self::Unpaired => "unpaired",
+            Self::FedSuspended => "fed_suspended",
+            Self::Closed(label) => label,
+            Self::Other(label) => label,
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        matches!(self, Self::Established | Self::Dormant)
+    }
+
+    fn is_neutral(&self) -> bool {
+        matches!(self, Self::AwaitingDial | Self::Unpaired)
+    }
+}
+
+impl serde::Serialize for TunnelState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_label())
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct PeerHealthEntry {
+    /// The peer's display name; identity is carried by the public-key map key.
+    pub name: String,
     /// `dialing` | `awaiting_dial` | `established` | `dormant` | `closed:<reason>`
-    pub tunnel: String,
+    pub tunnel: TunnelState,
     /// `direct` for TCP sessions, `relay` for relay WebSocket sessions. Omitted while no session is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub carrier: Option<&'static str>,
@@ -2459,19 +2515,38 @@ fn serialize_last_seen<S: serde::Serializer>(
 }
 
 impl HealthState {
-    fn last_seen_observer(&self, peer_name: &str) -> Arc<AtomicU64> {
+    fn last_seen_observer_for_peer(&self, peer_key: PublicKey, peer_name: &str) -> Arc<AtomicU64> {
         if let Some(entry) = self
             .peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(peer_name)
+            .get(&peer_key)
         {
             return Arc::clone(&entry.last_seen_unix_ms);
         }
-        self.set(peer_name, "awaiting_dial");
+        self.set_for_peer(peer_key, peer_name, "awaiting_dial");
         Arc::clone(
-            &self.peers.lock().unwrap_or_else(|p| p.into_inner())[peer_name].last_seen_unix_ms,
+            &self
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&peer_key)
+                .expect("health entry is seeded before observing last-seen")
+                .last_seen_unix_ms,
         )
+    }
+
+    #[cfg(test)]
+    fn test_peer_key_from_name(peer_name: &str) -> PublicKey {
+        use std::hash::{Hash, Hasher};
+
+        let mut bytes = [0; 32];
+        for chunk in 0..4 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (chunk, peer_name).hash(&mut hasher);
+            bytes[chunk * 8..(chunk + 1) * 8].copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+        PublicKey(bytes)
     }
 
     /// The process's serving drain state (see [`crate::forwarder::ServingDrain`]).
@@ -2484,20 +2559,42 @@ impl HealthState {
         &self.serving_subscriptions
     }
 
+    pub fn set_for_peer(&self, peer_key: PublicKey, peer_name: &str, tunnel: impl Into<String>) {
+        self.set_with_deadline_for_peer(peer_key, peer_name, tunnel, None, None);
+    }
+
+    #[cfg(test)]
     pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
-        self.set_with_deadline(peer_name, tunnel, None, None);
+        self.set_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, tunnel);
     }
 
+    fn set_established_for_peer(&self, peer_key: PublicKey, peer_name: &str, carrier: CarrierKind) {
+        self.set_with_deadline_for_peer(
+            peer_key,
+            peer_name,
+            "established",
+            None,
+            Some(carrier.health_label()),
+        );
+    }
+
+    #[cfg(test)]
     fn set_established(&self, peer_name: &str, carrier: CarrierKind) {
-        self.set_with_deadline(peer_name, "established", None, Some(carrier.health_label()));
+        self.set_established_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, carrier);
     }
 
-    pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
+    pub(crate) fn set_dormant_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        deadline: Instant,
+    ) {
         let remaining_ms = deadline
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
         let now_ms = unix_now_ms();
-        self.set_with_deadline(
+        self.set_with_deadline_for_peer(
+            peer_key,
             peer_name,
             "dormant",
             Some(now_ms.saturating_add(remaining_ms)),
@@ -2505,40 +2602,50 @@ impl HealthState {
         );
     }
 
-    fn set_with_deadline(
+    #[cfg(test)]
+    pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
+        self.set_dormant_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            deadline,
+        );
+    }
+
+    fn set_with_deadline_for_peer(
         &self,
+        peer_key: PublicKey,
         peer_name: &str,
         tunnel: impl Into<String>,
         deadline_unix_ms: Option<u64>,
         carrier: Option<&'static str>,
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let tunnel = tunnel.into();
+        let tunnel = TunnelState::from_label(tunnel.into());
         let last_seen_unix_ms = peers
-            .get(peer_name)
+            .get(&peer_key)
             .map(|entry| Arc::clone(&entry.last_seen_unix_ms))
             .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
         let poisoned_ledger_epoch = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.poisoned_ledger_epoch.clone());
         let catalog_refusal_reason = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.catalog_refusal_reason.clone());
         let ledger_capacity = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.ledger_capacity.clone());
         let catalog_sender_suppressed = peers
-            .get(peer_name)
+            .get(&peer_key)
             .map(|entry| entry.catalog_sender_suppressed)
             .unwrap_or(false);
         let authority_gate = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.authority_gate.clone());
         // Subscriptions outlive tunnel transitions in health: the live count
-        // tracks subscriptions that still exist, and the end counters cover
-        // the whole process lifetime.
+        // tracks subscriptions that still exist, and the end counters cover the
+        // whole process lifetime.
         let (subscriptions_live, subscription_ends_lagged, subscription_ends_module_restarted) =
-            peers.get(peer_name).map_or((0, 0, 0), |entry| {
+            peers.get(&peer_key).map_or((0, 0, 0), |entry| {
                 (
                     entry.subscriptions_live,
                     entry.subscription_ends_lagged,
@@ -2549,13 +2656,14 @@ impl HealthState {
             Some(MutationGateState::Open) => (false, None),
             Some(MutationGateState::Closed(reason)) => (true, Some(reason.to_string())),
             None => (
-                tunnel != "established",
-                (tunnel != "established").then(|| tunnel.clone()),
+                tunnel != TunnelState::Established,
+                (tunnel != TunnelState::Established).then(|| tunnel.as_label().to_string()),
             ),
         };
         peers.insert(
-            peer_name.to_string(),
+            peer_key,
             PeerHealthEntry {
+                name: peer_name.to_string(),
                 gate_closed_reason,
                 gate_closed,
                 poisoned_ledger_epoch,
@@ -2575,28 +2683,41 @@ impl HealthState {
         );
     }
 
-    fn set_gate_closed(&self, peer_name: &str, reason: impl Into<GateCloseReason>) {
+    fn set_gate_closed_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        reason: impl Into<GateCloseReason>,
+    ) {
         let reason = reason.into();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
             entry.authority_gate = Some(MutationGateState::Closed(reason.clone()));
             entry.gate_closed = true;
             entry.gate_closed_reason = Some(reason.to_string());
         }
     }
 
-    fn set_gate_open(&self, peer_name: &str) {
+    fn set_gate_open_for_peer(&self, peer_key: PublicKey, peer_name: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
             entry.authority_gate = Some(MutationGateState::Open);
             entry.gate_closed = false;
             entry.gate_closed_reason = None;
         }
     }
 
-    fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
+    fn set_poisoned_epoch_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        epoch: Option<String>,
+    ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
             entry.poisoned_ledger_epoch = epoch;
             if entry.poisoned_ledger_epoch.is_some() {
                 entry.authority_gate =
@@ -2607,21 +2728,30 @@ impl HealthState {
         }
     }
 
-    /// Count a subscription of `peer_name` that just opened.
-    pub(crate) fn subscription_opened(&self, peer_name: &str) {
+    #[cfg(test)]
+    fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
+        self.set_poisoned_epoch_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            epoch,
+        );
+    }
+
+    /// Count a subscription that just opened for `peer_key`.
+    pub(crate) fn subscription_opened_for_peer(&self, peer_key: PublicKey) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.subscriptions_live = entry.subscriptions_live.saturating_add(1);
         }
     }
 
-    /// Count the end of an open subscription of `peer_name`. `lagged` ends
+    /// Count the end of an open subscription of `peer_key`. `lagged` ends
     /// (the peer reads notices too slowly) and `module_restarted` ends (the
     /// local module lost the subscription) are also counted, so an operator
     /// can see which side struggles.
-    pub(crate) fn subscription_ended(&self, peer_name: &str, reason: &str) {
+    pub(crate) fn subscription_ended_for_peer(&self, peer_key: PublicKey, reason: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.subscriptions_live = entry.subscriptions_live.saturating_sub(1);
             match reason {
                 crate::subscription::END_LAGGED => {
@@ -2637,16 +2767,20 @@ impl HealthState {
         }
     }
 
-    fn set_catalog_refusal(&self, peer_name: &str, reason: Option<String>) {
+    fn set_catalog_refusal_for_peer(&self, peer_key: PublicKey, reason: Option<String>) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.catalog_refusal_reason = reason;
         }
     }
 
-    fn enter_catalog_sender_suppression(&self, peer_name: &str, reason: String) -> bool {
+    fn enter_catalog_sender_suppression_for_peer(
+        &self,
+        peer_key: PublicKey,
+        reason: String,
+    ) -> bool {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = peers.get_mut(peer_name) else {
+        let Some(entry) = peers.get_mut(&peer_key) else {
             return false;
         };
         let entering = !entry.catalog_sender_suppressed;
@@ -2655,9 +2789,9 @@ impl HealthState {
         entering
     }
 
-    fn leave_catalog_sender_suppression(&self, peer_name: &str) -> bool {
+    fn leave_catalog_sender_suppression_for_peer(&self, peer_key: PublicKey) -> bool {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = peers.get_mut(peer_name) else {
+        let Some(entry) = peers.get_mut(&peer_key) else {
             return false;
         };
         if !entry.catalog_sender_suppressed {
@@ -2686,8 +2820,9 @@ impl HealthState {
             .load(Ordering::Relaxed)
     }
 
-    fn set_ledger_capacity(
+    fn set_ledger_capacity_for_peer(
         &self,
+        peer_key: PublicKey,
         peer_name: &str,
         quota_bytes: u64,
         reservation_bytes: u64,
@@ -2707,7 +2842,7 @@ impl HealthState {
             );
         }
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.ledger_capacity = Some(LedgerCapacityHealth {
                 quota_bytes,
                 reservation_bytes,
@@ -2720,10 +2855,31 @@ impl HealthState {
         }
     }
 
-    fn observe_reservation_driven_ledger_full(&self, peer_name: &str) {
+    #[cfg(test)]
+    fn set_ledger_capacity(
+        &self,
+        peer_name: &str,
+        quota_bytes: u64,
+        reservation_bytes: u64,
+        local_execution_target: u64,
+    ) {
+        self.set_ledger_capacity_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            quota_bytes,
+            reservation_bytes,
+            local_execution_target,
+        );
+    }
+
+    fn observe_reservation_driven_ledger_full_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+    ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let Some(capacity) = peers
-            .get_mut(peer_name)
+            .get_mut(&peer_key)
             .and_then(|entry| entry.ledger_capacity.as_mut())
         else {
             return;
@@ -2746,9 +2902,22 @@ impl HealthState {
         }
     }
 
-    fn ledger_quota_observer(self: &Arc<Self>, peer_name: &str) -> Arc<dyn LedgerQuotaObserver> {
+    #[cfg(test)]
+    fn observe_reservation_driven_ledger_full(&self, peer_name: &str) {
+        self.observe_reservation_driven_ledger_full_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+        );
+    }
+
+    fn ledger_quota_observer(
+        self: &Arc<Self>,
+        peer_key: PublicKey,
+        peer_name: &str,
+    ) -> Arc<dyn LedgerQuotaObserver> {
         Arc::new(HealthLedgerQuotaObserver {
             health: Arc::clone(self),
+            peer_key,
             peer_name: peer_name.to_string(),
         })
     }
@@ -3006,6 +3175,23 @@ impl HealthState {
         );
     }
 
+    fn clear_record_fact_alerts(&self, fingerprint: &str) {
+        let mut alerts = self.identity_alerts();
+        alerts.machine_id_conflicts.remove(fingerprint);
+        alerts
+            .key_record_warnings
+            .retain(|(peer_fingerprint, _), _| peer_fingerprint != fingerprint);
+    }
+
+    fn remove_peer_identity_alerts(&self, fingerprint: &str) {
+        let mut alerts = self.identity_alerts();
+        alerts.key_record_echoes.remove(fingerprint);
+        alerts.machine_id_conflicts.remove(fingerprint);
+        alerts
+            .key_record_warnings
+            .retain(|(peer_fingerprint, _), _| peer_fingerprint != fingerprint);
+    }
+
     fn identity_alerts_snapshot(&self) -> serde_json::Value {
         let alerts = self.identity_alerts();
         // One entry per (peer, kind) with that peer's own echoed version, not
@@ -3056,6 +3242,45 @@ impl HealthState {
         })
     }
 
+    fn serialized_peers(&self) -> serde_json::Value {
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut name_counts = HashMap::<&str, usize>::new();
+        for entry in peers.values() {
+            *name_counts.entry(&entry.name).or_default() += 1;
+        }
+
+        let mut rows = peers
+            .iter()
+            .map(|(peer_key, entry)| {
+                (
+                    peer_key.fingerprint(),
+                    entry.name.clone(),
+                    serde_json::to_value(entry).expect("peer health entries serialize"),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut snapshot = serde_json::Map::new();
+        for (fingerprint, name, entry) in rows {
+            let report_key = if name_counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
+                format!("{name}#{fingerprint}")
+            } else {
+                name
+            };
+            snapshot.insert(report_key, entry);
+        }
+        serde_json::Value::Object(snapshot)
+    }
+
+    fn peer_snapshot(&self, peer_key: PublicKey) -> serde_json::Value {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_key)
+            .map(|entry| serde_json::to_value(entry).expect("peer health entries serialize"))
+            .unwrap_or(serde_json::Value::Null)
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let profile = self.profile_snapshot();
@@ -3064,7 +3289,7 @@ impl HealthState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}));
-        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let peers = self.serialized_peers();
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let candidate_publication = *self
             .candidate_publication
@@ -3084,7 +3309,7 @@ impl HealthState {
         serde_json::json!({
             "ledgered_in_flight": self.serving_drain.ledgered_in_flight(),
             "draining": self.serving_drain.is_draining(),
-            "peers": peers.clone(),
+            "peers": peers,
             "profile": profile,
             "audit": audit,
             "rendezvous": rendezvous,
@@ -3152,20 +3377,12 @@ impl HealthState {
         );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
-        let available = peers
-            .values()
-            .filter(|p| p.tunnel == "established" || p.tunnel == "dormant")
-            .count();
+        let available = peers.values().filter(|p| p.tunnel.is_available()).count();
         let down = peers
             .values()
-            .filter(|p| {
-                p.tunnel != "established"
-                    && p.tunnel != "dormant"
-                    && p.tunnel != "awaiting_dial"
-                    && p.tunnel != "unpaired"
-            })
+            .filter(|p| !p.tunnel.is_available() && !p.tunnel.is_neutral())
             .count();
-        let dormant = peers.values().any(|p| p.tunnel == "dormant");
+        let dormant = peers.values().any(|p| p.tunnel == TunnelState::Dormant);
         // The first echo above what this machine can open is enough: it is
         // how a machine restored from an old backup learns it.
         let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
@@ -3188,13 +3405,14 @@ impl HealthState {
 
 struct HealthLedgerQuotaObserver {
     health: Arc<HealthState>,
+    peer_key: PublicKey,
     peer_name: String,
 }
 
 impl LedgerQuotaObserver for HealthLedgerQuotaObserver {
     fn observe_reservation_driven_full(&self) {
         self.health
-            .observe_reservation_driven_ledger_full(&self.peer_name);
+            .observe_reservation_driven_ledger_full_for_peer(self.peer_key, &self.peer_name);
     }
 }
 
@@ -4704,7 +4922,9 @@ impl RendezvousRuntime {
         // present is not everything expected. `awaiting_dial` is the honest
         // initial state and is classified NEUTRAL, so seeding it cannot fabricate
         // a Failing verdict for a peer that has simply not started yet.
-        self.shared.health.set(&peer.name, "awaiting_dial");
+        self.shared
+            .health
+            .set_for_peer(peer.public_key, &peer.name, "awaiting_dial");
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
         let admission = PeerAdmission::new_for_peer_with_reconnect_authority_and_local(
@@ -4946,7 +5166,7 @@ impl RendezvousRuntime {
                 peer.admission
                     .health
                     .as_ref()
-                    .map(|(_, name)| (*key, name.clone()))
+                    .map(|(_, _, name)| (*key, name.clone()))
             })
             .collect();
         let mut entries = self.shared.roster.entries();
@@ -4980,7 +5200,7 @@ impl RendezvousRuntime {
             } else {
                 "suspended"
             };
-            let live = &health["peers"][&name];
+            let live = self.shared.health.peer_snapshot(key);
             let tunnel = live["tunnel"].as_str().unwrap_or("closed:not_running");
             // Health also uses membership refusal labels. The inventory's
             // tunnel vocabulary represents those as closed reasons.
@@ -5527,12 +5747,13 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&pubkey);
-        if let Some((health, name)) = owner.health.as_ref() {
+        if let Some((health, peer_key, _name)) = owner.health.as_ref() {
             health
                 .peers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(name);
+                .remove(peer_key);
+            health.remove_peer_identity_alerts(&peer_key.fingerprint());
         }
         entry.retired.cancel();
     }
@@ -8895,7 +9116,7 @@ pub(crate) struct PeerAdmission {
     after_compaction_store: StdMutex<Option<TestCompactionPause>>,
     #[cfg(test)]
     after_compaction_spawn: StdMutex<Option<OneShotTestHook>>,
-    health: Option<(Arc<HealthState>, String)>,
+    health: Option<(Arc<HealthState>, PublicKey, String)>,
 }
 
 #[cfg(test)]
@@ -9114,13 +9335,14 @@ impl PeerAdmission {
     }
 
     fn new_for_peer(
+        peer_key: PublicKey,
         health: Arc<HealthState>,
         peer_name: String,
         reservation_bytes: u64,
     ) -> Arc<Self> {
         let mut authority = Self::new();
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
-        authority_mut.health = Some((health, peer_name));
+        authority_mut.health = Some((health, peer_key, peer_name));
         authority_mut
             .state
             .get_mut()
@@ -9138,7 +9360,7 @@ impl PeerAdmission {
         peer_name: String,
         reservation_bytes: u64,
     ) -> Arc<Self> {
-        let mut authority = Self::new_for_peer(health, peer_name, reservation_bytes);
+        let mut authority = Self::new_for_peer(peer, health, peer_name, reservation_bytes);
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
         authority_mut.exposure_context = Some((peer, Arc::clone(&store)));
         authority_mut.peer_static = Some(peer.to_hex());
@@ -10065,12 +10287,14 @@ impl PeerAdmission {
     }
 
     fn mirror_gate(&self, gate: &MutationGateState) {
-        let Some((health, peer_name)) = self.health.as_ref() else {
+        let Some((health, peer_key, peer_name)) = self.health.as_ref() else {
             return;
         };
         match gate {
-            MutationGateState::Open => health.set_gate_open(peer_name),
-            MutationGateState::Closed(reason) => health.set_gate_closed(peer_name, reason.clone()),
+            MutationGateState::Open => health.set_gate_open_for_peer(*peer_key, peer_name),
+            MutationGateState::Closed(reason) => {
+                health.set_gate_closed_for_peer(*peer_key, peer_name, reason.clone())
+            }
         }
     }
 
@@ -10588,8 +10812,8 @@ impl PeerAdmission {
         }
         let gate = state.gate.clone();
         drop(state);
-        if let Some((health, peer_name)) = self.health.as_ref() {
-            health.set_poisoned_epoch(peer_name, Some(epoch.to_string()));
+        if let Some((health, peer_key, peer_name)) = self.health.as_ref() {
+            health.set_poisoned_epoch_for_peer(*peer_key, peer_name, Some(epoch.to_string()));
         }
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
@@ -13535,10 +13759,11 @@ impl ConnectionManager {
                 self.cancel_relay_dials().await;
                 self.close_active_for_tombstone(&mut active, &mut dormant)
                     .await;
-                self.runtime
-                    .shared
-                    .health
-                    .set(&peer_name, "closed:tombstoned");
+                self.runtime.shared.health.set_for_peer(
+                    self.peer().public_key,
+                    &peer_name,
+                    "closed:tombstoned",
+                );
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {},
                     Some(command) = self.runtime.control_rx.recv() => {
@@ -13568,7 +13793,10 @@ impl ConnectionManager {
                     PeerMembershipStatus::Unpaired => "unpaired",
                     PeerMembershipStatus::Refused => FED_SUSPENDED_BYE,
                 };
-                self.runtime.shared.health.set(&peer_name, tunnel);
+                self.runtime
+                    .shared
+                    .health
+                    .set_for_peer(self.peer().public_key, &peer_name, tunnel);
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {}
                     Some(command) = self.runtime.control_rx.recv() => {
@@ -13825,10 +14053,11 @@ impl ConnectionManager {
             .unwrap_or(usize::MAX)
             .max(1);
         let demand_gate = self.link.enter_dormant(deadline, queue_capacity);
-        self.runtime
-            .shared
-            .health
-            .set_dormant(&self.peer().name, deadline);
+        self.runtime.shared.health.set_dormant_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            deadline,
+        );
         DormantPeerState {
             since: now,
             deadline,
@@ -13861,10 +14090,11 @@ impl ConnectionManager {
             dormant.since.elapsed(),
             dormant.negotiated.peer_incarnation
         );
-        self.runtime
-            .shared
-            .health
-            .set_dormant(&self.peer().name, dormant.deadline);
+        self.runtime.shared.health.set_dormant_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            dormant.deadline,
+        );
         if Instant::now() >= dormant.deadline {
             self.partition_dormant("dormant reconnect grace elapsed")
                 .await;
@@ -14205,10 +14435,11 @@ impl ConnectionManager {
         self.cancel_relay_dials().await;
         tracing::warn!(target: "runtime", "peer {} left dormant: {detail}", self.peer().name);
         self.link.teardown_reachable_close().await;
-        self.runtime
-            .shared
-            .health
-            .set(&self.peer().name, "closed:dormant_grace_elapsed");
+        self.runtime.shared.health.set_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            "closed:dormant_grace_elapsed",
+        );
     }
 
     /// True when this device is the lower-pubkey (preferred) initiator, which is
@@ -14242,7 +14473,11 @@ impl ConnectionManager {
         let peer_name = peer.name.clone();
         let peer_key = peer.public_key;
         if candidates.is_empty() {
-            self.runtime.shared.health.set(&peer_name, "awaiting_dial");
+            self.runtime.shared.health.set_for_peer(
+                self.peer().public_key,
+                &peer_name,
+                "awaiting_dial",
+            );
             loop {
                 tokio::select! {
                     joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
@@ -14297,7 +14532,10 @@ impl ConnectionManager {
             }
         }
 
-        self.runtime.shared.health.set(&peer_name, "dialing");
+        self.runtime
+            .shared
+            .health
+            .set_for_peer(self.peer().public_key, &peer_name, "dialing");
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
         tokio::select! {
@@ -14738,7 +14976,7 @@ impl SessionPreparation {
                 name_conflict,
                 keys,
             }) => {
-                if let Some(conflict) = name_conflict {
+                if let Some(conflict) = &name_conflict {
                     tracing::warn!(target: "runtime",
                         "peer {} ({fingerprint}) announced machine id {} but was paired as {}; \
                          its name is withheld until it is re-paired",
@@ -14766,6 +15004,9 @@ impl SessionPreparation {
                         kind,
                         detail,
                     );
+                }
+                if name_conflict.is_none() && keys.values().all(|outcome| !outcome.warns()) {
+                    shared.health.clear_record_fact_alerts(&fingerprint);
                 }
             }
             Ok(SessionFactsOutcome::Skipped(reason)) => {
@@ -15197,14 +15438,20 @@ impl ConnectionManager {
             prepared.ours,
             self.runtime.shared.catalog_credit_pool.clone(),
         );
-        driver.observe_last_seen(self.runtime.shared.health.last_seen_observer(&peer.name));
+        driver.observe_last_seen(
+            self.runtime
+                .shared
+                .health
+                .last_seen_observer_for_peer(peer.public_key, &peer.name),
+        );
         let driver_task = tokio::spawn(driver.run());
         let poisoned = self
             .runtime
             .shared
             .store
             .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
-        self.runtime.shared.health.set_poisoned_epoch(
+        self.runtime.shared.health.set_poisoned_epoch_for_peer(
+            peer.public_key,
             &peer.name,
             poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
         );
@@ -15344,7 +15591,8 @@ impl ConnectionManager {
                 .shared
                 .store
                 .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
-            self.runtime.shared.health.set_poisoned_epoch(
+            self.runtime.shared.health.set_poisoned_epoch_for_peer(
+                peer.public_key,
                 &peer.name,
                 poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
             );
@@ -15410,7 +15658,7 @@ impl ConnectionManager {
         self.runtime
             .shared
             .health
-            .set_established(&peer.name, carrier);
+            .set_established_for_peer(peer.public_key, &peer.name, carrier);
 
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.winning_transport = Some(source);
@@ -15625,7 +15873,11 @@ impl ConnectionManager {
                 self.cancel_relay_dials().await;
                 self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
-                self.runtime.shared.health.set(&name, "closed:tombstoned");
+                self.runtime.shared.health.set_for_peer(
+                    self.peer().public_key,
+                    &name,
+                    "closed:tombstoned",
+                );
             }
             PeerControl::TombstoneCleared => {
                 self.link.admission.clear_tombstone();
@@ -16707,7 +16959,8 @@ impl PeerSession {
     fn serving_admission(&self, reachability: Arc<LedgerReachability>) -> Arc<dyn EffectAdmission> {
         let peer = self.peer();
         if self.negotiated.peer_supports_effects() {
-            self.shared.health.set_ledger_capacity(
+            self.shared.health.set_ledger_capacity_for_peer(
+                peer.public_key,
                 &peer.name,
                 peer.max_ledger_bytes_per_peer,
                 self.negotiated.peer_max_body_bytes,
@@ -16721,7 +16974,11 @@ impl PeerSession {
                     reachability,
                     Arc::clone(&self.link.pure_dedup),
                 )
-                .with_quota_observer(self.shared.health.ledger_quota_observer(&peer.name)),
+                .with_quota_observer(
+                    self.shared
+                        .health
+                        .ledger_quota_observer(peer.public_key, &peer.name),
+                ),
             )
         } else {
             Arc::new(RingAdmission::with_tracker(Arc::clone(
@@ -17204,7 +17461,11 @@ impl PeerSession {
                         tracing::info!(target: "runtime", "session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
                         self.shared
                             .health
-                            .set(&self.peer().name, format!("closed:{reason:?}"));
+                            .set_for_peer(
+                                self.peer().public_key,
+                                &self.peer().name,
+                                format!("closed:{reason:?}"),
+                            );
                         return Some(reason);
                     }
                     None => {
@@ -17450,9 +17711,11 @@ impl PeerSession {
             }
             Some(SessionEvent::Closed(reason)) => {
                 tracing::info!(target: "runtime", "session with {} closed: {reason:?}", self.peer().name);
-                self.shared
-                    .health
-                    .set(&self.peer().name, format!("closed:{reason:?}"));
+                self.shared.health.set_for_peer(
+                    self.peer().public_key,
+                    &self.peer().name,
+                    format!("closed:{reason:?}"),
+                );
                 Some(reason)
             }
             None => Some(CloseReason::LocalBye {
@@ -17579,7 +17842,7 @@ impl PeerSession {
             if self
                 .shared
                 .health
-                .enter_catalog_sender_suppression(&self.peer().name, reason.clone())
+                .enter_catalog_sender_suppression_for_peer(self.peer().public_key, reason.clone())
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
@@ -17592,7 +17855,7 @@ impl PeerSession {
             if self
                 .shared
                 .health
-                .leave_catalog_sender_suppression(&self.peer().name)
+                .leave_catalog_sender_suppression_for_peer(self.peer().public_key)
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
@@ -18673,9 +18936,14 @@ impl ProviderSet {
                 limit: CLASS_B_MANIFEST_BYTES_PER_PEER,
             };
             let reason = format!("catalog_local_refusal:{violation}");
-            self.shared
-                .health
-                .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+            self.shared.health.set_catalog_refusal_for_peer(
+                self.admission
+                    .health
+                    .as_ref()
+                    .expect("peer admission carries its health identity")
+                    .1,
+                Some(reason.clone()),
+            );
             tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
             return ProviderReconcileStage::Ignored;
         }
@@ -18687,9 +18955,14 @@ impl ProviderSet {
             Ok(reservation) => reservation,
             Err(violation) => {
                 let reason = format!("catalog_local_refusal:{violation}");
-                self.shared
-                    .health
-                    .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+                self.shared.health.set_catalog_refusal_for_peer(
+                    self.admission
+                        .health
+                        .as_ref()
+                        .expect("peer admission carries peer identity")
+                        .1,
+                    Some(reason.clone()),
+                );
                 tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
                 return ProviderReconcileStage::Ignored;
             }
@@ -18921,9 +19194,14 @@ impl ProviderSet {
             spawned.registration.commit();
         }
         catalog_reservation.commit(self.providers.len());
-        self.shared
-            .health
-            .set_catalog_refusal(&self.peer_name, None);
+        self.shared.health.set_catalog_refusal_for_peer(
+            self.admission
+                .health
+                .as_ref()
+                .expect("peer admission carries peer identity")
+                .1,
+            None,
+        );
         if registration_failed {
             ProviderReconcileResult::RegistrationFailed
         } else {
@@ -20194,8 +20472,15 @@ impl ReexportHandler {
         mut mutation: MutationAdmission,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
         if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
-            self.health
-                .set_gate_closed(&self.peer_name, "peer returned a non-settling terminal");
+            self.health.set_gate_closed_for_peer(
+                self.admission
+                    .health
+                    .as_ref()
+                    .expect("peer admission carries its health identity")
+                    .1,
+                &self.peer_name,
+                "peer returned a non-settling terminal",
+            );
             self.admission.fence_generation(
                 mutation.guard.generation(),
                 "peer returned a non-settling terminal",
@@ -20697,6 +20982,9 @@ mod tests {
     }
     mod poisoned_admission {
         include!("poisoned_admission_tests.rs");
+    }
+    mod health_keyed {
+        include!("health_keyed_tests.rs");
     }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
@@ -21240,10 +21528,10 @@ mod tests {
                 let entry = peers.get(&peer).unwrap();
                 (
                     entry.control.clone(),
-                    entry.admission.health.as_ref().unwrap().1.clone(),
+                    entry.admission.health.as_ref().unwrap().2.clone(),
                 )
             };
-            shared.health.set(&name, tunnel);
+            shared.health.set_for_peer(peer, &name, tunnel);
             let (entered, retired) = oneshot::channel();
             let (release, released) = oneshot::channel();
             *registry.before_peer_retire.lock().unwrap() = Some(TestStageWait {
@@ -21709,9 +21997,10 @@ mod tests {
     #[test]
     fn health_established_update_preserves_authority_closure() {
         let (health, authority) = open_health_authority();
+        let peer_key = authority.health.as_ref().unwrap().1;
         authority.close("peer ledger epoch is poisoned");
-        health.set_poisoned_epoch("probe", Some("poisoned".into()));
-        health.set_established("probe", CarrierKind::Tcp);
+        health.set_poisoned_epoch_for_peer(peer_key, "probe", Some("poisoned".into()));
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
         let snapshot = health.snapshot();
         assert_eq!(
             snapshot["peers"]["probe"]["gate_closed"], true,
@@ -21722,7 +22011,7 @@ mod tests {
             "peer ledger epoch is poisoned"
         );
         authority.mirror_gate(&MutationGateState::Open);
-        health.set_established("probe", CarrierKind::Tcp);
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
         assert_eq!(health.snapshot()["peers"]["probe"]["gate_closed"], false);
         let fresh = HealthState::default();
         fresh.set("fresh", "awaiting_dial");
@@ -21734,7 +22023,9 @@ mod tests {
     #[tokio::test]
     async fn poisoned_gate_reopen_is_independent_of_display_text() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&harness.store),
+            harness.peer_public,
             Arc::clone(&harness.health),
             "peer".into(),
             DEFAULT_MAX_BODY_BYTES,
@@ -21953,8 +22244,10 @@ mod tests {
 
     fn open_health_authority() -> (Arc<HealthState>, Arc<PeerAdmission>) {
         let health = Arc::new(HealthState::default());
-        health.set_established("probe", CarrierKind::Tcp);
-        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "probe".into(), 1024);
+        let peer_key = DeviceKeypair::generate().unwrap().public();
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
+        let authority =
+            PeerAdmission::new_for_peer(peer_key, Arc::clone(&health), "probe".into(), 1024);
         authority.state.lock().unwrap().gate = MutationGateState::Open;
         authority.mirror_gate(&MutationGateState::Open);
         (health, authority)
@@ -22019,8 +22312,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn exposure_cas_winner_overflow_publishes_gate_closure() {
         let (root, store, authority, peer) = exposure_test_authority();
-        let (health, peer_name) = authority.health.as_ref().unwrap();
-        health.set_established(peer_name, CarrierKind::Tcp);
+        let (health, peer_key, peer_name) = authority.health.as_ref().unwrap();
+        health.set_established_for_peer(*peer_key, peer_name, CarrierKind::Tcp);
         let request = ExposureRetryRequest {
             token: 1,
             cas_base: 0,
@@ -23599,7 +23892,7 @@ mod tests {
             let driver_task = tokio::spawn(driver.run());
             let link_handle = PeerLinkHandle::with_session(handle.clone());
             let health = Arc::new(HealthState::default());
-            health.set_established("peer", CarrierKind::Tcp);
+            health.set_established_for_peer(bob_pub, "peer", CarrierKind::Tcp);
             let admission = if with_exposure {
                 PeerAdmission::new_for_peer_with_exposure(
                     Arc::clone(&store),
@@ -23610,6 +23903,7 @@ mod tests {
                 )
             } else {
                 PeerAdmission::new_for_peer(
+                    bob_pub,
                     Arc::clone(&health),
                     "peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
@@ -24533,7 +24827,8 @@ mod tests {
             peer.ledger_retention_grace_ms,
             Arc::clone(&reachability),
         ));
-        session.shared.health.set_ledger_capacity(
+        session.shared.health.set_ledger_capacity_for_peer(
+            peer.public_key,
             &peer.name,
             peer.max_ledger_bytes_per_peer,
             session.negotiated.peer_max_body_bytes,
@@ -24547,7 +24842,12 @@ mod tests {
                 reachability,
                 Arc::clone(&session.link.pure_dedup),
             )
-            .with_quota_observer(session.shared.health.ledger_quota_observer(&peer.name)),
+            .with_quota_observer(
+                session
+                    .shared
+                    .health
+                    .ledger_quota_observer(peer.public_key, &peer.name),
+            ),
         );
         let (out, incoming) = mpsc::channel(8);
         let forwarder = Arc::new(Forwarder::with_execution_budget(
@@ -28921,6 +29221,7 @@ mod tests {
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -29319,6 +29620,7 @@ mod tests {
                 &candidates,
                 None,
                 PeerAdmission::new_for_peer(
+                    peer_key,
                     Arc::new(HealthState::default()),
                     "noise-fallback-peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
@@ -30258,8 +30560,10 @@ mod tests {
     #[test]
     fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
         let health = Arc::new(HealthState::default());
-        health.set_established("peer-a", CarrierKind::Tcp);
+        let peer_key = DeviceKeypair::generate().unwrap().public();
+        health.set_established_for_peer(peer_key, "peer-a", CarrierKind::Tcp);
         let authority = PeerAdmission::new_for_peer(
+            peer_key,
             Arc::clone(&health),
             "peer-a".to_string(),
             DEFAULT_MAX_BODY_BYTES,
@@ -30330,7 +30634,7 @@ mod tests {
 
     #[tokio::test]
     async fn sentinel_poison_immediately_fences_live_authority_and_health() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
         let effect = EffectRef {
             incarnation: harness.store.incarnation().to_string(),
             seq: harness.store.next_seq().unwrap(),
@@ -30633,6 +30937,7 @@ mod tests {
         };
 
         let health = Arc::new(HealthState::default());
+        health.set_for_peer(peer_public, &peer.name, "awaiting_dial");
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
             keypair: local_key,
@@ -30659,6 +30964,7 @@ mod tests {
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -30730,8 +31036,8 @@ mod tests {
             entry.provenance = provenance;
             entry.device_class = Some(DeviceClass::Sim);
             shared.roster.publish(key, entry);
-            health.set_established("peer", CarrierKind::RelayWs);
-            health.subscription_opened("peer");
+            health.set_established_for_peer(key, "peer", CarrierKind::RelayWs);
+            health.subscription_opened_for_peer(key);
             let reply = inventory.devices_read().unwrap();
             let row = &reply["devices"][0];
             assert_eq!(reply["devices"].as_array().unwrap().len(), 1);
@@ -30751,7 +31057,7 @@ mod tests {
                     "{field} must use health"
                 );
             }
-            health.set_dormant("peer", Instant::now() + Duration::from_secs(30));
+            health.set_dormant_for_peer(key, "peer", Instant::now() + Duration::from_secs(30));
             let dormant = inventory.devices_read().unwrap();
             assert_eq!(dormant["devices"][0]["tunnel"], "dormant");
             assert!(dormant["devices"][0].get("carrier").is_none());
@@ -30781,7 +31087,7 @@ mod tests {
             ("unpaired", "closed:unpaired"),
             (FED_SUSPENDED_BYE, "closed:fed_suspended"),
         ] {
-            health.set("peer", state);
+            health.set_for_peer(key, "peer", state);
             let reply = inventory.devices_read().unwrap();
             assert_eq!(reply["devices"][0]["tunnel"], expected);
             assert!(reply["devices"][0].get("carrier").is_none());
@@ -31216,6 +31522,7 @@ mod tests {
         let peer_key = DeviceKeypair::generate().unwrap();
         let peer = Arc::new(peer_for_tombstone_test(peer_key.public()));
         let admission = PeerAdmission::new_for_peer(
+            peer_key.public(),
             Arc::clone(&shared.health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -31335,11 +31642,11 @@ mod tests {
     }
 
     fn dormant_relay_state(manager: &ConnectionManager, deadline: Instant) -> DormantPeerState {
-        manager
-            .runtime
-            .shared
-            .health
-            .set_dormant(&manager.peer().name, deadline);
+        manager.runtime.shared.health.set_dormant_for_peer(
+            manager.peer().public_key,
+            &manager.peer().name,
+            deadline,
+        );
         DormantPeerState {
             since: Instant::now(),
             deadline,
@@ -32087,6 +32394,7 @@ mod tests {
             peer,
             origin: PeerOrigin::StaticProfile,
             admission: PeerAdmission::new_for_peer(
+                peer_public,
                 Arc::clone(&health),
                 "peer".to_string(),
                 DEFAULT_MAX_BODY_BYTES,
@@ -32274,6 +32582,7 @@ mod tests {
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -37728,7 +38037,7 @@ mod tests {
 
     #[tokio::test]
     async fn class_b_refusal_preserves_incumbent_providers() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
         let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
         link.enable_fake_provider_spawn();
         let incumbent = provider_catalog_body(vec![provider_catalog_module(
@@ -44431,7 +44740,9 @@ mod tests {
 
     #[test]
     fn durable_install_never_rolls_back_live_generation_and_bumps_changed_authority() {
+        let peer_key = DeviceKeypair::generate().unwrap().public();
         let admission = PeerAdmission::new_for_peer(
+            peer_key,
             Arc::new(HealthState::default()),
             "generation-test".into(),
             DEFAULT_MAX_BODY_BYTES,

@@ -1098,7 +1098,8 @@ impl SubscriptionRelay {
         // Counted before `open` is queued, so health never shows fewer live
         // subscriptions than the peer has been told about. Every opened
         // subscription reaches `finish`, which takes it off the count.
-        self.health.subscription_opened(&self.peer.name);
+        self.health
+            .subscription_opened_for_peer(self.peer.public_key);
         tracing::info!(target: "subscription",
             "fed subscription open peer={} module={module} op={op} id={id}",
             self.fp8()
@@ -1213,7 +1214,8 @@ impl SubscriptionRelay {
         if !served.release().await {
             return false;
         }
-        self.health.subscription_ended(&self.peer.name, reason);
+        self.health
+            .subscription_ended_for_peer(self.peer.public_key, reason);
         if drains {
             served.wait_drained().await;
         }
@@ -2290,7 +2292,7 @@ mod tests {
             let drain = ServingDrain::new();
             let (catalog, catalog_rx) = watch::channel(local);
             let health = Arc::new(HealthState::default());
-            health.set(&peer.name, "established");
+            health.set_for_peer(peer.public_key, &peer.name, "established");
             let relay = SubscriptionRelay::new(RelayParts {
                 peer: Arc::clone(&peer),
                 incarnation: INCARNATION.to_string(),
@@ -4067,8 +4069,11 @@ mod tests {
             ]
         );
         assert_eq!(fixture.health_counts(), (1, 1, 0));
-        fixture.health.set(&fixture.peer.name, "dialing");
-        fixture.health.set_dormant(
+        fixture
+            .health
+            .set_for_peer(fixture.peer.public_key, &fixture.peer.name, "dialing");
+        fixture.health.set_dormant_for_peer(
+            fixture.peer.public_key,
             &fixture.peer.name,
             std::time::Instant::now() + Duration::from_secs(60),
         );
@@ -4107,7 +4112,11 @@ mod tests {
             ]
         );
         assert_eq!(fixture.health_counts(), (0, 0, 1));
-        fixture.health.set(&fixture.peer.name, "closed:transport");
+        fixture.health.set_for_peer(
+            fixture.peer.public_key,
+            &fixture.peer.name,
+            "closed:transport",
+        );
         assert_eq!(fixture.health_counts(), (0, 0, 1));
         assert_eq!(
             fixture.log_lines(mark),
@@ -4206,7 +4215,7 @@ mod tests {
             let (catalog, catalog_rx) =
                 watch::channel(quota_catalog(WireConcurrency::ModuleManaged));
             let health = Arc::new(HealthState::default());
-            health.set(&peer.name, "established");
+            health.set_for_peer(peer.public_key, &peer.name, "established");
             let relay = SubscriptionRelay::new(RelayParts {
                 peer,
                 incarnation: INCARNATION.to_string(),
