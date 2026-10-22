@@ -19,7 +19,7 @@ pub struct PairingQr {
     listen_addr: SocketAddr,
     // Profile updates are not transactional with the store. Serialize local
     // confirmations so competing requests cannot publish duplicate peers.
-    confirms: Mutex<()>,
+    confirms: Arc<Mutex<()>>,
 }
 
 #[derive(Deserialize)]
@@ -102,7 +102,7 @@ impl PairingQr {
             profile,
             store,
             listen_addr,
-            confirms: Mutex::new(()),
+            confirms: Arc::new(Mutex::new(())),
         })
     }
 
@@ -213,18 +213,38 @@ impl PairingQr {
         value: &Value,
         handle: &ModuleHandle,
         caller_route: &RouteHandle,
+        ctx: &RequestCtx,
     ) -> HandlerOutcome {
-        self.confirm_with(caller, value, |summary| async move {
-            handle.confirm_operator(&summary, caller_route).await
-        })
+        self.confirm_cancellable_with(
+            caller,
+            value,
+            |summary| async move { handle.confirm_operator(&summary, caller_route).await },
+            ctx.cancelled(),
+        )
         .await
     }
 
+    #[cfg(test)]
     async fn confirm_with<F, Fut>(
         self: &Arc<Self>,
         caller: Option<&Principal>,
         value: &Value,
         operator: F,
+    ) -> HandlerOutcome
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), OperatorConfirmError>>,
+    {
+        self.confirm_cancellable_with(caller, value, operator, std::future::pending())
+            .await
+    }
+
+    async fn confirm_cancellable_with<F, Fut>(
+        self: &Arc<Self>,
+        caller: Option<&Principal>,
+        value: &Value,
+        operator: F,
+        cancelled: impl Future<Output = ()>,
     ) -> HandlerOutcome
     where
         F: FnOnce(String) -> Fut,
@@ -253,10 +273,17 @@ impl PairingQr {
             row.class,
             display_safe(&row.group)
         );
-        if let Err(refusal) = operator(summary).await {
+        tokio::pin!(cancelled);
+        let approval = tokio::select! {
+            biased;
+            _ = &mut cancelled => return error(
+                "fed_operator_confirmation_refused", "confirmation request was cancelled"),
+            result = operator(summary) => result,
+        };
+        if let Err(refusal) = approval {
             return operator_refusal(refusal);
         }
-        let _guard = self.confirms.lock().await;
+        let guard = self.confirms.clone().lock_owned().await;
         // Approval may outlive this window or race another confirmation. Read
         // again before publishing a profile entry or consuming the transcript.
         let row = match self.pending(p.window_id).await {
@@ -272,7 +299,9 @@ impl PairingQr {
             );
         }
         let this = self.clone();
-        match tokio::task::spawn_blocking(move || {
+        // A blocking commit survives a dropped request future. Keep its profile
+        // lock until the work really ends, and never race approval against cancel.
+        match commit_confirmation(guard, move || {
             qr_pair::confirm_window(&this.profile, &this.store, &row, &p.words)
         })
         .await
@@ -282,6 +311,17 @@ impl PairingQr {
             _ => error("fed_target_unavailable", "could not commit QR confirmation"),
         }
     }
+}
+
+async fn commit_confirmation<T: Send + 'static>(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        work()
+    })
+    .await
 }
 
 /// A per-subscription projection, not a serialization of the store row: the
@@ -333,6 +373,9 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod integrity {
+        include!("pairing_qr_integrity_tests.rs");
+    }
     use crate::runtime::qr_pairing_tests::Fixture;
     use fed_core::pairing::{derive_psk, typed_words_audit_hash, QrPayload};
 

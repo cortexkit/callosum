@@ -692,11 +692,10 @@ impl fmt::Display for FederationExposureError {
 
 impl Error for FederationExposureError {}
 
-/// The profile-authored project and session for a peer's local execution.
+/// The profile-authored session for a peer's local execution.
 /// Callosum supplies the harness from the operator-declared roster class.
 #[derive(Debug, Clone)]
 pub struct BindIdentityConfig {
-    pub project_root: PathBuf,
     pub session: String,
 }
 
@@ -807,9 +806,9 @@ struct RawExposeEntry {
 
 #[derive(Deserialize)]
 struct RawBindIdentity {
-    project_root: String,
     session: String,
     #[serde(flatten)]
+    // Legacy project_root is accepted here but never interpreted.
     extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -975,7 +974,7 @@ impl Profile {
             if peer.bind_identity.extra.contains_key("harness") {
                 return Err(fail(PeerErrorKind::StampedHarness));
             }
-            if peer.bind_identity.project_root.is_empty() || peer.bind_identity.session.is_empty() {
+            if peer.bind_identity.session.is_empty() {
                 return Err(fail(PeerErrorKind::IncompleteBindIdentity));
             }
 
@@ -1062,7 +1061,6 @@ impl Profile {
                 expose_profile,
                 expose,
                 bind_identity: BindIdentityConfig {
-                    project_root: PathBuf::from(peer.bind_identity.project_root),
                     session: peer.bind_identity.session,
                 },
                 max_body_bytes,
@@ -1583,7 +1581,7 @@ impl fmt::Display for PeerErrorKind {
             }
             Self::IncompleteBindIdentity => write!(
                 f,
-                "bind_identity requires non-empty project_root and session"
+                "bind_identity requires a non-empty session"
             ),
             Self::StampedHarness => write!(f, "bind_identity.harness is no longer accepted; callosum now sets it from the paired device class"),
             Self::OutOfRange {
@@ -2566,7 +2564,7 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{hex}",
-                   "bind_identity": {{ "project_root": "", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "", "session": "" }} }}
               ]
             }}"#
         );
@@ -3128,3 +3126,7 @@ mod tests {
         assert_eq!(reported[0].knob, "default_deadline_ms");
     }
 }
+
+#[cfg(test)]
+#[path = "profile/project_root_tests.rs"]
+mod project_root_tests;

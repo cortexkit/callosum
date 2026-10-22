@@ -1248,6 +1248,12 @@ Opening expires any existing open, claimed or pending window. Invalid options
 do not replace the existing window. The QR expires after five minutes; a
 claimed handshake has the existing two-minute confirmation deadline.
 
+No project parameter is accepted. New peer entries store only the existing
+session identity; a legacy `bind_identity.project_root` is ignored. For now,
+callosum stamps its own absolute store directory as `project_root` on every peer
+route and its own vault/key-read routes. A peer's session remains profile-authored;
+callosum stamps its harness from the live roster class (fed-wire §8.4).
+
 ### Watch (subscription)
 
 ```json
@@ -1314,7 +1320,10 @@ deadline is 290 seconds).
 
 Decline, unavailable presence, unsupported confirmation and other confirmation
 errors return `fed_operator_confirmation_refused` without consuming the window
-or granting trust. Its existing expiry still applies. On approval, callosum
+or granting trust. Its existing expiry still applies. Cancellation before approval
+also refuses without consuming the window. Once approved, cancellation does not
+race the commit: callosum reports the actual result. Profile commits are serialized
+and retain that lock even if the request future is dropped. On approval, callosum
 rechecks pending state and uses the CLI's profile publication and transactional
 word/roster checks. Matching words return `{"result":"granted"}` once; a
 mismatch returns `{"result":"mismatch"}` and declines the window. The store

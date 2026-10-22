@@ -29,7 +29,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak,
@@ -7450,7 +7450,6 @@ fn synthetic_peer_from_registry(shared: &Shared, pubkey: PublicKey, row: &Regist
 
 fn default_synthetic_bind_identity() -> BindIdentityConfig {
     BindIdentityConfig {
-        project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         session: "fed-rendezvous-synthetic".to_string(),
     }
 }
@@ -16436,13 +16435,15 @@ fn device_class_harness(class: Option<DeviceClass>, key: &PublicKey) -> String {
 fn peer_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
+    data_dir: &Path,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
     let peer = peer.clone();
+    let data_dir = data_dir.to_path_buf();
     Arc::new(move || {
         // The roster poller publishes ceremony and backfill changes into this
         // admission cache. Calls never open SQLite to choose their identity.
         subc_protocol::BindIdentity::new(
-            peer.bind_identity.project_root.clone(),
+            data_dir.clone(),
             stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
             peer.bind_identity.session.clone(),
         )
@@ -16456,8 +16457,9 @@ fn peer_bind_identity(
 fn watch_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
+    data_dir: &Path,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
-    let calls = peer_bind_identity(peer, admission);
+    let calls = peer_bind_identity(peer, admission, data_dir);
     Arc::new(move || {
         let mut identity = calls();
         identity
@@ -16559,7 +16561,7 @@ fn session_subscription_relay(
 ) -> Arc<crate::subscription::SubscriptionRelay> {
     let routes = Arc::new(crate::subscription::PeerWatchRoutes::new(
         Arc::clone(&shared.dispatch),
-        watch_bind_identity(peer, Arc::clone(admission)),
+        watch_bind_identity(peer, Arc::clone(admission), shared.store.data_dir()),
     ));
     session_subscription_relay_with_routes(
         shared,
@@ -16664,7 +16666,11 @@ impl PeerSession {
         let (fwd_out_tx, mut fwd_out_rx) = forwarder_output_channel();
         let dispatch = Arc::new(PeerDispatch::with_identity_provider(
             Arc::clone(&self.shared.dispatch),
-            peer_bind_identity(peer, Arc::clone(&self.link.admission)),
+            peer_bind_identity(
+                peer,
+                Arc::clone(&self.link.admission),
+                self.shared.store.data_dir(),
+            ),
         ));
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&self.shared.store),
@@ -20562,6 +20568,9 @@ mod tests {
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
     }
+    mod project_root {
+        include!("project_root_tests.rs");
+    }
     mod profile_reload_withdraw {
         include!("profile_reload_withdraw_tests.rs");
     }
@@ -24391,7 +24400,11 @@ mod tests {
     ) {
         let peer = session.peer();
         let fingerprint = peer.public_key.fingerprint();
-        let bind_identity = peer_bind_identity(peer, Arc::clone(&session.link.admission));
+        let bind_identity = peer_bind_identity(
+            peer,
+            Arc::clone(&session.link.admission),
+            session.shared.store.data_dir(),
+        );
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&session.shared.store),
             fingerprint.clone(),
@@ -25583,7 +25596,6 @@ mod tests {
             expose: Vec::new(),
             expose_profile: None,
             bind_identity: BindIdentityConfig {
-                project_root: PathBuf::from("."),
                 session: "tombstone-test".to_string(),
             },
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -33736,8 +33748,16 @@ mod tests {
         let mut harness = Harness::new(&[]).await;
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
         let peer = session.peer();
-        let calls = peer_bind_identity(peer, Arc::clone(&session.link.admission))();
-        let watches = watch_bind_identity(peer, Arc::clone(&session.link.admission))();
+        let calls = peer_bind_identity(
+            peer,
+            Arc::clone(&session.link.admission),
+            session.shared.store.data_dir(),
+        )();
+        let watches = watch_bind_identity(
+            peer,
+            Arc::clone(&session.link.admission),
+            session.shared.store.data_dir(),
+        )();
         assert_eq!(watches.project_root, calls.project_root);
         assert_eq!(watches.harness, calls.harness);
         assert!(watches.harness.starts_with("fed-"));

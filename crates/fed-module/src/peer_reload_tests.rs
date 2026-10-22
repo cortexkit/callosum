@@ -215,7 +215,7 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
     assert_eq!(response.body, b"ok");
     let identities = shared.dispatch.dispatched_identities();
     assert_eq!(identities.len(), 1);
-    assert_eq!(identities[0].project_root, Path::new("/paired-project"));
+    assert_eq!(identities[0].project_root, shared.store.data_dir());
     assert_eq!(identities[0].session, "paired-phone");
 
     let mut widened: serde_json::Value = serde_json::from_str(&paired_profile(key)).unwrap();
