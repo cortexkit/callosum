@@ -3634,11 +3634,11 @@ fn serve_peer_keys_with(
         Ok(platform) => platform.filter(|value| !value.is_empty()),
         Err(error) => {
             let now = std::time::Instant::now();
-            let decision = REGISTRY_PLATFORM_WARNING
+            let should_log = REGISTRY_PLATFORM_WARNING
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .decide(now);
-            if let Some(suppressed) = decision {
+            if let Some(suppressed) = should_log {
                 tracing::warn!(target: "runtime",
                     "reading cloud-reported registry platform failed; omitting hint \
                      ({suppressed} more failures since the last warning): {error}"
