@@ -241,3 +241,35 @@ fn tunnel_states_keep_the_health_check_string_labels() {
         );
     }
 }
+
+#[test]
+fn peer_admission_without_exposure_context_mirrors_gate_under_real_key() {
+    let peer_key = DeviceKeypair::generate().unwrap().public();
+    let peer_name = "no-exposure-context-peer";
+    let health = Arc::new(HealthState::default());
+    health.set_for_peer(peer_key, peer_name, "established");
+    let admission = PeerAdmission::new_for_peer(
+        peer_key,
+        Arc::clone(&health),
+        peer_name.to_string(),
+        DEFAULT_MAX_BODY_BYTES,
+    );
+
+    assert!(admission.exposure_context.is_none());
+    admission.mirror_gate(&MutationGateState::Closed(GateCloseReason::from(
+        "test gate closure",
+    )));
+
+    let snapshot = health.snapshot();
+    let peers = snapshot["peers"].as_object().unwrap();
+    assert_eq!(
+        peers.len(),
+        1,
+        "the mirror must not create a second health row"
+    );
+    assert_eq!(peers[peer_name]["name"], peer_name);
+    assert_eq!(
+        peers[peer_name]["gate_closed"], true,
+        "the gate closure must update the health row under its public key"
+    );
+}

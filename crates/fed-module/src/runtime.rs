@@ -2535,7 +2535,8 @@ impl HealthState {
         )
     }
 
-    fn peer_key_from_name(peer_name: &str) -> PublicKey {
+    #[cfg(test)]
+    fn test_peer_key_from_name(peer_name: &str) -> PublicKey {
         use std::hash::{Hash, Hasher};
 
         let mut bytes = [0; 32];
@@ -2563,7 +2564,7 @@ impl HealthState {
 
     #[cfg(test)]
     pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
-        self.set_for_peer(Self::peer_key_from_name(peer_name), peer_name, tunnel);
+        self.set_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, tunnel);
     }
 
     fn set_established_for_peer(&self, peer_key: PublicKey, peer_name: &str, carrier: CarrierKind) {
@@ -2578,7 +2579,7 @@ impl HealthState {
 
     #[cfg(test)]
     fn set_established(&self, peer_name: &str, carrier: CarrierKind) {
-        self.set_established_for_peer(Self::peer_key_from_name(peer_name), peer_name, carrier);
+        self.set_established_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, carrier);
     }
 
     pub(crate) fn set_dormant_for_peer(
@@ -2602,7 +2603,11 @@ impl HealthState {
 
     #[cfg(test)]
     pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
-        self.set_dormant_for_peer(Self::peer_key_from_name(peer_name), peer_name, deadline);
+        self.set_dormant_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            deadline,
+        );
     }
 
     fn set_with_deadline_for_peer(
@@ -2724,7 +2729,11 @@ impl HealthState {
 
     #[cfg(test)]
     fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
-        self.set_poisoned_epoch_for_peer(Self::peer_key_from_name(peer_name), peer_name, epoch);
+        self.set_poisoned_epoch_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            epoch,
+        );
     }
 
     /// Count a subscription that just opened for `peer_key`.
@@ -2854,7 +2863,7 @@ impl HealthState {
         local_execution_target: u64,
     ) {
         self.set_ledger_capacity_for_peer(
-            Self::peer_key_from_name(peer_name),
+            Self::test_peer_key_from_name(peer_name),
             peer_name,
             quota_bytes,
             reservation_bytes,
@@ -2895,7 +2904,7 @@ impl HealthState {
     #[cfg(test)]
     fn observe_reservation_driven_ledger_full(&self, peer_name: &str) {
         self.observe_reservation_driven_ledger_full_for_peer(
-            Self::peer_key_from_name(peer_name),
+            Self::test_peer_key_from_name(peer_name),
             peer_name,
         );
     }
@@ -5108,7 +5117,7 @@ impl RendezvousRuntime {
                 peer.admission
                     .health
                     .as_ref()
-                    .map(|(_, name)| (*key, name.clone()))
+                    .map(|(_, _, name)| (*key, name.clone()))
             })
             .collect();
         let mut entries = self.shared.roster.entries();
@@ -5629,13 +5638,13 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&pubkey);
-        if let Some((health, _name)) = owner.health.as_ref() {
+        if let Some((health, peer_key, _name)) = owner.health.as_ref() {
             health
                 .peers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&pubkey);
-            health.remove_peer_identity_alerts(&pubkey.fingerprint());
+                .remove(peer_key);
+            health.remove_peer_identity_alerts(&peer_key.fingerprint());
         }
         entry.retired.cancel();
     }
@@ -8984,7 +8993,7 @@ pub(crate) struct PeerAdmission {
     compaction_capacity: Notify,
     #[cfg(test)]
     after_compaction_store: StdMutex<Option<TestCompactionPause>>,
-    health: Option<(Arc<HealthState>, String)>,
+    health: Option<(Arc<HealthState>, PublicKey, String)>,
 }
 
 #[cfg(test)]
@@ -9200,13 +9209,14 @@ impl PeerAdmission {
     }
 
     fn new_for_peer(
+        peer_key: PublicKey,
         health: Arc<HealthState>,
         peer_name: String,
         reservation_bytes: u64,
     ) -> Arc<Self> {
         let mut authority = Self::new();
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
-        authority_mut.health = Some((health, peer_name));
+        authority_mut.health = Some((health, peer_key, peer_name));
         authority_mut
             .state
             .get_mut()
@@ -9224,7 +9234,7 @@ impl PeerAdmission {
         peer_name: String,
         reservation_bytes: u64,
     ) -> Arc<Self> {
-        let mut authority = Self::new_for_peer(health, peer_name, reservation_bytes);
+        let mut authority = Self::new_for_peer(peer, health, peer_name, reservation_bytes);
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
         authority_mut.exposure_context = Some((peer, Arc::clone(&store)));
         authority_mut.peer_static = Some(peer.to_hex());
@@ -10151,25 +10161,14 @@ impl PeerAdmission {
     }
 
     fn mirror_gate(&self, gate: &MutationGateState) {
-        let Some((health, peer_name)) = self.health.as_ref() else {
+        let Some((health, peer_key, peer_name)) = self.health.as_ref() else {
             return;
         };
         match gate {
-            MutationGateState::Open => health.set_gate_open_for_peer(
-                self.exposure_context.as_ref().map_or_else(
-                    || HealthState::peer_key_from_name(peer_name),
-                    |(peer, _)| *peer,
-                ),
-                peer_name,
-            ),
-            MutationGateState::Closed(reason) => health.set_gate_closed_for_peer(
-                self.exposure_context.as_ref().map_or_else(
-                    || HealthState::peer_key_from_name(peer_name),
-                    |(peer, _)| *peer,
-                ),
-                peer_name,
-                reason.clone(),
-            ),
+            MutationGateState::Open => health.set_gate_open_for_peer(*peer_key, peer_name),
+            MutationGateState::Closed(reason) => {
+                health.set_gate_closed_for_peer(*peer_key, peer_name, reason.clone())
+            }
         }
     }
 
@@ -10687,15 +10686,8 @@ impl PeerAdmission {
         }
         let gate = state.gate.clone();
         drop(state);
-        if let Some((health, peer_name)) = self.health.as_ref() {
-            health.set_poisoned_epoch_for_peer(
-                self.exposure_context.as_ref().map_or_else(
-                    || HealthState::peer_key_from_name(peer_name),
-                    |(peer, _)| *peer,
-                ),
-                peer_name,
-                Some(epoch.to_string()),
-            );
+        if let Some((health, peer_key, peer_name)) = self.health.as_ref() {
+            health.set_poisoned_epoch_for_peer(*peer_key, peer_name, Some(epoch.to_string()));
         }
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
@@ -18690,10 +18682,11 @@ impl ProviderSet {
             };
             let reason = format!("catalog_local_refusal:{violation}");
             self.shared.health.set_catalog_refusal_for_peer(
-                self.admission.exposure_context.as_ref().map_or_else(
-                    || HealthState::peer_key_from_name(&self.peer_name),
-                    |(peer, _)| *peer,
-                ),
+                self.admission
+                    .health
+                    .as_ref()
+                    .expect("peer admission carries its health identity")
+                    .1,
                 Some(reason.clone()),
             );
             tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
@@ -18708,10 +18701,11 @@ impl ProviderSet {
             Err(violation) => {
                 let reason = format!("catalog_local_refusal:{violation}");
                 self.shared.health.set_catalog_refusal_for_peer(
-                    self.admission.exposure_context.as_ref().map_or_else(
-                        || HealthState::peer_key_from_name(&self.peer_name),
-                        |(peer, _)| *peer,
-                    ),
+                    self.admission
+                        .health
+                        .as_ref()
+                        .expect("peer admission carries peer identity")
+                        .1,
                     Some(reason.clone()),
                 );
                 tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
@@ -18946,10 +18940,11 @@ impl ProviderSet {
         }
         catalog_reservation.commit(self.providers.len());
         self.shared.health.set_catalog_refusal_for_peer(
-            self.admission.exposure_context.as_ref().map_or_else(
-                || HealthState::peer_key_from_name(&self.peer_name),
-                |(peer, _)| *peer,
-            ),
+            self.admission
+                .health
+                .as_ref()
+                .expect("peer admission carries peer identity")
+                .1,
             None,
         );
         if registration_failed {
@@ -20205,10 +20200,11 @@ impl ReexportHandler {
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
         if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
             self.health.set_gate_closed_for_peer(
-                self.admission.exposure_context.as_ref().map_or_else(
-                    || HealthState::peer_key_from_name(&self.peer_name),
-                    |(peer, _)| *peer,
-                ),
+                self.admission
+                    .health
+                    .as_ref()
+                    .expect("peer admission carries its health identity")
+                    .1,
                 &self.peer_name,
                 "peer returned a non-settling terminal",
             );
@@ -21238,7 +21234,7 @@ mod tests {
                 let entry = peers.get(&peer).unwrap();
                 (
                     entry.control.clone(),
-                    entry.admission.health.as_ref().unwrap().1.clone(),
+                    entry.admission.health.as_ref().unwrap().2.clone(),
                 )
             };
             shared.health.set_for_peer(peer, &name, tunnel);
@@ -21707,9 +21703,10 @@ mod tests {
     #[test]
     fn health_established_update_preserves_authority_closure() {
         let (health, authority) = open_health_authority();
+        let peer_key = authority.health.as_ref().unwrap().1;
         authority.close("peer ledger epoch is poisoned");
-        health.set_poisoned_epoch("probe", Some("poisoned".into()));
-        health.set_established("probe", CarrierKind::Tcp);
+        health.set_poisoned_epoch_for_peer(peer_key, "probe", Some("poisoned".into()));
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
         let snapshot = health.snapshot();
         assert_eq!(
             snapshot["peers"]["probe"]["gate_closed"], true,
@@ -21720,7 +21717,7 @@ mod tests {
             "peer ledger epoch is poisoned"
         );
         authority.mirror_gate(&MutationGateState::Open);
-        health.set_established("probe", CarrierKind::Tcp);
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
         assert_eq!(health.snapshot()["peers"]["probe"]["gate_closed"], false);
         let fresh = HealthState::default();
         fresh.set("fresh", "awaiting_dial");
@@ -21953,8 +21950,10 @@ mod tests {
 
     fn open_health_authority() -> (Arc<HealthState>, Arc<PeerAdmission>) {
         let health = Arc::new(HealthState::default());
-        health.set_established("probe", CarrierKind::Tcp);
-        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "probe".into(), 1024);
+        let peer_key = DeviceKeypair::generate().unwrap().public();
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
+        let authority =
+            PeerAdmission::new_for_peer(peer_key, Arc::clone(&health), "probe".into(), 1024);
         authority.state.lock().unwrap().gate = MutationGateState::Open;
         authority.mirror_gate(&MutationGateState::Open);
         (health, authority)
@@ -22019,8 +22018,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn exposure_cas_winner_overflow_publishes_gate_closure() {
         let (root, store, authority, peer) = exposure_test_authority();
-        let (health, peer_name) = authority.health.as_ref().unwrap();
-        health.set_established_for_peer(peer, peer_name, CarrierKind::Tcp);
+        let (health, peer_key, peer_name) = authority.health.as_ref().unwrap();
+        health.set_established_for_peer(*peer_key, peer_name, CarrierKind::Tcp);
         let request = ExposureRetryRequest {
             token: 1,
             cas_base: 0,
@@ -23610,6 +23609,7 @@ mod tests {
                 )
             } else {
                 PeerAdmission::new_for_peer(
+                    bob_pub,
                     Arc::clone(&health),
                     "peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
@@ -28923,6 +28923,7 @@ mod tests {
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -29321,6 +29322,7 @@ mod tests {
                 &candidates,
                 None,
                 PeerAdmission::new_for_peer(
+                    peer_key,
                     Arc::new(HealthState::default()),
                     "noise-fallback-peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
@@ -30260,8 +30262,10 @@ mod tests {
     #[test]
     fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
         let health = Arc::new(HealthState::default());
-        health.set_established("peer-a", CarrierKind::Tcp);
+        let peer_key = DeviceKeypair::generate().unwrap().public();
+        health.set_established_for_peer(peer_key, "peer-a", CarrierKind::Tcp);
         let authority = PeerAdmission::new_for_peer(
+            peer_key,
             Arc::clone(&health),
             "peer-a".to_string(),
             DEFAULT_MAX_BODY_BYTES,
@@ -30662,6 +30666,7 @@ mod tests {
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -31219,6 +31224,7 @@ mod tests {
         let peer_key = DeviceKeypair::generate().unwrap();
         let peer = Arc::new(peer_for_tombstone_test(peer_key.public()));
         let admission = PeerAdmission::new_for_peer(
+            peer_key.public(),
             Arc::clone(&shared.health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -32090,6 +32096,7 @@ mod tests {
             peer,
             origin: PeerOrigin::StaticProfile,
             admission: PeerAdmission::new_for_peer(
+                peer_public,
                 Arc::clone(&health),
                 "peer".to_string(),
                 DEFAULT_MAX_BODY_BYTES,
@@ -32277,6 +32284,7 @@ mod tests {
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -44459,7 +44467,9 @@ mod tests {
 
     #[test]
     fn durable_install_never_rolls_back_live_generation_and_bumps_changed_authority() {
+        let peer_key = DeviceKeypair::generate().unwrap().public();
         let admission = PeerAdmission::new_for_peer(
+            peer_key,
             Arc::new(HealthState::default()),
             "generation-test".into(),
             DEFAULT_MAX_BODY_BYTES,
