@@ -1,7 +1,7 @@
 // Liveness of the connection manager's dial waits.
 //
-// The manager waits in three places where a control message must not be
-// swallowed: the parked loop of `next_connection` (no dialable candidate yet),
+// The manager waits in three places where the event that should end the wait
+// must not be ignored: the parked loop of `next_connection` (no dialable candidate yet),
 // the failed-dial backoff in `sleep_after_failed_dial`, and the session drain in
 // `close_active_for_roster`. Each test drives the real `ConnectionManager`
 // method and fails if the wait ignores the event that should end it.
@@ -63,7 +63,8 @@ async fn parked_dial_loop_returns_to_run_on_candidate_controls() {
 
 /// Candidate updates reset `backoff`, but the wait already in progress used the
 /// old value. It must end at once so the fresh candidates are dialled now, not
-/// after up to a minute; a live offer can expire in that time.
+/// after as much as 72 seconds with jitter; a live offer can expire in that
+/// time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_dial_backoff_ends_on_candidate_controls() {
     for (label, command) in candidate_changing_controls() {
@@ -111,9 +112,10 @@ async fn failed_dial_backoff_ends_on_candidate_controls() {
 }
 
 /// A roster or membership close waits for the session to drain for up to the
-/// peer's `ledger_dispatch_max_ms` (ten minutes by default) and reads nothing
-/// else meanwhile. Shutdown must end that wait so the run loop can close the
-/// session for shutdown.
+/// peer's `ledger_dispatch_max_ms` plus a one-second settle budget (ten minutes
+/// and one second by default) and processes no peer-control message meanwhile.
+/// Shutdown must end that wait so the run loop can close the session for
+/// shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_interrupts_roster_drain_wait() {
     let RelayManagerFixture {

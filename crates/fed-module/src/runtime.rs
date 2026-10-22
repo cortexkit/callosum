@@ -15259,11 +15259,12 @@ impl ConnectionManager {
         // force-cancel is permitted on either ownership path.
         let drain_budget = Duration::from_millis(self.peer().ledger_dispatch_max_ms)
             + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
-        // The budget defaults to ten minutes, and while this waits the manager
-        // reads neither control nor shutdown. Shutdown therefore ends the wait:
-        // fence the session as the expired-deadline path does (ledgered work is
-        // still not cancelled) and leave `active` in place, so the run loop's
-        // next shutdown check closes it with `close_active_for_shutdown`.
+        // The budget is ten minutes plus one second by default, and the manager
+        // processes no peer-control message while it waits. Shutdown must not
+        // wait that long, so it ends the wait: fence the session as the
+        // expired-deadline path does (ledgered work is still not cancelled) and
+        // leave `active` in place, so the run loop's next shutdown check closes
+        // it with `close_active_for_shutdown`.
         let settled = tokio::select! {
             settled = self
                 .link
@@ -15412,7 +15413,7 @@ impl ConnectionManager {
                         // but `deadline` above was fixed before they arrived, so
                         // only a return to `run` lets fresh addresses (including a
                         // live offer with a short lifetime) be dialled now rather
-                        // than after up to a minute of stale backoff.
+                        // than after the stale backoff, up to 72 s with jitter.
                         let wakes_dial_plan = !matches!(command, PeerControl::RelayGrant(_));
                         let mut active = None;
                         let mut dormant = None;
