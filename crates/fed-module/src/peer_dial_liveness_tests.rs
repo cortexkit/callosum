@@ -1,0 +1,176 @@
+// Liveness of the connection manager's dial waits.
+//
+// The manager waits in three places where the event that should end the wait
+// must not be ignored: the parked loop of `next_connection` (no dialable candidate yet),
+// the failed-dial backoff in `sleep_after_failed_dial`, and the session drain in
+// `close_active_for_roster`. Each test drives the real `ConnectionManager`
+// method and fails if the wait ignores the event that should end it.
+
+use super::*;
+
+/// Commands that change what may be dialled. A relay grant is the one command
+/// the dial waits handle in place, and the relay preemption tests already cover
+/// that it does not end them.
+fn candidate_changing_controls() -> [(&'static str, PeerControl); 3] {
+    [
+        ("CandidatesRefreshed", PeerControl::CandidatesRefreshed),
+        ("LiveCandidates", PeerControl::LiveCandidates(Vec::new())),
+        ("TombstoneCleared", PeerControl::TombstoneCleared),
+    ]
+}
+
+/// A peer with no dialable candidate parks in `next_connection`. When a
+/// candidate update arrives, the loop must return to `run`, which re-reads the
+/// candidates; otherwise a LAN or public address delivered later is never
+/// dialled unless the other side happens to dial in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_dial_loop_returns_to_run_on_candidate_controls() {
+    for (label, command) in candidate_changing_controls() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            accepted_tx: _accepted_tx,
+            control_tx,
+            ..
+        } = dormant_relay_test_manager("parked-dial-wake");
+        let mut dial =
+            tokio::spawn(async move { manager.next_connection(&CandidateSet::default()).await });
+        assert!(
+            timeout(Duration::from_millis(100), &mut dial)
+                .await
+                .is_err(),
+            "{label}: an empty candidate set must park the dial loop"
+        );
+
+        control_tx.send(command).await.unwrap();
+        let woke = timeout(Duration::from_secs(2), &mut dial).await;
+        if woke.is_err() {
+            dial.abort();
+        }
+        let attempt = woke
+            .unwrap_or_else(|_| panic!("{label} did not wake the parked dial loop"))
+            .unwrap();
+        assert!(
+            matches!(attempt, DialAttempt::Retry),
+            "{label} must return Retry so run re-reads the candidates"
+        );
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+}
+
+/// Candidate updates reset `backoff`, but the wait already in progress used the
+/// old value. It must end at once so the fresh candidates are dialled now, not
+/// after as much as 72 seconds with jitter; a live offer can expire in that
+/// time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_dial_backoff_ends_on_candidate_controls() {
+    for (label, command) in candidate_changing_controls() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            accepted_tx: _accepted_tx,
+            control_tx,
+            ..
+        } = dormant_relay_test_manager("failed-dial-backoff-wake");
+        // With jitter this waits 24 to 36 seconds.
+        manager.backoff = Duration::from_secs(30);
+        let mut wait = tokio::spawn(async move {
+            let raw = manager.sleep_after_failed_dial().await;
+            (manager, raw.is_none())
+        });
+        assert!(
+            timeout(Duration::from_millis(100), &mut wait)
+                .await
+                .is_err(),
+            "{label}: the backoff wait must still be running"
+        );
+
+        control_tx.send(command).await.unwrap();
+        let ended = timeout(Duration::from_secs(3), &mut wait).await;
+        if ended.is_err() {
+            wait.abort();
+        }
+        let (manager, no_connection) = ended
+            .unwrap_or_else(|_| panic!("{label} did not end the failed-dial backoff"))
+            .unwrap();
+        assert!(
+            no_connection,
+            "{label}: no connection was offered during the wait"
+        );
+        assert_eq!(
+            manager.backoff, DIAL_BACKOFF_INITIAL,
+            "{label} must leave the reset backoff for the next dial"
+        );
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+}
+
+/// A roster or membership close waits for the session to drain for up to the
+/// peer's `ledger_dispatch_max_ms` plus a one-second settle budget (ten minutes
+/// and one second by default) and processes no peer-control message meanwhile.
+/// Shutdown must end that wait so the run loop can close the session for
+/// shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_interrupts_roster_drain_wait() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+        ..
+    } = dormant_relay_test_manager("roster-drain-shutdown");
+    assert!(
+        manager.peer().ledger_dispatch_max_ms >= 60_000,
+        "the drain budget must outlast this test's timeouts"
+    );
+    // An admitted serving dispatch that has not settled keeps the drain open.
+    manager
+        .link
+        .admission
+        .state
+        .lock()
+        .unwrap()
+        .inbound_dispatches = 1;
+    let admission = Arc::clone(&manager.link.admission);
+    let mut close = tokio::spawn(async move {
+        let mut active = None;
+        let mut dormant = None;
+        manager
+            .close_active_for_roster(&mut active, &mut dormant)
+            .await;
+    });
+    timeout(
+        Duration::from_secs(30),
+        admission.drain_wait_entered.notified(),
+    )
+    .await
+    .expect("the roster close did not begin its drain wait");
+    assert!(
+        timeout(Duration::from_millis(100), &mut close)
+            .await
+            .is_err(),
+        "an unsettled dispatch must keep the roster drain waiting"
+    );
+
+    shared.shutdown.cancel();
+    let ended = timeout(Duration::from_secs(2), &mut close).await;
+    if ended.is_err() {
+        close.abort();
+    }
+    ended
+        .expect("shutdown did not interrupt the roster drain wait")
+        .unwrap();
+    assert!(
+        !admission.drain_quiescent(),
+        "shutdown must not settle or cancel the admitted dispatch"
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}
