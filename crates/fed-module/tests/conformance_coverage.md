@@ -23,7 +23,7 @@ Evidence shorthand: **2a** = stub `FAKE_AFT_EVENTS_PATH` `tool_call` count; **2b
 | 3 snapshot omits hidden | covered-here | `serving_14_3_snapshot_omits_hidden` (`fed_wire_conformance_refusals.rs`), wire catalog. |
 | 3 origin re-export | covered-here | `origin_3_1_reexport` (`fed_wire_conformance_origin_14.rs`); local catalog presence and absence on OC, peer catalog on OW. |
 | 4 keepalive-loss partition — ledgered arm | covered-here | `origin_4_1_keepalive_loss_ledgered` (`fed_wire_conformance_origin_14.rs`); OC partition, OW reaper/redial query, OS unsettled row. |
-| 4 keepalive-loss partition — pure arm | covered-here | `origin_4_2_keepalive_loss_pure` (`fed_wire_conformance_origin_14.rs`); OC partition without effect suffix, OW call. |
+| 4 keepalive-loss partition — pure arm | covered-here | `origin_4_2_keepalive_loss_pure` (`fed_wire_conformance_origin_14.rs`); OC partition identifying the lost effect, OW call. |
 | 4 keepalive-loss partition — watermark arm | covered-here | `origin_4_3_keepalive_loss_watermark` (`fed_wire_conformance_origin_14.rs`); OW watermark before reaping, OS settled and unsettled rows. |
 | 4 keepalive-loss partition — route-GOODBYE arm | not-checkable (absent consumer-visible route-GOODBYE symbol) | The rig can observe catalog disappearance, not the consumer route-GOODBYE event. |
 | 5 deterministic/simultaneous dial — deterministic arm | covered-here | `origin_5_1_deterministic` (`fed_wire_conformance_origin_14.rs`); OW session identity and anchored single-dial count. |
