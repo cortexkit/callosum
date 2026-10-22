@@ -704,7 +704,9 @@ impl Drop for PendingRelayGrants {
 
 #[derive(Debug)]
 enum ControlError {
-    Io(String),
+    /// The local credential file or the token in it cannot be used. Retrying
+    /// cannot fix it, so it counts as a deterministic refusal.
+    LocalCredential(String),
     Protocol(String),
     SignedPayloadParse(MessageError),
     Message(fed_core::rdv::MessageError),
@@ -719,12 +721,22 @@ enum ControlError {
     ControlPongStale,
     CandidateUpdateRefused(String),
     CredentialExpired,
+    /// The service refused this device: close 4001 (revoked), a close 4003
+    /// other than credential expiry, or HTTP 401, 403 or 426 on the upgrade.
+    /// The label is built from the code alone, never from server text.
+    ServerRefused(&'static str),
+    /// A signed control frame failed verification against the pinned account
+    /// key. The frame is dropped and the session closes.
+    BadSignature(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeterministicRefusalReason {
     SignedPayload(MessageError),
     CandidateUpdate(String),
+    LocalCredential(String),
+    ServerRefused(&'static str),
+    BadSignature,
 }
 
 #[derive(Debug, Default)]
@@ -742,6 +754,15 @@ impl ConsecutiveDeterministicRefusal {
             ControlError::CandidateUpdateRefused(message) => {
                 Some(DeterministicRefusalReason::CandidateUpdate(message.clone()))
             }
+            ControlError::LocalCredential(message) => {
+                Some(DeterministicRefusalReason::LocalCredential(message.clone()))
+            }
+            ControlError::ServerRefused(label) => {
+                Some(DeterministicRefusalReason::ServerRefused(label))
+            }
+            // Verification detail can vary between frames; any repeated bad
+            // signature is the same operator-visible problem.
+            ControlError::BadSignature(_) => Some(DeterministicRefusalReason::BadSignature),
             _ => None,
         };
         let Some(reason) = reason else {
@@ -770,10 +791,8 @@ fn record_control_failure_health(
     health: &crate::runtime::HealthState,
     error: &ControlError,
 ) -> bool {
-    if matches!(error, ControlError::CredentialExpired) {
-        health.set_rendezvous(RendezvousHealth::Refused);
-        return true;
-    }
+    // Credential expiry never reaches here: the control loop handles it with
+    // renewal before any other failure accounting.
     let deterministic = tracker.observe(error);
     health.set_rendezvous(if deterministic {
         RendezvousHealth::Refused
@@ -790,7 +809,9 @@ impl fmt::Display for ControlError {
                 f,
                 "rendezvous device credential expired; replace the credential"
             ),
-            Self::Io(e) => write!(f, "{e}"),
+            Self::LocalCredential(e) => write!(f, "{e}"),
+            Self::ServerRefused(label) => write!(f, "rendezvous refused this device: {label}"),
+            Self::BadSignature(e) => write!(f, "bad signed rendezvous message: {e}"),
             Self::Protocol(e) => write!(f, "{e}"),
             Self::SignedPayloadParse(e) => write!(f, "signed payload parse: {e}"),
             Self::Message(e) => write!(f, "{e}"),
@@ -901,7 +922,9 @@ fn spawn_control_client_with_renewal(
                         {
                             return;
                         }
-                        continue;
+                        // Redial after the ordinary backoff below rather than
+                        // at once: if the service keeps refusing the renewed
+                        // credential, this would otherwise be a tight loop.
                     }
                     Err(e) => {
                         tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {e}");
@@ -1063,7 +1086,10 @@ async fn run_control_session_with_health(
     healthy_since: &mut Option<Instant>,
 ) -> Result<(), ControlError> {
     let reconnect_generation = runtime.begin_control_reconnect();
-    let credential = load_credential(&config.device_token_path).map_err(ControlError::Io)?;
+    let credential =
+        load_credential(&config.device_token_path).map_err(ControlError::LocalCredential)?;
+    // Dial even when the token's expiry is in the local past: the service
+    // judges expiry, and a 401 or 4003 device_token_expired enters renewal.
     let claims = decode_device_token_claims(&credential.device_token)?;
     let local_pubkey = shared.keypair.public();
     if claims.x25519_pubkey_hex != local_pubkey.to_hex() {
@@ -3833,7 +3859,7 @@ fn verify_signed_payload(
 ) -> Result<(), ControlError> {
     verify_payload_signature(pin, key_id, payload, sig_hex).map_err(|e| match e {
         EnvelopeVerificationError::AccountKeyMismatch { .. } => ControlError::AccountKeyMismatch,
-        other => ControlError::Protocol(format!("bad signed rendezvous message: {other}")),
+        other => ControlError::BadSignature(other.to_string()),
     })
 }
 
@@ -3863,6 +3889,12 @@ fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
         {
             Err(ControlError::CredentialExpired)
         }
+        Message::Close(Some(frame)) if frame.code == CloseCode::from(4001) => {
+            Err(ControlError::ServerRefused("close 4001 (revoked)"))
+        }
+        Message::Close(Some(frame)) if frame.code == CloseCode::from(4003) => Err(
+            ControlError::ServerRefused("close 4003 (authentication refused)"),
+        ),
         Message::Close(_) => Err(ControlError::Protocol("websocket closed".to_string())),
         Message::Frame(_) => Ok(Vec::new()),
     }
@@ -3870,7 +3902,8 @@ fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
 
 fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> ControlError {
     if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
-        if response.status().as_u16() == 401
+        let status = response.status().as_u16();
+        if status == 401
             && response.body().as_ref().is_some_and(|body| {
                 serde_json::from_slice::<Value>(body)
                     .ok()
@@ -3878,6 +3911,16 @@ fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Contro
             })
         {
             return ControlError::CredentialExpired;
+        }
+        match status {
+            401 => return ControlError::ServerRefused("HTTP 401 on the control upgrade"),
+            403 => return ControlError::ServerRefused("HTTP 403 on the control upgrade"),
+            426 => {
+                return ControlError::ServerRefused(
+                    "HTTP 426 on the control upgrade (no common rdv-wire version)",
+                )
+            }
+            _ => {}
         }
     }
     ControlError::Protocol(format!("websocket connect: {error}"))
@@ -4050,6 +4093,20 @@ fn write_credential_locked_with(
         std::process::id(),
         rand::rng().random::<u64>()
     ));
+    // Removes the temporary file if anything fails before the rename. Once
+    // secret bytes are written it holds the full bearer token, so it must not
+    // be left behind next to the credential. Armed only after this call has
+    // created the file, so a name collision never deletes another writer's
+    // file.
+    struct RemoveUnpublishedTemp<'a>(Option<&'a Path>);
+    impl Drop for RemoveUnpublishedTemp<'_> {
+        fn drop(&mut self) {
+            if let Some(temp) = self.0 {
+                let _ = fs::remove_file(temp);
+            }
+        }
+    }
+    let mut unpublished = RemoveUnpublishedTemp(None);
     {
         let mut options = fs::OpenOptions::new();
         options.create_new(true).write(true);
@@ -4062,6 +4119,7 @@ fn write_credential_locked_with(
         let mut file = options
             .open(&temp)
             .map_err(|e| format!("could not create '{}': {e}", temp.display()))?;
+        unpublished.0 = Some(&temp);
         protect(&temp)?;
         file.write_all(&rendered)
             .and_then(|_| file.sync_all())
@@ -4080,6 +4138,8 @@ fn write_credential_locked_with(
             temp.display()
         )
     })?;
+    // The temporary name no longer exists; nothing is left to remove.
+    unpublished.0 = None;
     sync_parent_directory(path).map_err(|e| {
         format!(
             "could not sync parent directory for '{}': {e}",
@@ -4141,10 +4201,15 @@ pub fn decode_device_token_account_id(token: &str) -> Result<String, String> {
 }
 
 fn decode_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
-    let claims = parse_device_token_claims(token)?;
-    if decimal_u64(claims.expires_at_ms.as_str())? <= unix_now_ms() {
-        return Err(ControlError::CredentialExpired);
-    }
+    // The expiry is parsed for shape only. It is never compared with local
+    // time: rdv-wire.md leaves expiry to the service, and a device clock that
+    // runs fast would otherwise refuse to dial with a token the service still
+    // accepts, and no renewal would follow.
+    let claims = parse_device_token_claims(token)
+        .map_err(|error| ControlError::LocalCredential(error.to_string()))?;
+    claims.expires_at_ms.parse_u64().map_err(|_| {
+        ControlError::LocalCredential("invalid device token expires_at_ms".to_string())
+    })?;
     Ok(claims)
 }
 
@@ -4225,6 +4290,11 @@ pub(crate) use tests::{install_test_logger, test_records_since};
 mod tests {
     mod snapshot_retention {
         include!("rdv_snapshot_retention_tests.rs");
+    }
+    // The service, not the device clock, decides credential expiry; failures
+    // that retrying cannot fix reach health. Kept in its own file.
+    mod credential_clock {
+        include!("rdv_control_credential_tests.rs");
     }
 
     async fn assert_blocking_unit_keeps_heartbeat_running<F, Fut>(run: F)
@@ -4787,89 +4857,66 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
-    #[tokio::test]
-    async fn expired_device_credential_reports_expiry_without_reconnect_dial() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (root, shared, runtime) =
-            test_runtime_with_control("expired-credential", listener.local_addr().unwrap());
-        let key = AccountSigningKeyPair::from_seed("account-test", [8; 32]);
-        let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
-        let mut credential = load_credential(&config.device_token_path).unwrap();
-        let body = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&serde_json::json!({
-                "account_id": "account-test", "x25519_pubkey_hex": shared.keypair.public().to_hex(),
-                "token_id": "expired", "token_version": "1", "expires_at_ms": "1",
-            }))
-            .unwrap(),
-        );
-        credential.device_token = format!("{body}.sig");
-        write_credential(&config.device_token_path, &credential).unwrap();
-        let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
-        let (_sender, mut updates) = watch::channel(CandidateSet::empty());
-        let error = tokio::select! {
-            result = run_control_session(Arc::clone(&shared), Arc::clone(&runtime), &config, &mut relay_requests, &mut updates) => result.unwrap_err(),
-            _ = listener.accept() => panic!("expired credential must not attempt a reconnect dial"),
-        };
-        assert_eq!(
-            error.to_string(),
-            "rendezvous device credential expired; replace the credential"
-        );
-        record_control_failure_health(
-            &mut ConsecutiveDeterministicRefusal::default(),
-            &shared.health,
-            &error,
-        );
-        assert_eq!(
-            shared.health.snapshot()["rendezvous"],
-            "refused",
-            "expiry is actionable, not network loss"
-        );
-        shared.shutdown.cancel();
-        std::fs::remove_dir_all(root).ok();
-    }
-
+    // When the service reports the credential expired and renewal is refused
+    // for good, recovery waits for an operator to replace the credential and
+    // resumes as soon as one appears. The service's 401 or 4003 starts this
+    // wait; a token's expiry in the local past no longer does (it dials, see
+    // `credential_clock::locally_expired_credential_still_dials`), so the wait
+    // is driven directly here.
     #[tokio::test(start_paused = true)]
     async fn expired_credential_wait_resumes_on_replacement_and_observes_shutdown() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (root, shared, runtime) =
-            test_runtime_with_control("expiry-replacement", listener.local_addr().unwrap());
-        let key = AccountSigningKeyPair::from_seed("account-test", [12; 32]);
-        let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
-        let valid = load_credential(&config.device_token_path).unwrap();
-        let mut expired = valid.clone();
-        let body = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&serde_json::json!({
-                "account_id": "account-test", "x25519_pubkey_hex": shared.keypair.public().to_hex(),
-                "token_id": "expired", "token_version": "1", "expires_at_ms": "1",
-            }))
-            .unwrap(),
-        );
-        expired.device_token = format!("{body}.sig");
-        write_credential(&config.device_token_path, &expired).unwrap();
-        let (_relay, requests) = crate::rdv_relay::relay_control_channel();
-        let (_sender, updates) = watch::channel(CandidateSet::empty());
-        let task = spawn_control_client(Arc::clone(&shared), runtime, requests, updates).unwrap();
-        tokio::task::yield_now().await;
-        assert_eq!(shared.health.snapshot()["rendezvous"], "refused");
-        tokio::time::advance(CONTROL_BACKOFF_CAP * 3).await;
-        assert!(
-            listener.accept().now_or_never().is_none(),
-            "expiry must wait, not redial at the backoff cap"
-        );
-        write_credential(&config.device_token_path, &valid).unwrap();
-        tokio::time::advance(ACK_OUTBOX_POLL_INTERVAL).await;
-        tokio::time::resume();
-        let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
+        use crate::rdv_renew::tests::{reply, token, Harness};
+        for replace in [true, false] {
+            let harness = Harness::new(-1);
+            harness.http.push(Ok(reply(
+                401,
+                serde_json::json!({"error":"device_removed"}),
+            )));
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let renewal = Arc::clone(&harness.renewal);
+            let path = harness.path.clone();
+            let cancel = shutdown.clone();
+            let task = tokio::spawn(async move {
+                resume_after_credential_expired(&renewal, &path, &cancel).await
+            });
+            // Tokio time is paused, so wait in wall-clock time for the
+            // refused renewal while its blocking credential read runs.
+            let http = Arc::clone(&harness.http);
+            tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while http.count() != 1 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
             .await
-            .expect("replacement must resume dialing")
             .unwrap();
-        drop(stream);
-        shared.shutdown.cancel();
-        timeout(Duration::from_secs(10), task)
-            .await
-            .expect("credential wait client must observe shutdown")
-            .unwrap();
-        std::fs::remove_dir_all(root).ok();
+            tokio::time::advance(CONTROL_BACKOFF_CAP * 3).await;
+            assert!(!task.is_finished(), "terminal refusal must wait");
+            assert_eq!(harness.http.count(), 1, "terminal refusal must not retry");
+            if replace {
+                let mut replacement = harness.original.clone();
+                replacement.device_token =
+                    token(&harness.keypair, 1_800_000_000_000 + 90 * 86_400_000);
+                write_credential(&harness.path, &replacement).unwrap();
+                tokio::time::advance(ACK_OUTBOX_POLL_INTERVAL).await;
+                assert!(
+                    timeout(Duration::from_secs(10), task)
+                        .await
+                        .expect("replacement must resume dialing")
+                        .unwrap(),
+                    "a replaced credential resumes dialing"
+                );
+            } else {
+                shutdown.cancel();
+                assert!(
+                    !timeout(Duration::from_secs(10), task)
+                        .await
+                        .expect("credential wait must observe shutdown")
+                        .unwrap(),
+                    "shutdown ends the wait without resuming"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -6172,7 +6219,9 @@ mod tests {
                 parse_strict_signed_payload(value)
             });
 
-        assert!(matches!(result, Err(ControlError::Protocol(_))));
+        // A bad signature is its own error kind, counted towards a refusal on
+        // health, not a generic protocol fault.
+        assert!(matches!(result, Err(ControlError::BadSignature(_))));
         assert_eq!(parse_count.get(), 0);
         assert_eq!(state.server_cursor.expected_next, None);
         assert!(!state.server_cursor.legacy);
