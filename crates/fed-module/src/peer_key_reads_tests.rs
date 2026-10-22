@@ -1,7 +1,8 @@
 // What the peer-key accessor and the two device inventories read from the
 // store: the registry-platform hint is read only for a peer the gate already
-// serves, and tombstone state for many devices is read in one store checkout,
-// with a lookup that fails for one device failing closed for that device only.
+// serves, and tombstone state for many devices is read in one store checkout.
+// Push-target discovery withholds only a phone whose lookup fails, while
+// `devices_read` still fails as a whole when any lookup fails.
 
 use super::*;
 
