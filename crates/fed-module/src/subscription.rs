@@ -430,13 +430,17 @@ pub(crate) trait ModuleWatch: Send + 'static {
 /// The peer's watch routes to local modules.
 #[async_trait::async_trait]
 pub(crate) trait WatchRoutes: Send + Sync + 'static {
+    /// Open using the requested class, returning the class actually bound.
+    /// Production routes derive it from their live bind identity instead of
+    /// assuming the caller's earlier authority read is still current.
     /// Send `request` to the module's management surface as a held
     /// subscription on the peer's watch route. `Ok` means the module accepted it.
     async fn subscribe(
         &self,
         module: &str,
         request: Vec<u8>,
-    ) -> Result<Box<dyn ModuleWatch>, String>;
+        device_class: Option<&'static str>,
+    ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String>;
     /// Close the peer's watch route to this module; its last subscription ended.
     async fn close_route(&self, module: &str);
 }
@@ -446,9 +450,9 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
 pub(crate) struct PeerWatchRoutes {
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
-    /// The identity each module's route was opened with, so a later close
-    /// names that route even if the peer's identity stamp changed meanwhile.
-    opened: StdMutex<HashMap<String, BindIdentity>>,
+    /// All identities used for each module, so an idle-route close releases
+    /// both the old and new routes when a device-class change overlapped opens.
+    opened: StdMutex<HashMap<String, Vec<BindIdentity>>>,
 }
 
 impl PeerWatchRoutes {
@@ -470,25 +474,42 @@ impl WatchRoutes for PeerWatchRoutes {
         &self,
         module: &str,
         request: Vec<u8>,
-    ) -> Result<Box<dyn ModuleWatch>, String> {
+        _device_class: Option<&'static str>,
+    ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
-        self.opened
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(module.to_string(), identity.clone());
-        self.dispatch
+        let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
+            Some("fed-phone") => Some("phone"),
+            Some("fed-sim") => Some("sim"),
+            Some("fed-mac") => Some("mac"),
+            _ => None,
+        };
+        {
+            let mut opened = self
+                .opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let identities = opened.entry(module.to_string()).or_default();
+            if !identities.contains(&identity) {
+                identities.push(identity.clone());
+            }
+        }
+        let watch = self
+            .dispatch
             .subscribe_management(module, identity, request)
-            .await
+            .await?;
+        Ok((watch, device_class))
     }
 
     async fn close_route(&self, module: &str) {
-        let identity = self
+        let identities = self
             .opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(module)
-            .unwrap_or_else(|| (self.identity)());
-        self.dispatch.close_management_route(module, identity).await;
+            .unwrap_or_default();
+        for identity in identities {
+            self.dispatch.close_management_route(module, identity).await;
+        }
     }
 }
 
@@ -1045,10 +1066,11 @@ impl SubscriptionRelay {
         } = admitted;
         let subscribed = {
             let _opening = slot.route_lock.read().await;
-            self.routes.subscribe(&module, request).await
+            let device_class = self.authority.device_class();
+            self.routes.subscribe(&module, request, device_class).await
         };
-        let mut watch = match subscribed {
-            Ok(watch) => watch,
+        let (mut watch, device_class) = match subscribed {
+            Ok(subscribed) => subscribed,
             Err(error) => {
                 tracing::info!(target: "subscription",
                     "module {module} did not accept subscription {id} from peer {}: {error}",
@@ -1080,7 +1102,6 @@ impl SubscriptionRelay {
             }
             return;
         }
-        let device_class = self.authority.device_class();
         if !self.begin_opening(id) {
             watch.unsubscribe();
             drop(watch);
@@ -1135,6 +1156,11 @@ impl SubscriptionRelay {
                 watch,
                 stop,
             );
+            // Authority changes while the audit or Open send awaited could
+            // only see Opening. Recheck after publishing Open and starting its
+            // watcher, so a watch revoked during Opening ends without waiting
+            // for a later authority change.
+            self.reevaluate().await;
         }
     }
 
@@ -1850,7 +1876,8 @@ pub(crate) mod test_support {
             &self,
             module: &str,
             request: Vec<u8>,
-        ) -> Result<Box<dyn ModuleWatch>, String> {
+            device_class: Option<&'static str>,
+        ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
             self.requests
                 .lock()
                 .unwrap()
@@ -1874,12 +1901,15 @@ pub(crate) mod test_support {
                 end: StdMutex::new(Some(end)),
             });
             self.watches.lock().unwrap().push(Arc::clone(&probe));
-            Ok(Box::new(ScriptedWatch {
-                unsubscribed: Arc::clone(&probe.unsubscribed),
-                notices: notices_rx,
-                taken,
-                end: Some(ended),
-            }))
+            Ok((
+                Box::new(ScriptedWatch {
+                    unsubscribed: Arc::clone(&probe.unsubscribed),
+                    notices: notices_rx,
+                    taken,
+                    end: Some(ended),
+                }),
+                device_class,
+            ))
         }
 
         async fn close_route(&self, module: &str) {
@@ -1892,10 +1922,10 @@ pub(crate) mod test_support {
     /// path's final-start fence: any authority change fails it, as does an
     /// operation that is no longer exposed.
     pub(crate) struct ScriptedAuthority {
-        current: StdMutex<DispatchAuthoritySnapshot>,
+        pub(super) current: StdMutex<DispatchAuthoritySnapshot>,
         gate_open: AtomicBool,
         membership_refused: AtomicBool,
-        device_class: StdMutex<Option<&'static str>>,
+        pub(super) device_class: StdMutex<Option<&'static str>>,
         session_gone: AtomicBool,
         changed: Notify,
     }
@@ -2008,6 +2038,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    mod authority_fences {
+        include!("subscription_authority_tests.rs");
+    }
     use super::test_support::{ScriptedAuthority, ScriptedRoutes};
     use super::*;
     use crate::subc::LocalCatalog;
@@ -4206,7 +4239,7 @@ mod tests {
                 Arc::new(|| {
                     BindIdentity::new(
                         PathBuf::from("/a"),
-                        "fed".to_string(),
+                        "fed-phone:peer".to_string(),
                         format!("s{WATCH_ROUTE_SESSION_SUFFIX}"),
                     )
                 }),

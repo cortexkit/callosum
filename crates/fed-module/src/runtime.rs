@@ -21003,6 +21003,9 @@ mod tests {
     mod health_keyed {
         include!("health_keyed_tests.rs");
     }
+    mod call_authority_fences {
+        include!("call_authority_fence_tests.rs");
+    }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
     }
