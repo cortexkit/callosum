@@ -260,3 +260,204 @@ async fn obligation_overflow_fences_without_poisoning() {
         harness.cleanup();
     }
 }
+
+#[tokio::test]
+async fn generation_retirement_preserves_live_obligations_and_allows_disarmed_drops() {
+    for epoch in [None, Some("retained-epoch")] {
+        for kind in [
+            MutationGuardState::Committing,
+            MutationGuardState::Armed,
+            MutationGuardState::HandedOff,
+        ] {
+            for retirement in [
+                "commit_failed",
+                "effectless_handoff",
+                "disarm",
+                "recovery",
+                "drop",
+            ] {
+                let (_, authority) = open_health_authority();
+                let effect = EffectRef {
+                    incarnation: "retirement-probe".into(),
+                    seq: 1,
+                };
+                let mut guard = {
+                    let mut state = authority.state.lock().unwrap();
+                    let id = PeerAdmission::mint_guard_locked(
+                        &mut state,
+                        0,
+                        None,
+                        epoch.map(str::to_owned),
+                    )
+                    .unwrap();
+                    // Isolate the retention predicate from teardown: an old,
+                    // non-minting generation must survive on each counter alone.
+                    state.session_generation = 1;
+                    assert!(!state.generations[&0].minting);
+                    assert!(PeerAdmission::transition_obligation_locked(
+                        &mut state,
+                        0,
+                        MutationGuardState::Committing,
+                        kind,
+                    ));
+                    let entry = state.guards.get_mut(&id).unwrap();
+                    entry.state = kind;
+                    entry.effect = Some(effect.clone());
+                    MutationGuard {
+                        authority: Arc::clone(&authority),
+                        id,
+                    }
+                };
+                let mut control = authority.mint_guard(1);
+                match retirement {
+                    "commit_failed" => control.commit_failed(),
+                    "effectless_handoff" => control.handoff("retirement probe"),
+                    "disarm" | "recovery" => {
+                        control.set_effect(EffectRef {
+                            incarnation: "retirement-control".into(),
+                            seq: 2,
+                        });
+                        {
+                            let mut state = authority.state.lock().unwrap();
+                            assert!(PeerAdmission::transition_obligation_locked(
+                                &mut state,
+                                1,
+                                MutationGuardState::Committing,
+                                MutationGuardState::HandedOff,
+                            ));
+                            state.guards.get_mut(&control.id).unwrap().state =
+                                MutationGuardState::HandedOff;
+                        }
+                        if retirement == "disarm" {
+                            control.disarm();
+                        } else {
+                            authority.resolve_recovery(&EffectRef {
+                                incarnation: "retirement-control".into(),
+                                seq: 2,
+                            });
+                        }
+                    }
+                    "drop" => drop(control),
+                    _ => unreachable!(),
+                }
+                {
+                    let state = authority.state.lock().unwrap();
+                    let counts = state
+                        .generations
+                        .get(&0)
+                        .expect("retirement removed a generation with an outstanding obligation");
+                    assert_eq!(
+                        counts.committing,
+                        usize::from(kind == MutationGuardState::Committing)
+                    );
+                    assert_eq!(counts.armed, usize::from(kind == MutationGuardState::Armed));
+                    assert_eq!(
+                        counts.recovery_owned,
+                        usize::from(kind == MutationGuardState::HandedOff)
+                    );
+                }
+                assert!(authority.try_begin_compaction("retained-epoch").is_none());
+                assert!(authority.state.lock().unwrap().generations.contains_key(&0));
+                match kind {
+                    MutationGuardState::Committing => guard.commit_failed(),
+                    MutationGuardState::Armed | MutationGuardState::HandedOff => guard.disarm(),
+                    MutationGuardState::Disarmed => unreachable!(),
+                }
+                assert!(!authority.state.lock().unwrap().generations.contains_key(&0));
+                assert_eq!(
+                    authority.state.lock().unwrap().guards[&guard.id].state,
+                    MutationGuardState::Disarmed
+                );
+                assert!(authority.try_begin_compaction("retained-epoch").is_some());
+                // The local object can survive retirement, but every later
+                // settlement path is already disarmed and must be a no-op.
+                guard.commit_failed();
+                guard.handoff("late local cleanup");
+                guard.disarm();
+                authority.resolve_recovery(&effect);
+                drop(guard);
+                let state = authority.state.lock().unwrap();
+                assert!(!state.tombstoned, "retired disarmed guard fenced admission");
+                assert!(matches!(state.gate, MutationGateState::Open));
+            }
+        }
+    }
+
+    for epoch in [None, Some("retained-epoch")] {
+        for armed in [false, true] {
+            let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+            let authority = &harness.admission;
+            let previous = authority.session_generation().unwrap();
+            let mut guard = {
+                let mut state = authority.state.lock().unwrap();
+                let id = PeerAdmission::mint_guard_locked(
+                    &mut state,
+                    previous,
+                    None,
+                    epoch.map(str::to_owned),
+                )
+                .unwrap();
+                MutationGuard {
+                    authority: Arc::clone(authority),
+                    id,
+                }
+            };
+            let effect = EffectRef {
+                incarnation: "rotation-retirement".into(),
+                seq: 1,
+            };
+            guard.set_effect(effect.clone());
+            if armed {
+                assert!(guard.commit_succeeded());
+            }
+            authority.close("rotation retirement probe");
+            authority.set_rotating(&harness.link_handle, 1);
+            let (_driver, handle, _stream) = unpolled_session().await;
+            let (successor, _, _) = authority
+                .bind_session(handle, &harness.negotiated, false)
+                .unwrap();
+            assert!(successor > previous);
+            assert!(authority.final_install(
+                successor,
+                &harness.link_handle,
+                &ExecutionBudget::new(1),
+                1,
+            ));
+            let mut control = authority.mint_guard(successor);
+            control.commit_failed();
+            assert!(
+                authority
+                    .state
+                    .lock()
+                    .unwrap()
+                    .generations
+                    .contains_key(&previous),
+                "rotation retired outstanding work"
+            );
+            assert!(authority.try_begin_compaction("retained-epoch").is_none());
+            if armed {
+                assert_eq!(
+                    authority.state.lock().unwrap().guards[&guard.id].state,
+                    MutationGuardState::HandedOff
+                );
+                authority.resolve_recovery(&effect);
+            } else {
+                guard.commit_failed();
+            }
+            assert!(!authority
+                .state
+                .lock()
+                .unwrap()
+                .generations
+                .contains_key(&previous));
+            guard.disarm();
+            drop(guard);
+            let state = authority.state.lock().unwrap();
+            assert!(!state.tombstoned, "old guard fenced its successor session");
+            assert!(matches!(state.gate, MutationGateState::Open));
+            drop(state);
+            assert!(authority.try_begin_compaction("retained-epoch").is_some());
+            harness.cleanup();
+        }
+    }
+}

@@ -11487,6 +11487,9 @@ impl PeerAdmission {
         from: MutationGuardState,
         to: MutationGuardState,
     ) -> bool {
+        // A guard still owning a counter prevents its generation's retirement.
+        // Only disarmed local guards may outlive that entry; their later calls
+        // return or skip counter accounting before reaching this helper.
         let valid = state
             .generations
             .get_mut(&generation)
