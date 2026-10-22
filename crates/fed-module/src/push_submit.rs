@@ -432,7 +432,9 @@ mod tests {
         // least one more byte.
         for len in [1, 8, 9] {
             assert_eq!(
-                request(&body(sealed_params(&vec![2; len]))).err().as_deref(),
+                request(&body(sealed_params(&vec![2; len])))
+                    .err()
+                    .as_deref(),
                 Some("params.sealed_payload_base64 is too short for version 2"),
                 "v2 sealed payload minimum is 10 decoded bytes: {len} must be refused"
             );
@@ -448,7 +450,9 @@ mod tests {
     fn push_submit_sealed_unknown_versions_are_refused() {
         for version in [0, 3, 255] {
             assert_eq!(
-                request(&body(sealed_params(&[version; 10]))).err().as_deref(),
+                request(&body(sealed_params(&[version; 10])))
+                    .err()
+                    .as_deref(),
                 Some("params.sealed_payload_base64 has unknown version"),
                 "only sealed payload versions 1 and 2 are known: version {version} must be refused"
             );
