@@ -1462,8 +1462,17 @@ fn validate_target_x25519_pubkey_hex(value: &str) -> Result<(), String> {
             "params.target_x25519_pubkey_hex must be exactly 32 bytes of lowercase hex".to_string(),
         );
     }
+    // A small-order point is not a key any device holds, so no real device
+    // can be the target of a push addressed to it: refuse it here rather than
+    // forward it to the relay.
+    fed_core::identity::PublicKey::from_hex(value).map_err(|error| {
+        format!("params.target_x25519_pubkey_hex is not a usable device key: {error}")
+    })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod push_target_key_tests;
 
 fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
     let value: Value = serde_json::from_slice(body)

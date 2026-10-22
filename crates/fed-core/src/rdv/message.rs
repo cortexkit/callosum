@@ -1368,10 +1368,17 @@ fn x25519_shared_secret(
 ) -> Result<[u8; KEY_LEN], MessageError> {
     let server_pub =
         decode_hex::<KEY_LEN>(server_eph_x25519_pubkey_hex, "server_eph_x25519_pubkey")?;
-    Ok(MontgomeryPoint(server_pub)
+    // A small-order server key gives an all-zero shared secret, so the proof
+    // would be keyed by a constant anyone can compute. Refuse rather than
+    // prove under it.
+    let server_pub = PublicKey::try_from_bytes(server_pub).map_err(MessageError::Identity)?;
+    Ok(MontgomeryPoint(server_pub.0)
         .mul_clamped(*private_key)
         .to_bytes())
 }
+
+#[cfg(test)]
+mod small_order_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeToken {
@@ -1425,7 +1432,10 @@ impl PipeToken {
             .map_err(|e| PipeTokenError::Malformed(e.to_string()))?
             .to_string();
         let side = PipeSide::from_u8(body[27])?;
-        let device_x25519_pubkey = PublicKey(body[28..60].try_into().expect("slice width"));
+        let device_x25519_pubkey =
+            PublicKey::try_from_bytes(body[28..60].try_into().expect("slice width")).map_err(
+                |_| PipeTokenError::Malformed("device_x25519_pubkey is a small-order point".into()),
+            )?;
         let token_version = u64::from_be_bytes(body[60..68].try_into().expect("slice width"));
         let exp_ms = u64::from_be_bytes(body[68..76].try_into().expect("slice width"));
         let nonce = body[76..92].try_into().expect("slice width");

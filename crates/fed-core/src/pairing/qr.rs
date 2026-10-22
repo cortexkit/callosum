@@ -43,6 +43,7 @@ qr_errors! {
     TruncatedVersion => "truncated_version",
     BadVersion => "bad_version",
     TruncatedKey => "truncated_key",
+    SmallOrderKey => "small_order_key",
     TruncatedSecret => "truncated_secret",
     TruncatedExpiry => "truncated_expiry",
     PastExpiry => "past_expiry",
@@ -97,7 +98,11 @@ impl QrPayload {
         if take::<1>(&mut bytes, QrError::TruncatedVersion)? != [1] {
             return Err(QrError::BadVersion);
         }
-        let computer_key = PublicKey(take(&mut bytes, QrError::TruncatedKey)?);
+        // A small-order key is not a key anyone holds: every honest
+        // Diffie-Hellman against it is all zero, so it can never name a real
+        // computer and a scan carrying one is refused outright.
+        let computer_key = PublicKey::try_from_bytes(take(&mut bytes, QrError::TruncatedKey)?)
+            .map_err(|_| QrError::SmallOrderKey)?;
         let secret = take(&mut bytes, QrError::TruncatedSecret)?;
         let expiry_unix = u32::from_be_bytes(take(&mut bytes, QrError::TruncatedExpiry)?);
         if u64::from(expiry_unix) <= now_unix {
@@ -167,32 +172,73 @@ impl QrPayload {
     }
 }
 
-/// Strip characters that can disguise a device or computer name on screen:
-/// controls (including terminal escapes), bidirectional overrides and isolates,
-/// invisible format characters (zero-width spaces and joiners, word joiner,
-/// soft hyphen, byte-order mark, invisible operators, tag characters), and line
-/// or paragraph separators. Without them, "iPhone" and "iPh\u{200B}one" would
-/// look identical in a pairing prompt.
+/// Strip characters that can disguise a device or computer name on screen.
+/// Without this, "iPhone" and "iPh\u{200B}one" would look identical in a
+/// pairing prompt. See [`hides_or_disguises_text`] for the exact set.
 pub fn display_safe(label: &str) -> String {
     label
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}'
-                        | '\u{feff}'
-                        | '\u{fff9}'..='\u{fffb}'
-                        | '\u{e0000}'..='\u{e007f}'
-                )
-        })
+        .filter(|&c| !hides_or_disguises_text(c))
         .collect()
 }
+
+/// True for a character that renders as nothing, or as blank space that is not
+/// a real space, or that reorders, joins or restyles the text around it.
+///
+/// The set is Unicode's own: every control (Cc), format (Cf), line separator
+/// (Zl) and paragraph separator (Zp) character, and every
+/// `Default_Ignorable_Code_Point` (which adds, among others, the combining
+/// grapheme joiner U+034F, the Hangul fillers and variation selectors). The
+/// tables are from Unicode 16.0, written out because the standard library has
+/// no general-category or derived-property lookup. U+2800 BRAILLE PATTERN
+/// BLANK is in neither set but draws as an empty cell, so it is added too.
+fn hides_or_disguises_text(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // General category Cf.
+            '\u{00ad}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+                // General categories Zl and Zp.
+                | '\u{2028}'
+                | '\u{2029}'
+                // Default_Ignorable_Code_Point, where not already above.
+                | '\u{034f}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{2065}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{e0000}'..='\u{e0fff}'
+                // Draws as an empty cell.
+                | '\u{2800}'
+        )
+}
+
+#[cfg(test)]
+mod key_and_label_tests;
 
 // Network byte order is part of the QR contract, not the host's endianness.
 fn decode_port(bytes: [u8; 2]) -> u16 {

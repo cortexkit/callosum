@@ -1154,34 +1154,72 @@ impl Profile {
     /// contradicts it. So the check belongs at boot, against the values actually
     /// in force, rather than in review against what someone meant.
     ///
-    /// The per-peer arm destructures `Peer` WITHOUT `..`, which makes this
-    /// exhaustive by construction: adding a knob fails to compile until its
-    /// author decides whether it is reportable. A comment asking the next person
-    /// to remember would be the very thing this function exists to catch.
+    /// The per-peer arm destructures `Peer` WITHOUT `..`, and so do the
+    /// profile-level and rendezvous arms for `Profile` and `RendezvousConfig`,
+    /// which makes this exhaustive by construction: adding a knob fails to
+    /// compile until its author decides whether it is reportable. A comment
+    /// asking the next person to remember would be the very thing this
+    /// function exists to catch.
     pub fn non_default_settings(&self) -> Vec<NonDefaultSetting> {
+        let Profile {
+            device_key_path: _,
+            listen_addr: _,
+            mdns_advertise,
+            wan_port_mapping,
+            rendezvous,
+            audit_retention_ms,
+            audit_max_rows,
+            peers,
+            expose_profiles: _,
+        } = self;
         let mut out = Vec::new();
-        if self.mdns_advertise != DEFAULT_MDNS_ADVERTISE {
-            out.push(NonDefaultSetting::profile(
-                "mdns_advertise",
-                u64::from(self.mdns_advertise),
-                u64::from(DEFAULT_MDNS_ADVERTISE),
-            ));
+        let flags = [
+            ("mdns_advertise", *mdns_advertise, DEFAULT_MDNS_ADVERTISE),
+            (
+                "wan_port_mapping",
+                *wan_port_mapping,
+                DEFAULT_WAN_PORT_MAPPING,
+            ),
+        ];
+        for (knob, configured, default) in flags {
+            if configured != default {
+                out.push(NonDefaultSetting::profile(
+                    knob,
+                    u64::from(configured),
+                    u64::from(default),
+                ));
+            }
         }
-        if self.audit_retention_ms != DEFAULT_AUDIT_RETENTION_MS {
+        if let Some(RendezvousConfig {
+            account: _,
+            control_url: _,
+            relay_base_url: _,
+            allow_insecure_relay,
+            device_token_path: _,
+        }) = rendezvous
+        {
+            // Off unless the profile says otherwise. When on, relay traffic
+            // may use plain ws://, which is exactly the kind of drill-time
+            // relaxation this report exists to surface.
+            if *allow_insecure_relay {
+                out.push(NonDefaultSetting::profile("allow_insecure_relay", 1, 0));
+            }
+        }
+        if *audit_retention_ms != DEFAULT_AUDIT_RETENTION_MS {
             out.push(NonDefaultSetting::profile(
                 "audit_retention_ms",
-                self.audit_retention_ms,
+                *audit_retention_ms,
                 DEFAULT_AUDIT_RETENTION_MS,
             ));
         }
-        if self.audit_max_rows != DEFAULT_AUDIT_MAX_ROWS {
+        if *audit_max_rows != DEFAULT_AUDIT_MAX_ROWS {
             out.push(NonDefaultSetting::profile(
                 "audit_max_rows",
-                self.audit_max_rows,
+                *audit_max_rows,
                 DEFAULT_AUDIT_MAX_ROWS,
             ));
         }
-        for peer in &self.peers {
+        for peer in peers {
             let Peer {
                 name,
                 public_key: _,
@@ -1267,6 +1305,9 @@ impl Profile {
         self.peers.iter().find(|p| p.public_key == *key)
     }
 }
+
+#[cfg(test)]
+mod non_default_report_tests;
 
 /// The only control-plane path the rendezvous worker serves for websocket
 /// upgrades. A profile may omit it (see [`normalize_control_url`]).
