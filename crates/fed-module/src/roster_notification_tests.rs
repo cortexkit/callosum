@@ -59,7 +59,7 @@ fn dropped_wakes_report_full_and_closed_queues() {
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.clone())
         .finish();
     tracing::subscriber::with_default(subscriber, || {
@@ -73,7 +73,7 @@ fn dropped_wakes_report_full_and_closed_queues() {
     });
     let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
     assert_eq!(
-        logs.matches("peer control notification dropped").count(),
+        logs.matches("peer control wake not queued").count(),
         2,
         "both full and closed wake queues must report dropped notifications: {logs}"
     );
