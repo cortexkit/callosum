@@ -6,8 +6,12 @@
 //!   permit and before any byte is read, a source may hold at most a fixed
 //!   number of connections that have not yet finished (or failed) their
 //!   handshake. This is what stops one source from parking silent connections
-//!   in every shared half-open slot and starving other peers' handshakes.
-//! - **msg1 rate** (fed-wire §11: 6/min, burst 12). A token is charged only
+//!   in every shared half-open slot and starving other peers' handshakes. The
+//!   cap is a small fraction of the process-wide cap, so a few sources cannot
+//!   fill it either, and the listener closes a connection that has sent no
+//!   first record within its preface timeout, so a silent connection holds
+//!   its slots for seconds, not for the whole handshake timeout.
+//! - **msg1 rate** (fed-wire §3.4: 6/min, burst 12). A token is charged only
 //!   when the listener has read the connection's first record, i.e. its
 //!   handshake msg1 (or an unmatched probe preface). An armed matching probe
 //!   is attributed separately, without consuming Noise tokens. A connection that opens
@@ -303,6 +307,9 @@ pub(crate) fn admit_inbound<S>(
 }
 
 #[cfg(test)]
+mod half_open_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::reachability::{ProbeWatch, PROBE_PREFACE_BYTES};
@@ -339,25 +346,29 @@ mod tests {
         (0..count).filter(|_| slot.charge_msg1(now)).count() as u32
     }
 
-    /// At most 8 connections from one source may be half-open at once; the
-    /// 9th is refused, another source is unaffected, and a finished
-    /// connection frees its slot.
+    /// At most `LISTENER_SOURCE_HALF_OPEN_CAP` connections from one source may
+    /// be half-open at once; the next is refused, another source is
+    /// unaffected, and a finished connection frees its slot. (The exact value
+    /// is pinned in `half_open_tests`.)
     #[tokio::test(start_paused = true)]
     async fn half_open_cap_is_per_source() {
-        assert_eq!(LISTENER_SOURCE_HALF_OPEN_CAP, 8);
+        let cap = LISTENER_SOURCE_HALF_OPEN_CAP;
         let limits = production_limits();
         let now = Instant::now();
         let a = v4(198, 51, 100, 1);
         let b = v4(198, 51, 100, 2);
 
-        let mut held: Vec<SourceSlot> = (1..=8)
+        let mut held: Vec<SourceSlot> = (1..=cap)
             .map(|n| {
                 limits
                     .try_open(a, now)
                     .unwrap_or_else(|| panic!("half-open connection {n} is within the cap"))
             })
             .collect();
-        assert!(limits.try_open(a, now).is_none(), "the 9th is refused");
+        assert!(
+            limits.try_open(a, now).is_none(),
+            "the connection over the cap is refused"
+        );
         assert!(
             limits.try_open(b, now).is_some(),
             "another source is unaffected"
@@ -366,13 +377,13 @@ mod tests {
         held.pop();
         assert_eq!(
             limits.half_open(a),
-            7,
+            cap - 1,
             "a finished connection frees its slot"
         );
         assert!(limits.try_open(a, now).is_some());
     }
 
-    /// fed-wire §11: burst 12 msg1s, then one per 10 s (6/min), and one
+    /// fed-wire §3.4: burst 12 msg1s, then one per 10 s (6/min), and one
     /// source's exhaustion does not touch another's bucket.
     #[tokio::test(start_paused = true)]
     async fn msg1_burst_then_refill_per_source() {
@@ -428,7 +439,7 @@ mod tests {
             "an address in another /64 has its own bucket"
         );
         // Half-open slots are shared across the /64 too.
-        let _held: Vec<_> = (0..8)
+        let _held: Vec<_> = (0..LISTENER_SOURCE_HALF_OPEN_CAP)
             .map(|i| {
                 limits
                     .try_open(v6(&format!("2001:db8:9:9::{i}")), now)
