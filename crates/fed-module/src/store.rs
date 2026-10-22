@@ -1333,6 +1333,23 @@ const MIGRATIONS: &[Migration] = &[
             DROP TABLE IF EXISTS vault_push_seal_key;
         ",
     },
+    Migration {
+        version: 46,
+        statements: "
+            CREATE INDEX rdv_join_notices_unacked
+                ON rdv_join_notices (join_event_id) WHERE acked_at_ms IS NULL;
+            CREATE INDEX dedup_ledger_orphan_reservations
+                ON dedup_ledger (peer_fp, incarnation, seq)
+                WHERE state = 'admitted' AND reservation_bytes > 0;
+            -- Outcomes can finish out of sequence, so age cannot be inferred
+            -- from the lowest sequence number in a confirmed interval.
+            CREATE INDEX dedup_ledger_retention_age
+                ON dedup_ledger (peer_fp, incarnation,
+                    COALESCE(recorded_reachable_ms, admitted_reachable_ms), seq, state);
+            DROP INDEX account_standing_by_org;
+            DROP INDEX send_log_compaction_eligible_by_age;
+        ",
+    },
 ];
 
 fn upsert_registry_platform_tx(
@@ -4898,7 +4915,7 @@ pub struct FedStore {
     ledger_epoch: String,
     seq: Mutex<CounterState>,
     generation: Mutex<CounterState>,
-    poisoned_epochs: Mutex<BTreeSet<(String, String)>>,
+    poisoned_epochs: Mutex<BTreeMap<String, BTreeSet<String>>>,
     orphan_releases: Mutex<BTreeSet<LedgerKey>>,
     /// Optional best-effort callback used to wake the process-global audit
     /// retention worker after a committed audit append or relay retention change.
@@ -5027,10 +5044,12 @@ impl FedStore {
         let poisoned_epochs = store.with_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT peer_fp, peer_ledger_epoch FROM peer_epoch_poison")?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-            Ok(rows)
+            let mut epochs = BTreeMap::<String, BTreeSet<String>>::new();
+            for row in stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+                let (peer, epoch) = row?;
+                epochs.entry(peer).or_default().insert(epoch);
+            }
+            Ok(epochs)
         })?;
         // No dispatcher survives store open, so every live reservation left by a
         // prior process is now an orphan. Reading the keys is sufficient: the next
@@ -8841,8 +8860,8 @@ impl FedStore {
             )?;
             let mut stmt = conn.prepare(
                 "SELECT incarnation, seq
-                   FROM send_log
-                  WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
+                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
+                  WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                   ORDER BY seq ASC",
             )?;
             let unsettled_effects = stmt
@@ -9138,20 +9157,31 @@ impl FedStore {
             .map_err(|_| {
                 StoreError::Backend("epoch cache poisoned; durable poison retained".into())
             })?
-            .insert((peer_fp.to_string(), peer_ledger_epoch.to_string()));
+            .entry(peer_fp.to_string())
+            .or_default()
+            .insert(peer_ledger_epoch.to_string());
         Ok(())
     }
 
     pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {
         self.poisoned_epochs.lock().map_or(true, |epochs| {
-            epochs.contains(&(peer_fp.to_string(), peer_ledger_epoch.to_string()))
+            epochs
+                .get(peer_fp)
+                .is_some_and(|peer_epochs| peer_epochs.contains(peer_ledger_epoch))
         })
     }
 
     pub fn poisoned_peer_epochs(&self) -> Result<Vec<(String, String)>, StoreError> {
         self.poisoned_epochs
             .lock()
-            .map(|epochs| epochs.iter().cloned().collect())
+            .map(|epochs| {
+                epochs
+                    .iter()
+                    .flat_map(|(peer, epochs)| {
+                        epochs.iter().map(|epoch| (peer.clone(), epoch.clone()))
+                    })
+                    .collect()
+            })
             .map_err(|_| StoreError::Backend("epoch cache poisoned; reload the store".into()))
     }
 
@@ -10567,14 +10597,14 @@ fn has_eligible_retention_rows(
                    OR m.expired_floor_seq < -1 OR m.confirmed_watermark_seq < -1
                    OR m.reachable_time_ms > 9223372036854775807 - ?2
                    OR (m.reachable_time_ms + ?2 >= ?3 AND (EXISTS (
-                  SELECT 1 FROM dedup_ledger AS d
+                  SELECT 1 FROM dedup_ledger AS d INDEXED BY dedup_ledger_retention_age
                    WHERE d.peer_fp = m.peer_fp AND d.incarnation = m.incarnation
                      AND d.seq <= m.confirmed_watermark_seq
                      AND COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms)
                          <= m.reachable_time_ms + ?2 - ?3
               ) OR EXISTS (
                   SELECT 1 FROM ledger_confirmed_ranges AS r
-                  JOIN dedup_ledger AS d
+                  JOIN dedup_ledger AS d INDEXED BY dedup_ledger_retention_age
                     ON d.peer_fp = r.peer_fp AND d.incarnation = r.incarnation
                    AND d.seq BETWEEN r.from_seq AND r.to_seq
                    WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation
@@ -10626,14 +10656,14 @@ fn eligible_retention_candidates(
     };
     let mut exists_statement = conn.prepare_cached(
         "SELECT EXISTS(
-             SELECT 1 FROM dedup_ledger
-             WHERE peer_fp = ?1 AND incarnation = ?2 AND seq <= ?3
+             SELECT 1 FROM dedup_ledger INDEXED BY dedup_ledger_retention_age
+              WHERE peer_fp = ?1 AND incarnation = ?2 AND seq <= ?3
                AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
          )",
     )?;
     let mut range_statement = conn.prepare_cached(
         "SELECT EXISTS(
-             SELECT 1 FROM dedup_ledger AS d
+             SELECT 1 FROM dedup_ledger AS d INDEXED BY dedup_ledger_retention_age
              JOIN ledger_confirmed_ranges AS r
                ON r.peer_fp = d.peer_fp AND r.incarnation = d.incarnation
               AND d.seq BETWEEN r.from_seq AND r.to_seq
@@ -12419,64 +12449,17 @@ fn carry_forward_exposure_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
 ) -> rusqlite::Result<DurableExposureRecord> {
-    let record = exposure_record_conn(conn, peer_hex)?.unwrap_or(DurableExposureRecord {
-        org_grant_exposure: None,
-        exposure_provenance: ExposureProvenance::Local,
-        exposure_generation: 0,
-        authority_generation: 0,
-    });
-    let exposure_json = record
-        .org_grant_exposure
-        .as_deref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("serialize exposure record: {error}"),
-                )),
-            )
-        })?;
-    let provenance = match record.exposure_provenance {
-        ExposureProvenance::Local => "local",
-        ExposureProvenance::OrgGrant => "org_grant",
-    };
-    let exposure_generation = i64::try_from(record.exposure_generation).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            2,
-            rusqlite::types::Type::Integer,
-            Box::new(counter_error("exposure_generation exceeds SQLite INTEGER")),
-        )
-    })?;
-    let authority_generation = i64::try_from(record.authority_generation).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            3,
-            rusqlite::types::Type::Integer,
-            Box::new(counter_error("authority_generation exceeds SQLite INTEGER")),
-        )
-    })?;
+    // Existing exposure is authority state, not a roster projection to rewrite.
+    // In particular, preserve its stored JSON bytes rather than normalizing them.
     conn.execute(
         "INSERT INTO fed_exposure
             (peer_pubkey_hex, org_grant_exposure, exposure_provenance,
              exposure_generation, authority_generation)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-            org_grant_exposure = excluded.org_grant_exposure,
-            exposure_provenance = excluded.exposure_provenance,
-            exposure_generation = excluded.exposure_generation,
-            authority_generation = excluded.authority_generation",
-        rusqlite::params![
-            peer_hex,
-            exposure_json,
-            provenance,
-            exposure_generation,
-            authority_generation,
-        ],
+         VALUES (?1, NULL, 'local', 0, 0)
+         ON CONFLICT(peer_pubkey_hex) DO NOTHING",
+        rusqlite::params![peer_hex],
     )?;
-    Ok(record)
+    exposure_record_conn(conn, peer_hex)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 fn encode_provenance(provenance: Provenance) -> &'static str {
@@ -15462,7 +15445,7 @@ mod tests {
         store
             .store
             .with_conn(|conn| {
-                assert_eq!(current_schema_version(conn)?, 45);
+                assert_eq!(current_schema_version(conn)? as usize, STORE_SCHEMA_VERSION);
                 assert!(
                     !vault_push_seal_key_table_exists(conn)?,
                     "migration 45 must drop the recorded vault push key"
@@ -15483,14 +15466,14 @@ mod tests {
         // The source must look like a store a schema-44 daemon served, with
         // the identity and migration markers its open wrote, because the
         // import checks those markers. Open it at the current schema, then
-        // rewind the last migration and replay migration 44's table.
+        // remove later migration markers and replay migration 44's table.
         let source = temp_dir("vault-push-key-export");
         drop(FedStore::open(&descriptor(&source)).unwrap());
         let rewind = open_sqlite(&descriptor(&source)).unwrap();
         rewind
             .with_conn(|conn| {
                 conn.execute(
-                    "DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version = 45",
+                    "DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 44",
                     [],
                 )?;
                 conn.execute_batch(MIGRATIONS[43].statements)?;
@@ -15515,7 +15498,7 @@ mod tests {
         restored
             .store
             .with_conn(|conn| {
-                assert_eq!(current_schema_version(conn)?, 45);
+                assert_eq!(current_schema_version(conn)? as usize, STORE_SCHEMA_VERSION);
                 assert!(!vault_push_seal_key_table_exists(conn)?);
                 Ok(())
             })
@@ -16396,6 +16379,10 @@ mod tests {
 
     mod trust_import_regressions {
         include!("store_trust_tests.rs");
+    }
+
+    mod schema_indexes {
+        include!("store_schema_index_tests.rs");
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
@@ -23222,38 +23209,40 @@ mod tests {
              ORDER BY peer_ledger_epoch ASC";
 
         let dir = temp_dir("send-log-compaction-epoch-plan");
+        let legacy_dir = temp_dir("send-log-compaction-epoch-plan-v45");
+        let legacy = open_sqlite(&descriptor(&legacy_dir)).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..45]).unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
-        let (old_plans, new_plans, old_opcodes, new_opcodes) = store
-            .store
-            .with_conn(|conn| {
-                let query_plans = |query: &str| -> rusqlite::Result<Vec<String>> {
-                    let explain = format!("EXPLAIN QUERY PLAN {query}");
-                    let mut statement = conn.prepare(&explain)?;
-                    let rows = statement
-                        .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
-                            row.get::<_, String>(3)
-                        })?
-                        .collect();
-                    rows
-                };
-                let opcodes = |query: &str| -> rusqlite::Result<Vec<String>> {
-                    let explain = format!("EXPLAIN {query}");
-                    let mut statement = conn.prepare(&explain)?;
-                    let rows = statement
-                        .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
-                            row.get::<_, String>(1)
-                        })?
-                        .collect();
-                    rows
-                };
-                Ok((
-                    query_plans(OLD_DISTINCT_QUERY)?,
-                    query_plans(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
-                    opcodes(OLD_DISTINCT_QUERY)?,
-                    opcodes(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
-                ))
-            })
-            .unwrap();
+        let explain = |conn: &rusqlite::Connection| {
+            let query_plans = |query: &str| -> rusqlite::Result<Vec<String>> {
+                let explain = format!("EXPLAIN QUERY PLAN {query}");
+                let mut statement = conn.prepare(&explain)?;
+                let rows = statement
+                    .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect();
+                rows
+            };
+            let opcodes = |query: &str| -> rusqlite::Result<Vec<String>> {
+                let explain = format!("EXPLAIN {query}");
+                let mut statement = conn.prepare(&explain)?;
+                let rows = statement
+                    .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
+                        row.get::<_, String>(1)
+                    })?
+                    .collect();
+                rows
+            };
+            Ok((
+                query_plans(OLD_DISTINCT_QUERY)?,
+                query_plans(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
+                opcodes(OLD_DISTINCT_QUERY)?,
+                opcodes(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
+            ))
+        };
+        let (old_plans, _, old_opcodes, _) = legacy.with_conn(explain).unwrap();
+        let (_, new_plans, _, new_opcodes) = store.store.with_conn(explain).unwrap();
 
         assert!(
             old_plans
@@ -23317,7 +23306,9 @@ mod tests {
         eprintln!("recursive skip-scan EXPLAIN QUERY PLAN: {new_plans:?}");
 
         drop(store);
+        drop(legacy);
         std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(legacy_dir).ok();
     }
 
     #[test]
@@ -24117,7 +24108,7 @@ mod tests {
             })
             .unwrap();
 
-        legacy.migrate("fed", &MIGRATIONS[25..]).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[25..26]).unwrap();
         legacy
             .with_conn(|conn| {
                 let checkpoint: (i64, i64, i64) = conn.query_row(
