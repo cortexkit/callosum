@@ -169,6 +169,73 @@ pub(crate) mod serving {
         }
     }
 
+    /// Channel 1: the close that answers a violation fed-core's session
+    /// driver detects itself: a header or catalog body it cannot parse, or a
+    /// declared length over a cap. fed-wire makes that `bye` best-effort. The
+    /// driver sends it only between outbound frames, so a violation read while
+    /// one of its own frames is still being written (including the flush right
+    /// after the frame's last bytes, which the peer may already have read)
+    /// ends the session without it.
+    ///
+    /// Passes on a `fed_protocol_violation` bye, or on an EOF at a clean frame
+    /// boundary with no further frame read first. A response, truncation,
+    /// reset or silence is not proof that the malformed input was refused.
+    ///
+    /// A violation callosum refuses after the frame was parsed is closed by a
+    /// queued bye, which the driver sends after any frame in flight; those
+    /// vectors keep `typed_close`.
+    pub(crate) async fn best_effort_protocol_violation_close(
+        peer: &mut ConformancePeer,
+        what: &str,
+    ) {
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let mut saw_frame = false;
+        loop {
+            match peer
+                .read(deadline.saturating_duration_since(Instant::now()))
+                .await
+            {
+                ReadOutcome::Bye(code) => {
+                    assert_eq!(code, PROTOCOL_VIOLATION, "{what}");
+                    observe_closed(peer).await;
+                    return;
+                }
+                ReadOutcome::Eof => {
+                    assert!(
+                        peer.eof_was_clean() && !saw_frame,
+                        "{what}: expected protocol violation close, got unclean EOF or an additional frame"
+                    );
+                    return;
+                }
+                ReadOutcome::Frame(frame)
+                    if matches!(frame.header, FedHeader::Keepalive { .. }) =>
+                {
+                    saw_frame = true;
+                }
+                other => panic!("{what}: expected protocol violation close, got {other:?}"),
+            }
+        }
+    }
+
+    /// The same acceptance as `best_effort_protocol_violation_close`, for the
+    /// read `ConformancePeer::partial_body_until_close` returns: a declared
+    /// length over a cap is a violation fed-core's driver detects, so its bye
+    /// is best-effort too. That read skips no frame, so any frame fails.
+    pub(crate) fn assert_best_effort_protocol_violation_outcome(
+        peer: &ConformancePeer,
+        outcome: ReadOutcome,
+        what: &str,
+    ) {
+        match outcome {
+            ReadOutcome::Bye(code) => assert_eq!(code, PROTOCOL_VIOLATION, "{what}"),
+            ReadOutcome::Eof => assert!(
+                peer.eof_was_clean(),
+                "{what}: expected protocol violation close, got unclean EOF"
+            ),
+            other => panic!("{what} was not closed: {other:?}"),
+        }
+    }
+
     pub(crate) fn error_code(body: &[u8]) -> String {
         let value: Value = serde_json::from_slice(body).expect("fed error body is JSON");
         value["code"].as_str().expect("error body code").to_string()

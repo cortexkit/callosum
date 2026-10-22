@@ -13,7 +13,8 @@ use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
 use crate::common::{
     catalog_modules,
     conformance::serving::{
-        self, assert_not_duplicate_after_visible_close, close_session, error_code, next_snapshot,
+        self, assert_best_effort_protocol_violation_outcome,
+        assert_not_duplicate_after_visible_close, close_session, error_code, next_snapshot,
         observe_closed, snapshot_or_close, terminal, tool_call, typed_close, DISPATCH_KIND,
         PARTIAL_READ_TIMEOUT, PEER_KEEPALIVE_MS, PROTOCOL_VIOLATION, READ_TIMEOUT, SETUP_TIMEOUT,
         STUB_RESULT,
@@ -558,7 +559,8 @@ async fn serving_14c_16_catalog_class_a() {
 /// cap is 16 MiB, so the catalog-specific cap is the binding one. The first
 /// plaintext carries the `catalog` header, the declared `body_len` and a
 /// single body byte; the peer reads before writing more; pass only if that
-/// read is the typed close.
+/// read is the close: a typed bye, or a clean EOF, because a violation the
+/// session driver detects gets a best-effort bye.
 ///
 /// - Declared over cap: `body_len` 1 MiB + 1. Negative control on its own
 ///   session: the same construction declaring a small valid catalog body is
@@ -611,18 +613,18 @@ async fn serving_14c_17_catalog_body_cap() {
     let (mut peer, _, _) = dial_established(&rig, hello_params(incarnation, &[])).await;
     assert_eq!(peer.limits_and_features().0, DEFAULT_BODY_CAP, "C22 cap");
     let oversize = vec![b' '; CATALOG_BODY_CAP + 1];
-    match peer
+    // fed-core's frame assembler refuses both declarations below, so their bye
+    // is best-effort: the stimulus can land while the frame read just before
+    // it (the snapshot, or the call response) is still being flushed.
+    let outcome = peer
         .partial_body_until_close(
             &catalog_header(generation + 2),
             &oversize[..1],
             &oversize[1..],
             READ_TIMEOUT,
         )
-        .await
-    {
-        ReadOutcome::Bye(code) => assert_eq!(code, PROTOCOL_VIOLATION),
-        other => panic!("1 MiB + 1 catalog declaration was not closed typed: {other:?}"),
-    }
+        .await;
+    assert_best_effort_protocol_violation_outcome(&peer, outcome, "1 MiB + 1 catalog declaration");
     observe_closed(&mut peer).await;
 
     // §12 case: a 2 MiB catalog declared under the 16 MiB negotiated cap.
@@ -637,18 +639,15 @@ async fn serving_14c_17_catalog_body_cap() {
         .await;
     exposed_call_succeeds(&mut peer, 2).await;
     let two_mib = vec![b' '; 2 * CATALOG_BODY_CAP];
-    match peer
+    let outcome = peer
         .partial_body_until_close(
             &catalog_header(generation + 4),
             &two_mib[..1],
             &two_mib[1..],
             READ_TIMEOUT,
         )
-        .await
-    {
-        ReadOutcome::Bye(code) => assert_eq!(code, PROTOCOL_VIOLATION),
-        other => panic!("2 MiB catalog declaration was not closed typed: {other:?}"),
-    }
+        .await;
+    assert_best_effort_protocol_violation_outcome(&peer, outcome, "2 MiB catalog declaration");
 }
 
 /// §14c 18 — "a sender whose exposure exceeds a Class-A cap emits a

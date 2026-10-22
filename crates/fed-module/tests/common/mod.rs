@@ -9,6 +9,7 @@ pub(crate) mod binary_cache;
 pub(crate) mod conformance;
 pub(crate) mod conformance_peer;
 pub(crate) mod modeflip;
+pub(crate) mod rig_report;
 pub(crate) mod serving_peer;
 
 #[cfg(test)]
@@ -65,6 +66,10 @@ pub(crate) struct DaemonRig {
     pub(crate) connection_file: PathBuf,
     cleanup: bool,
     process_group: Option<u32>,
+    /// Where a failing rig's post-mortem goes. `None` prints it to stdout,
+    /// which libtest shows under the failing test's name; the rig's own tests
+    /// collect it here instead to check what was reported.
+    report_sink: Option<std::sync::Arc<Mutex<Vec<String>>>>,
 }
 
 impl DaemonRig {
@@ -126,6 +131,13 @@ impl Drop for DaemonRig {
         // Drop cannot await on a possibly current-thread runtime. Reap the
         // owned process group synchronously as a fallback; never delete a rig
         // while its daemon or supervised descendants can still write there.
+        let panicking = std::thread::panicking();
+        // List the rig's processes before teardown signals them: afterwards
+        // there is nothing left to show which of them was still running.
+        let processes = match (panicking, self.process_group) {
+            (true, Some(group)) => Some(rig_report::process_listing(group)),
+            _ => None,
+        };
         if self.process_group.is_some() {
             self.signal_group("-TERM");
             for signal in ["-TERM", "-KILL"] {
@@ -154,7 +166,17 @@ impl Drop for DaemonRig {
         // A failing test keeps its rig: the daemon's and callosum's logs live
         // under it, and they are the only record of why a session closed or
         // a module did not come up.
-        if std::thread::panicking() {
+        if panicking {
+            // On a disposable build server the kept rig is deleted with the
+            // job, so the report carries the logs into the test output.
+            let report = rig_report::failure_report(&self.rig, processes.as_deref());
+            match &self.report_sink {
+                Some(sink) => sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(report),
+                None => println!("{report}"),
+            }
             eprintln!("test failed; daemon rig kept at {}", self.rig.display());
         } else if self.cleanup {
             let _ = std::fs::remove_dir_all(&self.rig);
@@ -250,12 +272,31 @@ pub(crate) async fn start_daemon_in_with_env(
     // has no POSIX process groups; its non-ignored suite never starts this rig.
     #[cfg(unix)]
     command.process_group(0);
+    // The daemon's stderr goes to a file in the rig, appended across
+    // replacements, so a failing test's post-mortem can show it beside the
+    // daemon's log instead of it interleaving with every parallel test.
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(rig.join(rig_report::DAEMON_STDERR_FILE))
+        .expect("open daemon stderr capture");
     let child = command
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()
         .expect("spawn subc-core");
+    // Own the process group from here on, so a failure while waiting for the
+    // connection file also tears the group down and reports the rig.
+    let process_group = child.id();
+    let daemon = DaemonRig {
+        child,
+        rig,
+        connection_file: connection_file.clone(),
+        cleanup: true,
+        process_group,
+        report_sink: None,
+    };
 
     loop {
         if connection_file.exists() {
@@ -283,14 +324,6 @@ pub(crate) async fn start_daemon_in_with_env(
         // Space connection attempts so concurrent rigs do not busy-spin during startup.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let process_group = child.id();
-    let daemon = DaemonRig {
-        child,
-        rig,
-        connection_file,
-        cleanup: true,
-        process_group,
-    };
     if subc_jsonc["modules"].get("callosum").is_some() {
         wait_for_callosum_listener(&daemon, deadline.saturating_duration_since(Instant::now()))
             .await;
@@ -954,6 +987,7 @@ mod lifecycle_tests {
             connection_file: rig.join("connection"),
             cleanup: false,
             process_group,
+            report_sink: None,
         };
         assert!(
             daemon.group_alive(),
@@ -966,6 +1000,99 @@ mod lifecycle_tests {
             "a reaped, empty process group must read as gone"
         );
         daemon.process_group = None;
+    }
+
+    /// A failing rig's logs are otherwise lost with a disposable build
+    /// server. A failing rig must put their tails and its live processes in
+    /// the test output; a passing rig must report nothing and delete itself.
+    #[tokio::test]
+    async fn failing_rig_reports_logs_and_processes_and_a_passing_rig_reports_nothing() {
+        for fail in [true, false] {
+            let rig = unique_temp_dir("rig-report");
+            let write_log = |relative: &str, label: &str, lines: usize| {
+                let path = rig.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let text: String = (0..lines)
+                    .map(|i| format!("{label} line {i:04}\n"))
+                    .collect();
+                std::fs::write(path, text).unwrap();
+            };
+            write_log(
+                "data/cortexkit/callosum/logs/callosum.2026-01-01.log",
+                "callosum",
+                300,
+            );
+            write_log("data/cortexkit/run/logs/subc.2026-01-01.log", "subc", 300);
+            write_log(
+                "data/cortexkit/run/logs/callosum.stderr.log",
+                "module stderr",
+                5,
+            );
+            write_log(rig_report::DAEMON_STDERR_FILE, "daemon stderr", 5);
+            let child = Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            let sink = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let daemon = DaemonRig {
+                child,
+                rig: rig.clone(),
+                connection_file: rig.join("connection"),
+                cleanup: true,
+                process_group: Some(pid),
+                report_sink: Some(sink.clone()),
+            };
+            // The rig is dropped while its task unwinds, as in a failing test.
+            let outcome = tokio::spawn(async move {
+                let _daemon = daemon;
+                assert!(!fail, "deliberate rig failure for the report test");
+            })
+            .await;
+            assert_eq!(outcome.is_err(), fail);
+            let reports = sink.lock().unwrap().clone();
+            if !fail {
+                assert!(
+                    reports.is_empty(),
+                    "a passing rig must not report: {reports:?}"
+                );
+                assert!(!rig.exists(), "a passing rig must be deleted");
+                continue;
+            }
+            assert_eq!(reports.len(), 1, "a failing rig reports once");
+            let report = &reports[0];
+            // Listed before teardown, so the still-running process appears.
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.starts_with(&pid.to_string()) && line.contains("sleep 30")),
+                "report must list the rig's live process {pid}:\n{report}"
+            );
+            for wanted in [
+                "callosum line 0299",
+                "callosum line 0100",
+                "subc line 0299",
+                "module stderr line 0004",
+                "daemon stderr line 0004",
+            ] {
+                assert!(
+                    report.contains(wanted),
+                    "report must contain {wanted:?}:\n{report}"
+                );
+            }
+            // Bounded: only the last 200 lines of a fleet log.
+            assert!(
+                !report.contains("callosum line 0099"),
+                "report must be bounded:\n{report}"
+            );
+            let callosum = report.find("callosum.2026-01-01.log").unwrap();
+            let subc = report.find("subc.2026-01-01.log").unwrap();
+            assert!(callosum < subc, "callosum's log prints first:\n{report}");
+            assert!(rig.exists(), "a failing rig must be kept");
+            std::fs::remove_dir_all(&rig).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1011,6 +1138,7 @@ while True: signal.pause()
             connection_file: rig.join("connection"),
             cleanup: false,
             process_group,
+            report_sink: None,
         };
         // The grandchild sleeps before writing its marker, so a shutdown that
         // returns when only the direct child has exited is seen here. Without

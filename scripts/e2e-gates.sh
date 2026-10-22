@@ -15,6 +15,25 @@ subc_target="${CALLOSUM_SUBC_TARGET_DIR:-$subc_root/target}"
 export CALLOSUM_OPERATOR_TEST_DAEMON="$subc_target/debug/ck-subc-under-test"
 run_gate operator-test-daemon cargo build --locked --manifest-path "$subc_root/Cargo.toml" \
     --target-dir "$subc_target" -p subc-core --features test-support --bin ck-subc-under-test || :
+# The test gates keep their temporary files in RAM on Linux. The build server
+# is shared, and its disk was starved in measured runs: IO pressure "full" at
+# 16-27% (every task on the host stalled on IO that share of the time), and
+# callosum stuck in uninterruptible disk wait for 24-27 s inside its first
+# store open, the fsynced migration chain, so it never bound its listener
+# within the rig's setup budget. Rig directories, their SQLite stores and logs,
+# and the published ckdev binaries all live under TMPDIR, so a tmpfs TMPDIR
+# takes the starved disk out of the rigs' startup. The builds above keep the
+# job's own TMPDIR.
+rig_tmp=""
+if [[ "$(uname -s)" == Linux && -d /dev/shm && -w /dev/shm ]] &&
+    [[ "$(stat -f -c %T /dev/shm 2>/dev/null)" == tmpfs ]]; then
+    rig_tmp="$(mktemp -d /dev/shm/callosum-e2e.XXXXXX)" || rig_tmp=""
+fi
+if [[ -n "$rig_tmp" ]]; then
+    trap 'rm -rf "$rig_tmp"' EXIT
+    export TMPDIR="$rig_tmp"
+    echo "test gates TMPDIR: $rig_tmp (tmpfs)"
+fi
 run_gate two-daemon cargo test --locked -p fed-module --test it -- --ignored two_daemon_e2e:: || :
 run_gate identity-read cargo test --locked -p fed-module --test identity_read_e2e -- --ignored || :
 for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \

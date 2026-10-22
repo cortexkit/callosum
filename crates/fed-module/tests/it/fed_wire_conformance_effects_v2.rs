@@ -26,8 +26,9 @@ use crate::common::{
     conformance::{
         effects::{self, error_code, pump_until, CALL_DEADLINE_MS},
         serving::{
-            assert_not_duplicate_after_visible_close, observe_closed, snapshot_or_close,
-            typed_close, PROTOCOL_VIOLATION, READ_TIMEOUT, SETUP_TIMEOUT, STUB_RESULT,
+            assert_not_duplicate_after_visible_close, best_effort_protocol_violation_close,
+            observe_closed, snapshot_or_close, typed_close, PROTOCOL_VIOLATION, READ_TIMEOUT,
+            SETUP_TIMEOUT, STUB_RESULT,
         },
     },
     serving_peer::ServingPeerRig,
@@ -179,6 +180,16 @@ async fn assert_protocol_close(mut peer: ConformancePeer, header: &[u8], what: &
     let code = typed_close(&mut peer).await;
     assert_eq!(code, PROTOCOL_VIOLATION, "{what}");
     observe_closed(&mut peer).await;
+}
+
+/// As `assert_protocol_close`, for a frame fed-core's header parser rejects.
+/// The session driver detects that violation itself, and its bye is
+/// best-effort: a frame of the daemon's still being flushed when the
+/// stimulus is read ends the session with a clean EOF instead.
+async fn assert_best_effort_protocol_close(mut peer: ConformancePeer, header: &[u8], what: &str) {
+    peer.keepalives_during_hold(false);
+    peer.send_frame(header, &[]).await;
+    best_effort_protocol_violation_close(&mut peer, what).await;
 }
 
 // ---- readers ---------------------------------------------------------------
@@ -709,7 +720,10 @@ async fn effects_v2_confirmed_ranges() {
 /// The keepalive arm is sent twice. Populated, it exercises the runtime's
 /// feature gate. Empty (`[]`), it is refused as well, but by the header
 /// parser: §8.8 requires 1 to 64 ranges, so an empty array is malformed on
-/// any session and never reaches the feature gate over the wire.
+/// any session and never reaches the feature gate over the wire. A violation
+/// the parser finds gets a best-effort bye, so that arm also accepts a clean
+/// EOF. The other two arms are refused by the runtime, whose bye is always
+/// sent, and still require it.
 ///
 /// MUTATION: remove the effects-v2 check on keepalive `confirmed_effects`
 /// in the runtime; the populated arm is then accepted and no close arrives.
@@ -759,7 +773,8 @@ async fn effects_v1_session_refuses_v2_fields() {
     .await;
     assert_session_survives(&mut peer, &mut log, INCARNATION_B, 1).await;
     let empty = serde_json::to_vec(&json!({"type": "keepalive", "confirmed_effects": []})).unwrap();
-    assert_protocol_close(peer, &empty, "an empty confirmed_effects array is refused").await;
+    assert_best_effort_protocol_close(peer, &empty, "an empty confirmed_effects array is refused")
+        .await;
 
     let peer = established(
         effects::dial_effects(&rig, effects::effects_hello(INCARNATION_C, 16 * MIB)).await,

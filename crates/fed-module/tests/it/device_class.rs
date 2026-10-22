@@ -320,6 +320,11 @@ async fn assert_session_stamp(
     )
     .await;
     peer.hello().await;
+    // This peer advertised a 1 s keepalive interval, and the daemon closes a
+    // peer silent for three intervals as stale, with no bye. Keep the
+    // promise while the probe is answered: a loaded host can take longer
+    // than 3 s to route the call, and the close would then read as an EOF.
+    peer.keepalives_during_hold(true);
     peer.call(
         1,
         "class-probe",
