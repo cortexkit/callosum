@@ -12955,7 +12955,7 @@ impl PeerLink {
                 let _ =
                     entry
                         .reply
-                        .send(OutboundReply::RotationError(subc_protocol::ErrorBody::new(
+                        .send(OutboundReply::SentCallLost(subc_protocol::ErrorBody::new(
                             "fed_partition".to_string(),
                             "session to origin peer lost before terminal".to_string(),
                         )));
@@ -12974,13 +12974,16 @@ impl PeerLink {
             if effect.mutating {
                 pending.insert(effect_ref, effect);
             } else {
-                let _ =
-                    effect
-                        .reply
-                        .send(OutboundReply::LocalError(subc_protocol::ErrorBody::new(
-                            "fed_partition".to_string(),
-                            "session to origin peer lost before terminal".to_string(),
-                        )));
+                let error = subc_protocol::ErrorBody::new(
+                    "fed_partition".to_string(),
+                    "session to origin peer lost before terminal".to_string(),
+                );
+                let reply = if effect.written_on.get().is_some() {
+                    OutboundReply::SentCallLost(error)
+                } else {
+                    OutboundReply::LocalError(error)
+                };
+                let _ = effect.reply.send(reply);
             }
         }
         drop(pending);
@@ -16365,7 +16368,7 @@ enum OutboundReply {
     Terminal(OutboundTerminal),
     Recovery(RecoverySettlement),
     LocalError(subc_protocol::ErrorBody),
-    RotationError(subc_protocol::ErrorBody),
+    SentCallLost(subc_protocol::ErrorBody),
 }
 
 #[derive(Clone)]
@@ -19925,14 +19928,10 @@ impl ReexportHandler {
                                 ),
                             }
                         }
-                        OutboundReply::RotationError(error_body) => {
-                            // `complete_rotation` sends this only to pure-call
-                            // waiters whose call was already on the wire. The peer
-                            // keeps no record of pure-call outcomes, so the caller
-                            // cannot ask later; the error names the lost call by
-                            // its `[effect:inc:seq]` so it can be matched to what
-                            // the peer may have run (conformance test
-                            // `origin_rotation_open_pure_call_discloses_effect_once`).
+                        OutboundReply::SentCallLost(error_body) => {
+                            // The peer keeps no record of pure-call outcomes, so
+                            // a sent call lost to session close or rotation must
+                            // name its effect to identify what the peer may have run.
                             self.ambiguous_error(true, &effect, &error_body.code, &error_body.message)
                         }
                         OutboundReply::LocalError(error_body) => {
@@ -20577,6 +20576,9 @@ mod tests {
     }
     mod pure_call_terminal {
         include!("pure_call_terminal_tests.rs");
+    }
+    mod pure_call_session_loss {
+        include!("pure_call_session_loss_tests.rs");
     }
     mod peer_dial_liveness {
         include!("peer_dial_liveness_tests.rs");
@@ -32811,7 +32813,7 @@ mod tests {
         link.complete_rotation().await;
         link.complete_rotation().await;
         assert!(
-            matches!(replies[0].1.try_recv(), Ok(OutboundReply::RotationError(body)) if body.code == "fed_partition")
+            matches!(replies[0].1.try_recv(), Ok(OutboundReply::SentCallLost(body)) if body.code == "fed_partition")
         );
         assert!(
             replies[1].1.try_recv().is_err(),

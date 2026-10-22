@@ -544,6 +544,7 @@ async fn origin_4_2_keepalive_loss_pure() {
             !call_records(log).is_empty()
         })
         .await;
+    let effect = call_records(&log)[0].1.clone();
     let call_index = log.iter().position(|r| matches!(&r.event, WireEvent::Received(f) if matches!(f.header, FedHeader::Call { .. }))).unwrap();
     let live = fixture
         .peer
@@ -616,13 +617,12 @@ async fn origin_4_2_keepalive_loss_pure() {
         "OC: pure lost session"
     );
     let message = String::from_utf8_lossy(&terminal.body);
-    // A reaped provider can force-cancel before the dropped-reply path runs
-    // (runtime.rs:15141-15146 versus :15225). Either message means the pure
-    // call's outcome is unknown; the protocol requires the partition code.
+    // The peer received the call but retains no outcome to recover later.
+    // The local partition error must identify what it may have run.
     assert!(message.contains("fed_partition"), "OC: {message}");
     assert!(
-        !message.contains("[effect:"),
-        "OC: pure call acquired an effect suffix: {message}"
+        message.contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "OC: sent pure call lost its effect suffix: {message}"
     );
     let (root, keys) = fixture.stop().await;
     let _ = std::fs::remove_dir_all(root);

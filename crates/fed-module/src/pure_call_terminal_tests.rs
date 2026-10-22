@@ -72,7 +72,7 @@ async fn rotation_error_on_pure_call_discloses_its_effect() {
 
     let (rotation_tx, rotation_rx) = oneshot::channel();
     rotation_tx
-        .send(OutboundReply::RotationError(subc_protocol::ErrorBody::new(
+        .send(OutboundReply::SentCallLost(subc_protocol::ErrorBody::new(
             "fed_partition".to_string(),
             "session to origin peer lost before terminal".to_string(),
         )))
