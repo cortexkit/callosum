@@ -7873,7 +7873,7 @@ impl FedStore {
     pub fn rdv_tombstoned_many(
         &self,
         pubkeys: &[PublicKey],
-    ) -> Result<Vec<(PublicKey, Result<bool, StoreError>)>, StoreError> {
+    ) -> Result<RdvTombstoneLookups, StoreError> {
         if pubkeys.is_empty() {
             return Ok(Vec::new());
         }
@@ -13227,6 +13227,9 @@ fn stored_key_record(keys: BTreeMap<String, VersionedKey>) -> rusqlite::Result<O
         .map(Some)
         .map_err(|error| counter_error(&format!("stored peer keys: {error}")))
 }
+/// Per-key answers from [`FedStore::rdv_tombstoned_many`], in input order.
+pub type RdvTombstoneLookups = Vec<(PublicKey, Result<bool, StoreError>)>;
+
 #[cfg(test)]
 thread_local! {
     /// Connection checkouts made by the public tombstone lookups on this thread;
