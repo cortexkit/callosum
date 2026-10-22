@@ -334,8 +334,8 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "qr_credential_selector",
     "rdv_candidates",
     "rdv_registry_platform",
-    "rdv_join_notices",
     "rdv_ack_outbox",
+    "rdv_join_notices",
     "rdv_pairing_windows",
     "rdv_pairing_ceremonies",
     "rdv_relay_attempts",
@@ -2251,7 +2251,6 @@ fn parse_roster_retirement_journal(raw: &str) -> Result<Vec<RosterJournalEntry>,
     Ok(entries)
 }
 
-#[cfg(any(windows, test))]
 fn read_locked_roster_retirement_journal(
     file: &mut File,
     store_dir: &Path,
@@ -2280,18 +2279,35 @@ fn read_locked_roster_retirement_journal(
 fn ensure_roster_retirement_journal(store_dir: &Path) -> Result<(), StoreError> {
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
     if journal_path.exists() {
+        restrict_roster_retirement_journal_permissions(&journal_path)?;
         return Ok(());
     }
-    let file = OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .open(&journal_path)
-        .map_err(|error| {
-            StoreError::Backend(format!(
-                "create roster retirement journal '{}': {error}",
-                journal_path.display()
-            ))
-        })?;
+    let Some(file) = create_roster_retirement_journal_file(&journal_path, |path| {
+        let mut options = OpenOptions::new();
+        options.create_new(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    })?
+    else {
+        // Another creator won after the existence check. Its new file is the
+        // empty journal this call was responsible for ensuring.
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| {
+                StoreError::Backend(format!(
+                    "restrict roster retirement journal '{}': {error}",
+                    journal_path.display()
+                ))
+            })?;
+    }
     file.sync_all().map_err(|error| {
         StoreError::Backend(format!(
             "fsync roster retirement journal '{}': {error}",
@@ -2306,24 +2322,80 @@ fn ensure_roster_retirement_journal(store_dir: &Path) -> Result<(), StoreError> 
     Ok(())
 }
 
+fn restrict_roster_retirement_journal_permissions(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let metadata = fs::symlink_metadata(path).map_err(|error| {
+            StoreError::Backend(format!(
+                "inspect roster retirement journal '{}': {error}",
+                path.display()
+            ))
+        })?;
+        if !metadata.file_type().is_file() {
+            return Err(StoreError::Backend(format!(
+                "roster retirement journal '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+                StoreError::Backend(format!(
+                    "restrict roster retirement journal '{}': {error}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn create_roster_retirement_journal_file(
+    journal_path: &Path,
+    create: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> Result<Option<File>, StoreError> {
+    match create(journal_path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(StoreError::Backend(format!(
+            "create roster retirement journal '{}': {error}",
+            journal_path.display()
+        ))),
+    }
+}
+
 fn roster_retirement_journal_open_options(read_access: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
     options.create(true).append(true).read(read_access);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     options
 }
 
 fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, StoreError> {
-    fs::create_dir_all(store_dir).map_err(|error| {
-        StoreError::Backend(format!(
-            "create store directory '{}' for journal: {error}",
-            store_dir.display()
-        ))
-    })?;
+    let store_path = store_dir.join("store.db");
+    if !store_path.exists() {
+        return Err(trust_error(format!(
+            "the fed store {} does not exist; start the daemon once to create and migrate it before pairing",
+            store_path.display()
+        )));
+    }
+    ensure_roster_retirement_journal(store_dir)?;
+    lock_roster_retirement_journal_file(store_dir)
+}
+
+fn lock_roster_retirement_journal_file(store_dir: &Path) -> Result<File, StoreError> {
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
     // Windows LockFileEx needs GENERIC_READ or GENERIC_WRITE; append-only
-    // handles have neither. Add read access there without changing append
-    // placement, locking, or the Unix handle's access flags.
-    let file = roster_retirement_journal_open_options(cfg!(windows))
+    // handles have neither. Read access is also needed to import the journal
+    // through the same locked handle on every platform.
+    let file = roster_retirement_journal_open_options(true)
         .open(&journal_path)
         .map_err(|error| {
             StoreError::Backend(format!(
@@ -2341,7 +2413,8 @@ fn append_roster_retirement_journal(
     store_dir: &Path,
     entry: &RosterJournalEntry,
 ) -> Result<(), StoreError> {
-    let mut file = lock_roster_retirement_journal(store_dir)?;
+    ensure_roster_retirement_journal(store_dir)?;
+    let mut file = lock_roster_retirement_journal_file(store_dir)?;
     append_locked_roster_retirement_journal(&mut file, entry)
 }
 
@@ -2537,6 +2610,33 @@ fn check_trust_document_machine(
     )))
 }
 
+#[cfg(test)]
+type TrustImportAfterEmptyCheckHook = (std::path::PathBuf, Box<dyn FnOnce() + Send + 'static>);
+
+#[cfg(test)]
+static TRUST_IMPORT_AFTER_EMPTY_CHECK_HOOK: Mutex<Option<TrustImportAfterEmptyCheckHook>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn run_trust_import_after_empty_check_hook(store_directory: &Path) {
+    let hook = {
+        let mut pending = TRUST_IMPORT_AFTER_EMPTY_CHECK_HOOK
+            .lock()
+            .expect("trust-import test hook mutex poisoned");
+        if pending
+            .as_ref()
+            .is_some_and(|(directory, _)| directory == store_directory)
+        {
+            pending.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, hook)) = hook {
+        hook();
+    }
+}
+
 /// Import a validated trust document into a never-served canonical store directory.
 ///
 /// `local_machine_id` is the importing machine's id from the daemon's file, or
@@ -2560,9 +2660,6 @@ pub fn import_trust_document(
     })?;
     let store_path = store_directory.join("store.db");
     preflight_target(&store_path)?;
-
-    // Read and validate the roster retirement journal if present before any write.
-    let journal_entries = read_roster_retirement_journal(store_directory)?;
 
     let own_lease_filename = trust_store_lease_filename();
     let shared_leases = shared_lease_files(
@@ -2603,12 +2700,19 @@ pub fn import_trust_document(
         )),
         other => other,
     })?;
-    check_never_restore_empty_conn(&store)?;
-    check_trust_tables_empty_conn(&store)?;
+    // Pairing holds this same journal lock through its roster commit. Keeping
+    // it until this import is verified prevents a pairing row from appearing
+    // between the empty-target check and the imported snapshot's commit.
+    let mut journal = lock_roster_retirement_journal(store_directory)?;
+    let journal_entries = read_locked_roster_retirement_journal(&mut journal, store_directory)?;
 
     let (retirements_reapplied, retired_keys) = store.store.with_conn(|connection| {
         let transaction =
             rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+        check_never_restore_empty_conn(&transaction)?;
+        check_trust_tables_empty_conn(&transaction)?;
+        #[cfg(test)]
+        run_trust_import_after_empty_check_hook(store_directory);
         delete_ephemeral_tables(&transaction)?;
         insert_trust_tables(&transaction, &prepared)?;
 
@@ -2722,27 +2826,24 @@ pub fn import_trust_document(
     })
 }
 
-fn check_never_restore_empty_conn(store: &FedStore) -> Result<(), StoreError> {
-    match store.store.with_conn(nonempty_never_restore_table)? {
-        Some(table) => Err(trust_error(format!(
+fn check_never_restore_empty_conn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    match nonempty_never_restore_table(conn)? {
+        Some(table) => Err(rusqlite::Error::InvalidParameterName(format!(
             "target never-restore table '{table}' is not empty"
         ))),
         None => Ok(()),
     }
 }
 
-/// Re-checks the trust gate under the write handle.
+/// Reject an import target that already has rows in a trust table.
 ///
-/// `preflight_target` reads the target before the lease exists, so between
-/// that read and `FedStore::open` acquiring the lease, a SHORT-LIVED writer
-/// can commit trust: the pairing ceremony takes the lease, writes a roster
-/// row and exits, which is a window a daemon-liveness check cannot see
-/// because no daemon is running. A roster row landing there re-opens the
-/// union hazard the preflight gate exists to close, for a key that cannot
-/// collide. Holding the lease is what makes this read final.
-fn check_trust_tables_empty_conn(store: &FedStore) -> Result<(), StoreError> {
-    match store.store.with_conn(nonempty_trust_table)? {
-        Some(table) => Err(already_holds_trust_error(table)),
+/// The importer calls this with its `BEGIN IMMEDIATE` transaction so no writer
+/// can change the checked state before the imported snapshot commits.
+fn check_trust_tables_empty_conn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    match nonempty_trust_table(conn)? {
+        Some(table) => Err(rusqlite::Error::InvalidParameterName(
+            already_holds_trust_error(table).to_string(),
+        )),
         None => Ok(()),
     }
 }
@@ -16108,6 +16209,7 @@ mod tests {
         );
         drop(file);
 
+        std::fs::write(dir.join("store.db"), b"").unwrap();
         let mut file = lock_roster_retirement_journal(&dir).unwrap();
         file.write_all(b"last\n").unwrap();
         file.sync_all().unwrap();
@@ -16242,6 +16344,10 @@ mod tests {
 
     mod tombstone_append {
         include!("store_tombstone_tests.rs");
+    }
+
+    mod trust_import_regressions {
+        include!("store_trust_tests.rs");
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {

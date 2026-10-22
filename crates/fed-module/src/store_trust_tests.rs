@@ -1,0 +1,256 @@
+use super::*;
+use std::{
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+fn exported_empty_trust_document(tag: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let source = temp_dir(tag);
+    drop(FedStore::open(&descriptor(&source)).unwrap());
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    (source, artifact.bytes)
+}
+
+fn seed_join_notice(dir: &std::path::Path, with_outbox: bool) {
+    let store = FedStore::open(&descriptor(dir)).unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO rdv_join_notices
+                     (join_event_id, device_pubkey, device_name, platform, issued_at_ms)
+                 VALUES ('notice-1', ?1, 'Phone', 'macOS', '1')",
+                ["a1".to_owned() + &"00".repeat(31)],
+            )?;
+            if with_outbox {
+                conn.execute(
+                    "INSERT INTO rdv_ack_outbox (join_event_id, requested_at_ms)
+                     VALUES ('notice-1', 1)",
+                    [],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn ephemeral_notice_counts(dir: &std::path::Path) -> (i64, i64) {
+    let store = FedStore::open(&descriptor(dir)).unwrap();
+    let counts = store
+        .store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM rdv_join_notices),
+                        (SELECT COUNT(*) FROM rdv_ack_outbox)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap();
+    drop(store);
+    counts
+}
+
+fn insert_pending_roster_row(conn: &rusqlite::Connection, peer: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO roster
+             (peer_pubkey_hex, provenance, roster_version, device_epoch)
+         VALUES (?1, 'local_pending', 1, '0')",
+        [peer],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn trust_import_serializes_pairing_across_check_and_commit() {
+    let (source, document) = exported_empty_trust_document("trust-import-pair-lock-source");
+    let target = temp_dir("trust-import-pair-lock-target");
+    drop(FedStore::open(&descriptor(&target)).unwrap());
+    let setup = rusqlite::Connection::open(target.join("store.db")).unwrap();
+    let journal_mode: String = setup
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    drop(setup);
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let hook_target = target.clone();
+    *TRUST_IMPORT_AFTER_EMPTY_CHECK_HOOK.lock().unwrap() = Some((
+        hook_target,
+        Box::new(move || {
+            checked_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        }),
+    ));
+
+    let import_target = target.clone();
+    let import_thread = thread::spawn(move || import_trust_document(&document, &import_target, None));
+    checked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("import must reach its empty-target check");
+
+    // This uncoordinated writer proves the check's SQLite transaction already
+    // owns the write reservation while import pauses after checking emptiness.
+    let direct_peer = DeviceKeypair::generate().unwrap().public().to_hex();
+    let direct = rusqlite::Connection::open(target.join("store.db")).unwrap();
+    direct.busy_timeout(Duration::ZERO).unwrap();
+    let direct_write = insert_pending_roster_row(&direct, &direct_peer);
+    let direct_writer_was_blocked = matches!(
+        direct_write.as_ref().err(),
+        Some(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(
+                error.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    );
+    drop(direct);
+
+    // The real pairing paths take this journal lock before their SQLite write.
+    // They cannot commit a roster row until import finishes verification.
+    let paired_peer = DeviceKeypair::generate().unwrap().public().to_hex();
+    let pairing_target = target.clone();
+    let paired_peer_for_thread = paired_peer.clone();
+    let (pair_attempt_tx, pair_attempt_rx) = mpsc::channel();
+    let (pair_result_tx, pair_result_rx) = mpsc::channel();
+    let pairing_thread = thread::spawn(move || {
+        pair_attempt_tx.send(()).unwrap();
+        let result = (|| -> Result<(), String> {
+            let _journal = lock_roster_retirement_journal(&pairing_target)
+                .map_err(|error| error.to_string())?;
+            let mut conn = rusqlite::Connection::open(pairing_target.join("store.db"))
+                .map_err(|error| error.to_string())?;
+            let transaction = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            insert_pending_roster_row(&transaction, &paired_peer_for_thread)
+                .map_err(|error| error.to_string())?;
+            transaction.commit().map_err(|error| error.to_string())
+        })();
+        pair_result_tx.send(result).unwrap();
+    });
+    pair_attempt_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pairing writer must attempt the journal lock");
+    let pair_result_while_import_locked =
+        pair_result_rx.recv_timeout(Duration::from_millis(50)).ok();
+
+    resume_tx.send(()).unwrap();
+    let import_result = import_thread.join().unwrap();
+    let pairing_waited_for_import = pair_result_while_import_locked.is_none();
+    let pair_result = match pair_result_while_import_locked {
+        Some(result) => result,
+        None => pair_result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pairing writer must finish after import releases the journal lock"),
+    };
+    pairing_thread.join().unwrap();
+
+    assert!(
+        direct_writer_was_blocked,
+        "the empty check and import write must share an IMMEDIATE transaction; got {direct_write:?}"
+    );
+    assert!(
+        pairing_waited_for_import,
+        "pairing must wait while import holds the retirement journal lock"
+    );
+    assert!(
+        import_result.is_ok(),
+        "the import must verify and commit before pairing can add its row: {import_result:?}"
+    );
+    assert!(pair_result.is_ok(), "serialized pairing should commit: {pair_result:?}");
+
+    let store = FedStore::open(&descriptor(&target)).unwrap();
+    let rows = store
+        .store
+        .with_conn(|conn| {
+            let paired: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1)",
+                [&paired_peer],
+                |row| row.get(0),
+            )?;
+            let direct: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1)",
+                [&direct_peer],
+                |row| row.get(0),
+            )?;
+            Ok((paired, direct))
+        })
+        .unwrap();
+    assert_eq!(rows, (true, false));
+    drop(store);
+    std::fs::remove_dir_all(source).ok();
+    std::fs::remove_dir_all(target).ok();
+}
+
+#[test]
+fn probe_f05_04_import_over_pending_ack_outbox() {
+    let (source, document) = exported_empty_trust_document("f05-04-source");
+
+    let notice_only = temp_dir("f05-04-notice-only");
+    seed_join_notice(&notice_only, false);
+    assert!(import_trust_document(&document, &notice_only, None).is_ok());
+    assert_eq!(ephemeral_notice_counts(&notice_only), (0, 0));
+
+    let pending_ack = temp_dir("f05-04-pending-ack");
+    seed_join_notice(&pending_ack, true);
+    import_trust_document(&document, &pending_ack, None)
+        .expect("child ack-outbox rows must be deleted before their join notices");
+    assert_eq!(ephemeral_notice_counts(&pending_ack), (0, 0));
+
+    std::fs::remove_dir_all(source).ok();
+    std::fs::remove_dir_all(notice_only).ok();
+    std::fs::remove_dir_all(pending_ack).ok();
+}
+
+#[test]
+fn racing_journal_creator_is_treated_as_success() {
+    let dir = temp_dir("journal-create-race");
+    let journal_path = dir.join(ROSTER_RETIREMENTS_JOURNAL);
+    let result = create_roster_retirement_journal_file(&journal_path, |path| {
+        let created = OpenOptions::new().write(true).create_new(true).open(path)?;
+        drop(created);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "simulated competing creator",
+        ))
+    })
+    .unwrap();
+
+    assert!(result.is_none(), "a competing creator already ensured the file");
+    assert!(journal_path.exists());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn missing_store_refuses_journal_lock_without_creating_paths() {
+    let parent = temp_dir("missing-store-parent");
+    let missing_store_dir = parent.join("mistyped-store");
+    let missing_store_path = missing_store_dir.join("store.db");
+
+    let error = lock_roster_retirement_journal(&missing_store_dir)
+        .expect_err("a missing store must be refused before the journal is created");
+    assert!(
+        error.to_string().contains("does not exist"),
+        "refusal should identify the missing store, not a journal open failure: {error}"
+    );
+    assert!(!missing_store_path.exists());
+    assert!(!missing_store_dir.exists());
+    std::fs::remove_dir_all(parent).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn new_roster_retirement_journal_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("journal-owner-only");
+    ensure_roster_retirement_journal(&dir).unwrap();
+    let mode = std::fs::metadata(dir.join(ROSTER_RETIREMENTS_JOURNAL))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o600, "the roster journal contains peer keys");
+    std::fs::remove_dir_all(dir).ok();
+}
