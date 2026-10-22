@@ -4478,9 +4478,9 @@ impl RendezvousRuntime {
         // release the peer-map and admission locks before waiting for teardown.
         let _lifecycle = self.peer_lifecycle.lock().await;
         let retire = {
-            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             peers
-                .iter_mut()
+                .iter()
                 .filter_map(|(key, entry)| {
                     let configured = profile.peers.iter().any(|p| p.public_key == *key);
                     let promote = entry.origin == PeerOrigin::RendezvousDiscovered && configured;
@@ -4488,12 +4488,22 @@ impl RendezvousRuntime {
                     if !promote && !remove {
                         return None;
                     }
-                    entry.withdrawing = true;
                     Some((*key, Arc::clone(&entry.admission), entry.control.clone()))
                 })
                 .collect::<Vec<_>>()
         };
         for (key, admission, control) in retire {
+            {
+                let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(entry) = peers
+                    .get_mut(&key)
+                    .filter(|entry| Arc::ptr_eq(&entry.admission, &admission))
+                else {
+                    continue;
+                };
+                // A failed withdrawal must not strand peers we have not reached.
+                entry.withdrawing = true;
+            }
             admission.close_session_admission(SNAPSHOT_ABSENT_BYE);
             // Keep the accept channel alive until the retirement command wins;
             // closing it first would race the clean BYE with transport teardown.
@@ -4508,16 +4518,29 @@ impl RendezvousRuntime {
             // This runs under the peer-lifecycle lock, which registry snapshots
             // also take, so a peer task that never acknowledges must not stall
             // discovery. On timeout the reload fails and the next one retries.
-            let acknowledged = control
-                .tx
-                .send(PeerControl::ProfileWithdrawn(done))
-                .await
-                .is_ok()
-                && matches!(
-                    tokio::time::timeout(PROFILE_WITHDRAW_ACK_TIMEOUT, finished).await,
-                    Ok(Ok(()))
-                );
+            let acknowledged = tokio::time::timeout(PROFILE_WITHDRAW_ACK_TIMEOUT, async {
+                control
+                    .tx
+                    .send(PeerControl::ProfileWithdrawn(done))
+                    .await
+                    .is_ok()
+                    && finished.await.is_ok()
+            })
+            .await
+            .unwrap_or(false);
             if !acknowledged {
+                // A queued withdrawal may still finish after a timeout, so keep
+                // the peer marked as withdrawing. Restore its accept channel for
+                // a retry only if the manager has not already retired the peer.
+                let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+                if peers
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.admission, &admission))
+                {
+                    if let Some(accepted) = accepted {
+                        self.router.register(key, accepted);
+                    }
+                }
                 return Err((vec![key.fingerprint()], false));
             }
             self.retire_peer_runtime(key, &admission);
@@ -20406,6 +20429,9 @@ mod tests {
     }
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
+    }
+    mod profile_reload_withdraw {
+        include!("profile_reload_withdraw_tests.rs");
     }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
