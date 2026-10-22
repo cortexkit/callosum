@@ -175,7 +175,7 @@ enum Failure {
     /// and configuration: the control URL has no usable renewal endpoint, or
     /// the token is bound to a different key, or the device key has no signing
     /// half. Retrying cannot help, so renewal stops until the credential
-    /// changes. The site names the cause for the log.
+    /// changes. The string names the local cause in the log.
     LocalTerminal(&'static str),
     FreshChallenge(RetryReason),
     Retry {
