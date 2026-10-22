@@ -686,7 +686,7 @@ async fn run_module() -> Result<Stop, String> {
         .transpose()
         .map_err(|error| format!("could not read listener address families: {error}"))?
         .unwrap_or_default();
-    if let Some(listener) = listener {
+    let listener_task = if let Some(listener) = listener {
         // Report the socket's address, not the profile's: port zero asks the OS
         // to choose a port, which is only known after the listener binds. The
         // address is informational, so failing to read it leaves the health
@@ -712,24 +712,29 @@ async fn run_module() -> Result<Stop, String> {
                 );
             }
         }
-        tokio::spawn(run_listener(
-            listener,
-            Arc::clone(&keypair),
-            shared.profile.peers.iter().map(|p| p.public_key).collect(),
-            Arc::clone(&router),
-            probe_watch,
+        Some(spawn_wan_listener(
+            run_listener(
+                listener,
+                Arc::clone(&keypair),
+                shared.profile.peers.iter().map(|p| p.public_key).collect(),
+                Arc::clone(&router),
+                probe_watch,
+                shutdown.clone(),
+            ),
             shutdown.clone(),
-        ));
-    }
+        ))
+    } else {
+        None
+    };
     let (candidate_updates, advertiser_task) =
         spawn_local_candidate_advertiser(Arc::clone(&shared), listener_families).await;
     let _ = handler_state
         .candidate_updates
         .set(candidate_updates.clone());
     for runtime in runtimes {
-        tokio::spawn(runtime.run());
+        rendezvous_runtime.spawn_peer_runtime(runtime);
     }
-    let _rdv_task = spawn_control_client(
+    let rdv_task = spawn_control_client(
         Arc::clone(&shared),
         Arc::clone(&rendezvous_runtime),
         relay_requests,
@@ -772,7 +777,7 @@ async fn run_module() -> Result<Stop, String> {
             }
         },
         () = shutdown.cancelled() => {
-            let reason = "catalog hub requested process shutdown".to_string();
+            let reason = "supervised background task requested process shutdown".to_string();
             (reason.clone(), Err(reason))
         }
         () = recv_sigterm(&mut sigterm) => (
@@ -788,19 +793,109 @@ async fn run_module() -> Result<Stop, String> {
     let teardown_started = std::time::Instant::now();
     tracing::info!(target: "callosum", "tearing down: {cause}");
     shutdown.cancel();
-    await_advertiser_shutdown(advertiser_task).await;
-    let _ = roster_poller.await;
     assertion_grace_sweeper.abort();
-    let _ = assertion_grace_sweeper.await;
-    let _ = exposure_recovery.await;
-    let _ = catalog_hub_supervisor.await;
-    let _ = audit_retention_task.await;
+    let tasks = ServeTasks {
+        listener: listener_task,
+        rendezvous: rdv_task,
+        background: vec![
+            ("roster poller", roster_poller),
+            ("assertion grace sweeper", assertion_grace_sweeper),
+            ("exposure recovery", exposure_recovery),
+            ("catalog hub", catalog_hub_supervisor),
+            ("audit retention", audit_retention_task),
+        ],
+    };
+    finish_teardown_or_sigterm(&mut sigterm, async {
+        tokio::join!(
+            tasks.join(),
+            rendezvous_runtime.await_peer_shutdown(SERVE_SHUTDOWN_TIMEOUT),
+            await_advertiser_shutdown(advertiser_task),
+        );
+    })
+    .await;
     tracing::info!(
         target: "callosum",
         "teardown complete after {} ms",
         teardown_started.elapsed().as_millis()
     );
     result
+}
+
+// Allow provider drains and the final WAN bye to finish, but never wait forever
+// on a broken transport or a background task that missed cancellation.
+const SERVE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn spawn_wan_listener(
+    listener: impl std::future::Future<Output = ()> + Send + 'static,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    use futures_util::FutureExt;
+    tokio::spawn(async move {
+        if std::panic::AssertUnwindSafe(listener)
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            tracing::error!(target: "callosum", "WAN listener panicked; requesting process shutdown");
+            shutdown.cancel();
+        }
+    })
+}
+
+struct ServeTasks {
+    listener: Option<tokio::task::JoinHandle<()>>,
+    rendezvous: Option<tokio::task::JoinHandle<()>>,
+    background: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+}
+
+impl ServeTasks {
+    async fn join(self) {
+        let mut tasks = self.background;
+        if let Some(rendezvous) = self.rendezvous {
+            tasks.push(("rendezvous client", rendezvous));
+        }
+        if let Some(listener) = self.listener {
+            tasks.push(("WAN listener", listener));
+        }
+        futures_util::future::join_all(
+            tasks
+                .into_iter()
+                .map(|(name, task)| await_serve_task(name, task, SERVE_SHUTDOWN_TIMEOUT)),
+        )
+        .await;
+    }
+}
+
+async fn await_serve_task(name: &str, mut task: tokio::task::JoinHandle<()>, bound: Duration) {
+    match tokio::time::timeout(bound, &mut task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(target: "callosum", "{name} stopped: {error}"),
+        Err(_) => {
+            tracing::warn!(target: "callosum", "{name} shutdown timed out; aborting");
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn finish_teardown_or_sigterm(
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+    teardown: impl std::future::Future<Output = ()>,
+) {
+    tokio::select! {
+        biased;
+        () = recv_sigterm(sigterm) => { let _ = die_of_sigterm(); }
+        () = teardown => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn finish_teardown_or_sigterm(
+    _sigterm: &mut Option<()>,
+    teardown: impl std::future::Future<Output = ()>,
+) {
+    teardown.await;
 }
 
 async fn await_advertiser_shutdown(mut task: tokio::task::JoinHandle<()>) {
@@ -812,7 +907,7 @@ async fn await_advertiser_shutdown(mut task: tokio::task::JoinHandle<()>) {
     .is_err()
     {
         task.abort();
-        let _ = task.await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
     }
 }
 
@@ -1647,6 +1742,10 @@ fn extract_device_key_path(profile_raw: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod source_scan;
+
+#[cfg(test)]
+#[path = "serve_supervision_tests.rs"]
+mod serve_supervision;
 
 #[cfg(test)]
 mod tests {

@@ -3533,6 +3533,7 @@ pub struct RendezvousRuntime {
     router: AcceptRouter,
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
     peer_lifecycle: Arc<Mutex<()>>,
+    peer_tasks: Arc<StdMutex<Option<tokio::task::JoinSet<()>>>>,
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     #[cfg(test)]
@@ -3547,6 +3548,8 @@ pub struct RendezvousRuntime {
     live_candidate_applications: Arc<AtomicU64>,
     #[cfg(test)]
     before_peer_retire: Arc<StdMutex<Option<TestStageWait>>>,
+    #[cfg(test)]
+    before_peer_run: Arc<StdMutex<Option<OneShotTestHook>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4463,6 +4466,7 @@ impl RendezvousRuntime {
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
             peer_lifecycle: Arc::new(Mutex::new(())),
+            peer_tasks: Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new()))),
             executor: tokio::runtime::Handle::try_current().ok(),
             registry_rows: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
@@ -4477,6 +4481,8 @@ impl RendezvousRuntime {
             live_candidate_applications: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             before_peer_retire: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            before_peer_run: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -5427,12 +5433,43 @@ impl RendezvousRuntime {
     }
 
     fn start_peer(&self, peer: Peer, origin: PeerOrigin) {
-        let pubkey = peer.public_key;
         let runtime = self.add_peer_runtime(peer, origin);
+        self.spawn_peer_runtime(runtime);
+    }
+
+    /// Own both startup and subsequently discovered peers until teardown.
+    pub fn spawn_peer_runtime(&self, runtime: PeerRuntime) {
+        use futures_util::FutureExt;
+
+        let pubkey = runtime.peer.public_key;
         let registry = self.clone();
         let admission = Arc::clone(&runtime.admission);
-        tokio::spawn(async move {
-            runtime.run().await;
+        let peer = Arc::clone(&runtime.peer);
+        let mut tasks = self.peer_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(tasks) = tasks.as_mut() else {
+            self.retire_failed_peer(pubkey, &admission);
+            return;
+        };
+        // Reap completed owners so profile churn cannot grow the task set.
+        while tasks.try_join_next().is_some() {}
+        #[cfg(test)]
+        let before_run = self.before_peer_run.lock().unwrap().take();
+        tasks.spawn(async move {
+            let run = async move {
+                #[cfg(test)]
+                if let Some(hook) = before_run { hook(); }
+                runtime.run().await;
+            };
+            let outcome = std::panic::AssertUnwindSafe(run).catch_unwind().await;
+            if let Err(panic) = outcome {
+                let detail = panic.downcast_ref::<&str>().copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic");
+                tracing::error!(target: "runtime", "peer runtime {} panicked: {detail}", pubkey.fingerprint());
+                registry.shared.unregister_active_peer(&peer);
+                registry.retire_failed_peer(pubkey, &admission);
+                return;
+            }
             #[cfg(test)]
             {
                 let wait = registry.before_peer_retire.lock().unwrap().take();
@@ -5443,6 +5480,35 @@ impl RendezvousRuntime {
             }
             registry.retire_peer_runtime(pubkey, &admission);
         });
+    }
+
+    /// Stop accepting new task owners and give every peer one shared bye window.
+    pub async fn await_peer_shutdown(&self, bound: Duration) {
+        let tasks = self
+            .peer_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let Some(mut tasks) = tasks else {
+            return;
+        };
+        if tokio::time::timeout(bound, async {
+            while let Some(result) = tasks.join_next().await {
+                if let Err(error) = result {
+                    tracing::error!(target: "runtime", "peer supervisor failed: {error}");
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!(target: "runtime", "peer shutdown timed out; aborting remaining runtimes");
+            tasks.abort_all();
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+        }
     }
 
     fn retire_peer_runtime(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
@@ -5468,6 +5534,19 @@ impl RendezvousRuntime {
                 .remove(name);
         }
         entry.retired.cancel();
+    }
+
+    fn retire_failed_peer(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
+        owner.close("peer runtime panicked or stopped");
+        {
+            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = peers.get_mut(&pubkey) {
+                if Arc::ptr_eq(&entry.admission, owner) {
+                    entry.withdrawing = true;
+                }
+            }
+        }
+        self.retire_peer_runtime(pubkey, owner);
     }
 
     /// Reconcile a verified registry snapshot as authoritative account state.
@@ -8814,6 +8893,8 @@ pub(crate) struct PeerAdmission {
     compaction_capacity: Notify,
     #[cfg(test)]
     after_compaction_store: StdMutex<Option<TestCompactionPause>>,
+    #[cfg(test)]
+    after_compaction_spawn: StdMutex<Option<OneShotTestHook>>,
     health: Option<(Arc<HealthState>, String)>,
 }
 
@@ -9026,6 +9107,8 @@ impl PeerAdmission {
             compaction_capacity: Notify::new(),
             #[cfg(test)]
             after_compaction_store: StdMutex::new(None),
+            #[cfg(test)]
+            after_compaction_spawn: StdMutex::new(None),
             health: None,
         })
     }
@@ -15910,19 +15993,27 @@ impl PeerRuntime {
         })
         .await
         .expect("origin capacity reconstruction task panicked");
-        let compaction_task = tokio::spawn(run_origin_compaction_task(
-            Arc::clone(&self.shared.store),
-            peer_fp,
-            Arc::clone(&self.admission),
-            self.shared.shutdown.clone(),
-            ORIGIN_COMPACTION_POLL_INTERVAL,
-        ));
+        let mut compaction_task =
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_origin_compaction_task(
+                Arc::clone(&self.shared.store),
+                peer_fp,
+                Arc::clone(&self.admission),
+                self.shared.shutdown.clone(),
+                ORIGIN_COMPACTION_POLL_INTERVAL,
+            )));
+        #[cfg(test)]
+        {
+            let hook = self.admission.after_compaction_spawn.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if trigger_capacity {
             self.admission.compaction_capacity.notify_one();
         }
         ConnectionManager::new(self).run().await;
         compaction_task.abort();
-        let _ = compaction_task.await;
+        let _ = (&mut compaction_task).await;
     }
 }
 
@@ -20561,6 +20652,9 @@ mod tests {
     }
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
+    }
+    mod peer_supervision {
+        include!("peer_supervision_tests.rs");
     }
     mod profile_reload_withdraw {
         include!("profile_reload_withdraw_tests.rs");
