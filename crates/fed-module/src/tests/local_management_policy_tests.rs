@@ -1,0 +1,263 @@
+use super::*;
+
+#[tokio::test]
+async fn push_device_read_requires_prefrontal_core_before_worker_access() {
+    let target = "ab".repeat(32);
+    let value: Value = serde_json::from_slice(&push_device_read_request(&target)).unwrap();
+    let direct = subc_protocol::Principal::Direct;
+    let other = subc_protocol::Principal::Reserved {
+        module_id: "another-local-module".into(),
+    };
+
+    for caller in [None, Some(&direct), Some(&other)] {
+        let outcome = handle_local_push_device_read_value(None, caller, &value).await;
+        assert!(
+            matches!(outcome, HandlerOutcome::Error { ref code, .. } if code == "fed_not_authorized"),
+            "non-core caller reached the push worker: {outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn push_device_reply_rejects_body_over_64_kib_and_accepts_the_limit() {
+    const REPLY_LIMIT: usize = 64 * 1024;
+    let target = "ab".repeat(32);
+
+    let root = temp_dir("push-device-reply-cap");
+    let mut oversized = br#"{"state":"ready"}"#.to_vec();
+    oversized.resize(REPLY_LIMIT + 1, b' ');
+    let (url, task) = push_device_stub("200 OK", oversized).await;
+    let reader = test_push_device_reader(&url, &root);
+    let error = reader.read(&target).await.unwrap_err();
+    assert!(
+        error.contains("65536-byte limit"),
+        "oversized worker reply was not rejected by the body cap: {error}"
+    );
+    task.await.unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let root = temp_dir("push-device-reply-cap-boundary");
+    let mut at_limit = br#"{"state":"ready"}"#.to_vec();
+    at_limit.resize(REPLY_LIMIT, b' ');
+    let (url, task) = push_device_stub("200 OK", at_limit.clone()).await;
+    let reader = test_push_device_reader(&url, &root);
+    assert_eq!(reader.read(&target).await.unwrap(), at_limit);
+    task.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
+    const DELIBERATELY_OPEN: &[&str] = &[
+        "\"fed.effect_status\"",
+        "IDENTITY_READ_OPERATION",
+        "ACCOUNT_READ_OPERATION",
+        "PEER_KEYS_READ_OPERATION",
+    ];
+    const OPERATION_POLICY: &[(&str, &str)] = &[
+        ("fed.effect_status", "any local caller"),
+        ("callosum.identity_read", "any local caller"),
+        ("callosum.account_read", "any local caller"),
+        ("callosum.peer_keys_read", "any local caller"),
+        ("callosum.devices_read", "direct caller"),
+        ("callosum.pairing_qr_open", "direct caller"),
+        ("callosum.pairing_qr_watch", "direct caller"),
+        ("callosum.pairing_qr_confirm", "direct caller"),
+        ("callosum.push_device_read", "reserved:prefrontal-core"),
+        ("callosum.push_targets_read", "reserved:prefrontal-core"),
+        ("callosum.push_submit", "reserved:prefrontal-core"),
+    ];
+    let source = include_str!("../main.rs");
+    let structure = super::super::source_scan::code(source);
+    let visible = super::super::source_scan::without_comments(source);
+    let marker = "match request.method.as_str()";
+    let match_start = structure
+        .find(marker)
+        .expect("FedModuleHandler must dispatch decoded management methods");
+    let open_brace = structure[match_start..]
+        .find('{')
+        .map(|offset| match_start + offset)
+        .expect("management dispatch match must open a body");
+    let close_brace = matching_close(&structure, open_brace, b'{', b'}')
+        .expect("management dispatch match must close its body");
+    let arms = parse_arms(&structure, &visible, open_brace + 1, close_brace);
+    let mut found_open = Vec::new();
+    let mut found_operations = Vec::new();
+    let mut parsed_patterns = Vec::new();
+
+    for (pattern, body) in arms {
+        let pattern = compact(&pattern);
+        parsed_patterns.push(pattern.clone());
+        if pattern == "_" {
+            continue;
+        }
+        if DELIBERATELY_OPEN.contains(&pattern.as_str()) {
+            found_open.push(pattern.clone());
+        } else {
+            let has_route_principal = body.contains("push_callers")
+                && body.contains(".cloned()")
+                && body.contains("caller.as_ref()");
+            let delegates_to_policy = body.contains("pairing_qr::authorize(")
+                || body.contains("devices_read::handle_value(")
+                || body.contains("push_targets::handle_value(")
+                || body.contains("push_submit::handle_value(")
+                || (body.contains("handle_local_push_device_read_value(")
+                    && structure.contains(
+                        "push_submit::authorize_caller(caller, PUSH_DEVICE_READ_OPERATION)",
+                    ));
+            assert!(
+                has_route_principal && delegates_to_policy,
+                "management arm {pattern:?} neither checks a caller principal nor appears in DELIBERATELY_OPEN; body={body:?}"
+            );
+        }
+
+        for part in pattern.split('|') {
+            let operation = match part {
+                "\"fed.effect_status\"" => "fed.effect_status",
+                "IDENTITY_READ_OPERATION" => "callosum.identity_read",
+                "ACCOUNT_READ_OPERATION" => "callosum.account_read",
+                "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
+                "DEVICES_READ_OPERATION" => "callosum.devices_read",
+                "PAIRING_QR_OPEN_OPERATION" => "callosum.pairing_qr_open",
+                "PAIRING_QR_WATCH_OPERATION" => "callosum.pairing_qr_watch",
+                "PAIRING_QR_CONFIRM_OPERATION" => "callosum.pairing_qr_confirm",
+                "PUSH_DEVICE_READ_OPERATION" => "callosum.push_device_read",
+                "PUSH_TARGETS_READ_OPERATION" => "callosum.push_targets_read",
+                "PUSH_SUBMIT_OPERATION" => "callosum.push_submit",
+                other => panic!("management arm uses an unlisted operation pattern: {other}"),
+            };
+            found_operations.push(operation);
+        }
+    }
+
+    let mut sorted_open = found_open.clone();
+    sorted_open.sort_unstable();
+    let mut configured_open = DELIBERATELY_OPEN.to_vec();
+    configured_open.sort_unstable();
+    assert_eq!(
+        sorted_open, configured_open,
+        "deliberately-open policy list is stale; parsed arms: {parsed_patterns:?}"
+    );
+
+    let mut sorted_operations = found_operations.clone();
+    sorted_operations.sort_unstable();
+    let mut expected_operations: Vec<_> = OPERATION_POLICY.iter().map(|(name, _)| *name).collect();
+    expected_operations.sort_unstable();
+    assert_eq!(
+        sorted_operations, expected_operations,
+        "management dispatch arms and caller-policy table operation inventory differ"
+    );
+
+    let documentation = include_str!("../../../../docs/push-wire.md");
+    for (operation, caller_policy) in OPERATION_POLICY {
+        let row = documentation
+            .lines()
+            .find(|line| line.starts_with('|') && line.contains(operation))
+            .unwrap_or_else(|| panic!("push-wire caller table omits {operation}"));
+        assert!(
+            row.to_ascii_lowercase().contains(caller_policy),
+            "push-wire caller table does not state the policy for {operation}: {row}"
+        );
+        assert!(
+            row.to_ascii_lowercase().contains("never federated"),
+            "push-wire caller table does not mark {operation} never federated: {row}"
+        );
+    }
+}
+
+fn parse_arms<'a>(
+    structure: &'a str,
+    visible: &'a str,
+    body_start: usize,
+    body_end: usize,
+) -> Vec<(String, String)> {
+    let visible_bytes = visible.as_bytes();
+    let mut arms = Vec::new();
+    let mut arm_start = body_start;
+    while arm_start < body_end {
+        while arm_start < body_end
+            && (visible_bytes[arm_start].is_ascii_whitespace() || visible_bytes[arm_start] == b',')
+        {
+            arm_start += 1;
+        }
+        if arm_start == body_end {
+            break;
+        }
+        let arrow = find_top_level(structure, arm_start, body_end, b"=>")
+            .expect("management arm must have an arrow");
+        let pattern = visible[arm_start..arrow].trim().to_string();
+        let expression_start = arrow + 2;
+        let mut first_expression_byte = expression_start;
+        while first_expression_byte < body_end
+            && structure.as_bytes()[first_expression_byte].is_ascii_whitespace()
+        {
+            first_expression_byte += 1;
+        }
+        let (expression_end, next_arm_start) =
+            if structure.as_bytes()[first_expression_byte] == b'{' {
+                let close = matching_close(structure, first_expression_byte, b'{', b'}')
+                    .expect("management block arm must close");
+                let next = if structure.as_bytes().get(close + 1) == Some(&b',') {
+                    close + 2
+                } else {
+                    close + 1
+                };
+                (close + 1, next)
+            } else {
+                let comma = find_top_level(structure, expression_start, body_end, b",")
+                    .expect("management expression arm must end with a comma");
+                (comma, comma + 1)
+            };
+        let expression = structure[expression_start..expression_end]
+            .trim()
+            .to_string();
+        arms.push((pattern, expression));
+        arm_start = next_arm_start;
+    }
+    arms
+}
+
+fn find_top_level(source: &str, start: usize, end: usize, token: &[u8]) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let (mut parentheses, mut brackets, mut braces) = (0_usize, 0_usize, 0_usize);
+    let mut index = start;
+    while index < end {
+        if parentheses == 0 && brackets == 0 && braces == 0 && bytes[index..].starts_with(token) {
+            return Some(index);
+        }
+        match bytes[index] {
+            b'(' => parentheses += 1,
+            b')' => parentheses = parentheses.saturating_sub(1),
+            b'[' => brackets += 1,
+            b']' => brackets = brackets.saturating_sub(1),
+            b'{' => braces += 1,
+            b'}' => braces = braces.saturating_sub(1),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn matching_close(source: &str, open: usize, left: u8, right: u8) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0_usize;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        if *byte == left {
+            depth += 1;
+        } else if *byte == right {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn compact(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
