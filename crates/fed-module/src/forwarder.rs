@@ -336,8 +336,11 @@ impl serde::Serialize for HostRefusalReason {
 pub trait LocalDispatch: Send + Sync + 'static {
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
-    /// the forwarder drops it on deadline/cancel/shutdown and relays a
-    /// loopback CANCEL through [`LocalDispatch::cancel`].
+    /// the forwarder drops it when it abandons the dispatch -- a pure call on
+    /// deadline, cancel or session close, a ledgered call only at its
+    /// `ledger_dispatch_max` bound -- and relays a loopback CANCEL through
+    /// [`LocalDispatch::cancel`]. A ledgered call's deadline, cancel or
+    /// session close never cancels it: the mutation runs to its own outcome.
     async fn call(&self, module: &str, surface: CallSurfaceKind, body: Vec<u8>) -> DispatchOutcome;
 
     /// Best-effort loopback CANCEL for an abandoned dispatch (§8.4).
@@ -2283,17 +2286,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                 }
                 TerminalChoice::Deadline | TerminalChoice::Cancelled | TerminalChoice::Shutdown => {
+                    // These advisories end only the wire arm. The admitted mutation
+                    // keeps running to its own terminal, which is recorded below, so
+                    // no loopback CANCEL is sent here: one would abort a mutation
+                    // mid-flight and leave its real effect unknown (fed-wire.md
+                    // §8.6, §8.7 and §9). Only the dispatch bound cancels it.
                     let (frame, _outcome_code) = match outcome {
                         TerminalChoice::Deadline => {
-                            dispatch.cancel(&module).await;
                             control_terminal(&effect, "fed_deadline", "deadline exceeded")
                         }
                         TerminalChoice::Cancelled => {
-                            dispatch.cancel(&module).await;
                             control_terminal(&effect, "fed_cancelled", "cancelled")
                         }
                         TerminalChoice::Shutdown => {
-                            dispatch.cancel(&module).await;
                             control_terminal(&effect, "fed_session_closed", SESSION_ENDED_MESSAGE)
                         }
                         _ => unreachable!(),
@@ -3199,6 +3204,10 @@ mod tests {
     /// assert that a terminal arrives at all; one that never comes still
     /// fails, after this long.
     const TERMINAL_HANG_GUARD: Duration = Duration::from_secs(30);
+
+    mod cancel_propagation {
+        include!("forwarder_cancel_propagation_tests.rs");
+    }
 
     fn inline_forwarder_send_sites(source: &str) -> Vec<String> {
         let boundary = source
@@ -8194,8 +8203,8 @@ mod tests {
         assert_eq!(error_code(&frame), "fed_deadline");
         assert_eq!(
             dispatch.cancels.load(Ordering::SeqCst),
-            1,
-            "dispatch deadline must cancel the running module"
+            0,
+            "a ledgered deadline must not cancel the running mutation"
         );
         dispatch.release_call();
 
@@ -8465,8 +8474,8 @@ mod tests {
         );
         assert_eq!(
             dispatch.cancels.load(Ordering::SeqCst),
-            1,
-            "dispatch deadline must cancel the running module"
+            0,
+            "a ledgered deadline must not cancel the running mutation"
         );
 
         dispatch.release_call();
