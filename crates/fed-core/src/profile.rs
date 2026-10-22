@@ -1142,8 +1142,6 @@ impl Profile {
         })
     }
 
-    /// Look up a peer by its authenticated static key (the only lookup the
-    /// data path is allowed to use — fed-wire I5).
     /// Every profile knob whose value differs from its built-in default, as
     /// `(scope, knob, configured, default)`.
     ///
@@ -1301,6 +1299,8 @@ impl Profile {
         out
     }
 
+    /// Look up a peer by its authenticated static key (the only lookup the
+    /// data path is allowed to use — fed-wire I5).
     pub fn peer_by_key(&self, key: &PublicKey) -> Option<&Peer> {
         self.peers.iter().find(|p| p.public_key == *key)
     }
