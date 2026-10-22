@@ -3097,7 +3097,7 @@ fn configured_listener_has_no_candidates(candidates: &CandidateSet) -> bool {
 
 fn candidate_publication_health(candidates: &CandidateSet) -> CandidatePublicationHealth {
     if configured_listener_has_no_candidates(candidates) {
-        CandidatePublicationHealth::CannotEnumerate
+        CandidatePublicationHealth::NoCandidates
     } else {
         CandidatePublicationHealth::Healthy
     }

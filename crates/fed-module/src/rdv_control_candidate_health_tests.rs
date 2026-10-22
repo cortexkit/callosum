@@ -72,8 +72,8 @@ fn configured_listener_without_candidates_sets_health_fault() {
     let health = fixture.shared.health.snapshot();
     assert_eq!(
         health["candidate_publication"].as_str(),
-        Some("cannot_enumerate"),
-        "zero usable candidates must surface as a fault"
+        Some("no_candidates"),
+        "zero usable candidates must surface as a distinct health fault"
     );
     assert!(test_log_since(log_mark)
         .iter()
@@ -88,7 +88,7 @@ fn candidate_publication_health_clears_when_candidates_return() {
     refresh(&mut fixture, configured_listener_without_candidates());
     assert_eq!(
         fixture.shared.health.snapshot()["candidate_publication"].as_str(),
-        Some("cannot_enumerate")
+        Some("no_candidates")
     );
 
     let recovered = set_for_table(fake_interface_table(
