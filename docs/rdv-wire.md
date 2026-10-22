@@ -710,7 +710,13 @@ pubkey+generation (survives restart, outlives registry state), close
 live Noise sessions to that pubkey, refuse future handshakes, honor
 over any static profile `addr`, invalidate outstanding relay grants
 toward it. Ack: `tombstone_ack {seq, x25519_pubkey_hex, generation}` —
-scoped to the acking device (Oracle 8).
+scoped to the acking device (Oracle 8). A device also acks a tombstone it
+refuses to store permanently, keeping the refusal in force: a different
+payload (`enrollment_id`, `supersession_generation` or `issued_at_ms`) for a
+pubkey+generation it already holds, which keeps the first stored record, or
+one that fails local validation; it withholds the ack after a storage
+failure it will retry, and a redelivery of the stored payload in a new
+envelope is an idempotent replay.
 
 ### 5.5 Backlog retention and compaction (Oracle 16)
 

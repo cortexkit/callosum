@@ -246,6 +246,7 @@ impl RegistryRow {
     }
 
     fn validate_structure(&self) -> Result<(), MessageError> {
+        validate_x25519_pubkey_hex(&self.x25519_pubkey_hex, "registry row x25519_pubkey_hex")?;
         if self.capabilities.len() > 8 {
             return Err(MessageError::Validation(
                 "registry row capabilities allows at most 8 tokens".into(),
@@ -818,6 +819,7 @@ pub struct Tombstone {
 
 impl Tombstone {
     fn validate(&self) -> Result<(), MessageError> {
+        validate_x25519_pubkey_hex(&self.x25519_pubkey_hex, "tombstone x25519_pubkey_hex")?;
         if let Some(generation) = &self.supersession_generation {
             // Cannot fail on decoded input: `deserialize_optional_u64_decimal`
             // already refused, while decoding, any value that does not fit a
@@ -831,6 +833,24 @@ impl Tombstone {
         }
         Ok(())
     }
+}
+
+/// An X25519 public key in a signed registry row or tombstone must be exactly
+/// 64 lowercase hex characters and a usable key. Devices store and compare
+/// these keys as text, so an uppercase spelling of a real key would name the
+/// peer without ever matching its stored lowercase form, and a small-order
+/// point can never be a legitimate peer key.
+fn validate_x25519_pubkey_hex(raw: &str, field: &str) -> Result<(), MessageError> {
+    if raw.len() != KEY_LEN * 2 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(MessageError::Validation(format!(
+            "{field} must be exactly {} lowercase hex characters",
+            KEY_LEN * 2
+        )));
+    }
+    PublicKey::from_hex(raw).map_err(|error| {
+        MessageError::Validation(format!("{field} is not a usable X25519 key: {error}"))
+    })?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1561,6 +1581,10 @@ impl Error for EnvelopeVerificationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod key_hex {
+        include!("message_key_hex_tests.rs");
+    }
 
     fn registry_row(candidates: Vec<Candidate>) -> RegistryRow {
         RegistryRow {

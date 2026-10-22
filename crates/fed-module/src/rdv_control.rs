@@ -2206,6 +2206,12 @@ where
                 supersession_generation: tombstone.supersession_generation.clone(),
                 issued_at_ms: tombstone.issued_at_ms,
             };
+            // A tombstone the store refused permanently (a different record
+            // already stored for this key and generation, or a malformed one)
+            // is still acknowledged: its refusal stays in force, and an
+            // unacknowledged record would be redelivered and refused again on
+            // every reconnect, wedging the control session. Only a storage
+            // failure that a retry may fix withholds the acknowledgement.
             if !runtime.apply_tombstone(&record).await {
                 return Err(ControlError::TombstoneNotDurable);
             }
@@ -4532,6 +4538,10 @@ mod tests {
         },
         subc::{CatalogClient, ConsumerDispatchShared},
     };
+
+    mod tombstone_ack {
+        include!("rdv_control_tombstone_tests.rs");
+    }
 
     async fn mock_capabilities_server(
         status: u16,

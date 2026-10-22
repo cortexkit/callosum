@@ -7469,103 +7469,124 @@ impl FedStore {
     }
 
     /// Append a locally enforced tombstone fact. The table is append-only:
-    /// replaying the same bytes is a no-op, while a conflicting payload for the
-    /// same public-key and revoke generation fails closed. The summary update
-    /// shares the append transaction so the hot-path predicate never observes
-    /// history without its durable O(1) projection.
+    /// replaying the same tombstone is a no-op, while a conflicting payload
+    /// for the same public-key and revoke generation fails closed and keeps
+    /// the first stored record. The summary update shares the append
+    /// transaction so the hot-path predicate never observes history without
+    /// its durable O(1) projection.
+    ///
+    /// Every refusal is an error here. Callers that must tell a permanent
+    /// refusal from a storage failure use [`Self::rdv_append_tombstone_classified`].
     pub fn rdv_append_tombstone(&self, record: &LocalTombstoneRecord) -> Result<(), StoreError> {
+        match self.rdv_append_tombstone_classified(record)? {
+            TombstoneAppend::Stored => Ok(()),
+            TombstoneAppend::Refused(refusal) => Err(StoreError::Backend(refusal.to_string())),
+        }
+    }
+
+    /// Append a tombstone and say whether a refusal is permanent.
+    ///
+    /// `Ok(TombstoneAppend::Refused(..))` means retrying the same record can
+    /// never succeed: the record is malformed, or a different tombstone is
+    /// already stored for this public key and revoke generation. `Err` means
+    /// the storage itself failed and the same record may succeed later.
+    pub fn rdv_append_tombstone_classified(
+        &self,
+        record: &LocalTombstoneRecord,
+    ) -> Result<TombstoneAppend, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if self.fault_hooks.fail(FaultPoint::RdvAppendTombstone) {
             return Err(StoreError::Backend(
                 "fault hook rejected rendezvous tombstone append".to_string(),
             ));
         }
-        record.generation.parse_u64().map_err(|error| {
-            StoreError::Backend(format!("tombstone generation is invalid: {error}"))
-        })?;
-        let supersession_generation = record
+        if let Err(error) = record.generation.parse_u64() {
+            return Ok(TombstoneAppend::Refused(TombstoneRefusal::Invalid(
+                format!("tombstone generation is invalid: {error}"),
+            )));
+        }
+        let supersession_generation = match record
             .supersession_generation
             .as_ref()
             .map(DecimalString::parse_u64)
             .transpose()
-            .map_err(|error| {
-                StoreError::Backend(format!(
-                    "tombstone supersession generation is invalid: {error}"
-                ))
-            })?;
+        {
+            Ok(generation) => generation,
+            Err(error) => {
+                return Ok(TombstoneAppend::Refused(TombstoneRefusal::Invalid(
+                    format!("tombstone supersession generation is invalid: {error}"),
+                )));
+            }
+        };
         if supersession_generation.is_some() && record.enrollment_id.is_empty() {
-            return Err(StoreError::Backend(
+            return Ok(TombstoneAppend::Refused(TombstoneRefusal::Invalid(
                 "supersession tombstone enrollment_id is empty".into(),
-            ));
+            )));
         }
         let record_json = serde_json::to_string(record)
             .map_err(|e| StoreError::Backend(format!("tombstone serialization: {e}")))?;
-        let expected_generation = record
-            .supersession_generation
-            .as_ref()
-            .map_or_else(String::new, |value| value.as_str().to_string());
-        let existing = self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT record_json, COALESCE(supersession_generation, '')
-                   FROM rdv_tombstones
-                  WHERE x25519_pubkey_hex = ?1 AND generation = ?2",
-                rusqlite::params![record.x25519_pubkey_hex, record.generation.as_str()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-        })?;
-        if let Some((existing_json, existing_generation)) = existing {
-            if existing_json == record_json && existing_generation == expected_generation {
-                return Ok(());
-            }
-            return Err(StoreError::Backend(
-                "conflicting tombstone payload for the same public-key generation".into(),
-            ));
+        // Fast path without a write transaction: an identical replay or a
+        // conflict is settled by the row already stored, so neither fsyncs.
+        if let Some(outcome) = self
+            .store
+            .with_conn(|conn| stored_tombstone_outcome(conn, record))?
+        {
+            return Ok(outcome);
         }
 
         let created_ms = now_unix_ms();
-        with_write_transaction(self, |tx| {
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT record_json, COALESCE(supersession_generation, '')
-                     FROM rdv_tombstones
-                     WHERE x25519_pubkey_hex = ?1 AND generation = ?2",
-                    rusqlite::params![record.x25519_pubkey_hex, record.generation.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((existing_json, existing_generation)) = existing {
-                if existing_json != record_json || existing_generation != expected_generation {
-                    return Err(counter_error(
-                        "conflicting tombstone payload for the same public-key generation",
-                    ));
-                }
-                return Ok(());
-            }
-            tx.execute(
-                "INSERT INTO rdv_tombstones
+        with_maybe_write_transaction(self, |tx| {
+            self.insert_tombstone_tx(
+                tx,
+                record,
+                &record_json,
+                supersession_generation,
+                created_ms,
+            )
+        })
+    }
+
+    /// The write-transaction half of [`Self::rdv_append_tombstone_classified`].
+    /// The returned flag says whether the transaction must commit; it is false
+    /// when a row was already stored and nothing was written.
+    fn insert_tombstone_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        record: &LocalTombstoneRecord,
+        record_json: &str,
+        supersession_generation: Option<u64>,
+        created_ms: u64,
+    ) -> rusqlite::Result<(TombstoneAppend, bool)> {
+        // Re-check inside the write lock: another writer may have stored this
+        // public-key generation since the fast path looked. Both checks go
+        // through one helper, so a conflict is classified the same way
+        // whichever of them finds it.
+        if let Some(outcome) = stored_tombstone_outcome(tx, record)? {
+            return Ok((outcome, false));
+        }
+        tx.execute(
+            "INSERT INTO rdv_tombstones
                  (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
                   record_json, created_ms, supersession_generation)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![
-                    record.x25519_pubkey_hex,
-                    record.enrollment_id,
-                    record.generation.as_str(),
-                    record.issued_at_ms.as_str(),
-                    record_json,
-                    created_ms as i64,
-                    record
-                        .supersession_generation
-                        .as_ref()
-                        .map(DecimalString::as_str),
-                ],
-            )?;
-            #[cfg(any(test, feature = "fault-hooks"))]
-            self.fault_hooks
-                .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
-            update_tombstone_summary_tx(tx, record, supersession_generation)?;
-            Ok(())
-        })
+            rusqlite::params![
+                record.x25519_pubkey_hex,
+                record.enrollment_id,
+                record.generation.as_str(),
+                record.issued_at_ms.as_str(),
+                record_json,
+                created_ms as i64,
+                record
+                    .supersession_generation
+                    .as_ref()
+                    .map(DecimalString::as_str),
+            ],
+        )?;
+        #[cfg(any(test, feature = "fault-hooks"))]
+        self.fault_hooks
+            .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
+        update_tombstone_summary_tx(tx, record, supersession_generation)?;
+        Ok((TombstoneAppend::Stored, true))
     }
 
     /// Latest local tombstone for a pubkey, if any.
@@ -13169,6 +13190,85 @@ fn rebuild_rdv_tombstone_summaries_conn(conn: &rusqlite::Connection) -> rusqlite
     Ok(())
 }
 
+/// Outcome of a tombstone append attempt that did not fail in storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TombstoneAppend {
+    /// The record is durable: newly inserted, or the same tombstone was
+    /// already stored.
+    Stored,
+    /// The store will never accept this record, so retrying it cannot help.
+    Refused(TombstoneRefusal),
+}
+
+/// Why the store permanently refused a tombstone record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TombstoneRefusal {
+    /// The record itself is malformed: a generation that is not a u64, or a
+    /// supersession generation without an enrollment id.
+    Invalid(String),
+    /// A different tombstone is already stored for this public key and revoke
+    /// generation. The stored record is kept unchanged.
+    Conflict,
+}
+
+impl fmt::Display for TombstoneRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Conflict => {
+                f.write_str("conflicting tombstone payload for the same public-key generation")
+            }
+        }
+    }
+}
+
+/// Classify `record` against the row already stored for its public key and
+/// revoke generation: `None` when no row exists, `Stored` for a replay of the
+/// same tombstone, `Refused(Conflict)` for a different one.
+///
+/// Two records are the same tombstone when their identity fields match:
+/// enrollment id, revoke generation, issue time and supersession generation.
+/// The stored JSON is decoded and compared field by field rather than byte for
+/// byte, so a later change to how a record serializes (a new field that is
+/// written by default, a different field order) cannot turn a replay of an
+/// already-stored tombstone into a conflict. A stored row whose JSON no longer
+/// decodes is treated as a conflict: the row is kept and the new record is not
+/// written over it.
+fn stored_tombstone_outcome(
+    conn: &rusqlite::Connection,
+    record: &LocalTombstoneRecord,
+) -> rusqlite::Result<Option<TombstoneAppend>> {
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT record_json, COALESCE(supersession_generation, '')
+               FROM rdv_tombstones
+              WHERE x25519_pubkey_hex = ?1 AND generation = ?2",
+            rusqlite::params![record.x25519_pubkey_hex, record.generation.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((existing_json, existing_column_generation)) = existing else {
+        return Ok(None);
+    };
+    let expected_column_generation = record
+        .supersession_generation
+        .as_ref()
+        .map_or("", DecimalString::as_str);
+    let same = existing_column_generation == expected_column_generation
+        && serde_json::from_str::<LocalTombstoneRecord>(&existing_json).is_ok_and(|stored| {
+            stored.x25519_pubkey_hex == record.x25519_pubkey_hex
+                && stored.enrollment_id == record.enrollment_id
+                && stored.generation == record.generation
+                && stored.issued_at_ms == record.issued_at_ms
+                && stored.supersession_generation == record.supersession_generation
+        });
+    Ok(Some(if same {
+        TombstoneAppend::Stored
+    } else {
+        TombstoneAppend::Refused(TombstoneRefusal::Conflict)
+    }))
+}
+
 fn update_tombstone_summary_tx(
     tx: &rusqlite::Transaction<'_>,
     record: &LocalTombstoneRecord,
@@ -16139,6 +16239,10 @@ mod tests {
     use cortexkit_store::{open_sqlite, StorageBackend};
     use fed_core::identity::DeviceKeypair;
     use std::sync::{Arc, Barrier};
+
+    mod tombstone_append {
+        include!("store_tombstone_tests.rs");
+    }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
