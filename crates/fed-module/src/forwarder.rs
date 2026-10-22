@@ -3193,6 +3193,13 @@ mod tests {
 
     const INC: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
 
+    /// How long a test waits for a terminal that must arrive. A hang guard,
+    /// not a latency bound: the terminal is written after an audit commit,
+    /// whose fsync can take seconds on a loaded machine. The tests using it
+    /// assert that a terminal arrives at all; one that never comes still
+    /// fails, after this long.
+    const TERMINAL_HANG_GUARD: Duration = Duration::from_secs(30);
+
     fn inline_forwarder_send_sites(source: &str) -> Vec<String> {
         let boundary = source
             .rfind("\n#[cfg(test)]\nmod tests {")
@@ -5040,7 +5047,7 @@ mod tests {
         store.fault_hooks().arm(FaultPoint::BeforeAuditBatchCommit);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
             .await
             .expect("audit failure must not suppress the terminal frame")
             .expect("forwarder output remains open");
@@ -6784,7 +6791,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
             .await
             .expect("malformed body must not suppress the terminal")
             .expect("malformed body still gets a terminal");
@@ -6806,7 +6813,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
             .await
             .expect("code-less body must not suppress the terminal")
             .expect("code-less body still gets a terminal");
@@ -6828,10 +6835,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        // A hang guard, not a latency bound: the terminal is written after an
-        // audit commit, which can take seconds on a loaded machine. What the
-        // test asserts is that a terminal arrives at all.
-        let frame = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
             .await
             .expect("non-string code must not suppress the terminal")
             .expect("non-string code still gets a terminal");
@@ -6855,7 +6859,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
             .await
             .expect("long code must not suppress the terminal")
             .expect("long code still gets a terminal");
@@ -6889,7 +6893,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
             .await
             .expect("long message must not suppress the terminal")
             .expect("long message still gets a terminal");
@@ -6928,7 +6932,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
             .await
             .expect("multibyte code must not suppress the terminal")
             .expect("multibyte code still gets a terminal");
