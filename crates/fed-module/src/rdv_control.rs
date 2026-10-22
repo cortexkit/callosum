@@ -204,6 +204,11 @@ struct SessionState {
     authoritative_peers: HashSet<PublicKey>,
     server_cursor: ServerCursor,
     pending_candidates: HashMap<PublicKey, PendingCandidates>,
+    /// Devices whose rows the parser cut from the registry snapshot being
+    /// handled because their candidate lists exceed this build's caps. The
+    /// rendezvous still lists them, so the snapshot must not withdraw them;
+    /// see `RendezvousRuntime::apply_registry_snapshot_retaining`.
+    dropped_snapshot_peers: HashSet<PublicKey>,
 }
 
 struct PendingCandidates {
@@ -268,6 +273,7 @@ impl SessionState {
             authoritative_peers: HashSet::new(),
             server_cursor: ServerCursor::default(),
             pending_candidates: HashMap::new(),
+            dropped_snapshot_peers: HashSet::new(),
         }
     }
 
@@ -1513,6 +1519,10 @@ where
                 is_snapshot,
             } = authenticated;
             log_dropped_registry_rows(&dropped_registry_rows, context.shared.keypair.public());
+            state.dropped_snapshot_peers = dropped_registry_rows
+                .iter()
+                .filter_map(|row| PublicKey::from_hex(&row.x25519_pubkey_hex).ok())
+                .collect();
             state.qr_binding = Some(qr_binding_for_account(
                 context.credential,
                 &context.claims.account_id,
@@ -2026,11 +2036,13 @@ where
     match payload {
         SignedPayload::RegistrySnapshot(snapshot) => {
             let server_seq = decimal_u64(snapshot.server_seq.as_str())?;
+            let dropped = std::mem::take(&mut state.dropped_snapshot_peers);
             if !runtime
-                .apply_registry_snapshot_bound(
+                .apply_registry_snapshot_retaining(
                     &snapshot.devices,
                     server_seq,
                     state.qr_binding.clone(),
+                    &dropped,
                 )
                 .await
             {
@@ -4211,6 +4223,10 @@ pub(crate) use tests::{install_test_logger, test_records_since};
 
 #[cfg(test)]
 mod tests {
+    mod snapshot_retention {
+        include!("rdv_snapshot_retention_tests.rs");
+    }
+
     async fn assert_blocking_unit_keeps_heartbeat_running<F, Fut>(run: F)
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) -> Fut,

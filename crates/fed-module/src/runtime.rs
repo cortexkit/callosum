@@ -5320,7 +5320,27 @@ impl RendezvousRuntime {
                 break lifecycle;
             };
             drop(lifecycle);
-            tokio::select! { () = retiring.cancelled() => {}, () = self.shared.shutdown.cancelled() => return }
+            // The rendezvous control handler awaits this inline, so a runtime
+            // that never finishes retiring must not stall every later row for
+            // every other peer. A healthy retirement ends within the profile
+            // reload's own teardown timeout, so reaching it means something is
+            // stuck. Apply the row to the still-withdrawing entry instead: it is
+            // recorded and the old runtime is woken, but no replacement starts.
+            // A later registry event, or the reload's discovered-peer fallback,
+            // starts one once the old runtime is gone.
+            let waited = tokio::time::Instant::now();
+            tokio::select! {
+                () = retiring.cancelled() => {}
+                () = tokio::time::sleep(PROFILE_WITHDRAW_ACK_TIMEOUT) => {
+                    tracing::warn!(target: "runtime",
+                        "peer {} still withdrawing after {:?}; applying its registry row without waiting for retirement",
+                        pubkey.fingerprint(),
+                        waited.elapsed()
+                    );
+                    break Arc::clone(&self.peer_lifecycle).lock_owned().await;
+                }
+                () = self.shared.shutdown.cancelled() => return,
+            }
         };
         let existing_control = self
             .peers
@@ -5337,9 +5357,16 @@ impl RendezvousRuntime {
             // discovered earlier). Wake it so it re-reads the candidates we just
             // persisted — otherwise a peer that started with no dialable
             // candidate stays parked in `awaiting_dial` forever.
+            //
+            // Release the lifecycle lock first and never wait for queue room:
+            // a peer whose control queue is full would otherwise hold up the
+            // rendezvous handler and every topology change behind it. A full
+            // queue already guarantees the runtime wakes and re-reads its
+            // candidates, so dropping this wake loses only the backoff reset.
+            drop(_lifecycle);
             #[cfg(test)]
             self.run_before_candidate_refresh_hook();
-            control.send(PeerControl::CandidatesRefreshed).await;
+            control.try_send(PeerControl::CandidatesRefreshed);
             return;
         }
         let registry = self.clone();
@@ -5419,6 +5446,31 @@ impl RendezvousRuntime {
         authoritative_server_seq: u64,
         binding: Option<String>,
     ) -> bool {
+        self.apply_registry_snapshot_retaining(
+            rows,
+            authoritative_server_seq,
+            binding,
+            &HashSet::new(),
+        )
+        .await
+    }
+
+    /// `retained` names devices the rendezvous still lists but whose rows the
+    /// client could not accept (a candidate list over this build's caps). The
+    /// service enforces the same caps today (16 lan, 16 public and 1 relay
+    /// candidate per device) and caps are raised in clients before the service,
+    /// so such a row means this daemon is older than the service's caps or the
+    /// service misbehaved. Either way the device is not absent from the account,
+    /// so it keeps its peer runtime and its last accepted registry row instead
+    /// of being withdrawn. Its stored candidates are still replaced by the
+    /// snapshot, which carries none for it.
+    pub(crate) async fn apply_registry_snapshot_retaining(
+        &self,
+        rows: &[RegistryRow],
+        authoritative_server_seq: u64,
+        binding: Option<String>,
+        retained: &HashSet<PublicKey>,
+    ) -> bool {
         let lifecycle = Arc::clone(&self.peer_lifecycle).lock_owned().await;
         let parsed = rows
             .iter()
@@ -5428,23 +5480,40 @@ impl RendezvousRuntime {
                     .map(|pubkey| (pubkey, row))
             })
             .collect::<Vec<_>>();
-        let present = parsed
+        let mut present = parsed
             .iter()
             .map(|(pubkey, _)| *pubkey)
             .collect::<HashSet<_>>();
+        present.extend(retained.iter().copied());
         let parsed_generations = parsed
             .iter()
             .map(|(pubkey, row)| {
-                let generation = row
+                let generation = match row
                     .supersession_generation
                     .as_ref()
                     .map(DecimalString::parse_u64)
                     .transpose()
-                    .map_err(|error| {
-                        StoreError::Backend(format!(
+                {
+                    Ok(generation) => generation,
+                    // A sticky re-enrollment row cannot be applied without its
+                    // generation, so it still fails the whole snapshot.
+                    Err(error) if row.reenrolled_after_tombstone => {
+                        return Err(StoreError::Backend(format!(
                             "registry supersession generation is invalid: {error}"
-                        ))
-                    })?;
+                        )));
+                    }
+                    // Any other row stays in the snapshot without supersession
+                    // data. Failing the whole snapshot instead would leave every
+                    // peer unreconciled, and the server replays the same snapshot
+                    // on each reconnect, so the control session would never settle.
+                    Err(error) => {
+                        tracing::error!(target: "runtime",
+                            "ignoring invalid supersession generation in registry snapshot row for {}: {error}",
+                            pubkey.fingerprint()
+                        );
+                        None
+                    }
+                };
                 Ok((*pubkey, *row, generation))
             })
             .collect::<Result<Vec<_>, StoreError>>();
@@ -5521,13 +5590,14 @@ impl RendezvousRuntime {
             .iter()
             .map(|(pubkey, row)| (*pubkey, row.name.clone()))
             .collect::<Vec<_>>();
-        let registry_rows = parsed
+        let mut registry_rows = parsed
             .iter()
             .filter(|(key, _)| *key != self.shared.keypair.public())
             .map(|(key, row)| (*key, (*row).clone()))
-            .collect();
+            .collect::<HashMap<_, _>>();
+        let retained = retained.clone();
         let runtime = self.clone();
-        let (persisted, withdrawals, _lifecycle) = tokio::task::spawn_blocking(move || {
+        let (persisted, withdrawals, lifecycle) = tokio::task::spawn_blocking(move || {
         let _lifecycle = lifecycle;
         let persisted = match authoritative_rows {
             Some(authoritative_rows) => {
@@ -5567,7 +5637,15 @@ impl RendezvousRuntime {
             if !persisted {
                 return (false, Vec::new(), _lifecycle);
             }
-            *runtime.registry_rows.lock().unwrap_or_else(|p| p.into_inner()) = registry_rows;
+            {
+                let mut previous = runtime.registry_rows.lock().unwrap_or_else(|p| p.into_inner());
+                for key in &retained {
+                    if let Some(row) = previous.remove(key) {
+                        registry_rows.entry(*key).or_insert(row);
+                    }
+                }
+                *previous = registry_rows;
+            }
             let mut peers = runtime.peers.lock().unwrap_or_else(|p| p.into_inner());
             peers
                 .iter_mut()
@@ -5582,6 +5660,12 @@ impl RendezvousRuntime {
         };
         (persisted, withdrawals, _lifecycle)
         }).await.expect("registry snapshot publication task panicked");
+        // Deliver withdrawals after releasing the lifecycle lock: each send waits
+        // for room in that peer's control queue, and holding the lock would stall
+        // profile reloads and registry rows for every peer behind one slow peer.
+        // Withdrawn discovered entries are already marked `withdrawing`, so a
+        // re-added row for the same key still waits for the old runtime to retire.
+        drop(lifecycle);
         for (pubkey, control) in withdrawals {
             tracing::info!(target: "runtime",
                 "withdrawing rendezvous state for peer {} absent from authoritative snapshot",
@@ -20189,6 +20273,9 @@ mod tests {
     }
     mod peer_reload {
         include!("peer_reload_tests.rs");
+    }
+    mod registry_snapshot {
+        include!("registry_snapshot_tests.rs");
     }
     mod exposure_reload {
         include!("exposure_reload_tests.rs");
