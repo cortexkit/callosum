@@ -4820,6 +4820,13 @@ pub struct FedStore {
     authority_byte_limit: std::sync::atomic::AtomicU64,
 }
 
+pub(crate) struct PairedDeviceState {
+    pub key: PublicKey,
+    pub entry: RosterEntry,
+    pub ceremony_counter: u64,
+    pub tombstoned: bool,
+}
+
 /// In-memory face of a block-reserved counter.
 ///
 /// Invariant: a value may be minted only while `next < reserved`, and
@@ -5678,6 +5685,30 @@ impl FedStore {
                 |row| row.get(0),
             )
             .optional()
+        })
+    }
+
+    /// Read eligibility and the pairing fence from one fresh SQLite snapshot,
+    /// so a concurrent re-pair cannot combine a new ceremony counter with an old class.
+    pub(crate) fn paired_devices_snapshot(&self) -> Result<Vec<PairedDeviceState>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut devices = Vec::new();
+            for (key, entry) in roster_entries_conn(&tx)? {
+                let ceremony_counter = tx.query_row(
+                    "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![key.to_hex()],
+                    |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
+                )?;
+                devices.push(PairedDeviceState {
+                    key,
+                    entry,
+                    ceremony_counter,
+                    tombstoned: rdv_is_tombstoned_conn(&tx, &key.to_hex())?,
+                });
+            }
+            tx.commit()?;
+            Ok(devices)
         })
     }
 

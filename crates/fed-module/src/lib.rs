@@ -20,6 +20,7 @@ pub const PAIRING_QR_CONFIRM_OPERATION: &str = "callosum.pairing_qr_confirm";
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
+pub const PAIRED_DEVICES_READ_OPERATION: &str = "callosum.paired_devices_read";
 
 /// Local management operation that submits a sealed push through rendezvous.
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
@@ -31,6 +32,7 @@ pub mod effect_status_list;
 pub mod forwarder;
 pub mod ledger;
 mod listener_rate;
+pub mod paired_devices_read;
 pub mod pairing_qr;
 mod profile_health;
 mod qr_pairing;

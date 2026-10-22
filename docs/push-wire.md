@@ -1406,6 +1406,43 @@ The transport key only names the target: the payload is sealed to
 `push.push_seal_pubkey`, **not** `target_x25519_pubkey_hex`. Generated discovery
 and refusal vectors live in `test-vectors/push-targets/`.
 
+## Local approval identity discovery: `callosum.paired_devices_read`
+
+Occipital requests `{"method":"callosum.paired_devices_read","params":{}}`
+before binding a phone interface approval to a device. This local-only **query**
+accepts only the daemon-stamped `reserved:occipital` principal. Other or missing
+principals receive `fed_not_authorized`; missing, non-object or non-empty params
+receive `fed_bad_request`. Caller fields in JSON convey no authority. A peer
+call is refused with `fed_not_exposed`, even when the operation is exposed.
+
+The reply is `{"devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
+"pairing_id":"<opaque string>"},...]}`, sorted by fingerprint. Class
+is `phone`, `sim`, `mac`, or `unknown` for an unclassified roster entry. Class
+and fingerprint use the same derivation as the `fed-<class>:<fingerprint>` route
+harness. Only effectively verified peers appear: pending, revoked, suspended,
+dissolved and tombstoned peers are excluded, including durable and transient
+tombstones. Roster eligibility, class and pairing stamp are read from a fresh
+store snapshot on every request, without waiting for the roster poller; an
+unpair is reflected on the next call. No result is cached.
+
+`pairing_id` is an opaque string, compared by **equality only**, built as
+`<fed_identity incarnation>:<ceremony_counter>` using the store's existing
+incarnation text and the peer's persisted decimal ceremony stamp. It is not a
+roster version or timestamp, and must not be ordered or parsed by consumers.
+Every successful CLI, registry or QR pairing, including a class re-pair,
+records a fresh ceremony counter in the pairing transaction. Re-pairing, even
+after forgetting the peer, changes the id; a daemon restart preserves it.
+
+Trust import deliberately leaves ceremony counters at their existing non-NULL
+default `0`, and the imported sequence may later repeat an exporting store's
+counter. Import mints a fresh store incarnation, so neither that imported row
+nor a later re-pair can reuse an earlier store's pairing id. Legacy rows without
+a recorded ceremony stamp likewise use their store incarnation with counter
+`0`. Occipital accepts an approval only when its recorded `pairing_id` equals
+the device's current id. **Any change**—a re-pair, a class re-pair or a trust
+restore—means re-approve. Generated request, response and refusal vectors live
+in `test-vectors/paired-devices/cases.json`.
+
 ## Local producer operation: `callosum.push_submit`
 
 The producer path is **prefrontal-core → `callosum.push_submit` → hosted
