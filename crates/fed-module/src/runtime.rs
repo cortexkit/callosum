@@ -104,7 +104,7 @@ use crate::{
         OutboundCallFrame, PureDedupTracker, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
-    profile_health::{ProfileHealthGauge, ProfileHealthStatus},
+    profile_health::ProfileHealthGauge,
     rdv_relay::{
         connect_relay_noise_with_store, RelayControlHandle, RelayDialError, RelayGrantTicket,
         RelayNoiseRole,
@@ -3012,8 +3012,8 @@ impl HealthState {
     }
 
     pub async fn report_async(self: &Arc<Self>) -> ((bool, bool), serde_json::Value) {
-        // The reconciliation thread holds the profile cache while applying an
-        // edit. Even a cached health read can wait for that filesystem/store work.
+        // Health reads no longer wait for a profile apply, but the snapshot
+        // still takes several std mutexes, so keep it off the async workers.
         let health = Arc::clone(self);
         tokio::task::spawn_blocking(move || (health.status(), health.snapshot()))
             .await
@@ -3338,17 +3338,15 @@ impl HealthState {
     /// - Degraded (second bool): any DOWN peer, any `dormant` peer (dormant
     ///   is deliberately first-class degraded), a refused rendezvous, candidate
     ///   publication that cannot enumerate local interfaces, or a profile that
-    ///   drifted or became unreadable after boot.
+    ///   drifted, became unreadable, or holds an exposure edit the live
+    ///   applier has not accepted (`deferred`) after boot.
     ///   `awaiting_dial` and `unpaired` peers do not count toward degraded: an
     ///   idle listener or unpaired account device with no failed or dormant
     ///   tunnels reports Ok, with each tunnel state visible in the metrics.
     pub fn status(&self) -> (bool, bool) {
-        let profile_down = self.profile_snapshot().is_some_and(|profile| {
-            matches!(
-                profile.status,
-                ProfileHealthStatus::Drifted | ProfileHealthStatus::Unreadable
-            )
-        });
+        let profile_down = self
+            .profile_snapshot()
+            .is_some_and(|profile| profile.status.degrades_health());
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
         let candidate_publication = *self
@@ -21020,6 +21018,9 @@ mod tests {
     }
     mod tombstone_durability {
         include!("tombstone_durability_tests.rs");
+    }
+    mod profile_deferred_health {
+        include!("profile_deferred_health_tests.rs");
     }
     use std::{
         collections::VecDeque,
