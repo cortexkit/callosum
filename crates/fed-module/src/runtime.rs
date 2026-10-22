@@ -6881,7 +6881,9 @@ impl RendezvousRuntime {
     /// runs, because retrying cannot succeed and an unacknowledged record is
     /// redelivered on every reconnect. Returns false after a storage failure
     /// that a retry may fix: the refusal stays in force, a durable retry is
-    /// armed, and the record must not be acknowledged.
+    /// armed, and the record must not be acknowledged. False is also returned,
+    /// without a retry, when the key does not parse or the local downgrade
+    /// cannot be latched.
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) -> bool {
         let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
             return false;

@@ -710,7 +710,7 @@ scoped to the acking device (Oracle 8). A device also acks a tombstone it
 refuses to store permanently, keeping the refusal in force: a different
 payload (`enrollment_id`, `supersession_generation` or `issued_at_ms`) for a
 pubkey+generation it already holds, which keeps the first stored record, or
-one that fails local validation; it withholds the ack only after a storage
+one that fails local validation; it withholds the ack after a storage
 failure it will retry, and a redelivery of the stored payload in a new
 envelope is an idempotent replay.
 

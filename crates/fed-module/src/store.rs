@@ -13190,7 +13190,7 @@ fn rebuild_rdv_tombstone_summaries_conn(conn: &rusqlite::Connection) -> rusqlite
     Ok(())
 }
 
-/// Result of a tombstone append that reached the database.
+/// Outcome of a tombstone append attempt that did not fail in storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TombstoneAppend {
     /// The record is durable: newly inserted, or the same tombstone was
