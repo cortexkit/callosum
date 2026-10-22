@@ -8904,7 +8904,7 @@ struct OriginSendLogCapacity {
     /// Present bytes in recorded bodies, not SQLite file allocation.
     recorded_body_bytes: u64,
     /// Rows found during startup have no live guard, but still reserve a body.
-    restarted_reservations: HashMap<EffectRef, u64>,
+    restarted_reservations: RestartedReservations,
     /// Once high usage drains admission, a compaction pass must establish the
     /// lower recovery bound before new calls can enter again.
     drained: bool,
@@ -8921,13 +8921,57 @@ impl OriginSendLogCapacity {
     fn new(reservation_bytes: u64, ready: bool) -> Self {
         Self {
             recorded_body_bytes: 0,
-            restarted_reservations: HashMap::new(),
+            restarted_reservations: RestartedReservations::default(),
             drained: false,
             ready,
             reservation_bytes,
             hard_cap_bytes: ORIGIN_SEND_LOG_HARD_CAP_BYTES,
             recovery_bytes: ORIGIN_SEND_LOG_RECOVERY_BYTES,
         }
+    }
+}
+
+/// Reservations rebuilt from unsettled rows at startup, with their running
+/// total, so the capacity check does not sum the map on every admission.
+#[derive(Default)]
+struct RestartedReservations {
+    by_effect: HashMap<EffectRef, u64>,
+    /// Each term is a u64, so a u128 sum cannot overflow.
+    total_bytes: u128,
+}
+
+impl RestartedReservations {
+    fn new(by_effect: HashMap<EffectRef, u64>) -> Self {
+        let total_bytes = by_effect.values().copied().map(u128::from).sum();
+        Self {
+            by_effect,
+            total_bytes,
+        }
+    }
+
+    fn remove(&mut self, effect: &EffectRef) -> Option<u64> {
+        let bytes = self.by_effect.remove(effect)?;
+        self.total_bytes -= u128::from(bytes);
+        #[cfg(test)]
+        assert_eq!(
+            self.total_bytes,
+            self.by_effect
+                .values()
+                .copied()
+                .map(u128::from)
+                .sum::<u128>(),
+            "running restarted reservation total drifted from a full recount"
+        );
+        Some(bytes)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, effect: &EffectRef) -> bool {
+        self.by_effect.contains_key(effect)
+    }
+
+    fn total_bytes(&self) -> u128 {
+        self.total_bytes
     }
 }
 
@@ -9051,7 +9095,7 @@ struct PeerAdmissionState {
     next_provider_generation: u64,
     providers: BTreeMap<u64, ProviderGeneration>,
     next_guard_id: u64,
-    guards: BTreeMap<u64, GuardEntry>,
+    guards: GuardTable,
     /// A per-peer set is sufficient because each PeerAdmission owns one peer.
     /// A `None`-stamped mint matches every member and therefore fails closed.
     compaction_active: HashSet<String>,
@@ -9060,6 +9104,9 @@ struct PeerAdmissionState {
     /// Keep these keys conservatively: the durable discovery query includes only
     /// age-eligible bodies, so absence cannot prove that no younger durable work
     /// still refers to an epoch. Retirement needs a complete durable-reference view.
+    /// Only test mints leave a guard's epoch unstamped, so production builds
+    /// keep no set at all instead of growing one for the process lifetime.
+    #[cfg(test)]
     compaction_epochs: HashSet<String>,
     /// In-memory mirror used by the pre-admission check; never query SQLite
     /// while this authority lock is held.
@@ -9287,8 +9334,9 @@ impl PeerAdmission {
                 next_provider_generation: 1,
                 providers: BTreeMap::new(),
                 next_guard_id: 1,
-                guards: BTreeMap::new(),
+                guards: GuardTable::default(),
                 compaction_active: HashSet::new(),
+                #[cfg(test)]
                 compaction_epochs: HashSet::new(),
                 #[cfg(test)]
                 origin_usage_scans: AtomicU64::new(0),
@@ -11060,29 +11108,16 @@ impl PeerAdmission {
         })
     }
 
+    /// Retained, restarted and live reservation bytes for one peer. Both
+    /// reservation totals are kept current as they change, so this is constant
+    /// time however many guards are open.
     fn origin_send_log_usage_locked(state: &PeerAdmissionState) -> u64 {
         #[cfg(test)]
         state.origin_usage_scans.fetch_add(1, Ordering::Relaxed);
-        let restarted = state
-            .origin_send_log
-            .restarted_reservations
-            .values()
-            .copied()
-            .try_fold(0_u64, u64::checked_add)
-            .unwrap_or(u64::MAX);
-        let live = state
-            .guards
-            .values()
-            .filter(|guard| guard.state != MutationGuardState::Disarmed)
-            .map(|guard| guard.origin_reservation_bytes)
-            .try_fold(0_u64, u64::checked_add)
-            .unwrap_or(u64::MAX);
-        state
-            .origin_send_log
-            .recorded_body_bytes
-            .checked_add(restarted)
-            .and_then(|total| total.checked_add(live))
-            .unwrap_or(u64::MAX)
+        let total = u128::from(state.origin_send_log.recorded_body_bytes)
+            + state.origin_send_log.restarted_reservations.total_bytes()
+            + state.guards.live_reservation_bytes();
+        u64::try_from(total).unwrap_or(u64::MAX)
     }
 
     fn origin_send_log_near_hard_cap_locked(state: &PeerAdmissionState, usage: u64) -> bool {
@@ -11095,10 +11130,7 @@ impl PeerAdmission {
     }
 
     fn release_origin_reservation_locked(state: &mut PeerAdmissionState, effect: &EffectRef) {
-        if let Some(id) = state.guards.iter().find_map(|(id, guard)| {
-            (guard.effect.as_ref() == Some(effect) && guard.origin_reservation_bytes != 0)
-                .then_some(*id)
-        }) {
+        if let Some(id) = state.guards.reserved_guard_for_effect(effect) {
             state.guards.get_mut(&id).unwrap().origin_reservation_bytes = 0;
         } else {
             state.origin_send_log.restarted_reservations.remove(effect);
@@ -11120,11 +11152,13 @@ impl PeerAdmission {
         };
         let mut state = self.lock_state();
         state.origin_send_log.recorded_body_bytes = snapshot.recorded_body_bytes;
-        state.origin_send_log.restarted_reservations = snapshot
-            .unsettled_effects
-            .into_iter()
-            .map(|effect| (effect, state.origin_send_log.reservation_bytes))
-            .collect();
+        state.origin_send_log.restarted_reservations = RestartedReservations::new(
+            snapshot
+                .unsettled_effects
+                .into_iter()
+                .map(|effect| (effect, state.origin_send_log.reservation_bytes))
+                .collect(),
+        );
         state.origin_send_log.ready = true;
         let usage = Self::origin_send_log_usage_locked(&state);
         state.origin_send_log.drained = usage >= state.origin_send_log.hard_cap_bytes;
@@ -11201,7 +11235,7 @@ impl PeerAdmission {
         let mut state = self.lock_state();
         state.origin_send_log = OriginSendLogCapacity {
             recorded_body_bytes: 0,
-            restarted_reservations: HashMap::new(),
+            restarted_reservations: RestartedReservations::default(),
             drained: false,
             ready: true,
             reservation_bytes,
@@ -11244,6 +11278,7 @@ impl PeerAdmission {
         if state.test_force_mint_busy {
             return Err(MutationAdmissionError::Busy);
         }
+        #[cfg(test)]
         if let Some(epoch) = peer_ledger_epoch.as_deref() {
             state.compaction_epochs.insert(epoch.to_string());
         }
@@ -11297,8 +11332,9 @@ impl PeerAdmission {
         })
     }
 
-    /// Record an epoch seen in durable work so NULL-stamped test/recovery guards
-    /// can trigger a recheck of every epoch they might have blocked.
+    /// Record an epoch seen in durable work so NULL-stamped test guards can
+    /// trigger a recheck of every epoch they might have blocked.
+    #[cfg(test)]
     fn observe_compaction_epoch(&self, epoch: &str) {
         let mut state = self.lock_state();
         state.compaction_epochs.insert(epoch.to_string());
@@ -11337,6 +11373,7 @@ impl PeerAdmission {
     /// being minted until the returned RAII fence is dropped.
     fn try_begin_compaction(self: &Arc<Self>, epoch: &str) -> Option<CompactionFence> {
         let mut state = self.lock_state();
+        #[cfg(test)]
         state.compaction_epochs.insert(epoch.to_string());
         if state.compaction_active.contains(epoch)
             || !Self::epoch_fully_quiescent_locked(&state, epoch)
@@ -11358,10 +11395,17 @@ impl PeerAdmission {
     ) -> bool {
         match guard_epoch {
             Some(epoch) => Self::epoch_fully_quiescent_locked(state, epoch),
+            #[cfg(test)]
             None => state
                 .compaction_epochs
                 .iter()
                 .any(|epoch| Self::epoch_fully_quiescent_locked(state, epoch)),
+            // Production mints always stamp the session's ledger epoch, so an
+            // unstamped completion means the guard's entry was already gone.
+            // Wake the compactor anyway: it proves quiescence again under this
+            // lock before compacting, so a spare wake costs one discovery pass.
+            #[cfg(not(test))]
+            None => true,
         }
     }
 
@@ -11639,7 +11683,7 @@ impl PeerAdmission {
         let generation = state.guards[&id].generation;
         let guard_epoch = state.guards[&id].peer_ledger_epoch.clone();
         let local_live = {
-            let entry = state.guards.get_mut(&id).unwrap();
+            let mut entry = state.guards.get_mut(&id).unwrap();
             entry.state = MutationGuardState::Disarmed;
             entry.origin_reservation_bytes = 0;
             entry.local_live
@@ -11957,6 +12001,224 @@ struct GuardEntry {
     peer_ledger_epoch: Option<String>,
 }
 
+/// Bytes an entry counts against origin send-log capacity: a disarmed guard
+/// no longer holds a reservation, whatever its stored byte count says.
+fn counted_reservation_bytes(entry: &GuardEntry) -> u64 {
+    if entry.state == MutationGuardState::Disarmed {
+        0
+    } else {
+        entry.origin_reservation_bytes
+    }
+}
+
+/// Mutation guards by id, plus two views derived from them that the admission
+/// path reads under the authority lock: the bytes reserved by guards that are
+/// not disarmed, and the guard ids carrying each effect. Both views are kept
+/// current on every change, so the capacity check and reservation release do
+/// not walk every open guard. Every change goes through `insert`, `remove` or
+/// the handle returned by `get_mut`, which updates the views when it drops.
+#[derive(Default)]
+struct GuardTable {
+    entries: BTreeMap<u64, GuardEntry>,
+    /// Sum of `counted_reservation_bytes` over all entries. Each term is a u64,
+    /// so a u128 sum cannot overflow and the capacity check clamps it once.
+    live_reservation_bytes: u128,
+    /// Guard ids by the effect they carry, whatever their reservation.
+    ids_by_effect: HashMap<EffectRef, BTreeSet<u64>>,
+    /// Walks over every entry, so tests can show which paths take none.
+    #[cfg(test)]
+    full_scans: AtomicU64,
+    /// Tests recount both views from the entries after every change; a timing
+    /// probe with thousands of guards turns that off.
+    #[cfg(test)]
+    skip_recount: bool,
+}
+
+impl GuardTable {
+    fn get(&self, id: &u64) -> Option<&GuardEntry> {
+        self.entries.get(id)
+    }
+
+    fn get_mut(&mut self, id: &u64) -> Option<GuardEntryMut<'_>> {
+        let entry = self.entries.get(id)?;
+        Some(GuardEntryMut {
+            id: *id,
+            before_reservation: counted_reservation_bytes(entry),
+            before_had_effect: entry.effect.is_some(),
+            table: self,
+        })
+    }
+
+    fn insert(&mut self, id: u64, entry: GuardEntry) {
+        self.remove(&id);
+        self.live_reservation_bytes += u128::from(counted_reservation_bytes(&entry));
+        if let Some(effect) = &entry.effect {
+            Self::index_effect(&mut self.ids_by_effect, effect, id);
+        }
+        self.entries.insert(id, entry);
+        self.check_derived_views();
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<GuardEntry> {
+        let entry = self.entries.remove(id)?;
+        self.live_reservation_bytes -= u128::from(counted_reservation_bytes(&entry));
+        if let Some(effect) = &entry.effect {
+            if let Some(ids) = self.ids_by_effect.get_mut(effect) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.ids_by_effect.remove(effect);
+                }
+            }
+        }
+        self.check_derived_views();
+        Some(entry)
+    }
+
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, u64, GuardEntry> {
+        #[cfg(test)]
+        self.full_scans.fetch_add(1, Ordering::Relaxed);
+        self.entries.iter()
+    }
+
+    fn values(&self) -> std::collections::btree_map::Values<'_, u64, GuardEntry> {
+        #[cfg(test)]
+        self.full_scans.fetch_add(1, Ordering::Relaxed);
+        self.entries.values()
+    }
+
+    fn live_reservation_bytes(&self) -> u128 {
+        self.live_reservation_bytes
+    }
+
+    /// The lowest-id guard carrying `effect` whose stored reservation bytes are
+    /// non-zero, whatever its state. Lowest id first matches the order of the
+    /// id-keyed map.
+    fn reserved_guard_for_effect(&self, effect: &EffectRef) -> Option<u64> {
+        self.ids_by_effect
+            .get(effect)?
+            .iter()
+            .copied()
+            .find(|id| self.entries[id].origin_reservation_bytes != 0)
+    }
+
+    fn index_effect(
+        ids_by_effect: &mut HashMap<EffectRef, BTreeSet<u64>>,
+        effect: &EffectRef,
+        id: u64,
+    ) {
+        match ids_by_effect.get_mut(effect) {
+            Some(ids) => {
+                ids.insert(id);
+            }
+            None => {
+                ids_by_effect.insert(effect.clone(), BTreeSet::from([id]));
+            }
+        }
+    }
+
+    /// Recount both derived views from the entries and fail the test if the
+    /// running values drifted. Production builds compile this to nothing.
+    fn check_derived_views(&self) {
+        #[cfg(test)]
+        if !self.skip_recount && !std::thread::panicking() {
+            let live: u128 = self
+                .entries
+                .values()
+                .map(|entry| u128::from(counted_reservation_bytes(entry)))
+                .sum();
+            assert_eq!(
+                self.live_reservation_bytes, live,
+                "running guard reservation total drifted from a full recount"
+            );
+            let mut ids_by_effect: HashMap<&EffectRef, BTreeSet<u64>> = HashMap::new();
+            for (id, entry) in &self.entries {
+                if let Some(effect) = &entry.effect {
+                    ids_by_effect.entry(effect).or_default().insert(*id);
+                }
+            }
+            assert!(
+                ids_by_effect.len() == self.ids_by_effect.len()
+                    && ids_by_effect
+                        .iter()
+                        .all(|(effect, ids)| self.ids_by_effect.get(*effect) == Some(ids)),
+                "guard effect index drifted from a full recount"
+            );
+        }
+    }
+}
+
+impl std::ops::Index<&u64> for GuardTable {
+    type Output = GuardEntry;
+
+    fn index(&self, id: &u64) -> &GuardEntry {
+        &self.entries[id]
+    }
+}
+
+/// Mutable access to one guard entry. Dropping it folds whatever changed into
+/// the table's reservation total and effect index.
+struct GuardEntryMut<'a> {
+    table: &'a mut GuardTable,
+    id: u64,
+    before_reservation: u64,
+    before_had_effect: bool,
+}
+
+impl std::ops::Deref for GuardEntryMut<'_> {
+    type Target = GuardEntry;
+
+    fn deref(&self) -> &GuardEntry {
+        &self.table.entries[&self.id]
+    }
+}
+
+impl std::ops::DerefMut for GuardEntryMut<'_> {
+    fn deref_mut(&mut self) -> &mut GuardEntry {
+        self.table
+            .entries
+            .get_mut(&self.id)
+            .expect("guard entry handle outlived its entry")
+    }
+}
+
+impl Drop for GuardEntryMut<'_> {
+    fn drop(&mut self) {
+        let id = self.id;
+        let GuardTable {
+            entries,
+            live_reservation_bytes,
+            ids_by_effect,
+            ..
+        } = &mut *self.table;
+        let Some(entry) = entries.get(&id) else {
+            return;
+        };
+        *live_reservation_bytes = *live_reservation_bytes
+            + u128::from(counted_reservation_bytes(entry))
+            - u128::from(self.before_reservation);
+        // Production code sets an effect once, on an entry that had none, and
+        // never replaces it. That path and the unchanged path need no scan.
+        let unchanged = match &entry.effect {
+            Some(effect) => ids_by_effect
+                .get(effect)
+                .is_some_and(|ids| ids.contains(&id)),
+            None => !self.before_had_effect,
+        };
+        if !unchanged {
+            if self.before_had_effect {
+                ids_by_effect.retain(|_, ids| {
+                    ids.remove(&id);
+                    !ids.is_empty()
+                });
+            }
+            if let Some(effect) = &entry.effect {
+                GuardTable::index_effect(ids_by_effect, effect, id);
+            }
+        }
+        self.table.check_derived_views();
+    }
+}
+
 /// Whether a guard's stamped epoch participates in a scan for `target_epoch`.
 ///
 /// An unstamped (`None`) guard matches every epoch so quiescence cannot
@@ -12208,7 +12470,7 @@ impl MutationGuard {
 
     fn set_effect(&mut self, effect: EffectRef) {
         let mut state = self.authority.lock_state();
-        let entry = state
+        let mut entry = state
             .guards
             .get_mut(&self.id)
             .expect("guard entry must remain authority-owned");
@@ -12282,9 +12544,11 @@ impl MutationGuard {
             MutationGuardState::Committing,
             MutationGuardState::Disarmed,
         );
-        let entry = state.guards.get_mut(&self.id).unwrap();
-        entry.state = MutationGuardState::Disarmed;
-        entry.origin_reservation_bytes = 0;
+        {
+            let mut entry = state.guards.get_mut(&self.id).unwrap();
+            entry.state = MutationGuardState::Disarmed;
+            entry.origin_reservation_bytes = 0;
+        }
         PeerAdmission::retire_generations(&mut state);
         let notify_compaction =
             PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
@@ -12316,9 +12580,11 @@ impl MutationGuard {
                     MutationGuardState::Committing,
                     MutationGuardState::Disarmed,
                 );
-                let entry = state.guards.get_mut(&self.id).unwrap();
-                entry.state = MutationGuardState::Disarmed;
-                entry.origin_reservation_bytes = 0;
+                {
+                    let mut entry = state.guards.get_mut(&self.id).unwrap();
+                    entry.state = MutationGuardState::Disarmed;
+                    entry.origin_reservation_bytes = 0;
+                }
                 PeerAdmission::retire_generations(&mut state);
                 let notify_compaction = PeerAdmission::notify_compaction_if_quiescent_locked(
                     &state,
@@ -12554,6 +12820,23 @@ enum ProviderReconcileWorkerStep {
 
 fn provider_reconcile_retry_delay(attempt: usize) -> Duration {
     PROVIDER_RECONCILE_RETRY_INITIAL.saturating_mul(1_u32 << attempt)
+}
+
+/// Translate a peer catalog body and apply the Class-A checks. CPU-bound on up
+/// to a 1 MiB body, so callers run it on the blocking pool.
+fn translate_and_validate_catalog(body: &[u8]) -> Result<Vec<RemoteModule>, String> {
+    #[cfg(test)]
+    CATALOG_TRANSLATIONS_ON_THREAD.with(|count| count.set(count.get() + 1));
+    let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
+    validate_class_a(&modules).map_err(|error| error.to_string())?;
+    Ok(modules)
+}
+
+// Counts catalog translations per thread, so a test can tell whether one ran
+// on the calling thread or on the blocking pool.
+#[cfg(test)]
+thread_local! {
+    static CATALOG_TRANSLATIONS_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 struct PeerLink {
@@ -12914,17 +13197,24 @@ impl PeerLink {
     }
 
     async fn translate_catalog(&self, body: &[u8]) -> Result<Vec<RemoteModule>, String> {
-        // The body credit is held by the caller throughout translation and
-        // Class-A validation. Parse concurrency remains a separate transient-DOM
-        // bound and provider drains stay outside the session loop.
-        let _parse_permit = self
-            .catalog_parse_permits
-            .acquire()
+        // The caller holds the body credit until this returns. Parse
+        // concurrency is a separate bound on transient DOMs, and provider
+        // drains stay outside the session loop.
+        let parse_permit = Arc::clone(&self.catalog_parse_permits)
+            .acquire_owned()
             .await
             .map_err(|_| "catalog parse limiter closed".to_string())?;
-        let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
-        validate_class_a(&modules).map_err(|error| error.to_string())?;
-        Ok(modules)
+        // A catalog body can be 1 MiB, and parsing it inline would stall every
+        // other task on this async worker. The parse permit moves into the
+        // blocking task, so a parse whose caller was dropped keeps counting
+        // against the parse bound until it finishes.
+        let body = body.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _parse_permit = parse_permit;
+            translate_and_validate_catalog(&body)
+        })
+        .await
+        .map_err(|error| format!("catalog translation task failed: {error}"))?
     }
 
     #[cfg(test)]
@@ -16145,7 +16435,6 @@ async fn run_origin_compaction_pass(
         let unit_admission = Arc::clone(admission);
         let unit_epoch = epoch.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            unit_admission.observe_compaction_epoch(&unit_epoch);
             let Some(fence) = unit_admission.try_begin_compaction(&unit_epoch) else {
                 return OriginCompactionEpochOutcome::Skipped;
             };
@@ -21020,6 +21309,9 @@ mod tests {
     }
     mod tombstone_durability {
         include!("tombstone_durability_tests.rs");
+    }
+    mod admission_accounting {
+        include!("admission_accounting_tests.rs");
     }
     use std::{
         collections::VecDeque,
