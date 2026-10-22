@@ -160,10 +160,12 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let lookup = store.clone();
     let window = blocking(move || lookup.qr_trial_window(now_ms())).await?;
+    let allowed = limits.allowed(source.ip(), false);
     let previous_trials = window
         .as_ref()
+        .filter(|_| allowed)
         .and_then(|row| limits.reserve_window_trial(row));
-    let usable = limits.allowed(source.ip(), false) && previous_trials.is_some();
+    let usable = previous_trials.is_some();
     let psk = window.as_ref().filter(|_| usable).map(|row| &row.psk);
     match pairing_trial(&message1, local, psk).map_err(|e| e.to_string())? {
         Some(handshake) => {

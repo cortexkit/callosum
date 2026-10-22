@@ -1,4 +1,8 @@
 use super::*;
+
+mod integrity {
+    include!("qr_pairing_integrity_tests.rs");
+}
 use crate::{
     qr_pairing::{now_ms, TrialLimits},
     store::*,
@@ -95,7 +99,9 @@ impl Fixture {
             .map(|key| (*key, &[][..], None, None, false))
             .collect();
         let names: Vec<_> = devices.iter().map(|key| (*key, "Test phone")).collect();
-        let binding = crate::rdv_control::qr_credential_binding(&self.credential).unwrap();
+        let binding = crate::rdv_control::selected_qr_credential_binding(&self.credential)
+            .unwrap()
+            .unwrap();
         self.store
             .rdv_apply_authoritative_registry_snapshot_bound(&rows, 1, &[], &names, Some(&binding))
             .unwrap();

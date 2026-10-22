@@ -4790,6 +4790,7 @@ struct LedgerKey {
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     store: SqliteStore,
+    data_dir: std::path::PathBuf,
     incarnation: String,
     ledger_epoch: String,
     seq: Mutex<CounterState>,
@@ -4844,6 +4845,14 @@ impl FedStore {
     /// mint the incarnation, and load counter high-waters.
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let store = open_sqlite(descriptor)?;
+        let data_dir = match &descriptor.backend {
+            cortexkit_store::StorageBackend::Sqlite { path } => fs::canonicalize(path)
+                .map_err(|error| StoreError::Backend(format!("resolve store path: {error}")))?
+                .parent()
+                .ok_or_else(|| StoreError::Backend("store path has no directory".into()))?
+                .to_path_buf(),
+            _ => return Err(StoreError::Backend("SQLite storage required".into())),
+        };
         let outcome = store.migrate("fed", MIGRATIONS)?;
         // The migrator skips versions it does not carry and reports rather than
         // refuses, so a rollback binary can still open a newer store. This chain
@@ -4935,6 +4944,7 @@ impl FedStore {
 
         Ok(Self {
             store,
+            data_dir,
             incarnation,
             ledger_epoch,
             seq: Mutex::new(CounterState {
@@ -4968,6 +4978,11 @@ impl FedStore {
             #[cfg(test)]
             authority_byte_limit: std::sync::atomic::AtomicU64::new(MAX_AUTHORITY_BYTES),
         })
+    }
+
+    /// Absolute directory of the opened store, independent of profile scope.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     /// Record the daemon's machine id for this store, writing only when it

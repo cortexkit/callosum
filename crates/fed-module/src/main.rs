@@ -614,7 +614,7 @@ async fn run_module() -> Result<Stop, String> {
         catalog_tx: new_catalog_watch(),
         active_peers: Default::default(),
         catalog_hub_wake: Default::default(),
-        dispatch: ConsumerDispatchShared::connect(&connection_file)
+        dispatch: ConsumerDispatchShared::connect(&connection_file, store.data_dir())
             .await
             .map_err(|e| format!("consumer connect: {e}"))?,
         connection_file: connection_file.clone(),
@@ -1071,14 +1071,9 @@ impl ModuleHandler for FedModuleHandler {
                                 message: "operator confirmation is not ready".into(),
                             };
                         };
-                        tokio::select! {
-                            biased;
-                            _ = ctx.cancelled() => HandlerOutcome::Error {
-                                code: "fed_operator_confirmation_refused".into(),
-                                message: "confirmation request was cancelled".into(),
-                            },
-                            outcome = pairing.confirm(caller.as_ref(), &request.value, handle, &route) => outcome,
-                        }
+                        pairing
+                            .confirm(caller.as_ref(), &request.value, handle, &route, &ctx)
+                            .await
                     }
                 }
             }

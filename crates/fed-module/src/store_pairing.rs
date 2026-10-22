@@ -16,7 +16,11 @@ fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Stri
         )
         .optional()?
         .flatten();
-    Ok(path.and_then(|path| crate::rdv_control::qr_credential_binding(Path::new(&path)).ok()))
+    match path {
+        Some(path) => crate::rdv_control::selected_qr_credential_binding(Path::new(&path))
+            .map_err(|error| sql_error(StoreError::Backend(error))),
+        None => Ok(None),
+    }
 }
 
 fn bound(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
@@ -27,7 +31,8 @@ fn bound(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(stored.is_some() && stored == selected_binding(conn)?)
+    let selected = selected_binding(conn)?;
+    Ok(stored.is_some() && stored == selected)
 }
 
 fn invalidate(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
@@ -46,9 +51,8 @@ pub(super) fn snapshot(
     binding: Option<&str>,
 ) -> rusqlite::Result<()> {
     invalidate(tx, crate::qr_pairing::now_ms())?;
-    let Some(binding) =
-        binding.filter(|binding| selected_binding(tx).ok().flatten().as_deref() == Some(*binding))
-    else {
+    let selected = selected_binding(tx)?;
+    let Some(binding) = binding.filter(|binding| selected.as_deref() == Some(*binding)) else {
         return Ok(());
     };
     tx.execute("INSERT INTO qr_account_snapshot VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET binding = excluded.binding", [binding])?;

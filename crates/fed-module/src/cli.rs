@@ -1664,15 +1664,6 @@ fn new_peer_value(
     public_key: PublicKey,
     address: Option<&str>,
 ) -> Result<Value, CliError> {
-    let project_root = std::env::current_dir().map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not determine the current directory for bind_identity.project_root: {e}"
-            ),
-        )
-    })?;
-
     let mut peer = Map::new();
     peer.insert("name".to_string(), Value::String(name.to_string()));
     peer.insert(
@@ -1684,16 +1675,10 @@ fn new_peer_value(
     }
     peer.insert(
         "bind_identity".to_string(),
-        Value::Object(Map::from_iter([
-            (
-                "project_root".to_string(),
-                Value::String(project_root.to_string_lossy().into_owned()),
-            ),
-            (
-                "session".to_string(),
-                Value::String(format!("fed-peer-{name}")),
-            ),
-        ])),
+        Value::Object(Map::from_iter([(
+            "session".to_string(),
+            Value::String(format!("fed-peer-{name}")),
+        )])),
     );
     Ok(Value::Object(peer))
 }
@@ -2545,3 +2530,7 @@ mod tests {
         fs::remove_dir_all(temp_dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "cli/project_root_tests.rs"]
+mod project_root_tests;

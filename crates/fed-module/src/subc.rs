@@ -523,7 +523,7 @@ pub fn to_subc_operation_kind(kind: WireOpKind) -> ManagementOperationKind {
 
 /// The production [`LocalDispatch`]: the per-peer face over one shared
 /// `SubcConsumer`. The consumer connection is shared across peers; identity
-/// is per-peer: profile project/session and callosum's live roster-class stamp.
+/// uses the store directory, the profile session, and the live roster-class stamp.
 pub struct PeerDispatch {
     inner: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
@@ -532,6 +532,7 @@ pub struct PeerDispatch {
 
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
+    data_dir: std::path::PathBuf,
     #[cfg(not(test))]
     consumer: SubcConsumer,
     #[cfg(test)]
@@ -842,10 +843,12 @@ impl ConsumerDispatchShared {
 
     pub async fn connect(
         connection_file_path: &Path,
+        data_dir: &Path,
     ) -> Result<Arc<Self>, subc_client_rs::ConsumerError> {
         let consumer =
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
+            data_dir: data_dir.to_path_buf(),
             #[cfg(not(test))]
             consumer,
             #[cfg(test)]
@@ -867,6 +870,7 @@ impl ConsumerDispatchShared {
 impl ConsumerDispatchShared {
     pub(crate) fn disconnected() -> Arc<Self> {
         Arc::new(Self {
+            data_dir: std::env::temp_dir(),
             consumer: None,
             dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dispatched_identities: std::sync::Mutex::new(Vec::new()),
@@ -1082,9 +1086,9 @@ impl ConsumerDispatchShared {
     }
 }
 
-fn own_key_bind_identity() -> BindIdentity {
+fn own_key_bind_identity(data_dir: &Path) -> BindIdentity {
     BindIdentity::new(
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        data_dir.to_path_buf(),
         "fed".to_string(),
         "callosum-own-key-record".to_string(),
     )
@@ -1104,7 +1108,7 @@ impl LocalVaultWatch for ConsumerDispatchShared {
                 RouteTarget::ManagementSurface {
                     module_id: VAULT_MODULE_ID.to_string(),
                 },
-                own_key_bind_identity(),
+                own_key_bind_identity(&self.data_dir),
                 serde_json::to_vec(&serde_json::json!({
                     "method": "auth.watch_scoped", "params": {}
                 }))
@@ -1184,7 +1188,7 @@ impl LocalManagementCall for ConsumerDispatchShared {
         };
         // The bind identity describes the calling session, not the principal;
         // see the trait for where the principal comes from.
-        let identity = own_key_bind_identity();
+        let identity = own_key_bind_identity(&self.data_dir);
         // Both bounds are the caller's deadline: an absent module must fail
         // this read quickly rather than hold it in route-open retries.
         let opts = CallOptions {
@@ -1671,7 +1675,7 @@ pub(crate) mod scripted_daemon {
             }
         });
 
-        let dispatch = ConsumerDispatchShared::connect(&connection_path)
+        let dispatch = ConsumerDispatchShared::connect(&connection_path, &dir)
             .await
             .expect("the consumer connects to the scripted daemon");
         (
@@ -1984,7 +1988,7 @@ mod tests {
         let mut subscription = dispatch
             .subscribe_management(
                 "subc-ended-watch-test",
-                own_key_bind_identity(),
+                own_key_bind_identity(&dispatch.data_dir),
                 b"{}".to_vec(),
             )
             .await
@@ -2808,3 +2812,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "subc_project_root_tests.rs"]
+mod project_root_tests;

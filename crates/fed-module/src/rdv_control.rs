@@ -4012,8 +4012,12 @@ pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
     load_credential_file(path).map_err(CredentialFileError::into_string)
 }
 
-pub(crate) fn qr_credential_binding(path: &Path) -> Result<String, String> {
-    qr_binding(&load_credential(path)?)
+pub(crate) fn selected_qr_credential_binding(path: &Path) -> Result<Option<String>, String> {
+    match load_credential_file(path) {
+        Ok(credential) => qr_binding(&credential).map(Some),
+        Err(CredentialFileError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error.into_string()),
+    }
 }
 
 fn qr_binding(credential: &RendezvousCredential) -> Result<String, String> {
