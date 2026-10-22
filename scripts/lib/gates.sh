@@ -15,6 +15,10 @@ run_gate() {
     else
         echo "FAIL  $name ($((SECONDS - start))s, exit $status; log: $log)"
         touch "$log_dir/$name.failed"
+        # Remote gate logs are gone once the job ends, so print what explains
+        # the failure: every test panic with the lines after it (a rig
+        # post-mortem can be longer than the tail), then the tail.
+        grep -E -A8 "panicked at|^---- .* stdout ----" "$log" | head -200 >&2
         tail -40 "$log" >&2
     fi
     return "$status"
