@@ -55,30 +55,27 @@ async fn pure_call_terminal_with_omitted_body_is_fed_internal_not_empty_success(
     harness.cleanup();
 }
 
-/// Session rotation fails only non-mutating waiters (`complete_rotation`
-/// skips mutating ones). Those calls have no send-log row, so the error must
-/// read exactly like the same "session lost" error a pure call gets from a
-/// plain session close: no `[effect:inc:seq]` suffix pointing an operator at a
-/// ledgered effect that does not exist.
+/// Session rotation fails only pure-call waiters whose call was already sent
+/// (`complete_rotation` skips mutating ones). The peer keeps no record of
+/// pure-call outcomes, so the error must name the lost call by
+/// `[effect:inc:seq]`, as the daemon conformance test
+/// `origin_rotation_open_pure_call_discloses_effect_once` requires end to end.
 #[tokio::test]
-async fn rotation_error_on_pure_call_has_no_effect_suffix() {
+async fn rotation_error_on_pure_call_discloses_its_effect() {
     let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
     let handler = harness.handler(true, 300_000);
     let effect = EffectRef {
         incarnation: harness.store.incarnation().to_string(),
         seq: 1,
     };
-    let lost = || {
-        subc_protocol::ErrorBody::new(
-            "fed_partition".to_string(),
-            "session to origin peer lost before terminal".to_string(),
-        )
-    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     let (rotation_tx, rotation_rx) = oneshot::channel();
     rotation_tx
-        .send(OutboundReply::RotationError(lost()))
+        .send(OutboundReply::RotationError(subc_protocol::ErrorBody::new(
+            "fed_partition".to_string(),
+            "session to origin peer lost before terminal".to_string(),
+        )))
         .unwrap_or_else(|_| panic!("rotation reply receiver dropped"));
     let rotation = handler
         .await_outcome(
@@ -91,32 +88,13 @@ async fn rotation_error_on_pure_call_has_no_effect_suffix() {
         )
         .await;
 
-    let (close_tx, close_rx) = oneshot::channel();
-    close_tx
-        .send(OutboundReply::LocalError(lost()))
-        .unwrap_or_else(|_| panic!("close reply receiver dropped"));
-    let close = handler
-        .await_outcome(
-            effect,
-            close_rx,
-            CancellationToken::new(),
-            None,
-            None,
-            deadline,
-        )
-        .await;
-
-    let expected = subc_client_rs::HandlerOutcome::Error {
-        code: "fed_partition".to_string(),
-        message: "session to origin peer lost before terminal".to_string(),
+    let subc_client_rs::HandlerOutcome::Error { code, message } = rotation else {
+        panic!("a rotation error must reach the caller as an error, got {rotation:?}");
     };
-    assert_eq!(
-        rotation, expected,
-        "a pure call's rotation error must not carry a ledgered effect suffix"
-    );
-    assert_eq!(
-        close, expected,
-        "rotation and session close must report the same pure-call error"
+    assert_eq!(code, "fed_partition");
+    assert!(
+        message.contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "a pure call's rotation error must name the lost effect: {message}"
     );
     harness.cleanup();
 }

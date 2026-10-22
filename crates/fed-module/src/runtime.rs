@@ -19772,12 +19772,14 @@ impl ReexportHandler {
                             }
                         }
                         OutboundReply::RotationError(error_body) => {
-                            // `complete_rotation` sends this only to non-mutating
-                            // waiters, so `mutating` is false here. A pure call has
-                            // no send-log row, so its error must not carry the
-                            // `[effect:inc:seq]` suffix that points an operator at a
-                            // ledgered effect to reconcile.
-                            self.ambiguous_error(mutating, &effect, &error_body.code, &error_body.message)
+                            // `complete_rotation` sends this only to pure-call
+                            // waiters whose call was already on the wire. The peer
+                            // keeps no record of pure-call outcomes, so the caller
+                            // cannot ask later; the error names the lost call by
+                            // its `[effect:inc:seq]` so it can be matched to what
+                            // the peer may have run (conformance test
+                            // `origin_rotation_open_pure_call_discloses_effect_once`).
+                            self.ambiguous_error(true, &effect, &error_body.code, &error_body.message)
                         }
                         OutboundReply::LocalError(error_body) => {
                             if let Some(admission) = mutation.as_mut() {
