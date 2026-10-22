@@ -35,9 +35,10 @@ use fed_module::runtime::{
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
-    cli, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION, IDENTITY_READ_OPERATION,
-    PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION,
-    PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
+    cli, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
+    IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION, PAIRING_QR_CONFIRM_OPERATION,
+    PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION,
+    PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
 };
 mod push_submit;
 mod push_targets;
@@ -384,6 +385,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: PUSH_TARGETS_READ_OPERATION.to_string(),
                     description: Some("Returns verified roster phones and their fresh hosted push state to prefrontal-core; local only.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: PAIRED_DEVICES_READ_OPERATION.to_string(),
+                    description: Some("Returns admitted peer fingerprints and pairing identities to occipital; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
@@ -1083,7 +1089,10 @@ impl ModuleHandler for FedModuleHandler {
                     }
                 }
             }
-            PUSH_SUBMIT_OPERATION | PUSH_TARGETS_READ_OPERATION | DEVICES_READ_OPERATION => {
+            PUSH_SUBMIT_OPERATION
+            | PUSH_TARGETS_READ_OPERATION
+            | PAIRED_DEVICES_READ_OPERATION
+            | DEVICES_READ_OPERATION => {
                 let handle = ctx.route_handle();
                 let caller = self
                     .state
@@ -1125,6 +1134,19 @@ impl ModuleHandler for FedModuleHandler {
                         .clone();
                     push_targets::handle_value(
                         reader.as_ref(),
+                        runtime.as_ref(),
+                        caller.as_ref(),
+                        &request.value,
+                    )
+                    .await
+                } else if request.method == PAIRED_DEVICES_READ_OPERATION {
+                    let runtime = self
+                        .state
+                        .peer_keys
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    paired_devices_read::handle_value(
                         runtime.as_ref(),
                         caller.as_ref(),
                         &request.value,
@@ -2055,6 +2077,17 @@ mod tests {
         let operation = operations
             .iter()
             .find(|op| op["name"] == PUSH_TARGETS_READ_OPERATION)
+            .unwrap();
+        assert_eq!(operation["kind"], "query");
+    }
+
+    #[test]
+    fn paired_devices_manifest_is_query() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        let operation = operations
+            .iter()
+            .find(|op| op["name"] == PAIRED_DEVICES_READ_OPERATION)
             .unwrap();
         assert_eq!(operation["kind"], "query");
     }

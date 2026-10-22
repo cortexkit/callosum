@@ -5153,6 +5153,15 @@ impl RendezvousRuntime {
         }))
     }
 
+    /// Fresh durable eligibility and pairing identities for local interface approvals.
+    pub(crate) fn paired_devices_read(
+        &self,
+    ) -> Result<Vec<crate::paired_devices_read::PairedDevice>, StoreError> {
+        crate::paired_devices_read::read_devices(&self.shared.store, |key| {
+            self.router.transiently_tombstoned(key)
+        })
+    }
+
     /// Build from the live roster so pending and unverified peers remain visible;
     /// connection and subscription state come from the existing health entries.
     pub fn devices_read(&self) -> Result<serde_json::Value, StoreError> {
@@ -16763,7 +16772,7 @@ impl RecoveryOwner {
     }
 }
 
-fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
+pub(crate) fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
     device_class_harness(entry.and_then(|entry| entry.device_class), &peer.public_key)
 }
 
@@ -16772,8 +16781,19 @@ fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
 /// `fed-phone:` prefix, and their tests pin these bytes through
 /// `test-vectors/device-class-harness/`, so changing this format breaks them.
 fn device_class_harness(class: Option<DeviceClass>, key: &PublicKey) -> String {
-    let class = class.map_or("unknown", DeviceClass::as_str);
-    format!("fed-{class}:{}", key.fingerprint())
+    let (class, fingerprint) = device_class_identity(class, key);
+    format!("fed-{class}:{fingerprint}")
+}
+
+/// Keep local approval identities byte-identical to the peer route stamp.
+pub(crate) fn device_class_identity(
+    class: Option<DeviceClass>,
+    key: &PublicKey,
+) -> (&'static str, String) {
+    (
+        class.map_or("unknown", DeviceClass::as_str),
+        key.fingerprint(),
+    )
 }
 
 fn peer_bind_identity(
