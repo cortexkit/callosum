@@ -13857,9 +13857,21 @@ impl ConnectionManager {
                         let Some(command) = command else {
                             continue;
                         };
+                        // A relay grant only starts a task in `relay_dials`, which
+                        // this loop already polls, so it is handled in place. Every
+                        // other command can change what may be dialled (new live
+                        // offers, refreshed stored candidates, a cleared tombstone)
+                        // or whether dialling is allowed at all, and `candidates`
+                        // above was computed before it arrived. Return to `run` so
+                        // it re-checks tombstone and membership and re-reads the
+                        // candidates; staying here would leave a peer that started
+                        // with no dialable address parked forever.
+                        let wakes_dial_plan = !matches!(command, PeerControl::RelayGrant(_));
                         match self.handle_dial_control(command).await {
                             DialAttempt::Retry => {
-                                if self.withdrawn { return DialAttempt::Retry; }
+                                if self.withdrawn || wakes_dial_plan {
+                                    return DialAttempt::Retry;
+                                }
                                 continue;
                             }
                             outcome => return outcome,
@@ -15247,11 +15259,25 @@ impl ConnectionManager {
         // force-cancel is permitted on either ownership path.
         let drain_budget = Duration::from_millis(self.peer().ledger_dispatch_max_ms)
             + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
-        let settled = self
-            .link
-            .admission
-            .wait_for_drain(tokio::time::Instant::now() + drain_budget)
-            .await;
+        // The budget defaults to ten minutes, and while this waits the manager
+        // reads neither control nor shutdown. Shutdown therefore ends the wait:
+        // fence the session as the expired-deadline path does (ledgered work is
+        // still not cancelled) and leave `active` in place, so the run loop's
+        // next shutdown check closes it with `close_active_for_shutdown`.
+        let settled = tokio::select! {
+            settled = self
+                .link
+                .admission
+                .wait_for_drain(tokio::time::Instant::now() + drain_budget) => settled,
+            () = self.runtime.shared.shutdown.cancelled() => {
+                tracing::info!(target: "runtime",
+                    "peer {} roster drain interrupted by shutdown; fencing without cancelling ledgered work",
+                    self.peer().name
+                );
+                self.link.admission.fence_session(FED_SUSPENDED_BYE);
+                return;
+            }
+        };
         if !settled {
             tracing::warn!(target: "runtime",
                 "peer {} drain deadline expired; fencing without cancelling ledgered work",
@@ -15380,10 +15406,18 @@ impl ConnectionManager {
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                     if let Some(command) = command {
+                        // A relay grant only starts a task in `relay_dials`, which
+                        // this loop already polls, so the wait goes on. Any other
+                        // command ends the wait: candidate updates reset `backoff`,
+                        // but `deadline` above was fixed before they arrived, so
+                        // only a return to `run` lets fresh addresses (including a
+                        // live offer with a short lifetime) be dialled now rather
+                        // than after up to a minute of stale backoff.
+                        let wakes_dial_plan = !matches!(command, PeerControl::RelayGrant(_));
                         let mut active = None;
                         let mut dormant = None;
                         self.apply_control(command, &mut active, &mut dormant).await;
-                        if self.withdrawn { return None; }
+                        if self.withdrawn || wakes_dial_plan { return None; }
                     }
                 }
                 () = self.runtime.shared.shutdown.cancelled() => return None,
@@ -20173,6 +20207,9 @@ mod tests {
     }
     mod subscription_session_replay {
         include!("subscription_session_replay_tests.rs");
+    }
+    mod peer_dial_liveness {
+        include!("peer_dial_liveness_tests.rs");
     }
     use std::{
         collections::VecDeque,
