@@ -520,6 +520,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "blake3",
+ "bytes",
  "cortexkit-lease",
  "curve25519-dalek",
  "ed25519-dalek",

@@ -18826,6 +18826,9 @@ struct ProviderSet {
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
+    /// Manifest sizes from the last catalog preflight, reused for modules a
+    /// later generation leaves unchanged.
+    manifest_cache: crate::reexport::ManifestCache,
     #[cfg(test)]
     after_provider_attached: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
@@ -19069,6 +19072,7 @@ impl ProviderSet {
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
+            manifest_cache: Default::default(),
             #[cfg(test)]
             after_provider_attached: StdMutex::new(None),
             #[cfg(test)]
@@ -19207,17 +19211,20 @@ impl ProviderSet {
             .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
-        let (manifest_bytes, mut manifests) =
-            match preflight_manifests(&self.fingerprint, incoming.values().copied()) {
-                Ok(preflight) => preflight,
-                Err(error) => {
-                    tracing::error!(target: "runtime",
-                        "translated manifest serialization failed for peer {}: {error}",
-                        self.fingerprint
-                    );
-                    (usize::MAX, HashMap::new())
-                }
-            };
+        let (manifest_bytes, mut manifests) = match preflight_manifests(
+            &mut self.manifest_cache,
+            &self.fingerprint,
+            incoming.values().copied(),
+        ) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                tracing::error!(target: "runtime",
+                    "translated manifest serialization failed for peer {}: {error}",
+                    self.fingerprint
+                );
+                (usize::MAX, HashMap::new())
+            }
+        };
         if manifest_bytes > CLASS_B_MANIFEST_BYTES_PER_PEER {
             let violation = CatalogCapViolation {
                 dimension: "translated_manifest_bytes",

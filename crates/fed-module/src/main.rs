@@ -460,6 +460,71 @@ fn record_daemon_machine_id(
         .map_err(|e| format!("record machine id {machine_id}: {e}"))
 }
 
+#[cfg(test)]
+static BOOT_STORE_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Open the managed store, then record the daemon's machine id in it and
+/// write the engram backup catalog beside it.
+///
+/// Blocking: the open runs every pending schema migration, and both writes
+/// touch the disk. Boot reaches it through [`open_boot_store_off_worker`].
+fn open_boot_store(
+    descriptor: &cortexkit_store_types::StorageDescriptor,
+    machine_id: Option<&MachineId>,
+) -> Result<FedStore, String> {
+    #[cfg(test)]
+    if let Some(hook) = BOOT_STORE_OPEN_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        hook();
+    }
+    let store = FedStore::open(descriptor).map_err(|e| format!("store open: {e}"))?;
+    // A failed write of the machine id is logged, not fatal: the id is a name,
+    // and failing to record it must not take federation down. The cost is
+    // weaker protection for this one store: it exports no `machine_id`, so a
+    // later import of it skips the machine comparison, exactly as for a store
+    // served by a daemon that predates the id.
+    if let Err(error) = record_daemon_machine_id(&store, machine_id) {
+        tracing::warn!(target: "callosum", "{error}; continuing without it");
+    }
+    // The backup catalog only tells engram what to copy, so failing to write
+    // it is logged rather than fatal: federation keeps running unbacked.
+    if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+        let store_dir = std::path::Path::new(path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        match fed_module::store::ensure_engram_catalog(store_dir) {
+            Ok(true) => {
+                tracing::info!(target: "callosum", "wrote engram backup catalog in {}", store_dir.display())
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "callosum", "could not write engram backup catalog in {}: {error}", store_dir.display())
+            }
+        }
+    }
+    Ok(store)
+}
+
+/// [`open_boot_store`] on the blocking pool, so the async worker that runs
+/// boot stays free for other tasks while migrations and file writes run.
+async fn open_boot_store_off_worker(
+    descriptor: cortexkit_store_types::StorageDescriptor,
+    machine_id: Option<MachineId>,
+) -> Result<Arc<FedStore>, String> {
+    tokio::task::spawn_blocking(move || open_boot_store(&descriptor, machine_id.as_ref()))
+        .await
+        .map_err(|error| format!("store open task failed: {error}"))?
+        .map(Arc::new)
+}
+
+#[cfg(test)]
+#[path = "boot_store_tests.rs"]
+mod boot_store_tests;
+
 async fn run_module() -> Result<Stop, String> {
     // Read the supervisor's launch nonce before anything else in serve mode.
     // When the daemon passes it over a pipe, the descriptor stays inheritable
@@ -518,31 +583,11 @@ async fn run_module() -> Result<Stop, String> {
     let descriptor: cortexkit_store_types::StorageDescriptor =
         serde_json::from_value(storage_value)
             .map_err(|e| format!("undecodable storage descriptor: {e}"))?;
-    let store = Arc::new(FedStore::open(&descriptor).map_err(|e| format!("store open: {e}"))?);
-    // A failed write of the machine id is logged, not fatal: the id is a name,
-    // and failing to record it must not take federation down. The cost is
-    // weaker protection for this one store: it exports no `machine_id`, so a
-    // later import of it skips the machine comparison, exactly as for a store
-    // served by a daemon that predates the id.
-    if let Err(error) = record_daemon_machine_id(&store, handle.machine_id()) {
-        tracing::warn!(target: "callosum", "{error}; continuing without it");
-    }
-    // The backup catalog only tells engram what to copy, so failing to write
-    // it is logged rather than fatal: federation keeps running unbacked.
-    if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
-        let store_dir = std::path::Path::new(path)
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        match fed_module::store::ensure_engram_catalog(store_dir) {
-            Ok(true) => {
-                tracing::info!(target: "callosum", "wrote engram backup catalog in {}", store_dir.display())
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(target: "callosum", "could not write engram backup catalog in {}: {error}", store_dir.display())
-            }
-        }
-    }
+    // The store open runs every pending migration, and the two writes after
+    // it touch the disk, so all three run on the blocking pool rather than
+    // holding an async worker for their duration.
+    let store =
+        open_boot_store_off_worker(descriptor.clone(), handle.machine_id().cloned()).await?;
     *handler_state
         .store
         .lock()
