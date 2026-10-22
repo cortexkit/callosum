@@ -341,10 +341,23 @@ pub trait LocalDispatch: Send + Sync + 'static {
     /// `ledger_dispatch_max` bound -- and relays a loopback CANCEL through
     /// [`LocalDispatch::cancel`]. A ledgered call's deadline, cancel or
     /// session close never cancels it: the mutation runs to its own outcome.
-    async fn call(&self, module: &str, surface: CallSurfaceKind, body: Vec<u8>) -> DispatchOutcome;
+    ///
+    /// `effect` identifies the call for [`LocalDispatch::cancel`]. The
+    /// forwarder runs at most one dispatch per effect at a time.
+    async fn call(
+        &self,
+        effect: &EffectRef,
+        module: &str,
+        surface: CallSurfaceKind,
+        body: Vec<u8>,
+    ) -> DispatchOutcome;
 
-    /// Best-effort loopback CANCEL for an abandoned dispatch (§8.4).
-    async fn cancel(&self, module: &str);
+    /// Best-effort loopback CANCEL for the abandoned dispatch of `effect`
+    /// (§8.4). The forwarder calls it while that call's future is still
+    /// alive and drops the future only afterwards, so an implementation can
+    /// still reach the pending request. An effect with no pending call is a
+    /// no-op.
+    async fn cancel(&self, effect: &EffectRef);
 }
 
 /// Ledger admission decision for one inbound call (fed-wire §8.8).
@@ -1977,8 +1990,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let dispatch_body = canonical.bytes;
                 let mut dispatch_task = tokio::spawn({
                     let dispatch = Arc::clone(&dispatch);
+                    let effect = effect.clone();
                     let module = module.clone();
-                    async move { dispatch.call(&module, surface_kind, dispatch_body).await }
+                    async move {
+                        dispatch
+                            .call(&effect, &module, surface_kind, dispatch_body)
+                            .await
+                    }
                 });
                 let outcome = tokio::select! {
                     outcome = &mut dispatch_task => TerminalChoice::Dispatched(joined_dispatch_outcome(outcome)),
@@ -1988,9 +2006,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                 };
                 if !matches!(outcome, TerminalChoice::Dispatched(_)) {
                     // A deadline, cancellation, or session close can answer a pure
-                    // call before dispatch finishes. Abort and join the spawned
-                    // task before releasing its execution slot so the slot is not
-                    // counted free while the dispatch task is still running.
+                    // call before dispatch finishes. The loopback CANCEL goes first,
+                    // while the call is still pending: once its future is dropped
+                    // the consumer has nothing left to cancel (fed-wire.md §8.4).
+                    // Then abort and join the spawned task before releasing its
+                    // execution slot so the slot is not counted free while the
+                    // dispatch task is still running.
+                    dispatch.cancel(&effect).await;
                     dispatch_task.abort();
                     let _ = (&mut dispatch_task).await;
                 }
@@ -2001,7 +2023,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                         dispatch_outcome_to_frame(&effect, &module, outcome, false)
                     }
                     TerminalChoice::Deadline => {
-                        dispatch.cancel(&module).await;
                         drop(execution_permit.take());
                         let (frame, outcome_code) =
                             control_terminal(&effect, "fed_deadline", "deadline exceeded");
@@ -2012,7 +2033,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                     }
                     TerminalChoice::Cancelled => {
-                        dispatch.cancel(&module).await;
                         drop(execution_permit.take());
                         let (frame, outcome_code) =
                             control_terminal(&effect, "fed_cancelled", "cancelled");
@@ -2023,7 +2043,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                     }
                     TerminalChoice::Shutdown => {
-                        dispatch.cancel(&module).await;
                         drop(execution_permit.take());
                         let (frame, outcome_code) =
                             control_terminal(&effect, "fed_session_closed", SESSION_ENDED_MESSAGE);
@@ -2128,8 +2147,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             let dispatch_body = canonical.bytes;
             let mut dispatch_task = tokio::spawn({
                 let dispatch = Arc::clone(&dispatch);
+                let effect = effect.clone();
                 let module = module.clone();
-                async move { dispatch.call(&module, surface_kind, dispatch_body).await }
+                async move {
+                    dispatch
+                        .call(&effect, &module, surface_kind, dispatch_body)
+                        .await
+                }
             });
 
             let dispatch_bound = admitted_at + ledger_dispatch_max;
@@ -2370,8 +2394,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                             }
                         }
                         None => {
+                            // The bound abandons the call. CANCEL first, while the call is
+                            // still pending, then drop it (fed-wire.md §8.7). The peer
+                            // already has its advisory, so nothing more goes on the wire.
+                            dispatch.cancel(&effect).await;
                             dispatch_task.abort();
-                            dispatch.cancel(&module).await;
                             let _ = (&mut dispatch_task).await;
                             drop(execution_permit.take());
                             if let Err(error) = ledger_completion_unit(move || {
@@ -2392,10 +2419,24 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                 }
                 TerminalChoice::BoundExpired => {
+                    // The bound abandons the call before any advisory reached the
+                    // peer (its deadline is longer than the bound). CANCEL first,
+                    // while the call is still pending, then drop it.
+                    dispatch.cancel(&effect).await;
                     dispatch_task.abort();
-                    dispatch.cancel(&module).await;
                     let _ = (&mut dispatch_task).await;
                     drop(execution_permit.take());
+                    // Tell the peer now instead of leaving it waiting for its own
+                    // deadline. `fed_dispatch_ambiguous` settles nothing: the row
+                    // stays in the orphan set and reconciliation serves the truth
+                    // (fed-wire.md §8.7).
+                    let advisory = control_terminal(
+                        &effect,
+                        FED_DISPATCH_AMBIGUOUS,
+                        "local dispatch bound reached; outcome is unknown",
+                    )
+                    .0
+                    .with_wire_handoff(wire_handoff.take());
                     if let Err(error) = ledger_completion_unit(move || {
                         append_allowed_audit(
                             &store,
@@ -2414,6 +2455,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     {
                         tracing::error!(target: "forwarder", "expired completion task failed: {error}");
                     }
+                    let _ = out.send(advisory).await;
                 }
             }
         });
@@ -3370,6 +3412,7 @@ mod tests {
     impl LocalDispatch for FakeDispatch {
         async fn call(
             &self,
+            _effect: &EffectRef,
             module: &str,
             surface: CallSurfaceKind,
             body: Vec<u8>,
@@ -3389,7 +3432,7 @@ mod tests {
             }
         }
 
-        async fn cancel(&self, _module: &str) {
+        async fn cancel(&self, _effect: &EffectRef) {
             self.cancels.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -3433,6 +3476,7 @@ mod tests {
     impl LocalDispatch for ControlledDispatch {
         async fn call(
             &self,
+            _effect: &EffectRef,
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
@@ -3447,7 +3491,7 @@ mod tests {
             self.outcome.clone()
         }
 
-        async fn cancel(&self, _module: &str) {
+        async fn cancel(&self, _effect: &EffectRef) {
             self.cancels.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -3494,6 +3538,7 @@ mod tests {
     impl LocalDispatch for ShutdownGatedDispatch {
         async fn call(
             &self,
+            _effect: &EffectRef,
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
@@ -3503,7 +3548,7 @@ mod tests {
             std::future::pending().await
         }
 
-        async fn cancel(&self, _module: &str) {
+        async fn cancel(&self, _effect: &EffectRef) {
             self.cancel_entered.add_permits(1);
             self.release_cancel
                 .acquire()
@@ -8513,19 +8558,15 @@ mod tests {
         inbound.deadline_ms = 60_000;
         fwd.on_call(peer, inbound).await;
 
-        // Anti-hang bound only; the release follows a ledger write.
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while fwd.in_flight().await != 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("bound expiry must release serving state");
+        // The bound sends one non-settling advisory, queued after the ledger
+        // write that abandons the row, instead of leaving the peer waiting
+        // for its own 60 s deadline. It records nothing as the outcome.
+        let advisory = recv_frame(&mut rx, "the advisory at the dispatch bound").await;
+        assert_eq!(error_code(&advisory), FED_DISPATCH_AMBIGUOUS);
+        wait_for_in_flight_drain(&fwd).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "bound expiry does not fabricate a terminal"
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "bound expiry sends exactly one frame"
         );
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
         assert_eq!(store.queued_orphan_releases("fp"), 1);

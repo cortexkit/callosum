@@ -527,6 +527,7 @@ pub fn to_subc_operation_kind(kind: WireOpKind) -> ManagementOperationKind {
 pub struct PeerDispatch {
     inner: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
+    pending_cancels: Arc<PendingCancels>,
 }
 
 /// The shared consumer connection behind every [`PeerDispatch`].
@@ -910,7 +911,11 @@ impl PeerDispatch {
         inner: Arc<ConsumerDispatchShared>,
         identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
     ) -> Self {
-        Self { inner, identity }
+        Self {
+            inner,
+            identity,
+            pending_cancels: Arc::default(),
+        }
     }
 
     /// Bind one admitted route. The returned handle is permanently tied to the
@@ -1386,9 +1391,82 @@ pub(crate) fn host_refusal_hint(body: &subc_protocol::ErrorBody) -> Option<HostR
     })
 }
 
+/// The cancel handles of one peer's calls that are still pending on the local
+/// consumer, keyed by the call's effect. [`LocalDispatch::cancel`] looks a
+/// call up here to send its loopback CANCEL.
+#[derive(Default)]
+struct PendingCancels {
+    next_ticket: std::sync::atomic::AtomicU64,
+    calls: std::sync::Mutex<PendingCancelMap>,
+}
+
+/// Each entry holds the registering call's ticket and its cancel handle.
+type PendingCancelMap =
+    std::collections::HashMap<fed_core::frame::EffectRef, (u64, Arc<subc_client_rs::CancelHandle>)>;
+
+impl PendingCancels {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingCancelMap> {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keeps `handle` findable by `effect` until the returned guard drops.
+    fn register(
+        self: &Arc<Self>,
+        effect: &fed_core::frame::EffectRef,
+        handle: subc_client_rs::CancelHandle,
+    ) -> PendingCancelGuard {
+        let ticket = self
+            .next_ticket
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lock()
+            .insert(effect.clone(), (ticket, Arc::new(handle)));
+        PendingCancelGuard {
+            pending: Arc::clone(self),
+            effect: effect.clone(),
+            ticket,
+        }
+    }
+
+    fn handle(
+        &self,
+        effect: &fed_core::frame::EffectRef,
+    ) -> Option<Arc<subc_client_rs::CancelHandle>> {
+        self.lock()
+            .get(effect)
+            .map(|(_, handle)| Arc::clone(handle))
+    }
+}
+
+/// Removes a call's cancel handle when its dispatch ends or is dropped. The
+/// ticket keeps a guard from removing a newer call's handle for the same
+/// effect.
+struct PendingCancelGuard {
+    pending: Arc<PendingCancels>,
+    effect: fed_core::frame::EffectRef,
+    ticket: u64,
+}
+
+impl Drop for PendingCancelGuard {
+    fn drop(&mut self) {
+        let mut calls = self.pending.lock();
+        if calls
+            .get(&self.effect)
+            .is_some_and(|(ticket, _)| *ticket == self.ticket)
+        {
+            calls.remove(&self.effect);
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
-    async fn call(&self, module: &str, surface: CallSurfaceKind, body: Vec<u8>) -> DispatchOutcome {
+    async fn call(
+        &self,
+        effect: &fed_core::frame::EffectRef,
+        module: &str,
+        surface: CallSurfaceKind,
+        body: Vec<u8>,
+    ) -> DispatchOutcome {
         let identity = (self.identity)();
         #[cfg(test)]
         self.inner
@@ -1404,9 +1482,10 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        // The forwarder owns the fed deadline and drops this future when it
-        // expires; this local timeout is only the backstop for a forwarder
-        // bug, so it uses the protocol's maximum deadline.
+        // The forwarder owns the call's lifetime (the fed deadline for a pure
+        // call, the dispatch bound for a ledgered one) and drops this future
+        // when it ends it; this local timeout is only the backstop for a
+        // forwarder bug, so it uses the protocol's maximum deadline.
         let opts = CallOptions {
             timeout: Duration::from_millis(fed_core::profile::MAX_DEADLINE_MS),
             ..CallOptions::default()
@@ -1443,19 +1522,40 @@ impl LocalDispatch for PeerDispatch {
         };
         #[cfg(not(test))]
         let consumer = &self.inner.consumer;
-        match consumer.call(target, identity, body, opts).await {
+        let (cancel, reply) = consumer.call_cancellable(target, identity, body, opts);
+        // The handle stays findable for exactly as long as this call can
+        // still be cancelled: the SDK sends nothing for a call whose reply
+        // future is gone.
+        let _pending = self.pending_cancels.register(effect, cancel);
+        match reply.await {
             Ok(bytes) => DispatchOutcome::Response(bytes),
             Err(error) => classify_call_error(error),
         }
     }
 
-    async fn cancel(&self, _module: &str) {
-        // SubcConsumer has no per-call cancel for unary calls today: dropping
-        // the call future abandons the wait but sends no CANCEL frame, so the
-        // local module runs the request to completion and the response is
-        // discarded by the consumer's pending-map cleanup. Fed-layer
-        // semantics stay correct (the terminal-winner already emitted);
-        // flagged to the subc owner as an SDK gap.
+    async fn cancel(&self, effect: &fed_core::frame::EffectRef) {
+        // The SDK waits for room on the connection's writer, bounded only by
+        // the call's own backstop deadline (an hour). The forwarder answers
+        // the peer after this returns, so a congested writer may delay that
+        // answer by at most this long; the CANCEL is advisory anyway.
+        const CANCEL_WRITE_WAIT: Duration = Duration::from_secs(1);
+        let Some(handle) = self.pending_cancels.handle(effect) else {
+            // No request is pending: the call already ended, or never got as
+            // far as the consumer.
+            return;
+        };
+        match timeout(CANCEL_WRITE_WAIT, handle.cancel()).await {
+            Ok(outcome) => tracing::debug!(target: "subc",
+                "loopback CANCEL for {}:{}: {outcome:?}",
+                effect.incarnation,
+                effect.seq
+            ),
+            Err(_) => tracing::warn!(target: "subc",
+                "loopback CANCEL for {}:{} not sent: the consumer's writer stayed full",
+                effect.incarnation,
+                effect.seq
+            ),
+        }
     }
 }
 
@@ -1620,6 +1720,26 @@ pub(crate) mod scripted_daemon {
             })
             .await
             .unwrap_or_else(|_| panic!("the consumer sent no {ty:?} frame"))
+        }
+
+        /// The next frame the consumer sent whose type is one of `types`,
+        /// skipping others. Unlike [`Self::next_of`], it shows which of
+        /// several kinds of frame came first.
+        pub(crate) async fn next_of_any(&mut self, types: &[FrameType]) -> Frame {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let frame = self
+                        .received
+                        .recv()
+                        .await
+                        .expect("the scripted daemon's connection closed");
+                    if types.contains(&frame.header.ty) {
+                        return frame;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the consumer sent none of {types:?}"))
         }
 
         /// Write `frame` to the consumer.

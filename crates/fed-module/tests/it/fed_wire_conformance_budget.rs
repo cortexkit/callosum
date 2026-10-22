@@ -610,7 +610,25 @@ async fn serving_14c_14_permit_at_bound() {
         baseline,
         "the permit was released while B's module was still held"
     );
-    assert!(!answered(&log, &[B]), "B was answered on the wire: {log:?}");
+    // At the bound, B's only wire frame is the non-settling
+    // `fed_dispatch_ambiguous` advisory (fed-wire.md §8.7), never a module outcome.
+    if !answered(&log, &[B]) {
+        terminal_for(&mut peer, &mut log, &effect(B)).await;
+    }
+    let b_terminals: Vec<&FedFrame> = log
+        .iter()
+        .filter(|frame| is_terminal_for(frame, &effect(B)))
+        .collect();
+    assert_eq!(
+        b_terminals.len(),
+        1,
+        "B was answered more than once: {log:?}"
+    );
+    assert_eq!(
+        error_code(b_terminals[0]).as_deref(),
+        Some("fed_dispatch_ambiguous"),
+        "B's bound advisory: {log:?}"
+    );
     let status = effect_status(&mut peer, &mut log, B).await;
     assert!(
         matches!(

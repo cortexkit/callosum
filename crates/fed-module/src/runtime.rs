@@ -23824,6 +23824,7 @@ mod tests {
     impl LocalDispatch for CountingPureDispatch {
         async fn call(
             &self,
+            _effect: &EffectRef,
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
@@ -23832,7 +23833,7 @@ mod tests {
             DispatchOutcome::Response(b"ok".to_vec())
         }
 
-        async fn cancel(&self, _module: &str) {}
+        async fn cancel(&self, _effect: &EffectRef) {}
     }
 
     fn pure_inbound(effect: EffectRef, peer: &Peer) -> InboundCall {
