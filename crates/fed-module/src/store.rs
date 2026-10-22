@@ -2379,11 +2379,13 @@ fn roster_retirement_journal_open_options(read_access: bool) -> OpenOptions {
 }
 
 fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, StoreError> {
-    let store_path = store_dir.join("store.db");
-    if !store_path.exists() {
+    // Checks the directory, not a file name: `--store` may name any file in
+    // it, and whether that file is a migrated store is the caller's check.
+    // A mistyped path must not create directories here.
+    if !store_dir.is_dir() {
         return Err(trust_error(format!(
-            "the fed store {} does not exist; start the daemon once to create and migrate it before pairing",
-            store_path.display()
+            "the fed store directory {} does not exist; start the daemon once to create and migrate the store before pairing",
+            store_dir.display()
         )));
     }
     ensure_roster_retirement_journal(store_dir)?;
