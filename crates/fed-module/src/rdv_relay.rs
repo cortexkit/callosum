@@ -14,7 +14,7 @@ use fed_core::{
         PipeSide, RelayChallenge, RelayGrant, RelayHello, RelayPopContext, RelayReady,
         ServerMessage,
     },
-    transport::{initiate, respond, NoiseSession, TransportError, WsCarrier},
+    transport::{initiate, respond, NoiseSession, TransportError, WsCarrier, MAX_NOISE_MESSAGE},
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -23,10 +23,11 @@ use tokio::{
     time::Instant,
 };
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{
         client::IntoClientRequest,
         http::{header::AUTHORIZATION, Uri},
+        protocol::WebSocketConfig,
         Message,
     },
     MaybeTlsStream, WebSocketStream,
@@ -34,9 +35,12 @@ use tokio_tungstenite::{
 
 use crate::store::{FedStore, RelayAttemptStage};
 
-const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// High-latency routes need more than a single 3 s round trip; grant expiry
+// still bounds the dial through setup_stage_deadline.
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_POP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_READY_TIMEOUT_CAP: Duration = Duration::from_secs(60);
+const RELAY_MAX_WS_RECORD_SIZE: usize = MAX_NOISE_MESSAGE + 4;
 
 pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type RelayCarrier = WsCarrier<RelayWebSocket>;
@@ -350,15 +354,20 @@ fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialError> {
         ));
     }
 
-    if ticket.grant.pipe_id.len() != 26
-        || !ticket
-            .grant
-            .pipe_id
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-    {
+    if !valid_relay_pipe_id(&ticket.grant.pipe_id) {
         return Err(RelayDialError::BadGrant(
-            "pipe_id must be a 26-character uppercase alphanumeric identifier".to_string(),
+            "pipe_id must be a valid ULID".to_string(),
+        ));
+    }
+
+    let expected_path = format!("/v1/pipe/{}", ticket.grant.pipe_id);
+    let granted_path = granted
+        .path_and_query()
+        .map(|path| path.as_str())
+        .unwrap_or("/");
+    if granted_path != expected_path {
+        return Err(RelayDialError::BadGrant(
+            "relay_url path does not match the granted pipe".to_string(),
         ));
     }
 
@@ -366,6 +375,14 @@ fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialError> {
         "{pinned_scheme}://{pinned_authority}/v1/pipe/{}",
         ticket.grant.pipe_id
     ))
+}
+
+fn valid_relay_pipe_id(value: &str) -> bool {
+    value.len() == 26
+        && matches!(value.as_bytes()[0], b'0'..=b'7')
+        && value
+            .bytes()
+            .all(|byte| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&byte))
 }
 
 fn same_relay_origin(
@@ -420,23 +437,38 @@ fn relay_setup_deadline(ticket: &RelayGrantTicket) -> Result<Instant, RelayDialE
         .expires_at_ms
         .parse_u64()
         .map_err(|e| RelayDialError::BadGrant(format!("invalid expires_at_ms: {e}")))?;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| RelayDialError::BadGrant(format!("system clock before Unix epoch: {e}")))?
-        .as_millis();
-    let remaining_ms = u128::from(expires_at_ms).saturating_sub(now_ms);
-    if remaining_ms == 0 {
+    let issued_at_ms = ticket
+        .grant
+        .issued_at_ms
+        .parse_u64()
+        .map_err(|e| RelayDialError::BadGrant(format!("invalid issued_at_ms: {e}")))?;
+    let lifetime_ms = expires_at_ms.checked_sub(issued_at_ms);
+    let Some(lifetime_ms) = lifetime_ms.filter(|lifetime_ms| *lifetime_ms > 0) else {
         return Err(RelayDialError::BadGrant(
-            "relay grant expired before redemption".to_string(),
+            "relay grant expiry must follow its issue time".to_string(),
         ));
-    }
-    let remaining_ms = u64::try_from(remaining_ms).unwrap_or(u64::MAX);
-    let remaining = Duration::from_millis(remaining_ms).min(RELAY_READY_TIMEOUT_CAP);
-    Ok(Instant::now() + remaining)
+    };
+    let lifetime = Duration::from_millis(lifetime_ms).min(RELAY_READY_TIMEOUT_CAP);
+    Ok(ticket.receipt.received_at + lifetime)
 }
 
-fn setup_stage_deadline(grant_deadline: Instant, cap: Duration) -> Instant {
-    grant_deadline.min(Instant::now() + cap)
+fn setup_stage_deadline(
+    grant_deadline: Instant,
+    stage_started_at: Instant,
+    cap: Duration,
+) -> Instant {
+    grant_deadline.min(stage_started_at + cap)
+}
+
+fn relay_pop_deadline(grant_deadline: Instant, websocket_opened_at: Instant) -> Instant {
+    setup_stage_deadline(grant_deadline, websocket_opened_at, RELAY_POP_TIMEOUT)
+}
+
+fn relay_websocket_config() -> WebSocketConfig {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(RELAY_MAX_WS_RECORD_SIZE);
+    config.max_frame_size = Some(RELAY_MAX_WS_RECORD_SIZE);
+    config
 }
 
 async fn connect_relay_carrier_with_ready_deadline(
@@ -460,20 +492,18 @@ async fn connect_relay_carrier_with_ready_deadline(
     );
 
     let (mut ws, _) = tokio::time::timeout_at(
-        setup_stage_deadline(ready_deadline, RELAY_CONNECT_TIMEOUT),
-        connect_async(request),
+        setup_stage_deadline(ready_deadline, Instant::now(), RELAY_CONNECT_TIMEOUT),
+        connect_async_with_config(request, Some(relay_websocket_config()), false),
     )
     .await
     .map_err(|_| RelayDialError::WebSocket("connect timeout".to_string()))?
     .map_err(|e| RelayDialError::WebSocket(format!("connect: {e}")))?;
+    let pop_deadline = relay_pop_deadline(ready_deadline, Instant::now());
     record_relay_attempt_stage(store, ticket, RelayAttemptStage::PipeOpen);
 
-    let challenge = tokio::time::timeout_at(
-        setup_stage_deadline(ready_deadline, RELAY_POP_TIMEOUT),
-        read_relay_challenge(&mut ws),
-    )
-    .await
-    .map_err(|_| RelayDialError::Protocol("relay challenge timeout".to_string()))??;
+    let challenge = tokio::time::timeout_at(pop_deadline, read_relay_challenge(&mut ws))
+        .await
+        .map_err(|_| RelayDialError::Protocol("relay challenge timeout".to_string()))??;
     let challenge_body = ChallengeBody {
         challenge_id: challenge.challenge_id.clone(),
         nonce: challenge.nonce.clone(),
@@ -496,13 +526,10 @@ async fn connect_relay_carrier_with_ready_deadline(
         x25519_proof_hex: proof.x25519_proof_hex,
     });
     let text = canonical_json(&hello).map_err(|e| RelayDialError::Protocol(e.to_string()))?;
-    tokio::time::timeout_at(
-        setup_stage_deadline(ready_deadline, RELAY_POP_TIMEOUT),
-        ws.send(Message::Text(text.into())),
-    )
-    .await
-    .map_err(|_| RelayDialError::Protocol("relay_hello send timeout".to_string()))?
-    .map_err(|e| RelayDialError::WebSocket(format!("relay_hello send: {e}")))?;
+    tokio::time::timeout_at(pop_deadline, ws.send(Message::Text(text.into())))
+        .await
+        .map_err(|_| RelayDialError::Protocol("relay_hello send timeout".to_string()))?
+        .map_err(|e| RelayDialError::WebSocket(format!("relay_hello send: {e}")))?;
 
     tokio::time::timeout_at(ready_deadline, read_relay_ready(&mut ws))
         .await
@@ -651,7 +678,7 @@ mod tests {
     };
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-    const PIPE_ID: &str = "01JTESTRELAYPIPE0000000000";
+    const PIPE_ID: &str = "01JTESTREAYZPJPE0000000000";
     const CLIENT_INCARNATION: &str = "1777d7c4-4245-476a-b5b0-658f375c8df6";
     const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
@@ -995,6 +1022,8 @@ mod tests {
             .unwrap()
             .as_millis()
             + 1_200;
+        ticket.grant.issued_at_ms =
+            DecimalString::new((expires_at_ms - 1_200).to_string()).unwrap();
         ticket.grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
 
         let server = tokio::spawn(async move {
@@ -1059,6 +1088,8 @@ mod tests {
             .unwrap()
             .as_millis()
             + 7_000;
+        ticket.grant.issued_at_ms =
+            DecimalString::new((expires_at_ms - 7_000).to_string()).unwrap();
         ticket.grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
 
         let server = tokio::spawn(async move {
@@ -1312,3 +1343,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "rdv_relay_w1_09_tests.rs"]
+mod w1_09_tests;
