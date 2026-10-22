@@ -42,6 +42,13 @@ const ALLOWED: &[(&str, &str)] = &[
     ("store.rs", "TRUST_TABLES"),
     ("store.rs", "export_table_rows"),
     ("store.rs", "validate_trust_document"),
+    // A test that seeds a bound machine id with raw SQL. Its file is included
+    // from a `#[cfg(test)]` module in runtime.rs, which this per-file scan
+    // cannot see, so it is listed by name.
+    (
+        "health_keyed_tests.rs",
+        "clean_applied_facts_clear_stale_alerts_but_live_conflicts_remain",
+    ),
 ];
 
 /// A named scope: the item a `{ ... }` block belongs to.

@@ -110,7 +110,7 @@ fn retiring_one_same_named_peer_keeps_the_other_and_its_alerts() {
         "retirement removes only the selected peer row"
     );
     assert!(peers
-        .get(&format!("{name}#{}", first_key.fingerprint()))
+        .get(format!("{name}#{}", first_key.fingerprint()))
         .is_none());
     let survivor = peers
         .get(name)

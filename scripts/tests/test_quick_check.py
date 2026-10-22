@@ -173,8 +173,10 @@ if name in ("cargo", "rustc"):
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
         self.assertEqual(len(calls), 16)
         self.assertIn("qr_pairing::", [call[-1] for call in calls])
-        self.assertEqual([call[-1] for call in calls[-4:]], ["fed_wire_conformance_origin_" + suffix + "::"
-                                                          for suffix in ("smoke", "14", "14b", "14c")])
+        # The suites run concurrently, so their start order is not fixed.
+        self.assertTrue({"fed_wire_conformance_origin_" + suffix + "::"
+                         for suffix in ("smoke", "14", "14b", "14c")}
+                        <= {call[-1] for call in calls})
 
     def test_local_e2e_submits_remote_wrapper_and_fails_closed(self):
         self.env["CALLOSUM_LOCAL"] = "1"

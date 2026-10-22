@@ -2728,15 +2728,6 @@ impl HealthState {
         }
     }
 
-    #[cfg(test)]
-    fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
-        self.set_poisoned_epoch_for_peer(
-            Self::test_peer_key_from_name(peer_name),
-            peer_name,
-            epoch,
-        );
-    }
-
     /// Count a subscription that just opened for `peer_key`.
     pub(crate) fn subscription_opened_for_peer(&self, peer_key: PublicKey) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
