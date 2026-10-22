@@ -340,9 +340,6 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "rdv_pairing_ceremonies",
     "rdv_relay_attempts",
     "wan_reachability_verdicts",
-    // This key is local to the machine's vault, so a store imported on
-    // another machine must re-read that machine's key.
-    "vault_push_seal_key",
 ];
 const AUTHORITY_TABLES: &[&str] = &[
     "account_standing",
@@ -1322,6 +1319,18 @@ const MIGRATIONS: &[Migration] = &[
                 algorithm TEXT NOT NULL,
                 recorded_at_ms INTEGER NOT NULL CHECK (recorded_at_ms >= 0)
             );
+        ",
+    },
+    // Migration 44 stays in the chain because stores already sit at schema 44
+    // and an open refuses a store newer than the binary's chain. Enrollment no
+    // longer registers a vault-held push key: the vault's `kem:mac-push:<n>`
+    // key is the sender key outgoing pushes are sealed with, not the key that
+    // pushes to this Mac are sealed to. Nothing reads the recorded key any
+    // more, so the table goes.
+    Migration {
+        version: 45,
+        statements: "
+            DROP TABLE IF EXISTS vault_push_seal_key;
         ",
     },
 ];
@@ -3636,56 +3645,6 @@ pub fn rdv_cli_upsert_pairing_window(
 }
 
 /// Delete one peer's pairing window from the separate CLI process.
-/// The public half of this machine's push-notification sealing key, as the
-/// vault (claustrum) reported it from `credential.public_key`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VaultPushSealKey {
-    /// The vault credential holding the private half.
-    pub credential_id: String,
-    /// The X25519 public key, 64 lowercase hex characters.
-    pub public_key_hex: String,
-    /// The vault's identifier for this key version.
-    pub key_id: String,
-    /// The algorithm the vault named for the key.
-    pub algorithm: String,
-}
-
-fn recorded_vault_push_seal_key_conn(
-    conn: &rusqlite::Connection,
-) -> rusqlite::Result<Option<VaultPushSealKey>> {
-    conn.query_row(
-        "SELECT credential_id, public_key_hex, key_id, algorithm
-           FROM vault_push_seal_key WHERE id = 0",
-        [],
-        |row| {
-            Ok(VaultPushSealKey {
-                credential_id: row.get(0)?,
-                public_key_hex: row.get(1)?,
-                key_id: row.get(2)?,
-                algorithm: row.get(3)?,
-            })
-        },
-    )
-    .optional()
-}
-
-/// Read the vault push key the daemon recorded, from a separate CLI process
-/// and without taking the daemon's single-writer lease. A store whose daemon
-/// has not yet applied the migration that adds the table reads as `None`, the
-/// same as a daemon that has not read a key from the vault.
-pub fn cli_recorded_vault_push_seal_key(
-    path: &Path,
-) -> Result<Option<VaultPushSealKey>, StoreError> {
-    let conn = open_read_only_store(path)?;
-    let present = table_exists(&conn, "vault_push_seal_key")
-        .map_err(|error| StoreError::Backend(format!("inspect vault push key table: {error}")))?;
-    if !present {
-        return Ok(None);
-    }
-    recorded_vault_push_seal_key_conn(&conn)
-        .map_err(|error| StoreError::Backend(format!("read vault push key: {error}")))
-}
-
 /// List roster rows from a separate CLI process without taking the daemon's
 /// single-writer lease. The daemon applies migrations before operators use this
 /// command, so this deliberately reads the durable schema as it stands.
@@ -5026,56 +4985,6 @@ impl FedStore {
             )?;
             Ok(changed > 0)
         })
-    }
-
-    /// Record the push-notification sealing key read from the vault, writing
-    /// only when it differs from the recorded one. Returns whether the row
-    /// changed. A changed key replaces the old one: enrollment must register
-    /// the key the vault holds now.
-    pub fn record_vault_push_seal_key(&self, key: &VaultPushSealKey) -> Result<bool, StoreError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-            });
-        self.store.with_conn(|conn| {
-            let changed = conn.execute(
-                "INSERT INTO vault_push_seal_key
-                     (id, credential_id, public_key_hex, key_id, algorithm, recorded_at_ms)
-                 VALUES (0, ?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET
-                     credential_id = excluded.credential_id,
-                     public_key_hex = excluded.public_key_hex,
-                     key_id = excluded.key_id,
-                     algorithm = excluded.algorithm,
-                     recorded_at_ms = excluded.recorded_at_ms
-                 WHERE credential_id IS NOT excluded.credential_id
-                    OR public_key_hex IS NOT excluded.public_key_hex
-                    OR key_id IS NOT excluded.key_id
-                    OR algorithm IS NOT excluded.algorithm",
-                rusqlite::params![
-                    key.credential_id,
-                    key.public_key_hex,
-                    key.key_id,
-                    key.algorithm,
-                    now_ms
-                ],
-            )?;
-            Ok(changed > 0)
-        })
-    }
-
-    /// Forget the recorded vault push key. Returns whether a row was removed.
-    pub fn clear_vault_push_seal_key(&self) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| {
-            let removed = conn.execute("DELETE FROM vault_push_seal_key WHERE id = 0", [])?;
-            Ok(removed > 0)
-        })
-    }
-
-    /// The push-notification sealing key last recorded from the vault, if any.
-    pub fn vault_push_seal_key(&self) -> Result<Option<VaultPushSealKey>, StoreError> {
-        self.store.with_conn(recorded_vault_push_seal_key_conn)
     }
 
     /// The machine id recorded in `fed_identity`, if any.
@@ -15270,6 +15179,101 @@ mod tests {
             assert!(installed);
             Ok(())
         }).unwrap();
+    }
+
+    /// A schema-44 store, built by the release that recorded a vault push key,
+    /// carrying such a record.
+    fn v44_store_with_vault_push_key(tag: &str) -> std::path::PathBuf {
+        let dir = temp_dir(tag);
+        let old = open_sqlite(&descriptor(&dir)).unwrap();
+        old.migrate("fed", &MIGRATIONS[..44]).unwrap();
+        old.with_conn(|conn| {
+            assert_eq!(current_schema_version(conn)?, 44);
+            conn.execute(
+                "INSERT INTO vault_push_seal_key
+                     (id, credential_id, public_key_hex, key_id, algorithm, recorded_at_ms)
+                 VALUES (0, 'kem:mac-push:1', ?1, 'ab', 'x25519', 1)",
+                ["44".repeat(32)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+        dir
+    }
+
+    fn vault_push_seal_key_table_exists(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        table_exists(conn, "vault_push_seal_key")
+    }
+
+    #[test]
+    fn v45_drops_the_vault_push_key_table_from_a_v44_store_with_a_row() {
+        let dir = v44_store_with_vault_push_key("vault-push-key-drop");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                assert_eq!(current_schema_version(conn)?, 45);
+                assert!(
+                    !vault_push_seal_key_table_exists(conn)?,
+                    "migration 45 must drop the recorded vault push key"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A trust export taken from a schema-44 store, which still holds the
+    /// vault push key table, imports into a store at the current schema: the
+    /// table was never part of the trust document, and the import's target
+    /// no longer has it.
+    #[test]
+    fn v44_trust_export_imports_after_the_vault_push_key_table_is_dropped() {
+        // The source must look like a store a schema-44 daemon served, with
+        // the identity and migration markers its open wrote, because the
+        // import checks those markers. Open it at the current schema, then
+        // rewind the last migration and replay migration 44's table.
+        let source = temp_dir("vault-push-key-export");
+        drop(FedStore::open(&descriptor(&source)).unwrap());
+        let rewind = open_sqlite(&descriptor(&source)).unwrap();
+        rewind
+            .with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version = 45",
+                    [],
+                )?;
+                conn.execute_batch(MIGRATIONS[43].statements)?;
+                conn.execute(
+                    "INSERT INTO vault_push_seal_key
+                         (id, credential_id, public_key_hex, key_id, algorithm, recorded_at_ms)
+                     VALUES (0, 'kem:mac-push:1', ?1, 'ab', 'x25519', 1)",
+                    ["44".repeat(32)],
+                )?;
+                assert_eq!(current_schema_version(conn)?, 44);
+                Ok(())
+            })
+            .unwrap();
+        drop(rewind);
+        let artifact = export_trust_document(&source.join("store.db")).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&artifact.bytes).unwrap();
+        assert_eq!(document["schema_version"], 44);
+        assert!(document["tables"].get("vault_push_seal_key").is_none());
+        let target = temp_dir("vault-push-key-import");
+        import_trust_document(&artifact.bytes, &target, None).unwrap();
+        let restored = FedStore::open(&descriptor(&target)).unwrap();
+        restored
+            .store
+            .with_conn(|conn| {
+                assert_eq!(current_schema_version(conn)?, 45);
+                assert!(!vault_push_seal_key_table_exists(conn)?);
+                Ok(())
+            })
+            .unwrap();
+        drop(restored);
+        std::fs::remove_dir_all(source).ok();
+        std::fs::remove_dir_all(target).ok();
     }
 
     use super::*;
