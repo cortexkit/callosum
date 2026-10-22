@@ -96,20 +96,78 @@ struct Entry {
 #[derive(Debug)]
 struct Table {
     entries: HashMap<IpAddr, Entry>,
+    /// How many tracked entries each IPv6 /48 holds, keyed by
+    /// [`ipv6_allocation`] and kept in step with `entries` on every insert
+    /// and eviction. A new /64 checks its /48's allowance here instead of
+    /// counting the whole table under the lock on every accept.
+    allocations: HashMap<u128, usize>,
     max_half_open: u32,
     burst: u32,
     interval: Duration,
     max_sources: usize,
+    /// When [`Table::evict_stateless`] last swept the table, if ever.
+    last_sweep: Option<Instant>,
+    /// Entries visited by sweeps, so tests can bound the work done under
+    /// the lock without timing it.
+    #[cfg(test)]
+    entry_visits: u64,
 }
 
 impl Table {
-    /// An entry carries no state once nothing from it is half-open and its
-    /// bucket has refilled to full: dropping it forgets nothing.
+    /// Tracked /64s inside the IPv6 /48 `allocation`.
+    fn allocation_sources(&self, allocation: u128) -> usize {
+        self.allocations.get(&allocation).copied().unwrap_or(0)
+    }
+
+    /// Start tracking `key`, which must not be tracked yet.
+    fn insert(&mut self, key: IpAddr, entry: Entry) {
+        let previous = self.entries.insert(key, entry);
+        debug_assert!(previous.is_none(), "{key} was already tracked");
+        if let Some(allocation) = ipv6_allocation(key) {
+            *self.allocations.entry(allocation).or_insert(0) += 1;
+        }
+    }
+
+    /// Forget every entry that carries no state: nothing from it is
+    /// half-open and its bucket has refilled to full, so dropping it forgets
+    /// nothing.
+    ///
+    /// The sweep visits every entry under the lock the accept loop takes for
+    /// each connection, so it runs at most once per refill interval. Without
+    /// that limit, a flood of fresh addresses against a full table would pay
+    /// a full-table scan for every connection it opens. An entry with spent
+    /// tokens only becomes forgettable as its bucket refills, one token per
+    /// interval; the cost of the limit is that an entry freed sooner (its
+    /// last connection ended with its bucket still full) can wait up to one
+    /// interval before a new source may take its place. Until then the new
+    /// source gets the same silent refusal a full table already gives.
     fn evict_stateless(&mut self, now: Instant) {
+        if let Some(last) = self.last_sweep {
+            if now.saturating_duration_since(last) < self.interval {
+                return;
+            }
+        }
+        self.last_sweep = Some(now);
+        #[cfg(test)]
+        {
+            self.entry_visits += self.entries.len() as u64;
+        }
         let (interval, burst) = (self.interval, self.burst);
-        self.entries.retain(|_, entry| {
+        let allocations = &mut self.allocations;
+        self.entries.retain(|key, entry| {
             entry.bucket.refill(now, interval, burst);
-            entry.half_open > 0 || entry.bucket.tokens < burst
+            let keep = entry.half_open > 0 || entry.bucket.tokens < burst;
+            if !keep {
+                if let Some(allocation) = ipv6_allocation(*key) {
+                    if let Some(count) = allocations.get_mut(&allocation) {
+                        *count -= 1;
+                        if *count == 0 {
+                            allocations.remove(&allocation);
+                        }
+                    }
+                }
+            }
+            keep
         });
     }
 }
@@ -122,8 +180,10 @@ pub(crate) struct SourceLimits {
 }
 
 fn lock(table: &Mutex<Table>) -> MutexGuard<'_, Table> {
-    // Every critical section is a few arithmetic updates that cannot leave the
-    // table inconsistent, so a poisoned lock is still safe to use.
+    // Every critical section is a few arithmetic and map updates, or the
+    // rate-limited sweep in `Table::evict_stateless`, which updates the
+    // per-/48 counts in the same step that removes an entry. None can leave
+    // the table inconsistent, so a poisoned lock is still safe to use.
     table
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -138,10 +198,14 @@ impl SourceLimits {
         Self {
             table: Arc::new(Mutex::new(Table {
                 entries: HashMap::new(),
+                allocations: HashMap::new(),
                 max_half_open,
                 burst,
                 interval: Duration::from_secs(60) / per_minute,
                 max_sources,
+                last_sweep: None,
+                #[cfg(test)]
+                entry_visits: 0,
             })),
         }
     }
@@ -155,16 +219,9 @@ impl SourceLimits {
         let mut table = lock(&self.table);
         if !table.entries.contains_key(&key) {
             if let Some(allocation) = ipv6_allocation(key) {
-                let count = |table: &Table| {
-                    table
-                        .entries
-                        .keys()
-                        .filter(|source| ipv6_allocation(**source) == Some(allocation))
-                        .count()
-                };
-                if count(&table) >= IPV6_ALLOCATION_SOURCE_CAP {
+                if table.allocation_sources(allocation) >= IPV6_ALLOCATION_SOURCE_CAP {
                     table.evict_stateless(now);
-                    if count(&table) >= IPV6_ALLOCATION_SOURCE_CAP {
+                    if table.allocation_sources(allocation) >= IPV6_ALLOCATION_SOURCE_CAP {
                         return None;
                     }
                 }
@@ -180,7 +237,7 @@ impl SourceLimits {
                 return None;
             }
             let burst = table.burst;
-            table.entries.insert(
+            table.insert(
                 key,
                 Entry {
                     half_open: 0,
@@ -209,6 +266,22 @@ impl SourceLimits {
     #[cfg(test)]
     fn tracked_sources(&self) -> usize {
         lock(&self.table).entries.len()
+    }
+
+    #[cfg(test)]
+    fn entry_visits(&self) -> u64 {
+        lock(&self.table).entry_visits
+    }
+
+    /// The per-/48 counts must equal a fresh count of the tracked entries.
+    #[cfg(test)]
+    fn assert_allocation_counts_match_entries(&self) {
+        let table = lock(&self.table);
+        let mut recounted: HashMap<u128, usize> = HashMap::new();
+        for allocation in table.entries.keys().filter_map(|key| ipv6_allocation(*key)) {
+            *recounted.entry(allocation).or_insert(0) += 1;
+        }
+        assert_eq!(table.allocations, recounted, "per-/48 counts drifted");
     }
 
     #[cfg(test)]
@@ -308,6 +381,9 @@ pub(crate) fn admit_inbound<S>(
 
 #[cfg(test)]
 mod half_open_tests;
+
+#[cfg(test)]
+mod source_table_cost_tests;
 
 #[cfg(test)]
 mod tests {
