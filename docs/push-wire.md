@@ -1415,6 +1415,34 @@ The transport key only names the target: the payload is sealed to
 `push.push_seal_pubkey`, **not** `target_x25519_pubkey_hex`. Generated discovery
 and refusal vectors live in `test-vectors/push-targets/`.
 
+### Local management caller policy
+
+These policies use the daemon-stamped route principal, never a principal supplied
+in request JSON. `Direct` means a local client connected directly to callosum;
+the SUBC terminal app uses this for device inventory and QR pairing. Any local
+caller includes local modules: the local management client uses this policy for account
+lookup. Every
+operation in this table is local-only and **never federated**, including when a
+peer exposure list names it.
+
+| Operation | Local callers | Federation |
+| --- | --- | --- |
+| `fed.effect_status` | Any local caller (local effect-status consumers) | Never federated |
+| `callosum.identity_read` | Any local caller | Never federated |
+| `callosum.account_read` | Any local caller (including the local management client) | Never federated |
+| `callosum.peer_keys_read` | Any local caller | Never federated |
+| `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
+| `callosum.pairing_qr_open` | Direct caller (SUBC terminal app) | Never federated |
+| `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
+| `callosum.pairing_qr_confirm` | Direct caller (SUBC terminal app) | Never federated |
+| `callosum.push_device_read` | `reserved:prefrontal-core` only | Never federated |
+| `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
+| `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |
+
+Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
+the same reply cap as `callosum.push_submit`. Oversized replies are refused before
+the body is validated; `push_targets_read` reports that lookup as an item error.
+
 ## Local producer operation: `callosum.push_submit`
 
 The producer path is **prefrontal-core → `callosum.push_submit` → hosted

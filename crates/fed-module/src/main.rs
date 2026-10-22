@@ -71,6 +71,7 @@ const FED_PROFILE_ENV: &str = "FED_PROFILE";
 const MODULE_ID: &str = "callosum";
 const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
 const PUSH_DEVICE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const PUSH_DEVICE_REPLY_LIMIT: usize = 64 * 1024;
 
 #[cfg(test)]
 static STARTUP_REPLAY_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
@@ -1135,19 +1136,26 @@ impl ModuleHandler for FedModuleHandler {
                 }
             }
             PUSH_DEVICE_READ_OPERATION => {
+                let route = ctx.route_handle();
+                let caller = self
+                    .state
+                    .push_callers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&(route.channel, route.epoch))
+                    .cloned();
                 let reader = self
                     .state
                     .push_device_reader
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                let Some(reader) = reader else {
-                    return HandlerOutcome::Error {
-                        code: "fed_target_unavailable".to_string(),
-                        message: "rendezvous push device read is unavailable".to_string(),
-                    };
-                };
-                handle_local_push_device_read_value(&reader, &request.value).await
+                handle_local_push_device_read_value(
+                    reader.as_ref(),
+                    caller.as_ref(),
+                    &request.value,
+                )
+                .await
             }
             _ => HandlerOutcome::Error {
                 code: "fed_bad_request".to_string(),
@@ -1323,11 +1331,24 @@ impl PushDeviceReader {
                 response.status().as_u16()
             ));
         }
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| format!("could not read push device response: {error}"))?
-            .to_vec();
+        let mut response = response;
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if chunk.len() <= PUSH_DEVICE_REPLY_LIMIT - body.len() => {
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(Some(_)) => {
+                    return Err(format!(
+                        "push device response exceeds the {PUSH_DEVICE_REPLY_LIMIT}-byte limit"
+                    ));
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(format!("could not read push device response: {error}"));
+                }
+            }
+        }
         validate_push_device_reply(&body)?;
         Ok(body)
     }
@@ -1434,7 +1455,16 @@ fn peer_keys_response(peers: &[PeerKeys]) -> Value {
 #[cfg(test)]
 async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -> HandlerOutcome {
     match decode_management_body(body) {
-        Ok(value) => handle_local_push_device_read_value(reader, &value).await,
+        Ok(value) => {
+            handle_local_push_device_read_value(
+                Some(reader),
+                Some(&subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal-core".to_string(),
+                }),
+                &value,
+            )
+            .await
+        }
         Err(message) => HandlerOutcome::Error {
             code: "fed_bad_request".into(),
             message,
@@ -1443,9 +1473,19 @@ async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -
 }
 
 async fn handle_local_push_device_read_value(
-    reader: &PushDeviceReader,
+    reader: Option<&PushDeviceReader>,
+    caller: Option<&subc_protocol::Principal>,
     value: &Value,
 ) -> HandlerOutcome {
+    if let Err(refusal) = push_submit::authorize_caller(caller, PUSH_DEVICE_READ_OPERATION) {
+        return refusal;
+    }
+    let Some(reader) = reader else {
+        return HandlerOutcome::Error {
+            code: "fed_target_unavailable".to_string(),
+            message: "rendezvous push device read is unavailable".to_string(),
+        };
+    };
     let target_x25519_pubkey_hex = match parse_local_push_device_read_value(value) {
         Ok(target) => target,
         Err(message) => {
@@ -1749,6 +1789,9 @@ mod serve_supervision;
 
 #[cfg(test)]
 mod tests {
+    #[path = "local_management_policy_tests.rs"]
+    mod local_management_policy_tests;
+
     #[tokio::test]
     async fn rotated_push_credential_is_loaded_on_the_next_request() {
         let root = temp_dir("push-token-rotation");

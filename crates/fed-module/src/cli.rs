@@ -576,18 +576,22 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Reads an account sign-in token from a file. Passing the token through a
-/// file keeps it out of the process argument list, where any local user can
-/// read it with `ps` for as long as the enroll runs. A file other users may
-/// read would expose it the same way, so one is refused.
+/// Reads a sign-in secret from a file without exposing it in the process list.
+/// Group- or world-readable files are refused because they expose the secret to
+/// other local users just as surely as a command-line argument does.
 fn read_account_file(path: &Path) -> Result<String, CliError> {
+    read_private_secret_file(path, "--account-file")
+}
+
+fn read_login_token_file(path: &Path) -> Result<String, CliError> {
+    read_private_secret_file(path, "--token-file")
+}
+
+fn read_private_secret_file(path: &Path, flag: &str) -> Result<String, CliError> {
     let unreadable = |error: std::io::Error| {
         CliError::new(
             EXIT_FAILURE,
-            format!(
-                "could not read --account-file '{}': {error}",
-                path.display()
-            ),
+            format!("could not read {flag} '{}': {error}", path.display()),
         )
     };
     #[cfg(unix)]
@@ -598,7 +602,7 @@ fn read_account_file(path: &Path) -> Result<String, CliError> {
             return Err(CliError::new(
                 EXIT_FAILURE,
                 format!(
-                    "--account-file '{}' is readable by other users (mode {:o}); make it owner-only (chmod 600)",
+                    "{flag} '{}' is readable by other users (mode {:o}); make it owner-only (chmod 600)",
                     path.display(),
                     mode & 0o777
                 ),
@@ -610,7 +614,7 @@ fn read_account_file(path: &Path) -> Result<String, CliError> {
     if token.is_empty() {
         return Err(CliError::new(
             EXIT_FAILURE,
-            format!("--account-file '{}' is empty", path.display()),
+            format!("{flag} '{}' is empty", path.display()),
         ));
     }
     Ok(token.to_string())
@@ -929,17 +933,19 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
     let Some(credential_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex>",
+            "usage: ck callosum login <credential-path> (--token <device-token> | --token-file <path>) --account-key-id <key-id> --account-key-pubkey <ed25519-hex>",
         ));
     };
     let credential_path = Path::new(credential_path);
     let mut token = None;
+    let mut token_file = None;
     let mut key_id = None;
     let mut account_pubkey = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--token" => token = Some(parse_string_flag(args, &mut i, "--token")?),
+            "--token-file" => token_file = Some(parse_path_flag(args, &mut i, "--token-file")?),
             "--account-key-id" => {
                 key_id = Some(parse_string_flag(args, &mut i, "--account-key-id")?)
             }
@@ -953,13 +959,25 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex>)"
+                    "unexpected argument '{other}' (usage: ck callosum login <credential-path> (--token <device-token> | --token-file <path>) --account-key-id <key-id> --account-key-pubkey <ed25519-hex>)"
                 )));
             }
         }
     }
+    let token = match (token, token_file) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::usage(
+                "give either --token or --token-file, not both",
+            ));
+        }
+        (Some(token), None) => token,
+        (None, Some(path)) => read_login_token_file(&path)?,
+        (None, None) => {
+            return Err(CliError::usage("missing required --token or --token-file"));
+        }
+    };
     let credential = RendezvousCredential {
-        device_token: require_flag(token, "--token")?,
+        device_token: token,
         account_signing_key: AccountSigningKeyPin {
             key_id: require_flag(key_id, "--account-key-id")?,
             ed25519_pubkey_hex: require_flag(account_pubkey, "--account-key-pubkey")?,
@@ -2534,3 +2552,7 @@ mod tests {
 #[cfg(test)]
 #[path = "cli/project_root_tests.rs"]
 mod project_root_tests;
+
+#[cfg(test)]
+#[path = "cli_login_token_tests.rs"]
+mod login_token_file;

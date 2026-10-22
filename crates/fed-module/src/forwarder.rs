@@ -52,10 +52,11 @@ pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
 /// `identity_read` returns public values, but has no legitimate remote caller;
 /// `account_read` reveals which account this machine is enrolled in;
 /// `push_device_read` can expose account-scoped state; `peer_keys_read` would
-/// let a remote peer ask for another machine's sealing keys. The peer expose
-/// list is not trusted for any of them, so accidental entries cannot widen
-/// access.
+/// let a remote peer ask for another machine's sealing keys; `fed.effect_status`
+/// reports this machine's origin-side effect state. The peer expose list is not
+/// trusted for any of them, so accidental entries cannot widen access.
 pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
+    "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,
     crate::ACCOUNT_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
@@ -3249,6 +3250,10 @@ mod tests {
 
     mod cancel_propagation {
         include!("forwarder_cancel_propagation_tests.rs");
+    }
+
+    mod local_management_policy {
+        include!("forwarder_local_management_policy_tests.rs");
     }
 
     fn inline_forwarder_send_sites(source: &str) -> Vec<String> {
