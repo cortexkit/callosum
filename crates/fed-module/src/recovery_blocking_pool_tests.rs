@@ -1,6 +1,8 @@
-// Recovery's SQLite work runs on tokio's blocking pool. These tests hold the
-// store's SQLite write lock from a second connection, so a settlement write
-// waits for it, and observe what the async side can still do meanwhile.
+// Recovery's SQLite work runs on tokio's blocking pool. The contention tests
+// hold the store's SQLite write lock from a second connection, so a
+// settlement write waits for it, and observe what the async side can still do
+// meanwhile. The logging tests check that recovery reports conditions it used
+// to drop silently.
 
 use super::*;
 use std::sync::{atomic::Ordering, Mutex as StdMutex};
@@ -139,9 +141,11 @@ async fn dropped_recovery_holds_its_permit_until_the_store_unit_finishes() {
     );
 
     release_store_write_lock(writer);
-    timeout(Duration::from_secs(30), harness.recovery_lock.lock())
-        .await
-        .expect("the settlement unit must release the recovery lock when it finishes");
+    drop(
+        timeout(Duration::from_secs(30), harness.recovery_lock.lock())
+            .await
+            .expect("the settlement unit must release the recovery lock when it finishes"),
+    );
     assert_eq!(
         harness.store.send_log_get(&effect).unwrap().unwrap().state,
         "not_sent",
