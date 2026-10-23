@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::{
-    qr_cli_confirm, qr_cli_decline, qr_cli_foreign_sources, qr_cli_open, qr_cli_window, QrWindow,
+    qr_cli_confirm, qr_cli_decline, qr_cli_open, qr_cli_window, QrWindow, QrWindowWatch,
     RegistryPairingDevice, QR_WINDOW_MS,
 };
 use fed_core::pairing::{derive_psk, QrPayload};
@@ -169,16 +169,12 @@ fn warn_consumed(row: &QrWindow, output: &mut impl Write) -> Result<(), CliError
 fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Result<(), CliError> {
     let mut seen = HashSet::new();
     let mut input = None;
+    let mut watch = QrWindowWatch::open(store, id).map_err(failure)?;
     loop {
-        let row = qr_cli_window(store, id, unix_now_ms())
-            .map_err(failure)?
-            .ok_or_else(|| failure("window disappeared"))?;
+        let polled = watch.poll(unix_now_ms()).map_err(failure)?;
+        let row = polled.window.ok_or_else(|| failure("window disappeared"))?;
         match row.state.as_str() {
-            "open" => foreign_notices(
-                qr_cli_foreign_sources(store, id).map_err(failure)?,
-                &mut seen,
-                output,
-            )?,
+            "open" => foreign_notices(polled.foreign_sources, &mut seen, output)?,
             "pending" => {
                 if input.is_none() {
                     writeln!(

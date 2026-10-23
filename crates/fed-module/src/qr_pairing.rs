@@ -28,11 +28,35 @@ pub(crate) struct TrialLimits {
     pub before_claim: Option<Arc<tokio::sync::Barrier>>,
 }
 
-#[derive(Default)]
+/// How long a failed-trial count lives. A source's count starts at its first
+/// failure; the process-wide count starts at the first check after the
+/// previous period ended.
+const FAILED_TRIAL_PERIOD: Duration = Duration::from_secs(60);
+/// Failed trials one source may make in a period before its trials are tried
+/// only with the dummy PSK.
+const SOURCE_FAILED_TRIALS: u32 = 6;
+/// Failed trials from all sources together in a period.
+const GLOBAL_FAILED_TRIALS: u32 = 256;
+/// Sources with a failed trial in the current period that are tracked at once.
+const TRACKED_TRIAL_SOURCES: usize = 4096;
+
 struct FailedTrials {
     sources: HashMap<IpAddr, (Instant, u32)>,
     global: Option<(Instant, u32)>,
     window: Option<(i64, i64)>,
+}
+
+impl Default for FailedTrials {
+    fn default() -> Self {
+        Self {
+            // Room for every tracked source up front: recording a source's
+            // first failure is then never the insert that grows the table,
+            // so it costs what recording a later failure costs.
+            sources: HashMap::with_capacity(TRACKED_TRIAL_SOURCES),
+            global: None,
+            window: None,
+        }
+    }
 }
 
 impl TrialLimits {
@@ -62,28 +86,36 @@ impl TrialLimits {
             ..Self::default()
         }
     }
+    /// Whether a trial from `source` may use the open window's PSK, and, when
+    /// `failed`, record that a trial from it failed. Sources are keyed as the
+    /// listener keys them, so an IPv6 host can't get a fresh count by
+    /// rotating addresses inside its /64. Only a failure creates a source's
+    /// entry: the check made before every trial records nothing.
     fn allowed(&self, source: IpAddr, failed: bool) -> bool {
+        let source = crate::listener_rate::source_key(source);
         let now = Instant::now();
         let mut limits = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         limits
             .sources
-            .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+            .retain(|_, (start, _)| now.duration_since(*start) < FAILED_TRIAL_PERIOD);
         let global = limits.global.get_or_insert((now, 0));
-        if now.duration_since(global.0) >= Duration::from_secs(60) {
+        if now.duration_since(global.0) >= FAILED_TRIAL_PERIOD {
             *global = (now, 0);
         }
-        let global_ok = global.1 < 256;
+        let global_ok = global.1 < GLOBAL_FAILED_TRIALS;
         if failed {
             global.1 = global.1.saturating_add(1);
         }
-        if !limits.sources.contains_key(&source) && limits.sources.len() >= 4096 {
+        if !limits.sources.contains_key(&source) && limits.sources.len() >= TRACKED_TRIAL_SOURCES {
             return false;
         }
-        let entry = limits.sources.entry(source).or_insert((now, 0));
-        let allowed = global_ok && entry.1 < 6;
-        if failed {
-            entry.1 = entry.1.saturating_add(1);
+        if !failed {
+            let failures = limits.sources.get(&source).map_or(0, |(_, count)| *count);
+            return global_ok && failures < SOURCE_FAILED_TRIALS;
         }
+        let entry = limits.sources.entry(source).or_insert((now, 0));
+        let allowed = global_ok && entry.1 < SOURCE_FAILED_TRIALS;
+        entry.1 = entry.1.saturating_add(1);
         allowed
     }
 }
@@ -239,6 +271,13 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// How long past the 120 s deadline the session waits for the store to say
+/// how its window ended. The phone waits at least 130 s after message 2
+/// (fed-wire §3.6), the deadline counts from the claim, which comes before
+/// message 2, and the result write is bounded at 2 s, so 5 s keeps the frame
+/// inside the phone's wait with time to spare.
+const RESULT_SETTLE: Duration = Duration::from_secs(5);
+
 pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     mut noise: NoiseSession,
@@ -255,7 +294,15 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
             biased;
             _ = tokio::time::sleep_until(pending.deadline) => {
                 let expiry = store.clone();
-                break match tokio::time::timeout(Duration::from_secs(1), blocking(move || expiry.qr_expire_session(pending.id, now_ms()))).await {
+                // The operator may confirm in the same instant the deadline
+                // fires; the expiry then finds the window granted and returns
+                // that. Answer from what the store did, not from how long it
+                // took: a store held up past a short bound would otherwise
+                // send expired for a window the computer has just granted.
+                // The bound keeps the frame inside the phone's wait (see
+                // `RESULT_SETTLE`).
+                let settled = pending.deadline + RESULT_SETTLE;
+                break match tokio::time::timeout_at(settled, blocking(move || expiry.qr_expire_session(pending.id, now_ms()))).await {
                     Ok(Ok(Some(row))) if row.state == "granted" => PairingResult::Granted,
                     Ok(Ok(Some(row))) if row.state == "declined" => PairingResult::Declined,
                     _ => PairingResult::Expired,
@@ -296,3 +343,7 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "qr_trial_limits_tests.rs"]
+mod trial_limits_tests;

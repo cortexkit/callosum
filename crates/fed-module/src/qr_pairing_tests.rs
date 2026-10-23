@@ -1,5 +1,8 @@
 use super::*;
 
+mod polling {
+    include!("qr_polling_tests.rs");
+}
 mod integrity {
     include!("qr_pairing_integrity_tests.rs");
 }
