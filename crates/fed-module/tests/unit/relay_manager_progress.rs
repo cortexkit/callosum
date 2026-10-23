@@ -887,7 +887,7 @@ mod relay_manager_progress {
             .any(|row| row.failure_class.as_deref()
                 == Some("per-peer pending relay dial limit reached")));
         shared.shutdown.cancel();
-        timeout(HANG_GUARD, manager.cancel_relay_dials()).await.unwrap();
+        timeout(HANG_GUARD, manager.cancel_pending_connections()).await.unwrap();
         relay.closed().await;
         relay.closed().await;
         assert!(manager.relay_dials.is_empty());
