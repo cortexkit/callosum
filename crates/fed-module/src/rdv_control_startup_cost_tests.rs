@@ -326,7 +326,7 @@ impl IgdPortMapper for SilentIgd {
     async fn delete_tcp(&mut self, _external_port: u16) -> Result<(), String> {
         Err("no IGD".to_string())
     }
-    async fn release_moved_tcp(&mut self, _old_external_port: u16, _internal_addr: SocketAddr) {}
+    async fn release_own_tcp(&mut self, _external_port: u16, _internal_addr: SocketAddr) {}
     async fn remove_stale_tcp(&mut self, _kept_external_port: u16, _internal_addr: SocketAddr) {}
     async fn external_ip(&mut self) -> Result<IpAddr, String> {
         Err("no IGD".to_string())
@@ -359,14 +359,15 @@ impl ReachabilityProbe for NoEcho {
 
 struct NoMemory;
 
+#[async_trait::async_trait]
 impl ReachabilityMemory for NoMemory {
-    fn verdict(
+    async fn verdict(
         &self,
         _fingerprint: &[u8; 32],
     ) -> Result<Option<crate::store::WanReachabilityVerdictRow>, String> {
         Ok(None)
     }
-    fn record(&self, _row: &crate::store::WanReachabilityVerdictRow) -> Result<(), String> {
+    async fn record(&self, _row: &crate::store::WanReachabilityVerdictRow) -> Result<(), String> {
         Ok(())
     }
 }
