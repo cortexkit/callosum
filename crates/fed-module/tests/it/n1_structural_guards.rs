@@ -51,6 +51,13 @@ const ALLOWED: &[(&str, &str)] = &[
         "health_keyed_tests.rs",
         "clean_applied_facts_clear_stale_alerts_but_live_conflicts_remain",
     ),
+    // A migration test that seeds a peer_facts row with raw SQL and checks it
+    // survives the device-class column rebuild. Its file is included from a
+    // `#[cfg(test)]` module in store.rs, which this per-file scan cannot see.
+    (
+        "store_device_class_tests.rs",
+        "upgrade_rewrites_a_stored_mac_class_as_computer",
+    ),
 ];
 
 /// A named scope: the item a `{ ... }` block belongs to.
