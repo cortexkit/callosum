@@ -18,5 +18,6 @@ pub mod pairing;
 pub mod profile;
 pub mod rdv;
 pub mod session;
+pub mod share;
 pub mod strict_json;
 pub mod transport;

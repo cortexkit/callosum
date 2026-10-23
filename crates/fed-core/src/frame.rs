@@ -16,7 +16,13 @@ use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde_json::Value;
 
-use crate::strict_json::{self, StrictJsonError, MAX_SAFE_INT};
+use crate::{
+    share::{
+        never_ran_allowed, valid_share_id, SessionKind, ShareResultKind, SESSION_KIND_SHARE,
+        SHARE_CALL_BODY_MAX, SHARE_RESULT_BODY_MAX,
+    },
+    strict_json::{self, StrictJsonError, MAX_SAFE_INT},
+};
 
 /// Hard cap on the header segment (fed-wire §5).
 pub const MAX_HEADER_LEN: usize = 65_536;
@@ -237,6 +243,22 @@ pub enum FedHeader {
         ledger_complete: bool,
         ledger_epoch: String,
     },
+    /// Share sessions (fed-wire §3.7): the serving side took the share slot,
+    /// and calls may follow. Header exactly `{"type":"share_ready"}`, no body.
+    ShareReady,
+    /// One share call: the header names the id and module, and the body is
+    /// the management call `{"method", "params"}`.
+    ShareCall {
+        share_id: String,
+        module: String,
+    },
+    /// The single answer to one `share_call`. `never_ran` is true only when
+    /// the header carried `never_ran: true`, which only an `error` may carry.
+    ShareResult {
+        share_id: String,
+        kind: ShareResultKind,
+        never_ran: bool,
+    },
     /// A type this implementation does not know. Ignored per §5/§11.
     Unknown {
         type_name: String,
@@ -265,6 +287,8 @@ impl FedHeader {
             Self::End { reason, .. } => !known_bodyless_end(reason),
             Self::Catalog { .. } | Self::Call { .. } | Self::Unknown { .. } => true,
             Self::CallFrame { body_omitted, .. } => !*body_omitted,
+            Self::ShareCall { .. } => true,
+            Self::ShareResult { kind, .. } => *kind != ShareResultKind::InProgress,
             Self::EffectStatusListResult { busy, .. } => !*busy,
             Self::EffectStatusResult {
                 status,
@@ -323,6 +347,9 @@ pub struct HelloHeader {
     pub key_record: Option<Value>,
     /// fed-wire r6.6 optional `key_record_seen`, exactly as received (see `machine_id`).
     pub key_record_seen: Option<Value>,
+    /// fed-wire §6 optional `session_kind`, exactly as received (see
+    /// `machine_id`); read it through [`HelloHeader::session_kind`].
+    pub session_kind: Option<Value>,
 }
 
 /// At most this many kinds in a `key_record` or a `key_record_seen` (fed-wire
@@ -708,7 +735,25 @@ impl HelloHeader {
             return Err(HelloRangeError::EmptyLedgerEpoch);
         }
         self.announcement()?;
+        self.session_kind()?;
         Ok(())
+    }
+
+    /// The session this hello asks for (fed-wire §6). Absent means an
+    /// ordinary session. Any value other than `"share"` is refused, and so is
+    /// a share hello that carries `connection_attempt_id`, because that id
+    /// exists only for duplicate-session arbitration, which share sessions
+    /// never enter. Both refusals answer `fed_limits_unsupported`.
+    pub fn session_kind(&self) -> Result<SessionKind, HelloRangeError> {
+        let kind = match &self.session_kind {
+            None => return Ok(SessionKind::Ordinary),
+            Some(value) if value.as_str() == Some(SESSION_KIND_SHARE) => SessionKind::Share,
+            Some(_) => return Err(HelloRangeError::BadSessionKind),
+        };
+        if self.connection_attempt_id.is_some() {
+            return Err(HelloRangeError::ShareWithAttemptId);
+        }
+        Ok(kind)
     }
 
     /// The validated identity fields. Any value outside its bounds fails
@@ -781,6 +826,8 @@ pub enum HelloRangeError {
     BadMachineId,
     BadKeyRecord(KeyRecordError),
     BadKeyRecordSeen(KeyRecordError),
+    BadSessionKind,
+    ShareWithAttemptId,
 }
 
 impl fmt::Display for HelloRangeError {
@@ -809,6 +856,10 @@ impl fmt::Display for HelloRangeError {
             }
             Self::BadKeyRecord(error) => write!(f, "hello key_record: {error}"),
             Self::BadKeyRecordSeen(error) => write!(f, "hello key_record_seen: {error}"),
+            Self::BadSessionKind => write!(f, "hello session_kind is not \"share\""),
+            Self::ShareWithAttemptId => {
+                write!(f, "share hello carries connection_attempt_id")
+            }
         }
     }
 }
@@ -865,7 +916,9 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             machine_id: obj.get("machine_id").cloned(),
             key_record: obj.get("key_record").cloned(),
             key_record_seen: obj.get("key_record_seen").cloned(),
+            session_kind: obj.get("session_kind").cloned(),
         }),
+        "share_ready" | "share_call" | "share_result" => parse_share_header(type_name, obj)?,
         "subscribe" | "open" | "subscription_refused" | "notice" | "end" | "unsubscribe" => {
             let keys: &[&str] = match type_name {
                 "subscribe" => &["type", "id", "module", "op"],
@@ -1036,6 +1089,88 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
 }
 
 type Obj = serde_json::Map<String, Value>;
+
+/// The three share headers are closed (fed-wire §3.7): a missing member, an
+/// extra member, a non-canonical `share_id`, or a `never_ran` other than an
+/// `error`'s `true` is a header-schema violation, never ignored.
+fn parse_share_header(type_name: &str, obj: &Obj) -> Result<FedHeader, HeaderError> {
+    let (required, optional): (&[&str], &[&str]) = match type_name {
+        "share_ready" => (&["type"], &[]),
+        "share_call" => (&["type", "share_id", "module"], &[]),
+        _ => (&["type", "share_id", "k"], &["never_ran"]),
+    };
+    if obj
+        .keys()
+        .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
+        return Err(HeaderError::FieldRange {
+            field: "header keys",
+        });
+    }
+    if type_name == "share_ready" {
+        return Ok(FedHeader::ShareReady);
+    }
+    let share_id = require_str(obj, "share_id")?;
+    if !valid_share_id(share_id) {
+        return Err(HeaderError::FieldRange { field: "share_id" });
+    }
+    let share_id = share_id.to_string();
+    if type_name == "share_call" {
+        let module = require_str(obj, "module")?;
+        if !crate::profile::valid_identifier(module) {
+            return Err(HeaderError::FieldRange { field: "module" });
+        }
+        return Ok(FedHeader::ShareCall {
+            share_id,
+            module: module.to_string(),
+        });
+    }
+    let kind = ShareResultKind::from_str(require_str(obj, "k")?)
+        .ok_or(HeaderError::FieldRange { field: "k" })?;
+    // One encoding only: the member is absent, or `true` on an `error`.
+    let never_ran = match obj.get("never_ran") {
+        None => false,
+        Some(Value::Bool(true)) if kind == ShareResultKind::Error => true,
+        Some(_) => return Err(HeaderError::FieldRange { field: "never_ran" }),
+    };
+    Ok(FedHeader::ShareResult {
+        share_id,
+        kind,
+        never_ran,
+    })
+}
+
+/// A `share_result` `error` body is a fed-wire §8.5 error object: strict JSON
+/// with a non-empty string `code` and, if present, a string `message`. With
+/// `never_ran`, the code must be a federation refusal that can prove no
+/// attempt ran: a `fed_` code other than `fed_bad_call`,
+/// `fed_dispatch_ambiguous`, `fed_share_id_conflict`, `fed_share_expired_id`
+/// and `fed_share_outcome_withheld` ([`never_ran_allowed`]).
+fn validate_share_result_body(header: &FedHeader, body: &[u8]) -> Result<(), FrameError> {
+    let FedHeader::ShareResult {
+        kind: ShareResultKind::Error,
+        never_ran,
+        ..
+    } = header
+    else {
+        return Ok(());
+    };
+    let code = strict_json::parse(body).ok().and_then(|value| {
+        let obj = value.as_object().expect("strict parse guarantees object");
+        let code = obj.get("code").and_then(Value::as_str)?;
+        (!code.is_empty() && obj.get("message").is_none_or(Value::is_string))
+            .then(|| code.to_string())
+    });
+    match code {
+        Some(code) if !*never_ran || never_ran_allowed(&code) => Ok(()),
+        Some(_) => Err(FrameError::Header(HeaderError::FieldRange {
+            field: "never_ran",
+        })),
+        None => Err(FrameError::Header(HeaderError::FieldRange {
+            field: "share_result error body",
+        })),
+    }
+}
 
 fn known_bodyless_end(reason: &str) -> bool {
     matches!(
@@ -1620,16 +1755,24 @@ impl FrameAssembler {
                 AssemblerState::BodyLen { header } => {
                     let body_len = u32::from_le_bytes(self.length_buf) as usize;
                     self.length_filled = 0;
-                    let effective_body_cap = if matches!(&header, FedHeader::Catalog { .. }) {
-                        self.max_body_bytes.min(MAX_CATALOG_BODY_BYTES as usize)
-                    } else {
-                        self.max_body_bytes
+                    // Type-dependent caps (fed-wire §5): checked against the
+                    // declared length, before any body byte is buffered.
+                    let effective_body_cap = match &header {
+                        FedHeader::Catalog { .. } => {
+                            self.max_body_bytes.min(MAX_CATALOG_BODY_BYTES as usize)
+                        }
+                        FedHeader::ShareCall { .. } => self.max_body_bytes.min(SHARE_CALL_BODY_MAX),
+                        FedHeader::ShareResult { .. } => {
+                            self.max_body_bytes.min(SHARE_RESULT_BODY_MAX)
+                        }
+                        _ => self.max_body_bytes,
                     };
                     if body_len > effective_body_cap {
                         return Err(FrameError::BodyTooLarge { declared: body_len });
                     }
                     if body_len == 0 {
                         validate_subscription_body(&header, &[])?;
+                        validate_share_result_body(&header, &[])?;
                     }
                     if body_len > 0 && !header.allows_nonempty_body()
                         || header
@@ -1644,6 +1787,7 @@ impl FrameAssembler {
                 }
                 AssemblerState::Body { header, .. } => {
                     validate_subscription_body(&header, &self.body_buf)?;
+                    validate_share_result_body(&header, &self.body_buf)?;
                     frames.push(FedFrame {
                         header,
                         body: std::mem::take(&mut self.body_buf),
@@ -1708,6 +1852,9 @@ fn header_type_name(header: &FedHeader) -> String {
         FedHeader::EffectStatusResult { .. } => "effect_status_result".to_string(),
         FedHeader::EffectStatusList { .. } => "effect_status_list".to_string(),
         FedHeader::EffectStatusListResult { .. } => "effect_status_list_result".to_string(),
+        FedHeader::ShareReady => "share_ready".to_string(),
+        FedHeader::ShareCall { .. } => "share_call".to_string(),
+        FedHeader::ShareResult { .. } => "share_result".to_string(),
         FedHeader::Unknown { type_name } => type_name.clone(),
     }
 }
@@ -2595,6 +2742,7 @@ mod tests {
             machine_id: None,
             key_record: None,
             key_record_seen: None,
+            session_kind: None,
         };
         hello.validate_ranges().expect("baseline valid");
 
