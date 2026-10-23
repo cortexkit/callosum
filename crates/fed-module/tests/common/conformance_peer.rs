@@ -16,7 +16,7 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     session::{
         bye_header, call_header, catalog_header, effect_status_header, encode_hello,
-        exchange_hello, keepalive_header, HelloParams, NegotiatedSession,
+        exchange_hello, keepalive_header, HelloError, HelloParams, NegotiatedSession,
     },
     transport::{initiate, NoiseSession, RecordReader, TransportError},
 };
@@ -65,6 +65,27 @@ impl ConformancePeer {
         server_key_hex: &str,
         ours: HelloParams,
     ) -> Self {
+        match Self::try_dial(address, key_path, server_key_hex, ours).await {
+            Ok(peer) => peer,
+            // Name who answered the dial: a reset or close from a listener that
+            // is not this rig's daemon reads exactly like a daemon refusal.
+            Err((error, local)) => panic!(
+                "Noise IK initiator: {error:?} (dialled {address} from {local:?}; {})",
+                super::describe_listener_owner(address)
+            ),
+        }
+    }
+
+    /// [`Self::dial`], returning a Noise handshake failure instead of
+    /// panicking, with the local address it was dialled from. A failed TCP
+    /// connect or a responder that never answers still panics: neither is a
+    /// refusal a caller can retry.
+    pub(crate) async fn try_dial(
+        address: &str,
+        key_path: &Path,
+        server_key_hex: &str,
+        ours: HelloParams,
+    ) -> Result<Self, (TransportError, std::io::Result<std::net::SocketAddr>)> {
         let mut stream = tokio::time::timeout(HANG_TIMEOUT, TcpStream::connect(address))
             .await
             .expect("timed out awaiting fed TCP connection")
@@ -77,16 +98,10 @@ impl ConformancePeer {
                 .expect("timed out awaiting Noise IK responder")
             {
                 Ok(noise) => noise,
-                // Name who answered the dial: a reset or close from a listener that
-                // is not this rig's daemon reads exactly like a daemon refusal.
-                Err(error) => panic!(
-                    "Noise IK initiator: {error:?} (dialled {address} from {:?}; {})",
-                    stream.local_addr(),
-                    super::describe_listener_owner(address)
-                ),
+                Err(error) => return Err((error, stream.local_addr())),
             };
         let next_keepalive = Instant::now() + Duration::from_millis(ours.keepalive_interval_ms);
-        Self {
+        Ok(Self {
             stream,
             noise,
             records: RecordReader::new(),
@@ -98,20 +113,23 @@ impl ConformancePeer {
             ours,
             send_keepalives: false,
             next_keepalive,
-        }
+        })
     }
 
     pub(crate) async fn hello(&mut self) -> &NegotiatedSession {
-        self.negotiated = Some(
-            tokio::time::timeout(
-                HANG_TIMEOUT,
-                exchange_hello(&mut self.stream, &mut self.noise, &self.ours),
-            )
-            .await
-            .expect("timed out awaiting fed hello exchange")
-            .expect("fed hello"),
-        );
-        self.negotiated.as_ref().unwrap()
+        self.try_hello().await.expect("fed hello")
+    }
+
+    /// [`Self::hello`], returning a failed exchange instead of panicking. A
+    /// server that never answers still panics.
+    pub(crate) async fn try_hello(&mut self) -> Result<&NegotiatedSession, HelloError> {
+        let negotiated = tokio::time::timeout(
+            HANG_TIMEOUT,
+            exchange_hello(&mut self.stream, &mut self.noise, &self.ours),
+        )
+        .await
+        .expect("timed out awaiting fed hello exchange")?;
+        Ok(self.negotiated.insert(negotiated))
     }
 
     /// For a caller-authored hello, do not call exchange_hello: it would send a second hello.
@@ -548,7 +566,6 @@ pub(crate) enum ServeAction {
 enum SessionCommand {
     Frame(Vec<u8>, Vec<u8>),
     Answer(EffectRef, ServeAction),
-    Keepalives(bool),
     Partition,
     Drop,
 }
@@ -567,7 +584,6 @@ struct ListeningState {
     calls: VecDeque<ServeAction>,
     statuses: HashMap<EffectRef, ServeAction>,
     hold: Option<SettlementHold>,
-    keepalives: bool,
     hello_gate: Option<Arc<tokio::sync::Semaphore>>,
     reject_successors: bool,
 }
@@ -608,7 +624,6 @@ impl ListeningPeer {
             calls: VecDeque::new(),
             statuses: HashMap::new(),
             hold: None,
-            keepalives: true,
             hello_gate: None,
             reject_successors: false,
         }));
@@ -701,14 +716,6 @@ impl ListeningPeer {
     pub(crate) fn next_hello(&self, mut hello: HelloParams) {
         hello.keepalive_interval_ms = LISTENING_T.as_millis() as u64;
         self.state.lock().unwrap().hellos.push_back(hello);
-    }
-
-    pub(crate) fn withhold_keepalives(&self, withhold: bool) {
-        let mut s = self.state.lock().unwrap();
-        s.keepalives = !withhold;
-        for tx in s.sessions.values() {
-            let _ = tx.send(SessionCommand::Keepalives(!withhold));
-        }
     }
 
     /// Settlement withholding persists across redials and is released only
@@ -891,11 +898,7 @@ async fn serve_session(
         return;
     }
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut keepalives = {
-        let mut s = state.lock().unwrap();
-        s.sessions.insert(id, tx.clone());
-        s.keepalives
-    };
+    state.lock().unwrap().sessions.insert(id, tx.clone());
     // Hello is the fixture's readiness barrier. Register the command channel
     // before waking callers that may immediately send a catalog on this session.
     record(&state, &changed, id, WireEvent::Hello);
@@ -914,7 +917,7 @@ async fn serve_session(
         tokio::select! {
             _ = tokio::time::sleep_until(next_tick) => {
                 next_tick += LISTENING_T;
-                if keepalives && !partitioned && !transmit(&mut stream, &mut noise, &mut outgoing,
+                if !partitioned && !transmit(&mut stream, &mut noise, &mut outgoing,
                     &state, &changed, id, &keepalive_header(None), &[]).await { break; }
             }
             command = rx.recv() => match command {
@@ -948,7 +951,6 @@ async fn serve_session(
                     if !transmit(&mut stream, &mut noise, &mut outgoing,
                         &state, &changed, id, &header, &body).await { break; }
                 }
-                Some(SessionCommand::Keepalives(enabled)) => keepalives = enabled,
                 Some(SessionCommand::Partition) => {
                     partitioned = true;
                     record(&state, &changed, id, WireEvent::Partition);

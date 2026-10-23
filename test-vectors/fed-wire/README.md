@@ -72,7 +72,8 @@ Add a legacy header to `headers.jsonl` and to the `built` map in
 `fed_wire_header_vectors_pin_every_field_name`, then bump its pinned count.
 For an effects-v2 header, update the production-builder cases in
 `effects_v2_vectors`, run the ignored `print_generated_effects_v2_vectors`
-test to regenerate `effects-v2.jsonl`, and bump its own count in
+test with `REGENERATE_VECTORS=1` to regenerate `effects-v2.jsonl` (without
+it the test only checks the file), and bump its own count in
 `fed_wire_effects_v2_vectors_pin_item_fields_and_query_ids`. The counts are
 asserted deliberately: a truncated or partially written file must fail loudly
 rather than silently testing less. Consumers vendor effects-v2 vectors at

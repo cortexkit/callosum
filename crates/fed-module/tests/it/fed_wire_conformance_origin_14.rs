@@ -6,9 +6,9 @@ use std::{path::PathBuf, time::Duration};
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
-    catalog_modules, connect_consumer, count_origin_send_log_rows, fed_init, rig_profile,
-    route_open, start_daemon, start_daemon_in, tool_call, unique_temp_dir,
-    wait_for_origin_migration, OriginRig,
+    callosum_daemon_config, catalog_modules, connect_consumer, count_origin_send_log_rows,
+    route_open, start_daemon, start_daemon_in, tool_call, wait_for_origin_migration, OriginRig,
+    ScriptedOriginKeys, TempDir,
 };
 use fed_core::{
     frame::{EffectRef, FedHeader},
@@ -35,12 +35,7 @@ struct Fixture {
 impl Fixture {
     async fn new(body_cap: u64) -> Self {
         let subc = crate::common::ckdev_subc();
-        let keys = unique_temp_dir("fed-origin-14-keys");
-        std::fs::create_dir_all(&keys).unwrap();
-        let origin_key = keys.join("origin.key");
-        let (origin_pub, _) = fed_init(&origin_key);
-        let peer_key = keys.join("peer.key");
-        let (peer_pub, peer_fp) = fed_init(&peer_key);
+        let keys = ScriptedOriginKeys::new("fed-origin-14-keys");
         let hello = HelloParams {
             max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
             max_body_bytes: body_cap,
@@ -52,41 +47,23 @@ impl Fixture {
             features: vec!["effects-v1".into()],
             connection_attempt_id: None,
         };
-        let peer = ListeningPeer::bind(&peer_key, &origin_pub, hello).await;
-        let profile = keys.join("origin-profile.json");
-        let root = keys.join("origin-root");
-        std::fs::create_dir_all(&root).unwrap();
-        let config_profile = rig_profile(json!({
-            "device_key_path": origin_key,
-            "listen_addr": "127.0.0.1:0",
-            "peers": [{
-                "name": "scripted", "public_key_hex": peer_pub,
-                "verified": true, "address": peer.address().to_string(),
+        let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, hello).await;
+        let profile = keys.write_origin_profile(
+            &peer.address().to_string(),
+            json!({
                 "keepalive_interval_ms": T.as_millis() as u64,
                 "max_body_bytes": body_cap,
-                "bind_identity": { "project_root": root, "session": "scripted-peer" }
-            }]
-        }));
-        std::fs::write(
-            &profile,
-            serde_json::to_vec_pretty(&config_profile).unwrap(),
-        )
-        .unwrap();
-        let config = json!({
-            "version": 1, "storage": { "backend": "sqlite" },
-            "modules": { "callosum": {
-                "program": crate::common::ckdev_callosum(),
-                "env": { "FED_PROFILE": profile }, "reserved": true,
-                "reserved_prefixes": ["fed:"]
-            }}
-        });
+            }),
+        );
+        let config = callosum_daemon_config(&profile);
+        let module_id = format!("fed:{}:n", keys.peer_fp);
         let daemon = start_daemon(&subc, "fed-origin-14", config.clone(), SETUP_TIMEOUT).await;
         let origin = OriginRig {
             daemon,
             config,
             profile,
-            key_dir: keys,
-            peer_pub,
+            key_dir: keys.dir,
+            peer_pub: keys.peer_pub,
         };
         let log = peer
             .wait_for("initial peer hello", |log| {
@@ -103,7 +80,7 @@ impl Fixture {
             subc,
             peer,
             origin,
-            module_id: format!("fed:{peer_fp}:n"),
+            module_id,
             session,
         }
     }
@@ -186,7 +163,7 @@ impl Fixture {
         }
     }
 
-    async fn stop(self) -> (PathBuf, PathBuf) {
+    async fn stop(self) -> (PathBuf, TempDir) {
         let root = OriginRig::stop_retaining(self.origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
         (root, self.origin.key_dir)
     }

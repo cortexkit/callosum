@@ -12,9 +12,6 @@ pub(crate) mod modeflip;
 pub(crate) mod rig_report;
 pub(crate) mod serving_peer;
 
-#[cfg(test)]
-mod audit_scripts;
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -40,6 +37,48 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("{label}-{}-{n}", std::process::id()))
+}
+
+/// A created [`unique_temp_dir`] that is deleted when dropped. A test that
+/// panics keeps it, so its files can still be inspected after the failure.
+pub(crate) struct TempDir {
+    pub(crate) path: PathBuf,
+}
+
+impl TempDir {
+    pub(crate) fn new(label: &str) -> Self {
+        let path = unique_temp_dir(label);
+        // The name is unique only within this process. A directory already
+        // there was kept by an earlier failed run whose pid this process
+        // reuses, and its files must not leak into this test.
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("test failed; temp dir kept at {}", self.path.display());
+        } else {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 /// Disable LAN discovery and router mapping in daemon test rigs so local tests
@@ -139,7 +178,6 @@ impl Drop for DaemonRig {
             _ => None,
         };
         if self.process_group.is_some() {
-            self.signal_group("-TERM");
             for signal in ["-TERM", "-KILL"] {
                 self.signal_group(signal);
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -634,6 +672,15 @@ pub(crate) async fn catalog_modules(
     value["modules"].as_array().cloned().unwrap_or_default()
 }
 
+/// The project directory every test consumer binds its routes with. A route
+/// only needs an existing directory to name, so all routes and test processes
+/// share this one fixed path; a directory created per route was never removed.
+fn consumer_project_root() -> PathBuf {
+    let root = std::env::temp_dir().join("fed-e2e-consumer-project");
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
 /// Open a local tool-provider route on the consumer connection.
 pub(crate) async fn route_open(
     stream: &mut TcpStream,
@@ -644,9 +691,12 @@ pub(crate) async fn route_open(
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
-    let project_root = unique_temp_dir("fed-e2e-consumer");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let identity = BindIdentity::new(project_root, "fed-e2e".to_string(), "session-1".to_string());
+    // Every route shares one project directory, so each route this test
+    // process opens gets its own session name, and its daemons still see a
+    // distinct identity per route.
+    static ROUTES: AtomicU64 = AtomicU64::new(0);
+    let session = format!("session-{}", ROUTES.fetch_add(1, Ordering::Relaxed) + 1);
+    let identity = BindIdentity::new(consumer_project_root(), "fed-e2e".to_string(), session);
     let frame = control_rpc(
         stream,
         corr,
@@ -729,12 +779,93 @@ pub(crate) fn count_origin_send_log_rows(root: &Path, module: &str) -> usize {
     rows
 }
 
+/// The keys and profile shared by the origin rigs whose only peer is a
+/// scripted listener: an origin and a peer key, both in one directory that
+/// also holds the origin's profile and its peer's project root.
+pub(crate) struct ScriptedOriginKeys {
+    pub(crate) dir: TempDir,
+    pub(crate) origin_key: PathBuf,
+    pub(crate) origin_pub: String,
+    pub(crate) peer_key: PathBuf,
+    pub(crate) peer_pub: String,
+    pub(crate) peer_fp: String,
+}
+
+impl ScriptedOriginKeys {
+    pub(crate) fn new(label: &str) -> Self {
+        let dir = TempDir::new(label);
+        let origin_key = dir.join("origin.key");
+        let (origin_pub, _) = fed_init(&origin_key);
+        let peer_key = dir.join("peer.key");
+        let (peer_pub, peer_fp) = fed_init(&peer_key);
+        Self {
+            dir,
+            origin_key,
+            origin_pub,
+            peer_key,
+            peer_pub,
+            peer_fp,
+        }
+    }
+
+    /// Write the origin's profile, whose one peer is the scripted listener at
+    /// `address`, and return its path. `peer_settings` adds fields to that
+    /// peer's entry or replaces the defaults.
+    pub(crate) fn write_origin_profile(&self, address: &str, peer_settings: Value) -> PathBuf {
+        let root = self.dir.join("origin-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut peer = json!({
+            "name": "scripted",
+            "public_key_hex": self.peer_pub,
+            "verified": true,
+            "address": address,
+            "bind_identity": { "project_root": root, "session": "scripted-peer" }
+        });
+        let entry = peer.as_object_mut().unwrap();
+        for (key, value) in peer_settings
+            .as_object()
+            .expect("peer settings must be a JSON object")
+        {
+            entry.insert(key.clone(), value.clone());
+        }
+        let profile = self.dir.join("origin-profile.json");
+        std::fs::write(
+            &profile,
+            serde_json::to_vec_pretty(&rig_profile(json!({
+                "device_key_path": self.origin_key,
+                "listen_addr": "127.0.0.1:0",
+                "peers": [peer]
+            })))
+            .unwrap(),
+        )
+        .unwrap();
+        profile
+    }
+}
+
+/// The daemon config that runs callosum, with the fed namespace reserved,
+/// from the profile at `profile`.
+pub(crate) fn callosum_daemon_config(profile: &Path) -> Value {
+    json!({
+        "version": 1,
+        "storage": { "backend": "sqlite" },
+        "modules": { "callosum": {
+            "program": ckdev_callosum(),
+            "env": { "FED_PROFILE": profile },
+            "reserved": true,
+            "reserved_prefixes": ["fed:"]
+        }}
+    })
+}
+
 // The origin daemon's only peer is the scripted listener, which does not run a daemon.
 pub(crate) struct OriginRig {
     pub(crate) daemon: DaemonRig,
     pub(crate) config: Value,
     pub(crate) profile: PathBuf,
-    pub(crate) key_dir: PathBuf,
+    /// Holds the device keys and the profile. Declared after `daemon`, so a
+    /// dropped rig reaps its daemon before deleting the files it reads.
+    pub(crate) key_dir: TempDir,
     pub(crate) peer_pub: String,
 }
 
@@ -804,8 +935,7 @@ pub(crate) async fn start_origin_rig(
     body_cap: u64,
     setup_timeout: Duration,
 ) -> OriginRig {
-    let key_dir = unique_temp_dir("fed-scripted-origin-keys");
-    std::fs::create_dir_all(&key_dir).unwrap();
+    let key_dir = TempDir::new("fed-scripted-origin-keys");
     let key = key_dir.join("origin.key");
     fed_init(&key);
     let root = key_dir.join("origin-root");
@@ -835,16 +965,7 @@ pub(crate) async fn start_origin_rig(
     let written_profile: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
     assert_eq!(written_profile["mdns_advertise"], false);
     assert_eq!(written_profile["wan_port_mapping"], false);
-    let config = json!({
-        "version": 1,
-        "storage": { "backend": "sqlite" },
-        "modules": { "callosum": {
-            "program": ckdev_callosum(),
-            "env": { "FED_PROFILE": profile },
-            "reserved": true,
-            "reserved_prefixes": ["fed:"]
-        }}
-    });
+    let config = callosum_daemon_config(&profile);
     let daemon = start_daemon(subc, "fed-scripted-origin", config.clone(), setup_timeout).await;
     OriginRig {
         daemon,

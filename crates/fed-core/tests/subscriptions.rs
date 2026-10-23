@@ -178,11 +178,14 @@ fn subscription_scanner_scopes_grammar_exemptions() {
         .join("../../test-vectors/scan-vendored-ids.py");
     // The scanner's self-test tries every exempt grammar value in every other
     // pinned file, so a path exemption cannot silently become a global one.
-    let output = std::process::Command::new("python3")
+    // Windows installs the interpreter as `python`, as the fed-module script
+    // regressions also assume.
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let output = std::process::Command::new(python)
         .arg(scanner)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
-        .expect("repository scanner needs python3");
+        .unwrap_or_else(|error| panic!("repository scanner needs {python}: {error}"));
     assert!(
         output.status.success(),
         "{}",
