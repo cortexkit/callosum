@@ -318,6 +318,36 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
         "a sim-like profile has no share privilege"
     );
     h.admission.lock_state().share_operations = vec![operation("messages.send")].into();
+    h.admission.lock_state().static_expose = vec![operation("messages.other")].into();
+    error(
+        &phone.call(&share_id(30), "messages.send").await,
+        "fed_not_exposed",
+        true,
+    );
+    h.admission.lock_state().static_expose = vec![operation("messages.send")].into();
+    assert!(h
+        .admission
+        .set_org_grant_exposure(Some(Vec::new()), crate::store::ExposureProvenance::OrgGrant));
+    error(
+        &phone.call(&share_id(31), "messages.send").await,
+        "fed_unknown_module",
+        true,
+    );
+    assert!(h
+        .admission
+        .set_org_grant_exposure(None, crate::store::ExposureProvenance::Local));
+    h.admission.lock_state().static_expose = vec![operation(crate::IDENTITY_READ_OPERATION)].into();
+    h.admission.lock_state().share_operations =
+        vec![operation(crate::IDENTITY_READ_OPERATION)].into();
+    error(
+        &phone
+            .call(&share_id(32), crate::IDENTITY_READ_OPERATION)
+            .await,
+        "fed_not_exposed",
+        true,
+    );
+    h.admission.lock_state().static_expose = vec![operation("messages.send")].into();
+    h.admission.lock_state().share_operations = vec![operation("messages.send")].into();
     let (entered, reached) = oneshot::channel();
     let (release, wait) = oneshot::channel();
     *h.admission.before_final_start.lock().unwrap() = Some((entered, wait));
@@ -447,12 +477,22 @@ async fn share_limits_refuse_overlap_ninth_call_and_new_admission_during_drain()
     let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
     phone.ready().await;
     h.health.serving_drain().begin_draining();
+    let refused_id = share_id(10);
     error(
-        &phone.call(&share_id(10), "messages.send").await,
+        &phone.call(&refused_id, "messages.send").await,
         "fed_busy",
         true,
     );
     assert_eq!(dispatch.dispatched_calls(), 8);
+    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    let rows: usize = conn
+        .query_row(
+            "SELECT count(*) FROM share_calls WHERE share_id=?1",
+            [refused_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "drain must fence before admission creates a row");
     drop(session);
     h.cleanup();
 }
@@ -525,6 +565,11 @@ async fn share_dispatch_bound_marks_ambiguous_and_releases_permit_and_drain_once
         false,
     );
     assert_eq!(dispatch.dispatched_calls(), 1);
+    assert_eq!(
+        dispatch.cancel_calls(),
+        1,
+        "dispatch bound must send loopback CANCEL"
+    );
     assert_eq!(h.health.serving_drain().ledgered_in_flight(), 0);
     assert_eq!(
         context.execution_budget.available_permits(),
@@ -594,6 +639,46 @@ async fn share_lifetime_expires_without_closing_the_app_and_epoch_change_closes_
     )
     .unwrap();
     assert!(matches!(phone.next().await.header, FedHeader::Bye { .. }));
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_proves_nonexecution() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let id = share_id(1);
+    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Unavailable(
+        "route refused".into(),
+        None,
+    ));
+    error(
+        &phone.call(&id, "messages.send").await,
+        "fed_target_unavailable",
+        true,
+    );
+    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response(
+        b"true outcome".to_vec(),
+    ));
+    assert_eq!(phone.call(&id, "messages.send").await.body, b"true outcome");
+    for id in [&id, &share_id(2)] {
+        phone
+            .send(
+                &share_call_header(id, "messages").unwrap(),
+                br#"{"params":{}}"#,
+            )
+            .await;
+        error(&phone.next().await, ERR_BAD_CALL, false);
+    }
+    assert_eq!(dispatch.dispatched_calls(), 2);
+    let identities = dispatch.dispatched_identities();
+    assert_eq!(
+        identities[0], identities[1],
+        "share attempts use the ordinary peer's stamped harness"
+    );
+    assert_eq!(identities[0].harness, format!("fed-unknown:{}", h.peer_fp));
     drop(session);
     h.cleanup();
 }

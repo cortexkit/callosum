@@ -983,6 +983,7 @@ const CONSUMER_NOT_CONNECTED: &str = "the subc consumer is not connected";
 #[derive(Default)]
 struct DispatchTestHooks {
     dispatched_calls: std::sync::atomic::AtomicUsize,
+    cancel_calls: std::sync::atomic::AtomicUsize,
     dispatched_identities: std::sync::Mutex<Vec<BindIdentity>>,
     scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
     dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -1047,6 +1048,12 @@ impl ConsumerDispatchShared {
     pub(crate) fn dispatched_calls(&self) -> usize {
         self.test_hooks
             .dispatched_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancel_calls(&self) -> usize {
+        self.test_hooks
+            .cancel_calls
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -1653,6 +1660,11 @@ impl LocalDispatch for PeerDispatch {
     }
 
     async fn cancel(&self, effect: &fed_core::frame::EffectRef) {
+        #[cfg(test)]
+        self.inner
+            .test_hooks
+            .cancel_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The SDK waits for room on the connection's writer, bounded only by
         // the call's own backstop deadline (an hour). The forwarder answers
         // the peer after this returns, so a congested writer may delay that

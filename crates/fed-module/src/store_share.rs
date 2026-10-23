@@ -11,6 +11,8 @@ pub(crate) struct ShareStoreState {
     process: String,
     counter: AtomicU64,
     live: Arc<Mutex<BTreeSet<String>>>,
+    #[cfg(test)]
+    before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for ShareStoreState {
@@ -20,6 +22,8 @@ impl Default for ShareStoreState {
             process: uuid::Uuid::new_v4().to_string(),
             counter: AtomicU64::new(0),
             live: Arc::new(Mutex::new(BTreeSet::new())),
+            #[cfg(test)]
+            before_commit: Mutex::new(None),
         }
     }
 }
@@ -82,7 +86,20 @@ fn within_bound(deadline: Instant) -> rusqlite::Result<Duration> {
         .ok_or(rusqlite::Error::ExecuteReturnedResults)
 }
 
+type StoredShareRow = (
+    Vec<u8>,
+    String,
+    String,
+    u64,
+    Option<String>,
+    Option<Vec<u8>>,
+);
+
 impl FedStore {
+    #[cfg(test)]
+    pub(crate) fn set_share_ready_for_test(&self, ready: bool) {
+        self.share.ready.store(ready, Ordering::Release);
+    }
     pub(crate) fn share_epoch_matches(&self, expected: &str) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
@@ -129,7 +146,7 @@ impl FedStore {
                 if epoch != request.epoch {
                     return Err(rusqlite::Error::ExecuteReturnedResults);
                 }
-                let row: Option<(Vec<u8>, String, String, u64, Option<String>, Option<Vec<u8>>)> = tx.query_row(
+                let row: Option<StoredShareRow> = tx.query_row(
                     "SELECT digest, state, owner, attempt, outcome_kind, outcome_body FROM share_calls WHERE peer_fp=?1 AND share_id=?2",
                     params![request.peer, request.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
                 ).optional()?;
@@ -199,6 +216,8 @@ impl FedStore {
                     duration_ms: None, detail: None,
                 }])?;
                 conn.busy_timeout(within_bound(request.deadline)?)?;
+                #[cfg(test)]
+                if let Some(hook) = self.share.before_commit.lock().unwrap().take() { hook(); }
                 tx.commit()?;
                 within_bound(request.deadline)?;
                 Ok(ShareAdmit::Run { owner, attempt, resources, committed_at: Instant::now() })
@@ -216,6 +235,7 @@ mod tests;
 
 impl FedStore {
     /// A late owner can never overwrite a newer attempt, even when cleanup races re-admission.
+    #[allow(clippy::too_many_arguments)] // Key, owner and epoch are all part of the conditional write.
     pub(crate) fn share_finish(
         &self,
         peer: &str,

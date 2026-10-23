@@ -109,7 +109,7 @@ fn v46_upgrade_preserves_rows_and_matches_fresh_schema() {
         .map(|table| rows_and_steps(conn, &format!("SELECT * FROM {table}")).0)
     };
     let before = old.with_conn(|conn| Ok(snapshot(conn))).unwrap();
-    old.migrate("fed", MIGRATIONS).unwrap();
+    old.migrate("fed", &MIGRATIONS[..46]).unwrap();
     let upgraded = old
         .with_conn(|conn| {
             assert_eq!(current_schema_version(conn)?, 46);
@@ -134,9 +134,10 @@ fn v46_upgrade_preserves_rows_and_matches_fresh_schema() {
         );
     }
     assert!(upgraded.iter().any(|name| name == "send_log_peer_seq"));
-    let fresh = FedStore::open(&descriptor(&temp_dir("schema-v46-fresh"))).unwrap();
+    let fresh = open_sqlite(&descriptor(&temp_dir("schema-v46-fresh"))).unwrap();
+    fresh.migrate("fed", &MIGRATIONS[..46]).unwrap();
     assert_eq!(
-        fresh.store.with_conn(|conn| Ok(index_names(conn))).unwrap(),
+        fresh.with_conn(|conn| Ok(index_names(conn))).unwrap(),
         upgraded
     );
 }
@@ -150,7 +151,7 @@ fn v46_failure_rolls_back_indexes_and_can_retry() {
         })
         .unwrap();
     let before = store.with_conn(|conn| Ok(index_names(conn))).unwrap();
-    assert!(store.migrate("fed", MIGRATIONS).is_err());
+    assert!(store.migrate("fed", &MIGRATIONS[..46]).is_err());
     store
         .with_conn(|conn| {
             assert_eq!(current_schema_version(conn)?, 45);
@@ -158,7 +159,7 @@ fn v46_failure_rolls_back_indexes_and_can_retry() {
             conn.execute_batch("DROP TABLE dedup_ledger_orphan_reservations;")
         })
         .unwrap();
-    store.migrate("fed", MIGRATIONS).unwrap();
+    store.migrate("fed", &MIGRATIONS[..46]).unwrap();
     store
         .with_conn(|conn| {
             assert_eq!(current_schema_version(conn)?, 46);

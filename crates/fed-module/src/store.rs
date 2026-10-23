@@ -22050,6 +22050,7 @@ mod tests {
     fn typed_admission_makes_reserved_bytes_a_real_quota() {
         let dir = temp_dir("typed-byte-quota");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let boot_commits = store.durable_transaction_commit_count();
         let peer = "peer-byte-quota";
         let incarnation = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         let mut acquired = 0_u64;
@@ -22103,7 +22104,7 @@ mod tests {
             },
             "quota refusal must not create a dedup row"
         );
-        assert_eq!(store.durable_transaction_commit_count(), 2);
+        assert_eq!(store.durable_transaction_commit_count(), boot_commits + 2);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }

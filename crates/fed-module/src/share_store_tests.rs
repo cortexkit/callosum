@@ -452,3 +452,209 @@ fn share_body_retention_withholds_after_twenty_five_hours_without_deleting_barri
     );
     assert_eq!(f.state(&id).as_deref(), Some("recorded"));
 }
+
+fn admission_vectors() -> serde_json::Value {
+    let f = Fixture::new();
+    let id = id(NOW, 1);
+    let mut rows = Vec::new();
+    let mut observe = |name: &str, id: &str, result: ShareAdmit<()>| {
+        let value = match result {
+            ShareAdmit::Run { owner, attempt, .. } => {
+                let value = serde_json::json!({"case":name,"kind":"admitted","attempt":attempt,"state":f.state(id)});
+                rows.push(value);
+                return Some(owner);
+            }
+            ShareAdmit::Reply(reply) => {
+                serde_json::json!({"case":name,"kind":reply.kind.as_str(),"never_ran":reply.never_ran,
+                "body":String::from_utf8(reply.body).unwrap(),"state":f.state(id)})
+            }
+        };
+        rows.push(value);
+        None
+    };
+    let owner = observe("new_id", &id, f.admit(&id, b"r", NOW, None)).unwrap();
+    observe("resend_running", &id, f.admit(&id, b"r", NOW, None));
+    observe("conflict_running", &id, f.admit(&id, b"changed", NOW, None));
+    f.finish(&id, &owner.id, "not_run", None).unwrap();
+    observe("conflict_not_run", &id, f.admit(&id, b"changed", NOW, None));
+    for code in ["fed_busy", "fed_not_exposed", "fed_unknown_module"] {
+        observe(
+            &format!("not_run_{code}"),
+            &id,
+            f.admit(&id, b"r", NOW, Some(code)),
+        );
+    }
+    let second = observe("readmit_not_run", &id, f.admit(&id, b"r", NOW, None)).unwrap();
+    let terminal = ShareReply {
+        kind: ShareResultKind::Response,
+        body: b"recorded answer".to_vec(),
+        never_ran: false,
+    };
+    f.finish(&id, &second.id, "recorded", Some(&terminal))
+        .unwrap();
+    observe(
+        "replay_recorded_despite_exposure_change",
+        &id,
+        f.admit(&id, b"r", 0, Some("fed_not_exposed")),
+    );
+    observe(
+        "conflict_recorded",
+        &id,
+        f.admit(&id, b"changed", NOW, None),
+    );
+    f.store
+        .share_prune(NOW + SHARE_BODY_RETENTION.as_millis() as u64 + 1)
+        .unwrap();
+    observe("recorded_body_withheld", &id, f.admit(&id, b"r", NOW, None));
+    let orphan = super::tests::id(NOW, 2);
+    drop(observe(
+        "orphan_admitted",
+        &orphan,
+        f.admit(&orphan, b"r", NOW, None),
+    ));
+    observe(
+        "orphan_resend_ambiguous",
+        &orphan,
+        f.admit(&orphan, b"r", NOW, None),
+    );
+    observe(
+        "resend_ambiguous",
+        &orphan,
+        f.admit(&orphan, b"r", NOW, None),
+    );
+    observe(
+        "conflict_ambiguous",
+        &orphan,
+        f.admit(&orphan, b"changed", NOW, None),
+    );
+    for (suffix, code) in [
+        (3, "fed_busy"),
+        (4, "fed_not_exposed"),
+        (5, "fed_unknown_module"),
+    ] {
+        let fresh = super::tests::id(NOW, suffix);
+        observe(
+            &format!("new_{code}"),
+            &fresh,
+            f.admit(&fresh, b"r", NOW, Some(code)),
+        );
+    }
+    for (name, ms) in [
+        ("clock_past", NOW - SHARE_ID_WINDOW.as_millis() as u64 - 1),
+        ("clock_future", NOW + SHARE_ID_WINDOW.as_millis() as u64 + 1),
+    ] {
+        let clock = super::tests::id(ms, 1);
+        observe(name, &clock, f.admit(&clock, b"r", NOW, None));
+    }
+    f.store
+        .share_prune(NOW + SHARE_ROW_RETENTION.as_millis() as u64 + 1)
+        .unwrap();
+    observe(
+        "pruned_even_after_clock_rollback",
+        &id,
+        f.admit(&id, b"r", 0, None),
+    );
+    let boundary = super::tests::id(NOW, 9);
+    observe(
+        "boundary_inclusive_same_millisecond",
+        &boundary,
+        f.admit(&boundary, b"r", NOW, None),
+    );
+    let above = super::tests::id(NOW + 1, 9);
+    observe(
+        "one_millisecond_above_boundary",
+        &above,
+        f.admit(&above, b"r", NOW, None),
+    );
+    serde_json::json!({"version":"share-v1-vectors-v1.1","clock_ms":NOW,
+        "description":"Production store admission transitions. Each scenario uses the same peer and digest unless its name says conflict. Refused new and not_run calls prove never_ran; replay precedes exposure and clock checks. Pruning advances the inclusive per-peer UUID time boundary in the deletion transaction.","cases":rows})
+}
+
+#[test]
+fn share_admission_vectors_match_production_transitions() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v1/admission.json");
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&admission_vectors()).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        generated,
+        "regenerate admission.json from print_share_admission_vectors"
+    );
+}
+
+#[test]
+#[ignore = "prints the production admission vectors for regeneration"]
+fn print_share_admission_vectors() {
+    println!(
+        "ADMISSION_HEX={}",
+        hex::encode(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&admission_vectors()).unwrap()
+        ))
+    );
+}
+
+#[test]
+fn share_owner_is_live_before_commit_and_audit_ids_and_attempts_do_not_collide() {
+    let f = Fixture::new();
+    let first = id(NOW, 1);
+    let second = id(NOW, 2);
+    let live = Arc::clone(&f.store.share.live);
+    *f.store.share.before_commit.lock().unwrap() = Some(Box::new(move || {
+        assert_eq!(
+            live.lock().unwrap().len(),
+            1,
+            "owner must be registered before commit"
+        );
+    }));
+    let (owner, _) = run(f.admit(&first, b"r", NOW, None));
+    f.finish(&first, &owner.id, "not_run", None).unwrap();
+    let (_owner, attempt) = run(f.admit(&first, b"r", NOW, None));
+    assert_eq!(attempt, 2);
+    let (_second, _) = run(f.admit(&second, b"r", NOW, None));
+    let rows = f
+        .store
+        .store
+        .with_conn(|conn| {
+            conn.prepare(
+                "SELECT incarnation,seq FROM fed_audit WHERE decision='allowed' ORDER BY row_id",
+            )?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(first.clone(), 1), (first, 2), (second, 1)],
+        "full share ids and attempts must be distinct audit keys"
+    );
+}
+
+#[test]
+fn share_prune_floor_never_decreases_when_later_pruning_an_older_uuid() {
+    let f = Fixture::new();
+    let later = id(NOW + 1, 1);
+    let older = id(NOW, 1);
+    let (owner, _) = run(f.admit(&later, b"r", NOW, None));
+    f.finish(&later, &owner.id, "ambiguous", None).unwrap();
+    let (owner, _) = run(f.admit(&older, b"r", NOW + 2, None));
+    f.finish(&older, &owner.id, "ambiguous", None).unwrap();
+    let retention = SHARE_ROW_RETENTION.as_millis() as u64;
+    assert_eq!(f.store.share_prune(NOW + retention + 1).unwrap(), 1);
+    assert_eq!(f.store.share_prune(NOW + retention + 3).unwrap(), 1);
+    let boundary = f
+        .store
+        .store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT through_uuid_ms FROM share_prune_boundary",
+                [],
+                |r| r.get::<_, u64>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(boundary, NOW + 1, "prune floor must be monotone");
+}

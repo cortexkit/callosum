@@ -1689,6 +1689,7 @@ mod tests {
             serde_json::Value::Null,
             serde_json::json!({}),
             serde_json::json!([{"module": "messages", "tool": "send"}]),
+            serde_json::json!([{"module": "messages", "operation": "send", "extra": true}]),
             serde_json::json!([{"module": "bad.module", "operation": "send"}]),
             serde_json::json!([{"module": "messages", "operation": "send"}, {"module": "messages", "operation": "send"}]),
         ] {

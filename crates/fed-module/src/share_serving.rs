@@ -173,6 +173,7 @@ pub(super) async fn prepare(
     });
 }
 
+#[allow(clippy::too_many_arguments)] // Keep session-owned resources explicit at the task handoff.
 async fn serve(
     shared: Arc<Shared>,
     peer: Arc<Peer>,
@@ -248,6 +249,7 @@ fn request_digest(module: &str, body: &[u8]) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
+#[allow(clippy::too_many_arguments)] // The owner task captures both peer authority and the immutable request.
 async fn call(
     shared: Arc<Shared>,
     peer: Arc<Peer>,
@@ -444,6 +446,7 @@ fn cap_outcome(kind: ShareResultKind, body: Vec<u8>) -> ShareReply {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Mirror the audit identity, operation and outcome fields.
 fn audit(
     peer: &str,
     id: &str,
@@ -468,6 +471,7 @@ fn audit(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the conditional write key separate from its new outcome.
 async fn finish(
     store: Arc<FedStore>,
     peer: &str,
