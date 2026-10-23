@@ -62,7 +62,7 @@ pub fn run_from_env() -> ExitCode {
 /// prints exactly one non-empty line.
 const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
 
-const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust> ...";
+const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust|audit> ...";
 
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     if args.len() == 1 && args[0] == "--ck-domain" {
@@ -78,6 +78,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
             Ok(())
         }
         "keygen" => cmd_keygen(&args[1..]),
+        "audit" => cmd_audit(&args[1..]),
         "key" => cmd_key(&args[1..]),
         "fingerprint" => cmd_fingerprint(&args[1..]),
         "add-peer" => cmd_add_peer(&args[1..]),
@@ -1261,6 +1262,51 @@ fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
     }
 }
 
+fn cmd_audit(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum audit [--store <store-path>] (latest 100 rows)";
+    let mut explicit = None;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "audit flag")?.as_str() {
+            "--store" => explicit = Some(parse_path_flag(args, &mut i, "--store")?),
+            _ => return Err(CliError::usage(usage)),
+        }
+    }
+    let path = daemon_store_path(explicit).ok_or_else(|| CliError::usage(usage))?;
+    for row in crate::store::audit_cli_rows(&path)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("audit read failed: {error}")))?
+    {
+        println!("{}", format_audit_row(&row));
+    }
+    Ok(())
+}
+
+fn format_audit_row(row: &crate::store::AuditEvent) -> String {
+    let prefix = format!(
+        "ts_ms={} peer={} {}.{} {}",
+        row.ts_unix_ms, row.peer_fingerprint, row.module, row.tool, row.decision
+    );
+    if row.decision == "read_summary" {
+        if let Some(detail) = row
+            .detail
+            .as_deref()
+            .and_then(|detail| serde_json::from_str::<Value>(detail).ok())
+        {
+            return format!("{prefix} minute_start_ms={} calls={} errors={} (errors individually recorded; excluded from calls) latency_ms[min={} max={} total={}]",
+                detail["minute_start_unix_ms"], detail["call_count"], detail["error_count"],
+                detail["latency_min_ms"], detail["latency_max_ms"], detail["latency_total_ms"]);
+        }
+    }
+    format!(
+        "{prefix} effect={}:{} outcome={} duration_ms={:?} detail={}",
+        row.incarnation,
+        row.seq,
+        row.outcome.as_deref().unwrap_or("-"),
+        row.duration_ms,
+        row.detail.as_deref().unwrap_or("-")
+    )
+}
+
 fn declared_class(class: &str) -> Result<&str, CliError> {
     if matches!(class, "phone" | "sim" | "mac") {
         Ok(class)
@@ -1746,7 +1792,7 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
 
 /// The store the daemon on this machine uses: an explicit `--store`, then
 /// `FED_STORE_PATH`, then `<data home>/cortexkit/callosum/store.db`. Only the
-/// interactive and QR pairing flows fall back to that last default; the other
+/// interactive, QR pairing and audit flows fall back to that last default; the other
 /// commands, including `pair <profile>`, need `--store` or `FED_STORE_PATH`.
 fn daemon_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     resolve_store_path(explicit).or_else(|| {
@@ -2733,3 +2779,24 @@ mod login_token_file;
 #[cfg(test)]
 #[path = "cli/hygiene_tests.rs"]
 mod hygiene_tests;
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn summaries_print_counts_and_individual_error_exclusion() {
+        let row = crate::store::AuditEvent {
+            ts_unix_ms: 60_000, peer_fingerprint: "phone".into(), incarnation: String::new(), seq: 0,
+            module: "notes".into(), tool: "read".into(), decision: "read_summary".into(),
+            outcome: Some("response".into()), duration_ms: None,
+            detail: Some(r#"{"minute_start_unix_ms":60000,"call_count":4000,"error_count":2,"latency_min_ms":1,"latency_max_ms":9,"latency_total_ms":8000}"#.into()),
+        };
+        let line = format_audit_row(&row);
+        assert!(line
+            .contains("phone notes.read read_summary minute_start_ms=60000 calls=4000 errors=2"));
+        assert!(line.contains("errors individually recorded; excluded from calls"));
+        assert!(line.contains("latency_ms[min=1 max=9 total=8000]"));
+        assert!(!line.contains("effect="));
+    }
+}

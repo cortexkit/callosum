@@ -521,7 +521,38 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 - Per-call `corr` on that route is allocated locally; the (effect ↔ route corr) mapping is serving-side state, never on the wire.
 - `deadline_ms` ∈ [1, 3 600 000] (1 h max — an unbounded deadline pins serving-side state; violation of the range is a §5.0 header-schema violation). It is enforced serving-side from receipt.
 - **Terminal-winner rule (normative, race-free):** per effect, the serving fed-module processes settlement events on one serialized path (monotonic clock); the FIRST of {loopback terminal frame arrives, deadline expires, cancel-abort, partition/shutdown} wins and produces the single terminal `call_frame`. Everything after the winner — including a loopback terminal that arrives one tick after a `fed_deadline` was emitted — is dropped for that effect (plus a loopback CANCEL for the abandoned corr when the winner was not the module's own terminal). Two implementations observing the same event order MUST emit the same terminal.
-- Audit (design §5.6): every inbound call appends a local audit record — timestamp, peer fingerprint, effect, module, tool name, decision (`allowed` | refusal code), terminal outcome code, duration — hash-chained (each row carries the previous row's hash) in the fed-module's managed store. Arguments and result bodies are never recorded (I3/I4). Retention (r6.2): the audit log is bounded, not append-forever — rows older than `audit_retention_ms` (and, under storage pressure, beyond `audit_max_rows`) are pruned oldest-first in bounded batches; each prune atomically advances a checkpoint seal (the pruned prefix's terminal row id + hash) that becomes the chain's verification root, so tampering with any RETAINED row remains detectable. The seal itself is only as trustworthy as the local store (an attacker with store write access can re-seal — the audit log is local evidence, not a remote-attestation surface). Pruning is fail-open: it never blocks or fails an append, a call, or an admission.
+- Audit (design §5.6): successful allowed pure calls are counted in `read_summary` rows per (peer fingerprint, module, operation, UTC minute); all other events retain individual local audit records — timestamp, peer fingerprint, effect, module, tool name, decision (`allowed` | refusal code), terminal outcome code, duration. Mutating calls, refusals, errors, ambiguous outcomes, replays, subscription lifecycle, pairing and roster events are unchanged. All rows share the same hash chain in the managed store; arguments and result bodies are never recorded (I3/I4). This is local accounting only, not a wire change. Retention (r6.2): the audit log is bounded, not append-forever — rows older than `audit_retention_ms` (and, under storage pressure, beyond `audit_max_rows`) are pruned oldest-first in bounded batches; each prune atomically advances a checkpoint seal (the pruned prefix's terminal row id + hash) that becomes the chain's verification root, so tampering with any RETAINED row remains detectable. The seal itself is only as trustworthy as the local store (an attacker with store write access can re-seal — the audit log is local evidence, not a remote-attestation surface). Pruning is fail-open: it never blocks or fails an append, a call, or an admission.
+
+`read_summary` is an ordinary v3 audit row, not a new schema or hash format.
+Its peer/module/tool columns identify the key; `ts_unix_ms` is the minute start,
+`incarnation` is empty, `seq` is zero, `outcome` is `response`, and `duration_ms`
+is NULL. JSON `detail` contains `minute_start_unix_ms`, `call_count` (successful
+responses only), `error_count` (pure-call errors/ambiguous outcomes, still
+individually recorded and excluded from call_count and latency aggregates),
+`errors_recorded_individually: true`, and `latency_min_ms`, `latency_max_ms`,
+`latency_total_ms`. A bucket with errors only has call_count zero and NULL min/max.
+Individual effect IDs, completion timestamps and per-call latencies are dropped
+for successful reads; no request/result contents are added. Latencies already
+available at completion are aggregated without another clock or store read.
+
+The bounded in-memory worker flushes at UTC minute boundaries, on drain and on
+shutdown, through the existing audit batch writer. It accepts at most 1,024
+distinct keys and 1,024 queued observations; a full key set flushes early, while
+a full queue applies backpressure without dropping any individual event. Early
+flushes (capacity, drain or shutdown), or a completion queued across a minute
+boundary/clock adjustment, can split a key/minute into partial rows;
+sum their counts and totals, take min/max across their latencies. A crash may
+lose the open minute's read counts; this is accepted because reads change
+nothing. The forwarder waits for in-memory counting before handing off a read's
+successful terminal; closed-minute commits gate later acknowledgements. A slow
+writer therefore backpressures later reads instead of acknowledging several
+volatile minutes. The closing minute remains at risk until its commit finishes.
+Summary append failures are logged and the bounded batch is retried before
+accepting later reads. Individual event durability is unchanged. The per-read
+caller only queues summary accounting and waits for acknowledgement; it takes
+no store lock and performs no store I/O. The worker writes summary batches
+through the audit writer, and boundary/capacity backpressure can delay that
+acknowledgement. Pure admission still reads the serving ledger as before.
 
 ### 8.5 call_frame
 

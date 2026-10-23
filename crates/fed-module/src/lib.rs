@@ -86,6 +86,11 @@ mod logger_name_tests {
         ("reexport.rs", include_str!("reexport.rs"), "reexport"),
         ("runtime.rs", include_str!("runtime.rs"), "runtime"),
         ("store.rs", include_str!("store.rs"), "store"),
+        (
+            "audit_read_summary.rs",
+            include_str!("audit_read_summary.rs"),
+            "store",
+        ),
         ("subc.rs", include_str!("subc.rs"), "subc"),
         (
             "subscription.rs",

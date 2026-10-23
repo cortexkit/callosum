@@ -957,6 +957,50 @@ never as a retroactive lifetime count.
 
 ## Verifying the audit chain (2026-08-12)
 
+`ck callosum audit [--store /path/to/store.db]` prints the latest 100 rows
+read-only, with readable minute/count/latency fields for `read_summary`.
+Without `--store`, it uses `FED_STORE_PATH`, then the usual data-home store.
+Use the independent verifier below to check integrity; listing is not verification.
+
+Successful allowed pure reads no longer produce one `allowed` row per call.
+They produce a `read_summary` per peer/module/operation/UTC minute. Mutations,
+every refusal, errors, ambiguous outcomes, replays, subscriptions opening/ending,
+pairing, roster and all other existing events remain individual and unchanged.
+Summary JSON detail carries `minute_start_unix_ms`, successful `call_count`,
+`error_count` (errors remain individual and are **not** included in call_count or
+latencies), `errors_recorded_individually`, and min/max/total latency in ms.
+The peer/module/tool columns remain meaningful; empty incarnation and seq=0
+mean there is no individual effect to look up. Successful reads drop individual
+effect IDs, completion timestamps and latency samples, not any bodies (which
+were never recorded). See fed-wire §8.4 for the exact field contract.
+
+Counts are in memory until the minute boundary, drain or shutdown. **Accepted
+crash loss: at most the open/closing minute's acknowledged read counts, because
+reads change nothing.** Counting is acknowledged before terminal handoff;
+later minutes wait behind closed-minute commits, so a stalled writer cannot
+accumulate several volatile minutes of successful terminals. A closing minute
+remains at risk until its commit finishes; queued reads have not yet delivered
+success to their caller.
+The accumulator caps at 1,024 distinct keys; reaching the cap flushes early.
+The input queue also caps at 1,024 and backpressures rather than discards.
+Capacity/drain/shutdown or a delayed completion crossing a minute boundary/clock
+adjustment can produce partial rows for a key/minute: SUM counts
+and total latency, MIN/MAX the latency bounds. Error-only buckets have zero
+successful calls. All summaries go through the single hash-chain batch writer,
+with unchanged v3 hashing; no migration is required. Audit append failures are
+logged loudly and should be investigated just like failures of individual rows.
+Summary batches are retained and retried, backpressuring later reads while
+individual mutation/refusal writes continue on their unchanged paths.
+
+For call volume, add SUM(json_extract(detail, '$.call_count')) for read_summary
+to the appropriate historical `allowed` counts; COUNT(*) now measures rows,
+not calls. Health's days-actually-kept still uses the oldest retained audit
+timestamp, with summaries dated at minute start rather than their later flush.
+The 30-day policy and the warning when the size cap cuts into it are unchanged.
+At 6,000 reads/minute across three devices and one operation, this is three
+rows/minute rather than 6,000. Successful-read **auditing** does no per-call
+store I/O/locking; admission still reads the serving ledger.
+
 `scripts/verify-audit-chain.py` verifies the `fed_audit` hash chain in a live
 store, checking TWO independent properties and reporting them separately:
 

@@ -37,6 +37,21 @@ def chain():
 
 
 class AuditBoundaries(unittest.TestCase):
+    def test_summary_counts_are_verified_in_a_mixed_chain(self):
+        first = encoded_row(1, GENESIS, 2)
+        detail = '{"minute_start_unix_ms":60000,"call_count":4000,"error_count":0}'
+        fields = [first[11], "60000", "phone", "", "0", "notes", "read",
+                  "read_summary", "3", "1", "response", "0", "1", detail]
+        encoded = b"".join(len(part.encode()).to_bytes(8, "little") + part.encode()
+                           for part in fields)
+        summary = (2, 60000, "phone", "", 0, "notes", "read", "read_summary",
+                   "response", None, first[11], hashlib.sha256(encoded).hexdigest(), 3, detail)
+        last = encoded_row(3, summary[11])
+        self.assertEqual(verifier.walk([first, summary, last])[3:], ([], []))
+        corrupted = list(summary)
+        corrupted[13] = detail.replace("4000", "4001")
+        self.assertEqual(len(verifier.walk([first, tuple(corrupted), last])[4]), 1)
+
     def test_front_truncation_requires_checkpoint(self):
         rows = chain()
         self.assertFalse(verifier.checkpoint_seam_ok(None, rows[1:]),

@@ -40,6 +40,10 @@ An unpruned chain must start at row 1 with predecessor `fed-audit-genesis`.
 A pruned chain needs a checkpoint strictly before its first retained row and
 with the same predecessor hash. Row IDs must increase, but need not be consecutive.
 All link and checkpoint hashes are compared by normalized content.
+
+Decisions are opaque strings: read_summary rows use the same v3 encoding as
+individual events. Their JSON detail (including counts and minute) is hashed
+verbatim, not parsed or reserialized by this independent verifier.
 """
 
 from __future__ import annotations

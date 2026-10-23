@@ -10,8 +10,8 @@
 //!   durable high-water is reserved in blocks of 1024 and minting happens
 //!   from RAM inside the reserved block — no per-mint fsync, and a crash can
 //!   never re-mint a value (restart skips to the persisted block boundary).
-//! - **audit log** (fed-wire §8.4): hash-chained rows, one per inbound call,
-//!   carrying identities and decision codes but never arguments or results.
+//! - **audit log** (fed-wire §8.4): hash-chained individual events plus minute
+//!   summaries of successful pure reads, never arguments or results.
 //! - **origin send-log** (fed-wire §8.8): one row per ledgered mutating call,
 //!   durable before network send and durably settled before the local reply.
 //! - **serving dedup ledger** (fed-wire §8.8): per-origin metadata plus one
@@ -3289,7 +3289,9 @@ pub fn compare_authority_version(
     }
 }
 
-/// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
+/// One audit event (fed-wire §8.4). `read_summary` uses an empty incarnation,
+/// sequence zero and JSON detail with minute/count/latency aggregates; it is not
+/// an individual effect. `outcome`/`duration_ms` are None for the
 /// initial `allowed` append and set by [`FedStore::settle_audit`] when the
 /// effect settles; refusals append with the refusal code as decision and an
 /// immediate outcome. `detail` stores a bounded module error code and, when
@@ -3307,6 +3309,24 @@ pub struct AuditEvent {
     pub outcome: Option<String>,
     pub duration_ms: Option<u64>,
     pub detail: Option<String>,
+}
+
+/// Read the latest 100 audit rows without opening a writer or migrating a store.
+pub fn audit_cli_rows(path: &Path) -> Result<Vec<AuditEvent>, StoreError> {
+    let conn = open_read_only_store(path)?;
+    (|| -> rusqlite::Result<Vec<AuditEvent>> {
+        let mut query = conn.prepare(
+            "SELECT ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                    decision, outcome, duration_ms, detail FROM fed_audit ORDER BY row_id DESC LIMIT 100"
+        )?;
+        let mut rows = query.query_map([], |row| Ok(AuditEvent {
+            ts_unix_ms: row.get(0)?, peer_fingerprint: row.get(1)?, incarnation: row.get(2)?,
+            seq: row.get(3)?, module: row.get(4)?, tool: row.get(5)?, decision: row.get(6)?,
+            outcome: row.get(7)?, duration_ms: row.get(8)?, detail: row.get(9)?,
+        }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    })().map_err(|error| trust_error(format!("read audit: {error}")))
 }
 
 /// Result of checking the retained serving-audit chain and its optional seal.
@@ -5010,9 +5030,13 @@ struct LedgerKey {
     seq: u64,
 }
 
+#[path = "audit_read_summary.rs"]
+mod read_summary;
+
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     store: SqliteStore,
+    read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,
     data_dir: std::path::PathBuf,
     incarnation: String,
     ledger_epoch: String,
@@ -5029,6 +5053,8 @@ pub struct FedStore {
     fault_hooks: FaultHooks,
     #[cfg(test)]
     durable_transaction_commits: AtomicUsize,
+    #[cfg(test)]
+    audit_writer_lock_acquisitions: AtomicUsize,
     #[cfg(test)]
     compaction_body_reads: AtomicUsize,
     #[cfg(test)]
@@ -5177,6 +5203,7 @@ impl FedStore {
 
         Ok(Self {
             store,
+            read_summaries: std::sync::OnceLock::new(),
             data_dir,
             incarnation,
             ledger_epoch,
@@ -5197,6 +5224,8 @@ impl FedStore {
             fault_hooks: FaultHooks::default(),
             #[cfg(test)]
             durable_transaction_commits: AtomicUsize::new(0),
+            #[cfg(test)]
+            audit_writer_lock_acquisitions: AtomicUsize::new(0),
             #[cfg(test)]
             compaction_body_reads: AtomicUsize::new(0),
             #[cfg(test)]
@@ -8365,12 +8394,45 @@ impl FedStore {
         result
     }
 
+    /// Audit a completed pure call. Only successful responses are folded; every
+    /// other outcome first attempts its unchanged individual append. Failures are
+    /// logged, as before, and its separate summary error count is still queued.
+    pub(crate) async fn audit_pure(self: &Arc<Self>, event: AuditEvent) {
+        let summaries = self
+            .read_summaries
+            .get_or_init(|| read_summary::ReadSummaries::start(Arc::downgrade(self)));
+        if event.outcome.as_deref() != Some("response") {
+            let store = Arc::clone(self);
+            let individual = event.clone();
+            match tokio::task::spawn_blocking(move || store.append_audit_batch(&[individual])).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(target: "store", "pure audit append failed: {error}")
+                }
+                Err(error) => tracing::error!(target: "store", "pure audit task failed: {error}"),
+            }
+        }
+        summaries.record(event).await;
+    }
+
+    /// Barrier for all previously queued reads, including a partial UTC minute.
+    /// Serving owners call this on drain and after their tasks stop on shutdown.
+    pub async fn flush_read_summaries(&self) {
+        if let Some(summaries) = self.read_summaries.get() {
+            summaries.flush().await;
+        }
+    }
+
     /// Append audit rows in order with one durable commit.
     pub fn append_audit_batch(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
         if events.is_empty() {
             return Ok(());
         }
         let result = with_write_transaction(self, |transaction| {
+            #[cfg(test)]
+            self.audit_writer_lock_acquisitions
+                .fetch_add(1, Ordering::SeqCst);
             append_audit_rows_tx(transaction, events)?;
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeAuditBatchCommit) {
@@ -13032,6 +13094,10 @@ where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 {
     store.store.with_conn(|conn| {
+        #[cfg(test)]
+        store
+            .audit_writer_lock_acquisitions
+            .fetch_add(1, Ordering::SeqCst);
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let value = f(&transaction)?;
