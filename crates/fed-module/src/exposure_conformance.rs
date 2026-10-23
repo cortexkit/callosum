@@ -360,7 +360,7 @@ fn seed_authority(
             .exposure_record_set_for_test(peer, &record)
             .expect("seed vector durable exposure");
     }
-    let admission = PeerAdmission::new_for_peer_with_exposure(
+    let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
         Arc::clone(&store),
         peer,
         Arc::new(HealthState::default()),
@@ -499,7 +499,7 @@ async fn run_vector(vector: &TransitionVector) {
                 .expect("fault observation durable read")
                 .map(|record| effective_from_record(Some(&record), &observation_static_expose));
             let snapshot = observation_admission.authority_snapshot();
-            let restart = PeerAdmission::new_for_peer_with_exposure(
+            let restart = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
                 Arc::clone(&observation_store),
                 peer,
                 Arc::new(HealthState::default()),

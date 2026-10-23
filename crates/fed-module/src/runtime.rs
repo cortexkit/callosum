@@ -21,14 +21,10 @@
 //! The listener (one per process, when `listen_addr` is set) lives here too:
 //! it accepts, handshakes against all pinned peer keys, and hands the
 //! session to the owning peer's runtime.
-//!
-//! The listener (one per process, when `listen_addr` is set) lives here too:
-//! it accepts, handshakes against ALL pinned peer keys, and hands the
-//! session to the owning peer's runtime.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -1521,7 +1517,13 @@ async fn reopen_own_key_watch(
                         Ok(watch) => {
                             tracker.opened();
                             pending = Some(watch);
-                            next_reopen = Instant::now() + retry_after;
+                            // Subscribe latency must not push a one-tick retry
+                            // past the next read, which drops the pending watch.
+                            next_reopen = if retry_after == OWN_KEY_RECORD_REFRESH {
+                                next_tick
+                            } else {
+                                Instant::now() + retry_after
+                            };
                         }
                         Err(_) => {
                             retry_after = OWN_KEY_RECORD_REFRESH;
@@ -3926,110 +3928,6 @@ fn is_unpaired_discovered_peer(
 /// close before it gives up; the next reload retries.
 const PROFILE_WITHDRAW_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-const INBOUND_SUBNET_HISTORY_CAPACITY: usize = 64;
-
-/// The prefix is deliberately coarser than a socket address: IPv4 uses /24
-/// and IPv6 uses /64 so privacy-address rotation does not erase reachability
-/// evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum InboundSubnet {
-    Ipv4([u8; 3]),
-    Ipv6([u16; 4]),
-}
-
-impl InboundSubnet {
-    fn from_ip(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(ip) => {
-                let octets = ip.octets();
-                Self::Ipv4([octets[0], octets[1], octets[2]])
-            }
-            IpAddr::V6(ip) => {
-                let segments = ip.segments();
-                Self::Ipv6([segments[0], segments[1], segments[2], segments[3]])
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InboundSubnetObservation {
-    subnet: InboundSubnet,
-    recorded_at_ms: u64,
-}
-
-/// Recently reached local prefixes are kept in insertion order so the table
-/// remains bounded and the oldest observation can be discarded first.
-#[derive(Debug)]
-struct InboundSubnetHistory {
-    entries: VecDeque<InboundSubnetObservation>,
-    capacity: usize,
-}
-
-impl Default for InboundSubnetHistory {
-    fn default() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            capacity: INBOUND_SUBNET_HISTORY_CAPACITY,
-        }
-    }
-}
-
-impl InboundSubnetHistory {
-    fn record(&mut self, local_addr: SocketAddr, recorded_at_ms: u64) -> Result<(), &'static str> {
-        if self.capacity == 0 {
-            return Err("inbound subnet history capacity is zero");
-        }
-        let subnet = InboundSubnet::from_ip(local_addr.ip());
-        if let Some(index) = self.entries.iter().position(|entry| entry.subnet == subnet) {
-            self.entries.remove(index);
-        }
-        while self.entries.len() >= self.capacity {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(InboundSubnetObservation {
-            subnet,
-            recorded_at_ms,
-        });
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn entries(&self) -> Vec<InboundSubnetObservation> {
-        self.entries.iter().copied().collect()
-    }
-}
-
-#[derive(Debug)]
-struct InboundSubnetTable {
-    history: StdMutex<InboundSubnetHistory>,
-}
-
-impl Default for InboundSubnetTable {
-    fn default() -> Self {
-        Self {
-            history: StdMutex::new(InboundSubnetHistory::default()),
-        }
-    }
-}
-
-impl InboundSubnetTable {
-    fn record(&self, local_addr: SocketAddr, recorded_at_ms: u64) -> Result<(), &'static str> {
-        self.history
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record(local_addr, recorded_at_ms)
-    }
-
-    #[cfg(test)]
-    fn entries(&self) -> Vec<InboundSubnetObservation> {
-        self.history
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries()
-    }
-}
-
 struct RendezvousPeerEntry {
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
@@ -4130,7 +4028,6 @@ struct AcceptRouterInner {
     store: Arc<FedStore>,
     roster: Arc<RosterAuthority>,
     local_membership: Option<Arc<LocalMembershipAuthority>>,
-    inbound_subnets: InboundSubnetTable,
     #[cfg(test)]
     before_route_store: StdMutex<Option<OneShotTestHook>>,
 }
@@ -4172,7 +4069,6 @@ impl AcceptRouter {
                 store,
                 roster,
                 local_membership,
-                inbound_subnets: InboundSubnetTable::default(),
                 #[cfg(test)]
                 before_route_store: StdMutex::new(None),
             }),
@@ -4556,21 +4452,13 @@ impl AcceptRouter {
     }
 
     fn route_task(&self, stream: TcpStream, session: NoiseSession) -> tokio::task::JoinHandle<()> {
-        let local_addr = stream.local_addr().map_err(|error| error.to_string());
         // Keep the fence, durable checks and queue publication together. Moving
         // only the reads would let membership closure overtake a checked accept.
         let router = self.clone();
-        tokio::task::spawn_blocking(move || {
-            router.route_with_local_addr(stream, session, local_addr)
-        })
+        tokio::task::spawn_blocking(move || router.route_checked(stream, session))
     }
 
-    fn route_with_local_addr(
-        &self,
-        stream: TcpStream,
-        session: NoiseSession,
-        local_addr: Result<SocketAddr, String>,
-    ) {
+    fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
         let remote_endpoint = stream
             .peer_addr()
             .map(RemoteEndpoint::Inbound)
@@ -4650,32 +4538,6 @@ impl AcceptRouter {
             .get(&peer_static)
             .cloned();
         if let Some(tx) = sender {
-            match local_addr {
-                Ok(local_addr) => {
-                    let recorded_at_ms = unix_now_ms();
-                    match self
-                        .inner
-                        .inbound_subnets
-                        .record(local_addr, recorded_at_ms)
-                    {
-                        Ok(()) => tracing::debug!(target: "runtime",
-                            "inbound peer {} reached local subnet {:?} at {recorded_at_ms}ms",
-                            peer_static.fingerprint(),
-                            InboundSubnet::from_ip(local_addr.ip())
-                        ),
-                        Err(error) => tracing::debug!(target: "runtime",
-                            "could not record inbound local subnet for peer {}: {error}",
-                            peer_static.fingerprint()
-                        ),
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(target: "runtime",
-                        "could not read inbound local address for peer {}: {error}",
-                        peer_static.fingerprint()
-                    );
-                }
-            }
             // Keep this handoff bounded so a stalled peer runtime cannot build
             // an unbounded backlog of authenticated sockets. The dropped socket
             // is logged because it had already completed Noise authentication.
@@ -5110,12 +4972,6 @@ impl RendezvousRuntime {
             } else {
                 self.router.publish_roster_refusal(peer.public_key);
             }
-        }
-        #[cfg(test)]
-        if origin == PeerOrigin::RendezvousDiscovered
-            && self.shared.roster.entry(peer.public_key).is_none()
-        {
-            admission.publish_roster_downgrade(RosterEntry::local(LocalTrust::Pending, 1));
         }
         if self.router.transiently_tombstoned(peer.public_key) {
             admission.publish_tombstone();
@@ -9892,7 +9748,11 @@ impl PeerAdmission {
             .get_mut()
             .expect("new authority lock is not poisoned")
             .origin_send_log = OriginSendLogCapacity::new(reservation_bytes, true);
-        #[cfg(test)]
+        authority
+    }
+
+    #[cfg(test)]
+    fn seed_verified_fixture(authority: Arc<Self>) -> Arc<Self> {
         authority.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
         authority
     }
@@ -9904,7 +9764,32 @@ impl PeerAdmission {
         peer_name: String,
         reservation_bytes: u64,
     ) -> Arc<Self> {
-        let mut authority = Self::new_for_peer(peer, health, peer_name, reservation_bytes);
+        let authority = Self::new_for_peer(peer, health, peer_name, reservation_bytes);
+        Self::with_peer_exposure(authority, store, peer)
+    }
+
+    #[cfg(test)]
+    fn new_for_peer_with_exposure_seeding_verified(
+        store: Arc<FedStore>,
+        peer: PublicKey,
+        health: Arc<HealthState>,
+        peer_name: String,
+        reservation_bytes: u64,
+    ) -> Arc<Self> {
+        let authority = Self::seed_verified_fixture(Self::new_for_peer(
+            peer,
+            health,
+            peer_name,
+            reservation_bytes,
+        ));
+        Self::with_peer_exposure(authority, store, peer)
+    }
+
+    fn with_peer_exposure(
+        mut authority: Arc<Self>,
+        store: Arc<FedStore>,
+        peer: PublicKey,
+    ) -> Arc<Self> {
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
         authority_mut.exposure_context = Some((peer, Arc::clone(&store)));
         authority_mut.peer_static = Some(peer.to_hex());
@@ -21886,6 +21771,9 @@ mod tests {
     mod peer_manager {
         include!("peer_manager_tests.rs");
     }
+    mod runtime_cleanup {
+        include!("runtime_cleanup_tests.rs");
+    }
     use std::{
         collections::VecDeque,
         path::{Path, PathBuf},
@@ -22908,7 +22796,7 @@ mod tests {
     #[tokio::test]
     async fn poisoned_gate_reopen_is_independent_of_display_text() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&harness.store),
             harness.peer_public,
             Arc::clone(&harness.health),
@@ -23131,8 +23019,12 @@ mod tests {
         let health = Arc::new(HealthState::default());
         let peer_key = DeviceKeypair::generate().unwrap().public();
         health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
-        let authority =
-            PeerAdmission::new_for_peer(peer_key, Arc::clone(&health), "probe".into(), 1024);
+        let authority = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
+            peer_key,
+            Arc::clone(&health),
+            "probe".into(),
+            1024,
+        ));
         authority.state.lock().unwrap().gate = MutationGateState::Open;
         authority.mirror_gate(&MutationGateState::Open);
         (health, authority)
@@ -24105,14 +23997,16 @@ mod tests {
         let peer = Arc::new(peer_for_tombstone_test(
             DeviceKeypair::generate().unwrap().public(),
         ));
-        let admission = PeerAdmission::new_for_peer_with_reconnect_authority(
-            Arc::clone(&shared.store),
-            peer.public_key,
-            Arc::clone(&shared.health),
-            peer.name.clone(),
-            peer.max_body_bytes,
-            Arc::clone(&shared.roster),
-            shared.shutdown.clone(),
+        let admission = PeerAdmission::seed_verified_fixture(
+            PeerAdmission::new_for_peer_with_reconnect_authority(
+                Arc::clone(&shared.store),
+                peer.public_key,
+                Arc::clone(&shared.health),
+                peer.name.clone(),
+                peer.max_body_bytes,
+                Arc::clone(&shared.roster),
+                shared.shutdown.clone(),
+            ),
         );
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -24779,7 +24673,7 @@ mod tests {
             let health = Arc::new(HealthState::default());
             health.set_established_for_peer(bob_pub, "peer", CarrierKind::Tcp);
             let admission = if with_exposure {
-                PeerAdmission::new_for_peer_with_exposure(
+                PeerAdmission::new_for_peer_with_exposure_seeding_verified(
                     Arc::clone(&store),
                     bob_pub,
                     Arc::clone(&health),
@@ -24787,12 +24681,12 @@ mod tests {
                     DEFAULT_MAX_BODY_BYTES,
                 )
             } else {
-                PeerAdmission::new_for_peer(
+                PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
                     bob_pub,
                     Arc::clone(&health),
                     "peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
-                )
+                ))
             };
             admission.reconstruct_origin_send_log_capacity(&store, &peer_fp);
             let (generation, _, _) = admission
@@ -28954,7 +28848,7 @@ mod tests {
             let session = respond(&mut stream, &listener_key, &[peer_public])
                 .await
                 .unwrap();
-            router.route_with_local_addr(stream, session, Ok(address));
+            router.route_checked(stream, session);
         };
         let dial = async {
             let mut stream = TcpStream::connect(address).await.unwrap();
@@ -29077,94 +28971,6 @@ mod tests {
         drop(router);
         drop(store);
         std::fs::remove_dir_all(root).ok();
-    }
-
-    async fn route_one_for_inbound_subnet_test(
-        local_addr_override: Option<Result<SocketAddr, String>>,
-    ) -> (bool, Vec<InboundSubnetObservation>) {
-        let root = temp_dir("inbound-subnet-route");
-        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
-        let peer_key = DeviceKeypair::generate().unwrap();
-        let peer_public = peer_key.public();
-        store
-            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 0))
-            .unwrap();
-        let local_membership = LocalMembershipAuthority::new();
-        local_membership.publish_entry(RosterEntry::local(LocalTrust::Verified, 0));
-        let router = AcceptRouter::new_with_roster(
-            Arc::clone(&store),
-            RosterAuthority::new(),
-            Some(local_membership),
-        );
-        let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
-        router.register(peer_public, accepted_tx);
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let listener_key = DeviceKeypair::generate().unwrap();
-        let listener_public = listener_key.public();
-        let accept = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let session = respond(&mut stream, &listener_key, &[peer_public])
-                .await
-                .unwrap();
-            if let Some(local_addr) = local_addr_override {
-                router.route_with_local_addr(stream, session, local_addr);
-            } else {
-                router.route_task(stream, session).await.unwrap();
-            }
-        };
-        let dial = async {
-            let mut stream = TcpStream::connect(address).await.unwrap();
-            let _session = initiate(&mut stream, &peer_key, listener_public)
-                .await
-                .unwrap();
-        };
-        tokio::join!(accept, dial);
-        let accepted = matches!(
-            timeout(Duration::from_millis(200), accepted_rx.recv()).await,
-            Ok(Some(_))
-        );
-        let entries = router.inner.inbound_subnets.entries();
-        drop(router);
-        drop(store);
-        std::fs::remove_dir_all(root).ok();
-        (accepted, entries)
-    }
-
-    #[tokio::test]
-    async fn accepted_connection_records_local_subnet_not_peer_address() {
-        let (accepted, entries) = route_one_for_inbound_subnet_test(None).await;
-        assert!(
-            accepted,
-            "recording must not prevent an accepted connection"
-        );
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].subnet, InboundSubnet::Ipv4([127, 0, 0]));
-        assert!(entries[0].recorded_at_ms > 0);
-    }
-
-    #[test]
-    fn inbound_subnet_history_drops_oldest_entries_at_capacity() {
-        let mut history = InboundSubnetHistory {
-            entries: VecDeque::new(),
-            capacity: 2,
-        };
-        history.record("10.0.0.7:7841".parse().unwrap(), 1).unwrap();
-        history.record("10.0.1.7:7841".parse().unwrap(), 2).unwrap();
-        history.record("10.0.2.7:7841".parse().unwrap(), 3).unwrap();
-        assert_eq!(history.entries()[0].subnet, InboundSubnet::Ipv4([10, 0, 1]));
-        assert_eq!(history.entries()[1].subnet, InboundSubnet::Ipv4([10, 0, 2]));
-        assert_eq!(history.entries()[0].recorded_at_ms, 2);
-    }
-
-    #[tokio::test]
-    async fn inbound_subnet_recording_failure_does_not_refuse_connection() {
-        let (accepted, entries) = route_one_for_inbound_subnet_test(Some(Err(
-            "synthetic local address lookup failure".to_string(),
-        )))
-        .await;
-        assert!(accepted, "a diagnostic failure must never refuse a peer");
-        assert!(entries.is_empty());
     }
 
     /// Fence each refusal in the PRE-SESSION accept gate individually.
@@ -30108,12 +29914,12 @@ mod tests {
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
-        );
+        ));
         let mut manager = ConnectionManager::new(PeerRuntime {
             shared,
             peer,
@@ -30507,12 +30313,12 @@ mod tests {
                 "noise-fallback-peer".to_string(),
                 &candidates,
                 None,
-                PeerAdmission::new_for_peer(
+                PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
                     peer_key,
                     Arc::new(HealthState::default()),
                     "noise-fallback-peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
-                ),
+                )),
             ),
         )
         .await
@@ -31451,12 +31257,12 @@ mod tests {
         let health = Arc::new(HealthState::default());
         let peer_key = DeviceKeypair::generate().unwrap().public();
         health.set_established_for_peer(peer_key, "peer-a", CarrierKind::Tcp);
-        let authority = PeerAdmission::new_for_peer(
+        let authority = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_key,
             Arc::clone(&health),
             "peer-a".to_string(),
             DEFAULT_MAX_BODY_BYTES,
-        );
+        ));
 
         // The operator view must change in the same synchronous transition that closes the gate.
         authority.close("recovery incomplete");
@@ -31852,12 +31658,12 @@ mod tests {
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
-        );
+        ));
         let runtime = PeerRuntime {
             shared,
             peer,
@@ -32410,12 +32216,12 @@ mod tests {
         let (root, shared) = catalog_test_shared(label, Vec::new());
         let peer_key = DeviceKeypair::generate().unwrap();
         let peer = Arc::new(peer_for_tombstone_test(peer_key.public()));
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_key.public(),
             Arc::clone(&shared.health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
-        );
+        ));
         admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
@@ -32569,6 +32375,10 @@ mod tests {
         let router = AcceptRouter::new(Arc::clone(&shared.store));
         let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
         let peer = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
         let mut peer_runtime =
             runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
         let (park, progress) = super::async_progress_probe::probe();
@@ -33282,12 +33092,12 @@ mod tests {
             shared,
             peer,
             origin: PeerOrigin::StaticProfile,
-            admission: PeerAdmission::new_for_peer(
+            admission: PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
                 peer_public,
                 Arc::clone(&health),
                 "peer".to_string(),
                 DEFAULT_MAX_BODY_BYTES,
-            ),
+            )),
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
             control_rx,
@@ -33471,12 +33281,12 @@ mod tests {
         });
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
-        );
+        ));
         let runtime = PeerRuntime {
             shared,
             peer,
@@ -36268,6 +36078,10 @@ mod tests {
         shared.local_membership.publish_entry(current);
         let before = shared.local_membership.generation();
         let peer = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
         let mut peer_runtime =
             runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
         assert_eq!(
@@ -43915,7 +43729,7 @@ mod tests {
         let peer = DeviceKeypair::generate()
             .expect("generate exposure peer")
             .public();
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -44041,7 +43855,7 @@ mod tests {
             .store
             .exposure_record_set_for_test(harness.peer_public, &durable)
             .expect("seed granted exposure");
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&harness.store),
             harness.peer_public,
             Arc::clone(&harness.health),
@@ -44157,7 +43971,7 @@ mod tests {
             .exposure_record_set_for_test(peer, &durable)
             .expect("seed narrow durable exposure");
         store.fault_hooks().arm(FaultPoint::ExposureRead);
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -44747,7 +44561,7 @@ mod tests {
         store
             .roster_upsert(peer, local.clone())
             .expect("seed durable local roster");
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -44989,7 +44803,7 @@ mod tests {
             .expect("seed durable exposure record");
 
         // Simulate restart: a fresh PeerAdmission for the same peer + store.
-        let restarted = PeerAdmission::new_for_peer_with_exposure(
+        let restarted = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -45025,7 +44839,7 @@ mod tests {
         // exposure record.)
         let (root, store, _admission, peer) = exposure_test_authority();
         assert!(store.exposure_record(peer).unwrap().is_none());
-        let restarted = PeerAdmission::new_for_peer_with_exposure(
+        let restarted = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -45063,7 +44877,7 @@ mod tests {
             .exposure_record_set_for_test(peer, &record)
             .expect("seed narrow durable exposure");
 
-        let restarted = PeerAdmission::new_for_peer_with_exposure(
+        let restarted = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -45126,7 +44940,7 @@ mod tests {
         store
             .exposure_record_set_for_test(peer, &record)
             .expect("seed durable exposure");
-        let restarted = PeerAdmission::new_for_peer_with_exposure(
+        let restarted = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -45191,7 +45005,7 @@ mod tests {
         // Simulate a crash BEFORE the exposure reconcile: do NOT call
         // reconcile_exposure. The durable state is roster=verified +
         // exposure=narrow (carried forward). Now restart.
-        let restarted = PeerAdmission::new_for_peer_with_exposure(
+        let restarted = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -45358,7 +45172,7 @@ mod tests {
         assert_eq!(before_restart.exposure_generation, 2);
 
         // Restart: the reload reconstructs the bumped generation.
-        let restarted = PeerAdmission::new_for_peer_with_exposure(
+        let restarted = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -45449,7 +45263,7 @@ mod tests {
                 },
             )
             .expect("seed broad durable exposure");
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&harness.store),
             harness.peer_public,
             Arc::clone(&harness.health),
@@ -45605,7 +45419,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
             Arc::clone(&store),
             peer,
             Arc::new(HealthState::default()),
@@ -45636,12 +45450,12 @@ mod tests {
     #[test]
     fn durable_install_never_rolls_back_live_generation_and_bumps_changed_authority() {
         let peer_key = DeviceKeypair::generate().unwrap().public();
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_key,
             Arc::new(HealthState::default()),
             "generation-test".into(),
             DEFAULT_MAX_BODY_BYTES,
-        );
+        ));
         let mut state = admission.state.lock().unwrap();
         state.authority_generation = 9;
         let record = DurableExposureRecord {

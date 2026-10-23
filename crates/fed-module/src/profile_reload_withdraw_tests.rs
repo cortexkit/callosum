@@ -3,10 +3,13 @@ use super::*;
 fn withdrawal_fixture(label: &str) -> (PathBuf, Arc<RendezvousRuntime>, PeerRuntime) {
     let (root, shared) = catalog_test_shared(label, Vec::new());
     let (_, _, runtime) = build_runtimes_with_control(shared);
-    let peer = runtime.add_peer_runtime(
-        peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public()),
-        PeerOrigin::StaticProfile,
-    );
+    let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+    runtime
+        .shared
+        .store
+        .roster_commit(peer.public_key, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let peer = runtime.add_peer_runtime(peer, PeerOrigin::StaticProfile);
     (root, runtime, peer)
 }
 
