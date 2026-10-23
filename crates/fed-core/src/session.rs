@@ -1035,6 +1035,10 @@ pub struct SessionDriver<S> {
     plaintext_scratch: Vec<u8>,
     frame_scratch: Vec<u8>,
     outbound_record_scratch: Vec<u8>,
+    share_serving: bool,
+    share_outstanding: bool,
+    share_calls: u32,
+    share_ready_sent: bool,
 }
 
 /// Channel capacities: outbound commands and inbound events. Bounded so a
@@ -1180,6 +1184,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 plaintext_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
                 outbound_record_scratch: Vec::with_capacity(4 + MAX_NOISE_MESSAGE),
+                share_serving: false,
+                share_outstanding: false,
+                share_calls: 0,
+                share_ready_sent: false,
             },
             SessionHandle {
                 peer_max_body_bytes,
@@ -1190,6 +1198,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             },
             evt_rx,
         )
+    }
+
+    /// Serve only the phone-to-computer share vocabulary, without session rotation.
+    /// The composition layer still owns durable admission and the share lifetime.
+    pub fn serving_shares(mut self) -> Self {
+        self.share_serving = true;
+        self
     }
 
     /// Observe authenticated nonempty inbound records, including partial-frame
@@ -1489,6 +1504,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     flushing = false;
                     write_deadline.get_or_insert_with(|| Instant::now() + window);
                 } else {
+                    if self.share_serving
+                        && matches!(
+                            crate::frame::parse_header(&outbound.as_ref().unwrap().header),
+                            Ok(FedHeader::ShareReady)
+                        )
+                    {
+                        self.share_ready_sent = true;
+                    }
+                    if self.share_serving
+                        && matches!(
+                            crate::frame::parse_header(&outbound.as_ref().unwrap().header),
+                            Ok(FedHeader::ShareResult { .. })
+                        )
+                    {
+                        self.share_outstanding = false;
+                    }
                     if let Some(written) = outbound.as_mut().unwrap().written.take() {
                         let _ = written.send(());
                     }
@@ -1504,7 +1535,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         continue;
                     }
                     next_keepalive = Instant::now() + keepalive_every;
-                    if !rekey_notified && self.noise.needs_rekey() {
+                    if !self.share_serving && !rekey_notified && self.noise.needs_rekey() {
                         rekey_notified = true;
                         rekey_at = far_future();
                         staged_events.push_back(SessionEvent::RekeyDue {
@@ -1554,7 +1585,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 () = shutdown.notified(), if closing.is_none() => {
                     close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                 },
-                () = sleep_until(rekey_at), if !rekey_notified => {
+                () = sleep_until(rekey_at), if !self.share_serving && !rekey_notified => {
                     rekey_notified = true;
                     rekey_at = far_future();
                     staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
@@ -1717,6 +1748,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     }
 
     fn dispatch(&mut self, frame: FedFrame, catalog_credit: Option<CatalogCredit>) -> Dispatch {
+        if self.share_serving {
+            return match &frame.header {
+                FedHeader::ShareCall { .. }
+                    if self.share_ready_sent
+                        && !self.share_outstanding
+                        && self.share_calls < crate::share::SHARE_CALLS_MAX =>
+                {
+                    self.share_outstanding = true;
+                    self.share_calls += 1;
+                    Dispatch::Event(Box::new(SessionEvent::Frame(frame)))
+                }
+                FedHeader::Keepalive { .. } => Dispatch::Continue,
+                FedHeader::Bye { code, .. } => {
+                    Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
+                }
+                _ => Dispatch::Close(CloseReason::Violation {
+                    what: "illegal frame or overlapping call on share session".into(),
+                }),
+            };
+        }
         match &frame.header {
             FedHeader::Subscribe { .. }
             | FedHeader::Open { .. }

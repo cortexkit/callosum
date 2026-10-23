@@ -621,6 +621,9 @@ pub struct Shared {
     pub startup_buffer_budget: Arc<StartupBufferBudget>,
 }
 
+#[path = "share_serving.rs"]
+mod share_serving;
+
 impl Shared {
     fn catalog_poll_interval(&self) -> Duration {
         let keepalive_ms = self
@@ -800,6 +803,7 @@ async fn run_catalog_hub_loop(
 /// Spawn the single catalog poller and a supervisor that makes a poller panic
 /// process-fatal instead of silently freezing catalog updates for every peer.
 pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(share_serving::maintenance(Arc::clone(&shared)));
     let hub = tokio::spawn(run_catalog_hub(shared));
     tokio::spawn(async move {
         match hub.await {
@@ -4604,6 +4608,7 @@ impl ExposureApplier for RendezvousRuntime {
                     (
                         peer.name.clone(),
                         peer.expose.clone(),
+                        peer.share_operations.clone(),
                         map.get(&peer.public_key)
                             .map(|entry| Arc::clone(&entry.admission)),
                     )
@@ -4612,9 +4617,13 @@ impl ExposureApplier for RendezvousRuntime {
         };
         let mut blocked = Vec::new();
         let mut locks = Vec::new();
-        for (name, target, admission) in &peers {
+        for (name, target, share, admission) in &peers {
             if let Some(admission) = admission {
-                if exposure_entries_equal(&admission.lock_state().static_expose, target) {
+                let state = admission.lock_state();
+                let unchanged = exposure_entries_equal(&state.static_expose, target)
+                    && exposure_entries_equal(&state.share_operations, share);
+                drop(state);
+                if unchanged {
                     continue;
                 }
                 match admission.reconcile_lock.try_lock() {
@@ -4630,11 +4639,17 @@ impl ExposureApplier for RendezvousRuntime {
         }
         let mut states = peers
             .iter()
-            .map(|(_, _, admission)| admission.as_ref().unwrap().lock_state())
+            .map(|(_, _, _, admission)| admission.as_ref().unwrap().lock_state())
             .collect::<Vec<_>>();
         let mut fatal = false;
         let mut exhausted = Vec::new();
-        for ((name, target, _), state) in peers.iter().zip(states.iter_mut()) {
+        for ((name, target, share, _), state) in peers.iter().zip(states.iter_mut()) {
+            if !exposure_entries_equal(&state.share_operations, share)
+                && state.share_generation == u64::MAX
+            {
+                blocked.push(name.clone());
+                fatal = true;
+            }
             if !exposure_entries_equal(&state.static_expose, target)
                 && state.pending_exposure_retry.is_some()
             {
@@ -4651,7 +4666,7 @@ impl ExposureApplier for RendezvousRuntime {
         }
         if !blocked.is_empty() {
             drop(states);
-            for (name, _, admission) in &peers {
+            for (name, _, _, admission) in &peers {
                 if exhausted.contains(name) {
                     let admission = admission.as_ref().unwrap();
                     let gate = admission.lock_state().gate.clone();
@@ -4662,7 +4677,12 @@ impl ExposureApplier for RendezvousRuntime {
             return Err((blocked, fatal));
         }
         let mut notify = Vec::new();
-        for ((name, target, admission), state) in peers.iter().zip(states.iter_mut()) {
+        for ((name, target, share, admission), state) in peers.iter().zip(states.iter_mut()) {
+            if !exposure_entries_equal(&state.share_operations, share) {
+                state.share_operations = share.clone().into();
+                state.share_generation += 1;
+                notify.push(Arc::clone(admission.as_ref().unwrap()));
+            }
             if exposure_entries_equal(&state.static_expose, target) {
                 continue;
             }
@@ -4930,7 +4950,7 @@ impl RendezvousRuntime {
         self.shared
             .health
             .set_for_peer(peer.public_key, &peer.name, "awaiting_dial");
-        let (accepted_tx, accepted_rx) = mpsc::channel(2);
+        let (accepted_tx, accepted_rx) = mpsc::channel(4);
         let (control_tx, control_rx) = mpsc::channel(16);
         let admission = PeerAdmission::new_for_peer_with_reconnect_authority_and_local(
             Arc::clone(&self.shared.store),
@@ -4944,6 +4964,7 @@ impl RendezvousRuntime {
             Arc::clone(&self.shared.authority_domains),
         );
         admission.lock_state().static_expose = peer.expose.clone().into();
+        admission.lock_state().share_operations = peer.share_operations.clone().into();
         let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
             Ok(Some(entry)) => Some(entry),
             Ok(None) => self.shared.roster.entry(peer.public_key),
@@ -9437,6 +9458,8 @@ struct PeerAdmissionState {
     /// still authoritative; `Some([])` is an explicit deny-all grant.
     org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     static_expose: Arc<[ExposeEntry]>,
+    share_operations: Arc<[ExposeEntry]>,
+    share_generation: u64,
     /// A durable exposure read failed, so `None` must not be interpreted as the
     /// valid static fallback until the stored authority is readable again.
     exposure_indeterminate: bool,
@@ -9689,6 +9712,8 @@ impl PeerAdmission {
                 session_generation: 0,
                 org_grant_exposure: None,
                 static_expose: Arc::from([]),
+                share_operations: Arc::from([]),
+                share_generation: 0,
                 exposure_indeterminate: false,
                 exposure_provenance: ExposureProvenance::Local,
                 authority_generation: 0,
@@ -13223,6 +13248,7 @@ struct PeerLink {
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
     execution_budget: Arc<ExecutionBudget>,
+    share_slot: Arc<share_serving::ShareSlot>,
     pure_dedup: Arc<PureDedupTracker>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
@@ -13278,6 +13304,7 @@ impl PeerLink {
             session,
             admission,
             execution_budget,
+            share_slot: Arc::new(share_serving::ShareSlot::default()),
             pure_dedup,
             outbound,
             pending_status: pending_status_queries(),
@@ -14082,6 +14109,8 @@ struct SessionPreparation {
     shared: Arc<Shared>,
     peer: Arc<Peer>,
     admission: Arc<PeerAdmission>,
+    execution_budget: Arc<ExecutionBudget>,
+    share_slot: Arc<share_serving::ShareSlot>,
     #[cfg(test)]
     before_hello: Arc<StdMutex<Option<TestStageWait>>>,
 }
@@ -14118,6 +14147,8 @@ impl ConnectionManager {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&self.runtime.peer),
             admission: Arc::clone(&self.runtime.admission),
+            execution_budget: Arc::clone(&self.link.execution_budget),
+            share_slot: Arc::clone(&self.link.share_slot),
             #[cfg(test)]
             before_hello: Arc::clone(&self.before_hello),
         }
@@ -14170,6 +14201,7 @@ impl ConnectionManager {
     }
 
     async fn cancel_preparations(&mut self) {
+        self.link.share_slot.close(SHUTDOWN_BYE);
         // Abort and drain also discard completed results. A removed or
         // partitioned peer must not inherit a hello from its previous lifetime.
         self.preparations.shutdown().await;
@@ -15766,6 +15798,12 @@ impl SessionPreparation {
             features: SUPPORTED_FEATURES
                 .iter()
                 .map(|feature| (*feature).to_string())
+                .chain(
+                    self.shared
+                        .store
+                        .share_ready()
+                        .then(|| fed_core::session::FEATURE_SHARE_V1.to_string()),
+                )
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
         };
@@ -15816,6 +15854,11 @@ impl SessionPreparation {
                 return None;
             }
         };
+
+        if negotiated.peer_session_kind == fed_core::share::SessionKind::Share {
+            share_serving::prepare(self, raw, negotiated, ours).await;
+            return None;
+        }
 
         // One line per completed hello, so an operator can match a peer's own
         // record of a session (by time and fingerprint) to what this side
@@ -21544,6 +21587,9 @@ pub(crate) mod qr_pairing_tests;
 
 #[cfg(test)]
 mod tests {
+    mod share_serving_tests {
+        include!("share_serving_tests.rs");
+    }
     include!("../tests/unit/relay_manager_progress.rs");
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -24762,6 +24808,7 @@ mod tests {
         lane: Arc<Mutex<()>>,
         peer_fp: String,
         peer_public: PublicKey,
+        phone_keypair: DeviceKeypair,
         negotiated: NegotiatedSession,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
@@ -24887,6 +24934,7 @@ mod tests {
                 lane: Arc::new(Mutex::new(())),
                 peer_fp,
                 peer_public: bob_pub,
+                phone_keypair: bob,
                 negotiated: origin_negotiated,
                 peer_stream,
                 peer_noise,

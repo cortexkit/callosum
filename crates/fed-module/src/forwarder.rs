@@ -145,7 +145,7 @@ impl ServingDrain {
         self.ledgered_in_flight.load(AtomicOrdering::SeqCst)
     }
 
-    fn hold_ledgered(self: &Arc<Self>) -> LedgeredInFlight {
+    pub(crate) fn hold_ledgered(self: &Arc<Self>) -> LedgeredInFlight {
         self.ledgered_in_flight.fetch_add(1, AtomicOrdering::SeqCst);
         #[cfg(test)]
         self.completion_changed.notify_waiters();

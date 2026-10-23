@@ -1,0 +1,509 @@
+//! Share connections never install an ordinary session or enter its recovery path.
+
+use super::*;
+use crate::forwarder::{LocalDispatch, SurfaceDispatch};
+use crate::store::{AuditEvent, ShareAdmit, ShareReply, ShareRequest};
+use fed_core::share::*;
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+
+#[derive(Default)]
+pub(super) struct ShareSlot(StdMutex<Option<watch::Sender<&'static str>>>);
+
+impl ShareSlot {
+    fn replace(&self) -> watch::Receiver<&'static str> {
+        let (tx, rx) = watch::channel("");
+        if let Some(previous) = self.0.lock().unwrap_or_else(|p| p.into_inner()).replace(tx) {
+            let _ = previous.send(BYE_SHARE_REPLACED);
+        }
+        rx
+    }
+
+    pub(super) fn close(&self, reason: &'static str) {
+        if let Some(previous) = self.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = previous.send(reason);
+        }
+    }
+}
+
+pub(super) async fn maintenance(shared: Arc<Shared>) {
+    let mut interval = tokio::time::interval(SHARE_SWEEP_RETRY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            _ = interval.tick() => {
+                let store = Arc::clone(&shared.store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if !store.share_ready() { store.share_boot_sweep()?; }
+                    store.share_prune(unix_now_ms())
+                }).await;
+            }
+        }
+    }
+}
+
+impl PeerAdmission {
+    /// Unlike ordinary dispatch, this fence has no dependency on the app's session generation.
+    fn share_authorize(
+        &self,
+        peer: &Peer,
+        module: &str,
+        method: &str,
+        expected: Option<&(DispatchAuthoritySnapshot, u64)>,
+    ) -> Result<(DispatchAuthoritySnapshot, u64), &'static str> {
+        let _barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.gate();
+        let state = self.lock_state();
+        if !local.allows_new
+            || !self.new_session_allowed_locked(&state, unix_now_ms())
+            || !Self::effective_verified_locked(&state)
+            || expected.is_some_and(|(snapshot, share_generation)| {
+                state.authority_generation != snapshot.authority_generation
+                    || state.capability_generation != snapshot.capability_generation
+                    || local.generation != snapshot.local_membership_generation
+                    || state.share_generation != *share_generation
+            })
+        {
+            return Err("fed_not_exposed");
+        }
+        if !peer.configured_module(
+            module,
+            &state.static_expose,
+            state.org_grant_exposure.as_deref(),
+        ) {
+            return Err("fed_unknown_module");
+        }
+        if crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&method)
+            || !state.share_operations.iter().any(|entry| {
+                matches!(entry,
+                ExposeEntry::Operation { module: m, operation: op } if m == module && op == method)
+            })
+            || !peer.exposes_operation(
+                module,
+                method,
+                true,
+                &state.static_expose,
+                state.org_grant_exposure.as_deref(),
+            )
+        {
+            return Err("fed_not_exposed");
+        }
+        let share_generation = state.share_generation;
+        // Build the captured generations under this same lock, not a later snapshot.
+        let snapshot = DispatchAuthoritySnapshot {
+            effective_verified: true,
+            org_grant_exposure: state.org_grant_exposure.clone(),
+            static_expose: Arc::clone(&state.static_expose),
+            exposure_indeterminate: false,
+            session_generation: 0,
+            authority_generation: state.authority_generation,
+            capability_generation: state.capability_generation,
+            local_membership_generation: local.generation,
+            exposure_provenance: state.exposure_provenance,
+            exposure_generation: state.exposure_generation,
+        };
+        Ok((snapshot, share_generation))
+    }
+}
+
+pub(super) async fn prepare(
+    context: &SessionPreparation,
+    mut raw: RawConnection,
+    negotiated: NegotiatedSession,
+    ours: HelloParams,
+) {
+    let refusal = if raw.carrier == CarrierKind::RelayWs {
+        Some(BYE_SHARE_UNSUPPORTED_TRANSPORT)
+    } else if !context.shared.store.share_ready()
+        || !ours
+            .features
+            .iter()
+            .any(|feature| feature == fed_core::session::FEATURE_SHARE_V1)
+        || !context.admission.new_session_allowed()
+        || context.shared.health.serving_drain().is_draining()
+    {
+        Some(BYE_SHARE_UNAVAILABLE)
+    } else {
+        None
+    };
+    if let Some(code) = refusal {
+        let _ = send_bye_bounded(&mut raw.stream, &mut raw.noise, code, code).await;
+        return;
+    }
+    let replaced = context.share_slot.replace();
+    let (driver, handle, events) =
+        SessionDriver::new(raw.stream, raw.noise, negotiated, ours.clone());
+    let driver = driver.serving_shares();
+    let shared = Arc::clone(&context.shared);
+    let peer = Arc::clone(&context.peer);
+    let admission = Arc::clone(&context.admission);
+    let budget = Arc::clone(&context.execution_budget);
+    tokio::spawn(async move {
+        let wire = tokio::spawn(driver.run());
+        if handle
+            .send(OutboundFrame {
+                header_json: share_ready_header(),
+                body: Vec::new(),
+            })
+            .await
+            .is_ok()
+        {
+            serve(
+                shared,
+                peer,
+                admission,
+                budget,
+                ours.ledger_epoch,
+                handle.clone(),
+                events,
+                replaced,
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle.bye(SHUTDOWN_BYE)).await;
+        let mut wire = wire;
+        if tokio::time::timeout(Duration::from_secs(5), &mut wire)
+            .await
+            .is_err()
+        {
+            handle.fence();
+            let _ = wire.await;
+        }
+    });
+}
+
+async fn serve(
+    shared: Arc<Shared>,
+    peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
+    budget: Arc<ExecutionBudget>,
+    epoch: String,
+    handle: SessionHandle,
+    mut events: mpsc::Receiver<SessionEvent>,
+    mut replaced: watch::Receiver<&'static str>,
+) {
+    let lifetime = Instant::now() + SHARE_LIFETIME;
+    let mut pending: Option<tokio::task::JoinHandle<Result<ShareReply, ()>>> = None;
+    let mut pending_id = String::new();
+    let mut expired = false;
+    let membership = admission.membership_token();
+    let tombstone = admission.tombstone_token();
+    let mut epoch_tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            biased;
+            () = shared.shutdown.cancelled() => { let _ = handle.bye(SHUTDOWN_BYE).await; return; }
+            () = membership.cancelled() => { let _ = handle.bye(FED_SUSPENDED_BYE).await; return; }
+            () = tombstone.cancelled() => { handle.fence(); return; }
+            _ = replaced.changed() => {
+                let code = *replaced.borrow();
+                let _ = handle.bye(if code.is_empty() { SHUTDOWN_BYE } else { code }).await;
+                return;
+            }
+            () = tokio::time::sleep_until(lifetime), if !expired => {
+                expired = true;
+                if pending.is_none() { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return; }
+            }
+            result = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+                pending = None;
+                let Ok(Ok(reply)) = result else { return; };
+                let Ok(header_json) = share_result_header(&pending_id, reply.kind, reply.never_ran) else { return; };
+                if handle.send(OutboundFrame { header_json, body: reply.body }).await.is_err() { return; }
+                if expired || Instant::now() >= lifetime {
+                    let _ = handle.bye(BYE_SHARE_EXPIRED).await;
+                    return;
+                }
+            }
+            event = events.recv() => match event {
+                Some(SessionEvent::Frame(frame)) => {
+                    let FedHeader::ShareCall { share_id, module } = frame.header else { return; };
+                    if expired || Instant::now() >= lifetime { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return; }
+                    if pending.is_some() { let _ = handle.bye("fed_protocol_violation").await; return; }
+                    pending_id = share_id.clone();
+                    pending = Some(tokio::spawn(call(
+                        Arc::clone(&shared), Arc::clone(&peer), Arc::clone(&admission), Arc::clone(&budget),
+                        epoch.clone(), share_id, module, frame.body,
+                    )));
+                }
+                Some(SessionEvent::Closed(_)) | None => return,
+                _ => {}
+            },
+            _ = epoch_tick.tick() => {
+                let store = Arc::clone(&shared.store);
+                let expected = epoch.clone();
+                let valid = tokio::task::spawn_blocking(move || store.share_epoch_matches(&expected)).await;
+                if !matches!(valid, Ok(Ok(true))) { return; }
+            }
+        }
+    }
+}
+
+fn request_digest(module: &str, body: &[u8]) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    hash.update((module.len() as u64).to_be_bytes());
+    hash.update(module.as_bytes());
+    hash.update((body.len() as u64).to_be_bytes());
+    hash.update(body);
+    hash.finalize().to_vec()
+}
+
+async fn call(
+    shared: Arc<Shared>,
+    peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
+    budget: Arc<ExecutionBudget>,
+    epoch: String,
+    id: String,
+    module: String,
+    body: Vec<u8>,
+) -> Result<ShareReply, ()> {
+    let canonical = match crate::forwarder::ManagementSurface.canonicalize(&body) {
+        Ok(canonical) => canonical,
+        Err(_) => return Ok(ShareReply::error(ERR_BAD_CALL, false)),
+    };
+    let method = canonical.name;
+    let digest = request_digest(&module, &canonical.bytes);
+    let peer_fp = peer.public_key.fingerprint();
+    let store = Arc::clone(&shared.store);
+    let admitted = {
+        let store = Arc::clone(&store);
+        let peer_fp = peer_fp.clone();
+        let id = id.clone();
+        let module = module.clone();
+        let method = method.clone();
+        let epoch = epoch.clone();
+        let peer = Arc::clone(&peer);
+        let admission = Arc::clone(&admission);
+        let drain = Arc::clone(shared.health.serving_drain());
+        let shutdown = shared.shutdown.clone();
+        let deadline = std::time::Instant::now() + SHARE_STORE_BOUND;
+        tokio::time::timeout(
+            SHARE_STORE_BOUND,
+            tokio::task::spawn_blocking(move || {
+                store.share_admit(
+                    ShareRequest {
+                        peer: &peer_fp,
+                        id: &id,
+                        digest: &digest,
+                        epoch: &epoch,
+                        now_ms: unix_now_ms(),
+                        deadline,
+                        module: &module,
+                        method: &method,
+                    },
+                    || {
+                        let authority = admission.share_authorize(&peer, &module, &method, None)?;
+                        if drain.is_draining() || shutdown.is_cancelled() {
+                            return Err("fed_busy");
+                        }
+                        let permit = budget.try_acquire_share().ok_or("fed_busy")?;
+                        let gauge = drain.hold_ledgered();
+                        Ok((permit, gauge, authority))
+                    },
+                )
+            }),
+        )
+        .await
+    };
+    let admitted = match admitted {
+        Ok(Ok(Ok(value))) => value,
+        _ => return Err(()),
+    };
+    let (owner, attempt, _permit, _gauge, authority, committed_at) = match admitted {
+        ShareAdmit::Reply(reply) => {
+            if reply.kind == ShareResultKind::Error {
+                let event = audit(
+                    &peer_fp,
+                    &id,
+                    0,
+                    &module,
+                    &method,
+                    "refused",
+                    Some(&reply),
+                    0,
+                );
+                let _ = tokio::task::spawn_blocking(move || store.append_audit(&event)).await;
+            }
+            return Ok(reply);
+        }
+        ShareAdmit::Run {
+            owner,
+            attempt,
+            resources: (permit, gauge, authority),
+            committed_at,
+        } => (owner, attempt, permit, gauge, authority, committed_at),
+    };
+    let dispatch = Arc::new(PeerDispatch::with_identity_provider(
+        Arc::clone(&shared.dispatch),
+        peer_bind_identity(&peer, Arc::clone(&admission), store.data_dir()),
+    ));
+    let effect = fed_core::frame::EffectRef {
+        incarnation: id.clone(),
+        seq: attempt,
+    };
+    let deadline = Instant::from_std(committed_at + SHARE_DISPATCH_BOUND);
+    #[cfg(test)]
+    admission.wait_before_final_start().await;
+    let (state, reply) =
+        if shared.shutdown.is_cancelled() || shared.health.serving_drain().is_draining() {
+            ("not_run", ShareReply::error("fed_busy", true))
+        } else if admission
+            .share_authorize(&peer, &module, &method, Some(&authority))
+            .is_err()
+        {
+            ("not_run", ShareReply::error("fed_not_exposed", true))
+        } else {
+            let future = dispatch.call(
+                &effect,
+                &module,
+                CallSurfaceKind::Management,
+                canonical.bytes,
+            );
+            tokio::pin!(future);
+            let outcome = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    dispatch.cancel(&effect).await;
+                    None
+                }
+                result = &mut future => Some(result),
+            };
+            match outcome {
+                Some(crate::forwarder::DispatchOutcome::Response(body)) => {
+                    ("recorded", cap_outcome(ShareResultKind::Response, body))
+                }
+                Some(crate::forwarder::DispatchOutcome::ModuleError(body)) => (
+                    "recorded",
+                    cap_outcome(
+                        ShareResultKind::Error,
+                        crate::forwarder::relayed_module_error_body(body),
+                    ),
+                ),
+                Some(crate::forwarder::DispatchOutcome::Unavailable(..)) => {
+                    ("not_run", ShareReply::error("fed_target_unavailable", true))
+                }
+                Some(crate::forwarder::DispatchOutcome::Internal(_)) => {
+                    ("not_run", ShareReply::error("fed_target_unavailable", true))
+                }
+                _ => (
+                    "ambiguous",
+                    ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false),
+                ),
+            }
+        };
+    let duration = committed_at.elapsed().as_millis() as u64;
+    let event = audit(
+        &peer_fp,
+        &id,
+        attempt,
+        &module,
+        &method,
+        "settled",
+        Some(&reply),
+        duration,
+    );
+    if finish(
+        Arc::clone(&store),
+        &peer_fp,
+        &id,
+        &owner.id,
+        &epoch,
+        state,
+        Some(reply.clone()),
+        Some(event),
+    )
+    .await
+    .is_err()
+    {
+        let _ = finish(
+            store,
+            &peer_fp,
+            &id,
+            &owner.id,
+            &epoch,
+            "ambiguous",
+            None,
+            None,
+        )
+        .await;
+        return Ok(ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false));
+    }
+    Ok(reply)
+}
+
+fn cap_outcome(kind: ShareResultKind, body: Vec<u8>) -> ShareReply {
+    if body.len() > SHARE_RESULT_BODY_MAX {
+        ShareReply::error(ERR_SHARE_OUTCOME_WITHHELD, false)
+    } else {
+        ShareReply {
+            kind,
+            body,
+            never_ran: false,
+        }
+    }
+}
+
+fn audit(
+    peer: &str,
+    id: &str,
+    attempt: u64,
+    module: &str,
+    method: &str,
+    decision: &str,
+    reply: Option<&ShareReply>,
+    duration_ms: u64,
+) -> AuditEvent {
+    AuditEvent {
+        ts_unix_ms: unix_now_ms(),
+        peer_fingerprint: peer.into(),
+        incarnation: id.into(),
+        seq: attempt,
+        module: module.into(),
+        tool: method.into(),
+        decision: decision.into(),
+        outcome: reply.map(|reply| reply.kind.as_str().into()),
+        duration_ms: Some(duration_ms),
+        detail: None,
+    }
+}
+
+async fn finish(
+    store: Arc<FedStore>,
+    peer: &str,
+    id: &str,
+    owner: &str,
+    epoch: &str,
+    state: &'static str,
+    reply: Option<ShareReply>,
+    audit: Option<AuditEvent>,
+) -> Result<(), ()> {
+    let (peer, id, owner, epoch) = (
+        peer.to_string(),
+        id.to_string(),
+        owner.to_string(),
+        epoch.to_string(),
+    );
+    let deadline = std::time::Instant::now() + SHARE_STORE_BOUND;
+    match tokio::time::timeout(
+        SHARE_STORE_BOUND,
+        tokio::task::spawn_blocking(move || {
+            store.share_finish(
+                &peer,
+                &id,
+                &owner,
+                &epoch,
+                state,
+                reply.as_ref(),
+                unix_now_ms(),
+                deadline,
+                audit.as_ref(),
+            )
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(()))) => Ok(()),
+        _ => Err(()),
+    }
+}
