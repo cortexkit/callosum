@@ -1199,7 +1199,9 @@ Tunnel, carrier, transition time and live subscription count use the same
 absent without an active session. A roster-only peer without a runtime reports
 `closed:not_running`, transition time `0` (no recorded transition), no carrier,
 and zero subscriptions. `since_unix_ms` is the live tunnel transition time, not a
-pairing date; the roster does not persist a per-peer pairing timestamp.
+pairing date; the roster does not persist a per-peer pairing timestamp, so
+`paired_at_unix_ms` is not included. A ceremony counter is not a wall-clock
+time, and QR-only audit history is not a durable date for every pairing.
 `last_seen_unix_ms` is null until the session driver
 authenticates a nonempty inbound record; it updates even when that record's
 plaintext ends partway through a Fed frame, excludes idle/outbound/empty/rejected
@@ -1207,11 +1209,18 @@ records, and survives reconnects and tunnel
 state changes in memory. It is not persisted across process restarts.
 
 `self.listen_addr` is the actual bound socket (null without a listener), and
-`lan_addrs` comes from the existing candidate-advertisement watch. In this reply
-only, addresses on the OS-reported default-route interface come first; all other
-addresses retain their existing order. If the default route or its interface
-cannot be read, the existing order is preserved. This presentation order does
-not change candidate advertisement or mDNS publication. Rendezvous and WAN
+`self.lan_addrs` comes from the existing candidate-advertisement watch. The
+background candidate scan caches this presentation order alongside the
+published candidates; the request reads that snapshot without interface or
+route I/O and releases its watch borrow before building the reply. In this
+reply only, addresses on the OS-reported default-route interface come first
+(`route -n get default` on macOS; the netlink default route on Linux), preserving
+the existing order within both groups. Linux prefers an IPv4 default, falling
+back to IPv6 on IPv6-only hosts; the lowest route metric wins within a family.
+If the default route or its interface cannot be read, the existing order is
+preserved. Route-only changes refresh the cached order on the next successful
+scan without republishing cloud candidates or mDNS. This presentation order
+does not change advertised addresses or their order. Rendezvous and WAN
 values preserve health's JSON types. `watch_ops_offered` counts management
 queries marked `watch` in the current local catalog; it is omitted when no
 successful catalog is available, rather than inventing a zero. There is no

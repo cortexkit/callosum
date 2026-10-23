@@ -4,6 +4,15 @@ use std::{net::SocketAddr, sync::Arc};
 use subc_client_rs::HandlerOutcome;
 use subc_protocol::Principal;
 
+/// Copy the published snapshot before building the reply, releasing the watch
+/// borrow so inventory work cannot hold up the address publisher.
+pub fn lan_addrs_from_candidates(
+    updates: &tokio::sync::watch::Receiver<crate::rdv_control::CandidateSet>,
+) -> Vec<String> {
+    let snapshot = updates.borrow().clone();
+    snapshot.devices_read_lan_addrs()
+}
+
 /// Serve the local operator inventory using the daemon-stamped caller.
 pub async fn handle_value(
     runtime: Option<&Arc<RendezvousRuntime>>,
