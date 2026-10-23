@@ -165,7 +165,8 @@ fn a_std_exclusive_lock_blocks_both_daemon_lease_kinds() {
 
 /// Callosum's own probe, not just the std primitive: a trust export next to a
 /// lease a daemon holds must refuse with the "held by a daemon" message rather
-/// than a generic lock error, and must stop refusing once the lease is gone.
+/// than a generic lock error, and must no longer refuse because of that lease
+/// once it is released.
 #[test]
 fn trust_export_reports_a_daemon_lease_as_held() {
     let temp = TempDir::new("trust-export");
