@@ -19,24 +19,24 @@ fn main() {
     let manifest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let lock_path = workspace_lock_path(&manifest_dir).expect("workspace Cargo.lock must exist");
-    let dot_git = find_dot_git(&manifest_dir);
-    let head = dot_git.as_deref().and_then(resolve_head);
+    let root = workspace_root(&lock_path);
+    let dot_git = find_dot_git(&manifest_dir, &root);
+    let git_dir = dot_git.as_deref().and_then(resolve_git_dir);
+    let head = dot_git.as_deref().and_then(resolve_head).or_else(|| {
+        git_dir
+            .as_deref()
+            .and_then(|git_dir| head_from_git(&root, git_dir))
+    });
 
-    if let Some(git_dir) = dot_git.as_deref().and_then(resolve_git_dir) {
-        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
-    }
-    if let Some(ref_path) = head
-        .as_ref()
-        .and_then(|resolution| resolution.ref_path.as_deref())
-    {
-        println!("cargo:rerun-if-changed={}", ref_path.display());
+    if let Some(git_dir) = git_dir.as_deref() {
+        for path in git_watch_paths(git_dir, head.as_ref()) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
     println!("cargo:rerun-if-changed={}", lock_path.display());
-    let root = workspace_root(&lock_path);
     let inputs = binary_inputs(&root);
     for input in &inputs {
-        let path = root.join(input);
-        if path.exists() {
+        if let Some(path) = input_watch_path(&root, input) {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
@@ -53,16 +53,11 @@ fn main() {
     // an unavailable Git answer is unknown, never a guessed clean checkout.
     let tree_state = match dot_git.as_deref() {
         None => "no_git_dir",
-        Some(_) => {
-            if let Some(git_dir) = dot_git.as_deref().and_then(resolve_git_dir) {
-                println!("cargo:rerun-if-changed={}", git_dir.join("index").display());
-            }
-            match git_tree_state(&root, &inputs) {
-                Some(true) => "clean",
-                Some(false) => "dirty",
-                None => "unknown",
-            }
-        }
+        Some(_) => match git_tree_state(&root, &inputs) {
+            Some(true) => "clean",
+            Some(false) => "dirty",
+            None => "unknown",
+        },
     };
     println!("cargo:rustc-env=CK_CALLOSUM_BUILD_TREE_STATE={tree_state}");
     println!(
@@ -78,6 +73,14 @@ fn workspace_root(lock_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Files outside any crate's `src` that production code reads at compile time
+/// through `include_str!`/`include_bytes!`, relative to the workspace root.
+/// Editing one changes the binary as much as editing `src` does.
+const PRODUCTION_INCLUDES: &[&str] = &[
+    // The pairing word list, read by fed-core's `pairing` module.
+    "test-vectors/fed-pairing-v1/bip39-english.txt",
+];
+
 /// Production inputs for the workspace's crates. Integration tests live outside
 /// `src` and do not affect the deployed binary's provenance.
 fn binary_inputs(root: &Path) -> Vec<PathBuf> {
@@ -86,6 +89,7 @@ fn binary_inputs(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("Cargo.lock"),
         PathBuf::from(".cargo/config.toml"),
     ];
+    inputs.extend(PRODUCTION_INCLUDES.iter().map(PathBuf::from));
     let mut crates: Vec<_> = std::fs::read_dir(root.join("crates"))
         .expect("workspace crates directory must be readable")
         .map(|entry| {
@@ -105,11 +109,78 @@ fn binary_inputs(root: &Path) -> Vec<PathBuf> {
     inputs
 }
 
+/// The path to watch for one production input, relative to `root`.
+///
+/// An input that exists is watched itself. Cargo reruns a build script on
+/// every build while a watched path is missing, so a missing optional input
+/// (a crate without `build.rs`, for example) is not watched directly; its
+/// nearest existing parent directory is, so creating the file reruns this
+/// script. Cargo watches a directory by scanning everything under it, so the
+/// workspace root is never watched this way: `target/` is under it, and every
+/// build would rerun the script. A missing input whose only existing parent
+/// is the root is therefore not watched until a later rerun finds it.
+fn input_watch_path(root: &Path, input: &Path) -> Option<PathBuf> {
+    let path = root.join(input);
+    if path.exists() {
+        return Some(path);
+    }
+    input
+        .ancestors()
+        .skip(1)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| root.join(parent))
+        .find(|parent| parent.is_dir())
+}
+
+/// The Git files whose change means the stamped commit may be stale.
+///
+/// HEAD and the file its branch was read from cover a checkout and a commit
+/// on a loose branch. A commit on a branch that was read from `packed-refs`
+/// writes a new loose ref file instead, which did not exist to be watched,
+/// so the HEAD reflog is watched too: Git appends to it on every commit,
+/// checkout and reset in this working tree. The index is watched only when
+/// there is no reflog, because tools rewrite it constantly (any `git status`
+/// may refresh it), and each rewrite would rerun this script and rebuild the
+/// crate.
+fn git_watch_paths(git_dir: &Path, head: Option<&HeadResolution>) -> Vec<PathBuf> {
+    let mut paths = vec![git_dir.join("HEAD")];
+    if let Some(ref_path) = head.and_then(|resolution| resolution.ref_path.clone()) {
+        paths.push(ref_path);
+    }
+    let reflog = git_dir.join("logs").join("HEAD");
+    if reflog.is_file() {
+        paths.push(reflog);
+    } else {
+        paths.push(git_dir.join("index"));
+    }
+    paths
+}
+
+/// Ask Git for HEAD's commit when reading the repository files directly did
+/// not resolve it, as with a ref stored in a format this script does not
+/// read (a symbolic ref chain, or the reftable format).
+fn head_from_git(root: &Path, git_dir: &Path) -> Option<HeadResolution> {
+    let output = std::process::Command::new("git")
+        .args(["--no-optional-locks", "rev-parse", "--verify", "-q", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let revision = canonical_sha(std::str::from_utf8(&output.stdout).ok()?.trim())?;
+    Some(HeadResolution {
+        revision,
+        head_path: git_dir.join("HEAD"),
+        ref_path: None,
+    })
+}
+
 /// `Some(true)` when the production inputs match HEAD, `Some(false)` when they
 /// differ, `None` when Git cannot answer. Plain `git status` may rewrite
 /// `.git/index` to refresh its cached file stats; `--no-optional-locks` stops
-/// that. Cargo reruns this script when the index's mtime changes, so a
-/// rewrite here would trigger a rebuild on every build.
+/// that. A rewrite of the index would also rerun this script wherever the
+/// index is watched (see `git_watch_paths`), and so rebuild the crate.
 fn git_tree_state(root: &Path, inputs: &[PathBuf]) -> Option<bool> {
     let output = std::process::Command::new("git")
         .args([
@@ -151,9 +222,14 @@ fn workspace_lock_path(start: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn find_dot_git(start: &Path) -> Option<PathBuf> {
+/// The `.git` of the checkout that holds the workspace. The search stops at
+/// the workspace root: a `.git` above it belongs to some other repository
+/// (a home directory kept in Git, say), whose commit says nothing about this
+/// source.
+fn find_dot_git(start: &Path, root: &Path) -> Option<PathBuf> {
     start
         .ancestors()
+        .take_while(|directory| directory.starts_with(root))
         .map(|directory| directory.join(".git"))
         .find(|candidate| candidate.exists())
 }
@@ -243,6 +319,9 @@ fn read_sha(path: &Path) -> Option<String> {
     canonical_sha(std::fs::read_to_string(path).ok()?.trim())
 }
 
+/// A full lowercase SHA-1 commit id. A SHA-256 repository's 64-character ids
+/// are refused on purpose: subc's manifest provenance accepts only the
+/// 40-character form, and the module would refuse to start with any other.
 fn canonical_sha(value: &str) -> Option<String> {
     (value.len() == 40
         && value
@@ -314,6 +393,11 @@ mod tests {
             "crates/example/tests/integration.rs",
         ] {
             std::fs::write(root.0.join(path), "baseline\n").unwrap();
+        }
+        for include in PRODUCTION_INCLUDES {
+            let path = root.0.join(include);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "baseline\n").unwrap();
         }
         git(&root.0, &["init", "-q"]);
         git(&root.0, &["add", "."]);
@@ -476,5 +560,202 @@ mod tests {
             resolved.ref_path,
             Some(common.canonicalize().unwrap().join("refs/heads/topic"))
         );
+    }
+
+    fn git_output(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn an_edited_production_include_dirties_the_tree() {
+        let (root, inputs) = repository();
+        for include in PRODUCTION_INCLUDES {
+            assert!(
+                inputs.contains(&PathBuf::from(include)),
+                "{include} is not a binary input"
+            );
+            assert_eq!(git_tree_state(&root.0, &inputs), Some(true));
+            std::fs::write(root.0.join(include), "changed").unwrap();
+            assert_eq!(
+                git_tree_state(&root.0, &inputs),
+                Some(false),
+                "an edit to {include} left the tree clean"
+            );
+            git(&root.0, &["checkout", "--", include]);
+        }
+    }
+
+    /// The word list really is read by production code from the path listed
+    /// as a production include, so moving either one turns this red.
+    #[test]
+    fn the_pairing_word_list_include_matches_the_listed_path() {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = crate_dir.parent().unwrap().parent().unwrap();
+        let word_list = "test-vectors/fed-pairing-v1/bip39-english.txt";
+        assert!(PRODUCTION_INCLUDES.contains(&word_list));
+        assert!(root.join(word_list).is_file());
+        let pairing = std::fs::read_to_string(root.join("crates/fed-core/src/pairing/mod.rs"))
+            .expect("fed-core's pairing module is readable");
+        assert!(
+            pairing.contains(&format!("include_str!(\"../../../../{word_list}\")")),
+            "fed-core's pairing module no longer includes {word_list}"
+        );
+    }
+
+    #[test]
+    fn a_missing_input_is_watched_through_its_nearest_parent_below_the_root() {
+        let root = TempDir::new("watch-missing");
+        std::fs::create_dir_all(root.0.join("crates/example/src")).unwrap();
+        std::fs::write(root.0.join("crates/example/src/lib.rs"), "").unwrap();
+
+        assert_eq!(
+            input_watch_path(&root.0, Path::new("crates/example/src")),
+            Some(root.0.join("crates/example/src")),
+            "an existing input is watched itself"
+        );
+        assert_eq!(
+            input_watch_path(&root.0, Path::new("crates/example/build.rs")),
+            Some(root.0.join("crates/example")),
+            "a missing build script is watched through its crate directory"
+        );
+        assert_eq!(
+            input_watch_path(&root.0, Path::new(".cargo/config.toml")),
+            None,
+            "the workspace root is never watched"
+        );
+        std::fs::create_dir_all(root.0.join(".cargo")).unwrap();
+        assert_eq!(
+            input_watch_path(&root.0, Path::new(".cargo/config.toml")),
+            Some(root.0.join(".cargo")),
+        );
+    }
+
+    #[test]
+    fn the_reflog_is_watched_instead_of_the_index() {
+        let root = TempDir::new("watch-git");
+        let git_dir = root.0.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let packed = HeadResolution {
+            revision: PACKED_SHA.to_string(),
+            head_path: git_dir.join("HEAD"),
+            ref_path: Some(git_dir.join("packed-refs")),
+        };
+
+        // Without a reflog the index is the only file a commit on a packed
+        // branch is sure to touch, so it stays watched.
+        assert_eq!(
+            git_watch_paths(&git_dir, Some(&packed)),
+            [
+                git_dir.join("HEAD"),
+                git_dir.join("packed-refs"),
+                git_dir.join("index"),
+            ]
+        );
+
+        std::fs::create_dir_all(git_dir.join("logs")).unwrap();
+        std::fs::write(git_dir.join("logs/HEAD"), "").unwrap();
+        assert_eq!(
+            git_watch_paths(&git_dir, Some(&packed)),
+            [
+                git_dir.join("HEAD"),
+                git_dir.join("packed-refs"),
+                git_dir.join("logs/HEAD"),
+            ]
+        );
+        assert_eq!(
+            git_watch_paths(&git_dir, None),
+            [git_dir.join("HEAD"), git_dir.join("logs/HEAD")]
+        );
+    }
+
+    #[test]
+    fn a_commit_on_a_packed_branch_appends_to_the_watched_reflog() {
+        let (root, _) = repository();
+        git(&root.0, &["pack-refs", "--all"]);
+        let dot_git = root.0.join(".git");
+        let head = resolve_head(&dot_git).unwrap();
+        assert_eq!(head.ref_path, Some(dot_git.join("packed-refs")));
+        let watched = git_watch_paths(&dot_git, Some(&head));
+        let reflog = dot_git.join("logs/HEAD");
+        assert!(watched.contains(&reflog), "{watched:?}");
+
+        let before = std::fs::read(&reflog).unwrap();
+        std::fs::write(root.0.join("Cargo.toml"), "next\n").unwrap();
+        git(&root.0, &["add", "Cargo.toml"]);
+        git(
+            &root.0,
+            &[
+                "-c",
+                "user.name=Build Test",
+                "-c",
+                "user.email=build@example.invalid",
+                "commit",
+                "-qm",
+                "next",
+            ],
+        );
+        assert_ne!(
+            std::fs::read(&reflog).unwrap(),
+            before,
+            "the commit did not touch any watched Git file"
+        );
+        assert_ne!(resolve_head(&dot_git).unwrap().revision, head.revision);
+    }
+
+    #[test]
+    fn the_git_search_stops_at_the_workspace_root() {
+        let outer = TempDir::new("enclosing-repository");
+        std::fs::create_dir_all(outer.0.join(".git")).unwrap();
+        let root = outer.0.join("workspace");
+        let crate_dir = root.join("crates/example");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+
+        assert_eq!(
+            find_dot_git(&crate_dir, &root),
+            None,
+            "a .git above the workspace belongs to another repository"
+        );
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        assert_eq!(find_dot_git(&crate_dir, &root), Some(root.join(".git")));
+    }
+
+    #[test]
+    fn git_resolves_a_head_the_file_reader_cannot() {
+        let (root, _) = repository();
+        git(&root.0, &["branch", "-M", "main"]);
+        // HEAD -> alias -> main: the alias file holds another `ref:` line,
+        // which the direct reader does not follow.
+        git(
+            &root.0,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+        );
+        git(&root.0, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+        let dot_git = root.0.join(".git");
+        assert_eq!(resolve_head(&dot_git), None);
+
+        let resolved = head_from_git(&root.0, &dot_git).expect("git resolves HEAD");
+        assert_eq!(
+            resolved.revision,
+            git_output(&root.0, &["rev-parse", "main"])
+        );
+        assert_eq!(resolved.ref_path, None);
+    }
+
+    #[test]
+    fn only_a_full_sha1_commit_id_is_stamped() {
+        assert_eq!(canonical_sha(LOOSE_SHA), Some(LOOSE_SHA.to_string()));
+        assert_eq!(canonical_sha(&"a".repeat(64)), None);
+        assert_eq!(canonical_sha(&"A".repeat(40)), None);
+        assert_eq!(canonical_sha(&"a".repeat(39)), None);
     }
 }

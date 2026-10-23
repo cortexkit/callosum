@@ -420,6 +420,50 @@ fn map_concurrency(c: &Concurrency) -> WireConcurrency {
     }
 }
 
+/// How much parallelism a concurrency value allows, least first: `Serial`
+/// allows one call at a time in order, `ModuleManaged` allows concurrent calls
+/// that the module orders itself, `StatelessParallel` promises no ordering.
+fn concurrency_rank(concurrency: WireConcurrency) -> u8 {
+    match concurrency {
+        WireConcurrency::Serial => 0,
+        WireConcurrency::ModuleManaged => 1,
+        WireConcurrency::StatelessParallel => 2,
+    }
+}
+
+/// Fold one more role's concurrency into a surface's, keeping the strictest
+/// and warning when two roles of the same kind disagree.
+fn merge_role_concurrency(
+    module_id: &str,
+    surface: &str,
+    merged: Option<WireConcurrency>,
+    role: WireConcurrency,
+) -> WireConcurrency {
+    let Some(merged) = merged else {
+        return role;
+    };
+    if merged == role {
+        return merged;
+    }
+    let strictest = if concurrency_rank(role) < concurrency_rank(merged) {
+        role
+    } else {
+        merged
+    };
+    tracing::warn!(target: "subc",
+        "module {module_id} declares {surface} roles with different concurrency \
+         ({merged:?} and {role:?}); peers are shown the stricter {strictest:?}"
+    );
+    strictest
+}
+
+fn warn_duplicate_role_entry(module_id: &str, kind: &str, name: &str) {
+    tracing::warn!(target: "subc",
+        "module {module_id} declares the {kind} {name} in more than one role; \
+         peers are shown the first declaration"
+    );
+}
+
 fn map_execution_mode(m: ExecutionMode) -> WireExecutionMode {
     match m {
         ExecutionMode::Pure => WireExecutionMode::Pure,
@@ -463,10 +507,18 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         .iter()
         .map(|(op, delivery)| (op.clone(), delivery.wire_name().to_string()))
         .collect();
-    let mut concurrency = None;
-    let mut tools = Vec::new();
-    let mut management = None;
-    let mut management_concurrency = WireConcurrency::Serial;
+    // subc accepts a manifest that declares more than one role of the same
+    // kind, and `catalog.list` reports every one of them. All of them are
+    // merged here: keeping only the last would hide the tools or operations
+    // of the others from peers. A name declared twice keeps its first
+    // declaration. Concurrency is one value per surface on the wire, so roles
+    // that disagree advertise the strictest of their values; a peer then
+    // never sends more parallel calls than any of the roles allows.
+    let mut concurrency: Option<WireConcurrency> = None;
+    let mut tools: Vec<LocalTool> = Vec::new();
+    let mut management_concurrency: Option<WireConcurrency> = None;
+    let mut operations: Vec<ManagementOp> = Vec::new();
+    let mut management_schema: Option<serde_json::Value> = None;
 
     for role in entry.roles {
         match role {
@@ -475,41 +527,75 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
                 concurrency: role_concurrency,
                 ..
             } => {
-                let mapped_tools: Vec<LocalTool> = role_tools
-                    .into_iter()
-                    .map(|tool| LocalTool {
+                if role_tools.is_empty() {
+                    continue;
+                }
+                concurrency = Some(merge_role_concurrency(
+                    &module_id,
+                    "tool",
+                    concurrency,
+                    map_concurrency(&role_concurrency),
+                ));
+                for tool in role_tools {
+                    if tools.iter().any(|known| known.name == tool.name) {
+                        warn_duplicate_role_entry(&module_id, "tool", &tool.name);
+                        continue;
+                    }
+                    tools.push(LocalTool {
                         name: tool.name,
                         description: tool.description,
                         execution_mode: map_execution_mode(tool.execution_mode),
                         schema: tool.schema,
-                    })
-                    .collect();
-                concurrency =
-                    (!mapped_tools.is_empty()).then(|| map_concurrency(&role_concurrency));
-                tools = mapped_tools;
+                    });
+                }
             }
             ProviderRole::ManagementSurface {
-                operations,
+                operations: role_operations,
                 config_schema,
                 concurrency: role_concurrency,
                 ..
             } => {
-                management_concurrency = map_concurrency(&role_concurrency);
-                let mapped_ops: Vec<ManagementOp> = operations
-                    .into_iter()
-                    .map(|operation| ManagementOp {
+                management_concurrency = Some(merge_role_concurrency(
+                    &module_id,
+                    "management",
+                    management_concurrency,
+                    map_concurrency(&role_concurrency),
+                ));
+                if role_operations.is_empty() {
+                    continue;
+                }
+                match &management_schema {
+                    None => management_schema = Some(config_schema),
+                    Some(first) if *first != config_schema => tracing::warn!(target: "subc",
+                        "module {module_id} declares management roles with different config \
+                         schemas; peers are shown the first one"
+                    ),
+                    Some(_) => {}
+                }
+                for operation in role_operations {
+                    if operations.iter().any(|known| known.name == operation.name) {
+                        warn_duplicate_role_entry(
+                            &module_id,
+                            "management operation",
+                            &operation.name,
+                        );
+                        continue;
+                    }
+                    operations.push(ManagementOp {
                         name: operation.name,
                         kind: map_operation_kind(operation.kind),
-                    })
-                    .collect();
-                management = (!mapped_ops.is_empty()).then_some(ManagementSurface {
-                    operations: mapped_ops,
-                    config_schema,
-                });
+                    });
+                }
             }
             ProviderRole::PipelineStage { .. } | ProviderRole::InternalService { .. } => {}
         }
     }
+
+    let management = management_schema.map(|config_schema| ManagementSurface {
+        operations,
+        config_schema,
+    });
+    let management_concurrency = management_concurrency.unwrap_or(WireConcurrency::Serial);
 
     if tools.is_empty() && management.is_none() {
         return None;
@@ -562,18 +648,14 @@ pub struct PeerDispatch {
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
     data_dir: std::path::PathBuf,
-    #[cfg(not(test))]
-    consumer: SubcConsumer,
-    #[cfg(test)]
+    /// Always `Some` once [`Self::connect`] has returned; only the test
+    /// build's [`Self::disconnected`] holds `None`. Keeping the one type in
+    /// both builds means every caller handles a missing consumer the same
+    /// way, through [`Self::consumer`], instead of a test-only branch beside
+    /// a production one.
     consumer: Option<SubcConsumer>,
     #[cfg(test)]
-    dispatched_calls: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
-    dispatched_identities: std::sync::Mutex<Vec<BindIdentity>>,
-    #[cfg(test)]
-    scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
-    #[cfg(test)]
-    dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    test_hooks: DispatchTestHooks,
     /// Routes ended that callosum knows about: watch routes it closed itself,
     /// and the daemon's `route.closing` / `route.closed` notices. Frames still
     /// in flight when a route ends reach the SDK after it let the route go,
@@ -796,12 +878,9 @@ impl ConsumerDispatchShared {
     /// buffer would let a burst sit unlogged; overflow is counted by the SDK
     /// and surfaces through the existing dropped-frame report.
     pub fn spawn_control_push_logger(self: &Arc<Self>) {
-        #[cfg(test)]
-        let Some(consumer) = self.consumer.as_ref() else {
+        let Some(consumer) = self.consumer() else {
             return;
         };
-        #[cfg(not(test))]
-        let consumer = &self.consumer;
         let mut pushes = consumer.control_pushes(16);
         let route_endings = Arc::clone(&self.route_endings);
         tokio::spawn(async move {
@@ -832,12 +911,9 @@ impl ConsumerDispatchShared {
     /// a disconnected dispatch has received no frames, so zero is the true
     /// count rather than a stand-in for "unknown".
     pub fn dropped_frame_counts(&self) -> DroppedFrameCounts {
-        #[cfg(test)]
-        let Some(consumer) = self.consumer.as_ref() else {
+        let Some(consumer) = self.consumer() else {
             return DroppedFrameCounts::default();
         };
-        #[cfg(not(test))]
-        let consumer = &self.consumer;
         DroppedFrameCounts {
             route_frames: consumer.dropped_route_frames(),
             pushes_no_receiver: consumer.pushes_dropped_no_receiver(),
@@ -850,21 +926,24 @@ impl ConsumerDispatchShared {
     ///
     /// This deliberately has no cache or retry wrapper: if the route drops,
     /// the caller must repeat admission and supply a fresh package.
+    ///
+    /// Only [`PeerDispatch::open_route_with_admission_facts`] calls this, and
+    /// nothing in production calls that yet, on purpose: both serve the
+    /// organization-account routes (calls admitted on an account's grant
+    /// rather than a pairing), which are built but deliberately not wired up.
+    /// They are kept for when those routes are switched on.
     pub async fn open_route_with_admission_facts(
         &self,
         target: RouteTarget,
         identity: BindIdentity,
         facts: serde_json::Value,
     ) -> Result<RouteHandle, CallError> {
-        #[cfg(test)]
-        let Some(consumer) = self.consumer.as_ref() else {
+        let Some(consumer) = self.consumer() else {
             return Err(CallError::NotSent(Box::new(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
-                "test consumer is disconnected",
+                CONSUMER_NOT_CONNECTED,
             ))));
         };
-        #[cfg(not(test))]
-        let consumer = &self.consumer;
         consumer
             .open_route_with_admission_facts(target, identity, facts)
             .await
@@ -878,20 +957,61 @@ impl ConsumerDispatchShared {
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
-            #[cfg(not(test))]
-            consumer,
-            #[cfg(test)]
             consumer: Some(consumer),
             #[cfg(test)]
-            dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
-            dispatched_identities: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            scripted_outcome: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            dispatch_gate: std::sync::Mutex::new(None),
+            test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }))
+    }
+
+    /// The live consumer, or `None` for the test build's disconnected
+    /// dispatch. A `None` here means nothing was sent, so each caller answers
+    /// it with its own "not sent" result.
+    fn consumer(&self) -> Option<&SubcConsumer> {
+        self.consumer.as_ref()
+    }
+}
+
+/// The message of every "not sent" answer given for a missing consumer.
+const CONSUMER_NOT_CONNECTED: &str = "the subc consumer is not connected";
+
+/// Test-only controls over [`PeerDispatch::call`]: a record of each dispatch
+/// and its identity, an optional gate that holds dispatches until the test
+/// releases them, and an optional scripted outcome returned in place of a
+/// real call.
+#[cfg(test)]
+#[derive(Default)]
+struct DispatchTestHooks {
+    dispatched_calls: std::sync::atomic::AtomicUsize,
+    dispatched_identities: std::sync::Mutex<Vec<BindIdentity>>,
+    scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
+    dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+}
+
+#[cfg(test)]
+impl DispatchTestHooks {
+    /// Record one dispatch, wait at the gate if one is set, and return the
+    /// scripted outcome if one is set.
+    async fn before_dispatch(&self, identity: &BindIdentity) -> Option<DispatchOutcome> {
+        self.dispatched_identities
+            .lock()
+            .unwrap()
+            .push(identity.clone());
+        self.dispatched_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self
+            .dispatch_gate
+            .lock()
+            .expect("dispatch gate lock poisoned")
+            .clone();
+        if let Some(gate) = gate {
+            let permit = gate.acquire().await.expect("dispatch gate closed");
+            permit.forget();
+        }
+        self.scripted_outcome
+            .lock()
+            .expect("scripted dispatch lock poisoned")
+            .clone()
     }
 }
 
@@ -901,16 +1021,14 @@ impl ConsumerDispatchShared {
         Arc::new(Self {
             data_dir: std::env::temp_dir(),
             consumer: None,
-            dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            dispatched_identities: std::sync::Mutex::new(Vec::new()),
-            scripted_outcome: std::sync::Mutex::new(None),
-            dispatch_gate: std::sync::Mutex::new(None),
+            test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
     pub(crate) fn set_scripted_outcome(&self, outcome: DispatchOutcome) {
         *self
+            .test_hooks
             .scripted_outcome
             .lock()
             .expect("scripted dispatch lock poisoned") = Some(outcome);
@@ -919,6 +1037,7 @@ impl ConsumerDispatchShared {
     pub(crate) fn gate_dispatches(&self) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *self
+            .test_hooks
             .dispatch_gate
             .lock()
             .expect("dispatch gate lock poisoned") = Some(Arc::clone(&gate));
@@ -926,16 +1045,22 @@ impl ConsumerDispatchShared {
     }
 
     pub(crate) fn dispatched_calls(&self) -> usize {
-        self.dispatched_calls
+        self.test_hooks
+            .dispatched_calls
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn dispatched_identities(&self) -> Vec<BindIdentity> {
-        self.dispatched_identities.lock().unwrap().clone()
+        self.test_hooks
+            .dispatched_identities
+            .lock()
+            .unwrap()
+            .clone()
     }
 }
 
 impl PeerDispatch {
+    #[cfg(test)]
     pub fn new(inner: Arc<ConsumerDispatchShared>, identity: BindIdentity) -> Self {
         Self::with_identity_provider(inner, Arc::new(move || identity.clone()))
     }
@@ -953,6 +1078,9 @@ impl PeerDispatch {
 
     /// Bind one admitted route. The returned handle is permanently tied to the
     /// current subc connection and is never put through the managed cache.
+    ///
+    /// Kept for the organization-account routes, which are deliberately not
+    /// wired up yet; nothing in production calls this.
     pub async fn open_route_with_admission_facts(
         &self,
         target: RouteTarget,
@@ -1068,12 +1196,9 @@ impl ConsumerDispatchShared {
         identity: BindIdentity,
         request: Vec<u8>,
     ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
-        #[cfg(test)]
-        let Some(consumer) = self.consumer.as_ref() else {
-            return Err("test consumer is disconnected".to_string());
+        let Some(consumer) = self.consumer() else {
+            return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
-        #[cfg(not(test))]
-        let consumer = &self.consumer;
         let subscription = consumer
             .subscribe(
                 RouteTarget::ManagementSurface {
@@ -1097,12 +1222,9 @@ impl ConsumerDispatchShared {
         // route is gone is counted no earlier than the ending that explains it.
         self.route_endings
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(test)]
-        let Some(consumer) = self.consumer.as_ref() else {
+        let Some(consumer) = self.consumer() else {
             return;
         };
-        #[cfg(not(test))]
-        let consumer = &self.consumer;
         consumer
             .close_route(
                 RouteTarget::ManagementSurface {
@@ -1126,12 +1248,9 @@ fn own_key_bind_identity(data_dir: &Path) -> BindIdentity {
 #[async_trait::async_trait]
 impl LocalVaultWatch for ConsumerDispatchShared {
     async fn subscribe_own_key_watch(&self) -> Result<Box<dyn VaultWatch>, String> {
-        #[cfg(test)]
-        let Some(consumer) = self.consumer.as_ref() else {
-            return Err("test consumer is disconnected".to_string());
+        let Some(consumer) = self.consumer() else {
+            return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
-        #[cfg(not(test))]
-        let consumer = &self.consumer;
         let subscription = consumer
             .subscribe(
                 RouteTarget::ManagementSurface {
@@ -1206,12 +1325,9 @@ impl LocalManagementCall for ConsumerDispatchShared {
         body: Vec<u8>,
         deadline: Duration,
     ) -> Result<Vec<u8>, String> {
-        #[cfg(test)]
-        let Some(consumer) = self.consumer.as_ref() else {
-            return Err("test consumer is disconnected".to_string());
+        let Some(consumer) = self.consumer() else {
+            return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
-        #[cfg(not(test))]
-        let consumer = &self.consumer;
         let target = RouteTarget::ManagementSurface {
             module_id: module_id.to_string(),
         };
@@ -1501,12 +1617,6 @@ impl LocalDispatch for PeerDispatch {
         body: Vec<u8>,
     ) -> DispatchOutcome {
         let identity = (self.identity)();
-        #[cfg(test)]
-        self.inner
-            .dispatched_identities
-            .lock()
-            .unwrap()
-            .push(identity.clone());
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -1524,37 +1634,13 @@ impl LocalDispatch for PeerDispatch {
             ..CallOptions::default()
         };
         #[cfg(test)]
-        self.inner
-            .dispatched_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(test)]
-        let dispatch_gate = self
-            .inner
-            .dispatch_gate
-            .lock()
-            .expect("dispatch gate lock poisoned")
-            .clone();
-        #[cfg(test)]
-        if let Some(gate) = dispatch_gate {
-            let permit = gate.acquire().await.expect("dispatch gate closed");
-            permit.forget();
-        }
-        #[cfg(test)]
-        if let Some(outcome) = self
-            .inner
-            .scripted_outcome
-            .lock()
-            .expect("scripted dispatch lock poisoned")
-            .clone()
-        {
+        if let Some(outcome) = self.inner.test_hooks.before_dispatch(&identity).await {
             return outcome;
         }
-        #[cfg(test)]
-        let Some(consumer) = self.inner.consumer.as_ref() else {
-            return DispatchOutcome::Unavailable("test dispatch is disconnected".to_string(), None);
+        let Some(consumer) = self.inner.consumer() else {
+            // Nothing was sent, so the module cannot have run the call.
+            return DispatchOutcome::Unavailable(CONSUMER_NOT_CONNECTED.to_string(), None);
         };
-        #[cfg(not(test))]
-        let consumer = &self.inner.consumer;
         let (cancel, reply) = consumer.call_cancellable(target, identity, body, opts);
         // The handle stays findable for exactly as long as this call can
         // still be cancelled: the SDK sends nothing for a call whose reply
@@ -2848,3 +2934,7 @@ mod tests {
 #[cfg(test)]
 #[path = "subc_project_root_tests.rs"]
 mod project_root_tests;
+
+#[cfg(test)]
+#[path = "subc_role_merge_tests.rs"]
+mod role_merge_tests;
