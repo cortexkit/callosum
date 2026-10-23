@@ -419,7 +419,10 @@ async fn foreign_then_legitimate_preserves_window() {
     );
     let mut phone = Phone::dial(&fixture, addr).await;
     fixture.pending(id).await;
-    assert!(qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap());
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
     phone.result(&fed_core::pairing::granted_frame()).await;
     assert!(crate::rdv_control::test_records_since(log_mark)
         .iter()
@@ -477,7 +480,10 @@ async fn granted_requires_committed_roster() {
             .is_err(),
         "no grant may be sent before the roster commit"
     );
-    assert!(qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap());
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
     phone.result(&fed_core::pairing::granted_frame()).await;
     let roster = fixture
         .store
@@ -574,7 +580,10 @@ async fn quarantine_drops_phone_frames_without_routing_or_extending_deadline() {
         claimed_at,
         "stray frames cannot move the deadline"
     );
-    assert!(qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap());
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
     phone.result(&fed_core::pairing::granted_frame()).await;
     shutdown.cancel();
     task.await.unwrap();
@@ -590,13 +599,11 @@ async fn pairing_terminal_byes_and_replacement() {
         fixture.pending(id).await;
         match outcome {
             "declined" => qr_cli_decline(&fixture.path, id, now_ms()).unwrap(),
-            "words_mismatch" => assert!(!qr_cli_confirm(
-                &fixture.path,
-                id,
-                "wrong four confirmation words",
-                now_ms()
-            )
-            .unwrap()),
+            "words_mismatch" => assert_eq!(
+                qr_cli_confirm(&fixture.path, id, "wrong four confirmation words", now_ms())
+                    .unwrap(),
+                RdvPairingConfirmationOutcome::Stale
+            ),
             "expired" => {
                 fixture.store.qr_expire_session(id, now_ms()).unwrap();
             }
@@ -714,7 +721,8 @@ fn words_match_only_after_normalization_and_mismatch_declines() {
                 &fed_core::pairing::typed_words_audit_hash("river apple cloud lamp"),
             )
             .unwrap();
-        let grant = qr_cli_confirm(&fixture.path, id, typed, now_ms()).unwrap();
+        let grant = qr_cli_confirm(&fixture.path, id, typed, now_ms()).unwrap()
+            == RdvPairingConfirmationOutcome::Granted;
         assert_eq!(grant, typed.starts_with("River"));
         assert_eq!(
             fixture.row(id).state,
@@ -1091,7 +1099,10 @@ async fn quarantine_retries_store_errors_and_still_sends_committed_grant() {
     tokio::time::timeout(Duration::from_secs(5), reached.notified())
         .await
         .expect("quarantine read failed");
-    assert!(qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap());
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, &phone.words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(300), record(&mut phone.stream))
             .await

@@ -582,7 +582,12 @@ pub fn qr_cli_decline(path: &Path, id: i64, now: u64) -> Result<(), StoreError> 
 
 /// This is a separate ceremony from typed-code pairing: it consumes only a
 /// pending QR transcript, and grants through the same versioned roster writer.
-pub fn qr_cli_confirm(path: &Path, id: i64, typed: &str, now: u64) -> Result<bool, StoreError> {
+pub fn qr_cli_confirm(
+    path: &Path,
+    id: i64,
+    typed: &str,
+    now: u64,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
@@ -594,7 +599,7 @@ pub fn qr_cli_confirm(path: &Path, id: i64, typed: &str, now: u64) -> Result<boo
         let row = window(&tx, Some(id))?.ok_or(rusqlite::Error::InvalidQuery)?;
         if row.state != "pending" {
             tx.commit()?;
-            return Ok(false);
+            return Ok(None);
         }
         let digest = typed_words_audit_hash(typed);
         let matches = typed.split_whitespace().count() == 4
@@ -602,13 +607,13 @@ pub fn qr_cli_confirm(path: &Path, id: i64, typed: &str, now: u64) -> Result<boo
         if !matches {
             decline(&tx, &row, "words_mismatch", &digest, now)?;
             tx.commit()?;
-            return Ok(false);
+            return Ok(None);
         }
         let peer = row.peer.ok_or(rusqlite::Error::InvalidQuery)?;
         if live_device(&tx, peer)?.is_none() {
             decline(&tx, &row, "declined", &digest, now)?;
             tx.commit()?;
-            return Ok(false);
+            return Ok(None);
         }
         let (version, enrollment): (u64, Option<String>) = tx.query_row("SELECT expected_roster_version, expected_enrollment_id FROM qr_pairing_windows WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let granted = roster_cli_compare_and_grant_tx(
@@ -633,14 +638,18 @@ pub fn qr_cli_confirm(path: &Path, id: i64, typed: &str, now: u64) -> Result<boo
             decline(&tx, &row, "declined", &digest, now)?;
         }
         tx.commit()?;
-        Ok(granted)
+        Ok(granted.then_some(peer))
     })())?;
-    if granted {
-        if let Some(peer) = db(window(&conn, Some(id)))?.and_then(|row| row.peer) {
-            pairing_roster_repair(&mut journal, store_dir, &peer.to_hex(), now)?;
+    if let Some(peer) = granted {
+        if let Err(error) = pairing_roster_repair(&mut journal, store_dir, &peer.to_hex(), now) {
+            return Ok(RdvPairingConfirmationOutcome::GrantedJournalRepairFailed {
+                reason: error.to_string(),
+            });
         }
+        Ok(RdvPairingConfirmationOutcome::Granted)
+    } else {
+        Ok(RdvPairingConfirmationOutcome::Stale)
     }
-    Ok(granted)
 }
 
 impl FedStore {

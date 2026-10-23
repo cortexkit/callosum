@@ -9,7 +9,7 @@ use fed_core::{
 };
 use fed_module::{
     rdv_control::{decode_device_token_account_id, load_credential},
-    store::{qr_cli_confirm, qr_cli_open},
+    store::{qr_cli_confirm, qr_cli_open, RdvPairingConfirmationOutcome},
 };
 use serde_json::json;
 use std::{
@@ -132,7 +132,10 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
             .is_err(),
         "pending pairing sends no hello or dispatch response"
     );
-    assert!(qr_cli_confirm(&store, id, &words, now_ms()).unwrap());
+    assert_eq!(
+        qr_cli_confirm(&store, id, &words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
     let len = tokio::time::timeout(Duration::from_secs(5), socket.read_u32_le())
         .await
         .unwrap()

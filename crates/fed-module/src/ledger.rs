@@ -349,14 +349,13 @@ pub struct LedgerAdmission {
     pure_dedup: Arc<PureDedupTracker>,
     max_rows_per_peer: u64,
     max_bytes_per_peer: u64,
-    reachability: Option<Arc<LedgerReachability>>,
+    reachability: Arc<LedgerReachability>,
     quota_observer: Option<Arc<dyn LedgerQuotaObserver>>,
 }
 
 impl LedgerAdmission {
-    /// Admission without a reachable-time clock: its ledger writes never accrue
-    /// reachable time. Production always uses `with_reachability`; this form
-    /// exists only for tests.
+    /// Admission with an inactive clock so tests never accrue reachable time.
+    /// Production always uses `with_reachability` with its session's clock.
     #[cfg(test)]
     pub fn new(
         store: Arc<FedStore>,
@@ -364,12 +363,14 @@ impl LedgerAdmission {
         max_bytes_per_peer: u64,
         pure_dedup: Arc<PureDedupTracker>,
     ) -> Self {
+        let reachability = Arc::new(LedgerReachability::new(Arc::clone(&store), String::new()));
+        reachability.lock_state().active = false;
         Self {
             store,
             pure_dedup,
             max_rows_per_peer,
             max_bytes_per_peer,
-            reachability: None,
+            reachability,
             quota_observer: None,
         }
     }
@@ -386,7 +387,7 @@ impl LedgerAdmission {
             pure_dedup,
             max_rows_per_peer,
             max_bytes_per_peer,
-            reachability: Some(reachability),
+            reachability,
             quota_observer: None,
         }
     }
@@ -447,7 +448,7 @@ impl EffectAdmission for LedgerAdmission {
         reservation_bytes: u64,
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<TypedAdmissionResult, String> {
-        let mut admit = |delta| {
+        let admit = |delta| {
             self.store.ledger_admit_typed(
                 peer_fp,
                 &call.effect,
@@ -459,17 +460,15 @@ impl EffectAdmission for LedgerAdmission {
                 try_acquire,
             )
         };
-        let result = if let Some(reachability) = &self.reachability {
-            reachability.accrue_within_committed(admit, |result| result.committed)
-        } else {
-            admit(0)
-        }
-        .map_err(|error| {
-            format!(
-                "serving ledger admission transaction failed for {}:{}: {error}",
-                call.effect.incarnation, call.effect.seq
-            )
-        })?;
+        let result = self
+            .reachability
+            .accrue_within_committed(admit, |result| result.committed)
+            .map_err(|error| {
+                format!(
+                    "serving ledger admission transaction failed for {}:{}: {error}",
+                    call.effect.incarnation, call.effect.seq
+                )
+            })?;
 
         let decision = match result.decision {
             LedgerAdmitDecision::Admit => AdmissionDecision::Admit,
@@ -546,11 +545,9 @@ impl EffectAdmission for LedgerAdmission {
                     audit,
                 )
             };
-            let result = if let Some(reachability) = &self.reachability {
-                reachability.accrue_within_committed(record, |result| result.committed())
-            } else {
-                record(0)
-            };
+            let result = self
+                .reachability
+                .accrue_within_committed(record, |result| result.committed());
             result.map(|_| true).map_err(|error| {
                 format!(
                     "serving ledger outcome write failed for {}:{}: {error}",
@@ -1108,28 +1105,27 @@ mod tests {
             )
             .unwrap();
         let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 7);
+        let admission = LedgerAdmission::with_reachability(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            Arc::clone(&reachability),
+            PureDedupTracker::new(),
+        );
+        let call = CallMeta {
+            effect: effect.clone(),
+            mutating: Some(true),
+            confirmed_watermark: None,
+        };
         let mut acquire = || true;
-        let admitted = reachability
-            .accrue_within_committed(
-                |pending_ms| {
-                    store.ledger_admit_typed(
-                        peer_fp,
-                        &effect,
-                        4_096,
-                        64,
-                        u64::MAX,
-                        pending_ms,
-                        None,
-                        &mut acquire,
-                    )
-                },
-                |result| result.committed,
-            )
+        let admitted = admission
+            .admit_ledgered(peer_fp, &call, 4_096, &mut acquire)
             .unwrap();
         assert!(admitted.committed);
         assert_eq!(
             store.ledger_row_reachable_stamps(peer_fp, &effect).unwrap(),
-            (17, None)
+            (17, None),
+            "ledger admission must accrue its clock's pending time"
         );
 
         reachability
@@ -1137,12 +1133,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending_ms = 5;
-        reachability
-            .accrue_within_committed(
-                |pending_ms| store.ledger_record(peer_fp, &effect, "response", b"ok", pending_ms),
-                |result| result.committed(),
-            )
-            .unwrap();
+        admission.settle(peer_fp, &call, "response", b"ok").unwrap();
         assert_eq!(
             store.ledger_row_reachable_stamps(peer_fp, &effect).unwrap(),
             (17, Some(22))

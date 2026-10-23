@@ -250,7 +250,7 @@ fn complete(
     typed: &str,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
-    if !confirm_window(profile, store, row, typed)? {
+    if !confirm_window_with_output(profile, store, row, typed, output)? {
         writeln!(
             output,
             "Those words didn't match, or the window is no longer current. Nothing was paired."
@@ -267,6 +267,16 @@ pub(crate) fn confirm_window(
     store: &Path,
     row: &QrWindow,
     typed: &str,
+) -> Result<bool, CliError> {
+    confirm_window_with_output(profile, store, row, typed, &mut io::stderr().lock())
+}
+
+fn confirm_window_with_output(
+    profile: &Path,
+    store: &Path,
+    row: &QrWindow,
+    typed: &str,
+    output: &mut impl Write,
 ) -> Result<bool, CliError> {
     let key = row.peer.ok_or_else(|| failure("pending device missing"))?;
     let mut loaded = load_profile(profile)?;
@@ -290,7 +300,11 @@ pub(crate) fn confirm_window(
     // publish a pending peer first, commit trust, then remove only our marker.
     let mut latest = load_profile(profile)?;
     let peers = peers_array_mut(&mut latest.document)?;
-    if matches!(granted, Ok(true)) {
+    if matches!(
+        granted,
+        Ok(RdvPairingConfirmationOutcome::Granted
+            | RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { .. })
+    ) {
         if let Some(peer) = peers.iter_mut().find(|peer| {
             peer["public_key_hex"].as_str() == Some(&key.to_hex()) && peer.get(PENDING).is_some()
         }) {
@@ -304,7 +318,19 @@ pub(crate) fn confirm_window(
         });
     }
     write_validated_profile(profile, &latest.document, latest.own_public_key)?;
-    granted
+    match granted? {
+        RdvPairingConfirmationOutcome::Granted => Ok(true),
+        RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason } => {
+            writeln!(
+                output,
+                "ck-callosum: warning: trust granted; journal repair failed: {reason} — a future \
+                 trust import will retire this peer; re-pair after fixing the journal"
+            )
+            .map_err(failure)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +392,68 @@ mod tests {
             2
         );
         assert_eq!(output.matches("192.0.2.1").count(), 1);
+    }
+
+    #[test]
+    fn qr_grant_survives_journal_repair_failure() {
+        let fixture = Fixture::new();
+        let id = fixture.open();
+        assert!(fixture
+            .store
+            .qr_claim(id, fixture.phone, "192.0.2.1:80", unix_now_ms())
+            .unwrap());
+        let words = "river apple cloud lamp";
+        fixture
+            .store
+            .qr_pending(id, &fed_core::pairing::typed_words_audit_hash(words))
+            .unwrap();
+        let profile = fixture.dir.join("profile.json");
+        let mut document = Value::Object(new_profile_document(&fixture.dir.join("key.json")));
+        document["expose_profiles"] = serde_json::json!({"mobile":{"expose":[]}});
+        std::fs::write(&profile, document.to_string()).unwrap();
+        std::fs::write(
+            fixture.dir.join("roster-retirements.jsonl"),
+            "not a journal record\n",
+        )
+        .unwrap();
+
+        let mut output = Vec::new();
+        complete(
+            &profile,
+            &fixture.path,
+            &fixture.row(id),
+            words,
+            &mut output,
+        )
+        .expect("a committed QR grant must still succeed when journal repair fails");
+        assert_eq!(fixture.row(id).state, "granted");
+        assert!(fixture
+            .store
+            .roster_entry(fixture.phone)
+            .unwrap()
+            .unwrap()
+            .effective_verified());
+        let loaded = load_profile(&profile).unwrap();
+        assert_eq!(
+            loaded.profile.peers.len(),
+            1,
+            "a committed QR grant must keep the profile peer"
+        );
+        assert_eq!(
+            loaded.document["peers"][0]["public_key_hex"],
+            fixture.phone.to_hex()
+        );
+        assert!(loaded.document["peers"][0].get(PENDING).is_none());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("ck-callosum: warning: trust granted; journal repair failed:"));
+        assert!(output.contains("roster retirement journal line 1 is malformed"));
+        assert!(output.contains(
+            "a future trust import will retire this peer; re-pair after fixing the journal"
+        ));
+        assert!(!output.contains("Nothing was paired"));
+        let mut consumed_warning = Vec::new();
+        warn_consumed(&fixture.row(id), &mut consumed_warning).unwrap();
+        assert!(consumed_warning.is_empty());
     }
 
     #[test]
