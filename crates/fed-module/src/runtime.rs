@@ -1116,10 +1116,14 @@ async fn run_audit_retention_task(
             audit_pruning_disabled = true;
         }
         match cap_prune_log.observe(outcome.cap_pruned_within_window, unix_now_ms()) {
-            Some(CapPruneLogLine::Warn) => tracing::warn!(target: "runtime", retention_ms, max_rows,
-                "audit row cap pruned rows inside the configured age window"),
-            Some(CapPruneLogLine::Stopped) => tracing::info!(target: "runtime", retention_ms, max_rows,
-                "audit row cap no longer prunes rows inside the configured age window"),
+            Some(CapPruneLogLine::Warn) => {
+                tracing::warn!(target: "runtime", retention_ms, max_rows,
+                "audit row cap pruned rows inside the configured age window")
+            }
+            Some(CapPruneLogLine::Stopped) => {
+                tracing::info!(target: "runtime", retention_ms, max_rows,
+                "audit row cap no longer prunes rows inside the configured age window")
+            }
             None => {}
         }
         continuation_target = outcome.continuation_target;
