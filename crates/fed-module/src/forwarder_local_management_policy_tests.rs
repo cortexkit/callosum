@@ -6,7 +6,7 @@ async fn fed_effect_status_never_federates_even_when_exposed() {
         r#"{ "module": "callosum", "operation": "fed.effect_status" }"#,
     );
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: vec![], binary: false }));
     let (store, dir) = temp_store("never-federate-effect-status");
     let (forwarder, mut output) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 

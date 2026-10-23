@@ -23,9 +23,7 @@ enum WireArmEnd {
 async fn assert_ledgered_call_outlives_its_wire_arm(end: WireArmEnd, expected_code: &str) {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-        b"truth".to_vec(),
-    )));
+    let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response { body: b"truth".to_vec(), binary: false }));
     let (store, dir) = temp_store(&format!("ledgered-outlives-{end:?}"));
     // The bound is far away so that only `end` can end the wire arm.
     let (fwd, mut rx, drain) = drained_ledger_forwarder(
@@ -62,6 +60,7 @@ async fn assert_ledgered_call_outlives_its_wire_arm(end: WireArmEnd, expected_co
     assert_eq!(
         store.ledger_lookup("fp", &effect(1)).unwrap(),
         LedgerAnswer::Recorded {
+            binary: false,
             kind: "response".to_string(),
             body: b"truth".to_vec(),
         },
@@ -211,9 +210,7 @@ enum PureAbandon {
 async fn assert_pure_abandon_cancels_the_live_call(end: PureAbandon, expected_code: &str) {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(LiveCallDispatch::new(DispatchOutcome::Response(
-        b"never sent".to_vec(),
-    )));
+    let dispatch = Arc::new(LiveCallDispatch::new(DispatchOutcome::Response { body: b"never sent".to_vec(), binary: false }));
     let (store, dir) = temp_store(&format!("pure-abandon-{end:?}"));
     let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
     let mut inbound = call(1, "stub", "stub_echo");
@@ -263,9 +260,7 @@ async fn pure_session_close_cancels_the_module_call_before_dropping_it() {
 async fn ledgered_bound_cancels_the_module_call_and_sends_one_ambiguous_advisory() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(LiveCallDispatch::new(DispatchOutcome::Response(
-        b"never recorded".to_vec(),
-    )));
+    let dispatch = Arc::new(LiveCallDispatch::new(DispatchOutcome::Response { body: b"never recorded".to_vec(), binary: false }));
     let (store, dir) = temp_store("ledgered-bound-live-cancel");
     let (fwd, mut rx, drain) = drained_ledger_forwarder(
         Arc::clone(&dispatch),
@@ -308,9 +303,7 @@ async fn ledgered_bound_cancels_the_module_call_and_sends_one_ambiguous_advisory
 async fn ledgered_bound_after_an_advisory_cancels_the_module_call_without_a_second_frame() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(LiveCallDispatch::new(DispatchOutcome::Response(
-        b"never recorded".to_vec(),
-    )));
+    let dispatch = Arc::new(LiveCallDispatch::new(DispatchOutcome::Response { body: b"never recorded".to_vec(), binary: false }));
     let (store, dir) = temp_store("ledgered-late-bound-live-cancel");
     let (fwd, mut rx, drain) = drained_ledger_forwarder(
         Arc::clone(&dispatch),
@@ -403,6 +396,102 @@ fn real_wire_profile() -> Profile {
     profile_with_expose(&format!(
         r#"{{ "module": "{REAL_WIRE_MODULE}", "tool": "stub_echo" }}"#
     ))
+}
+
+fn module_reply(request: &subc_protocol::Frame, error: bool, binary: bool, body: &[u8]) -> subc_protocol::Frame {
+    subc_protocol::Frame::build(
+        if error { subc_protocol::FrameType::Error } else { subc_protocol::FrameType::Response },
+        subc_protocol::Flags::new(binary, subc_protocol::Priority::Interactive, false),
+        request.header.channel, request.header.epoch, request.header.corr, body.to_vec(),
+    ).unwrap()
+}
+
+#[tokio::test]
+async fn binary_reply_relay_preserves_module_bytes_and_flag() {
+    let (fwd, mut rx, mut daemon, _store, dir) = real_wire_forwarder("binary-relay", None).await;
+    let profile = real_wire_profile();
+    for (seq, binary) in [(1, true), (2, false)] {
+        fwd.on_call(&profile.peers[0], real_wire_call(seq, None)).await;
+        let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+        daemon.send(module_reply(&request, false, binary, &[0, 255, 128, 42]));
+        let terminal = recv_frame(&mut rx, "binary reply terminal").await;
+        assert_eq!(terminal.kind, "response");
+        assert_eq!(terminal.binary, binary, "module binary declaration must survive dispatch");
+        assert_eq!(terminal.body, [0, 255, 128, 42]);
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn binary_reply_module_error_is_never_binary() {
+    let (fwd, mut rx, mut daemon, _store, dir) = real_wire_forwarder("binary-error", None).await;
+    let profile = real_wire_profile();
+    fwd.on_call(&profile.peers[0], real_wire_call(1, None)).await;
+    let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+    let body = br#"{"code":"executor_failed","message":"failure"}"#;
+    daemon.send(module_reply(&request, true, false, body));
+    let terminal = recv_frame(&mut rx, "binary reply terminal").await;
+    assert_eq!(terminal.kind, "error");
+    assert!(!terminal.binary, "module error terminals must never be binary");
+    assert_eq!(terminal.body, body);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn binary_reply_pure_duplicate_is_a_non_binary_refusal() {
+    let (fwd, mut rx, mut daemon, store, dir) = real_wire_forwarder("binary-pure-dedup", None).await;
+    let profile = real_wire_profile();
+    let peer = &profile.peers[0];
+    fwd.on_call(peer, real_wire_call(1, None)).await;
+    let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+    daemon.send(module_reply(&request, false, true, &[0, 255]));
+    assert!(recv_frame(&mut rx, "binary reply terminal").await.binary);
+    fwd.on_call(peer, real_wire_call(1, None)).await;
+    let duplicate = recv_frame(&mut rx, "binary reply terminal").await;
+    assert_eq!(duplicate.kind, "error");
+    assert_eq!(error_code(&duplicate), "fed_duplicate_effect");
+    assert!(!duplicate.binary, "pure duplicate refusal must never be binary");
+    assert!(matches!(store.ledger_lookup("fp", &effect(1)).unwrap(), LedgerAnswer::NotFound { .. }));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn binary_reply_ledger_resend_preserves_flag_after_reopen() {
+    let (fwd, mut rx, mut daemon, store, dir) =
+        real_wire_forwarder("binary-ledger-replay", Some(Duration::from_secs(600))).await;
+    let profile = real_wire_profile();
+    let peer = &profile.peers[0];
+    fwd.on_call(peer, real_wire_call(1, Some(true))).await;
+    let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+    let body = vec![0, 255, 128, 42];
+    daemon.send(module_reply(&request, false, true, &body));
+    let first = recv_frame(&mut rx, "binary reply terminal").await;
+    assert!(first.binary);
+    assert_eq!(first.body, body);
+    drop(fwd);
+    drop(store);
+    let reopened = Arc::new(reopen_after_blocking_work(&dir).await);
+    assert_eq!(reopened.ledger_lookup("fp", &effect(1)).unwrap(), LedgerAnswer::Recorded {
+        kind: "response".into(), body: body.clone(), binary: true,
+    });
+    let dispatch = Arc::new(FakeDispatch::panics());
+    let (fwd, mut rx) = ledger_forwarder(dispatch, Arc::clone(&reopened), 4, 64, u64::MAX, Duration::from_secs(600));
+    // Both admission paths must honor a durable hit, even if a resend changes its class.
+    for mutating in [true, false] {
+        fwd.on_call(peer, real_wire_call(1, Some(mutating))).await;
+        let replay = recv_frame(&mut rx, "binary reply terminal").await;
+        assert_eq!(replay.kind, "response");
+        assert_eq!(replay.body, body);
+        assert!(replay.binary, "ledger resend must preserve binary=true");
+    }
+    let dispatch = Arc::new(FakeDispatch::panics());
+    let (small, mut rx) = ledger_forwarder_with_cap(dispatch, reopened, 4, 64, u64::MAX, Duration::from_secs(600), 1);
+    small.on_call(peer, real_wire_call(1, Some(true))).await;
+    let omitted = recv_frame(&mut rx, "binary reply terminal").await;
+    assert!(omitted.body_omitted);
+    assert!(omitted.body.is_empty());
+    assert!(!omitted.binary, "a body-omitted replay must never be binary");
+    std::fs::remove_dir_all(dir).ok();
 }
 
 const REQUEST_OR_CANCEL: [subc_protocol::FrameType; 2] = [
@@ -501,13 +590,7 @@ async fn ledgered_peer_cancel_sends_no_loopback_cancel_and_records_the_answer() 
     assert_eq!(error_code(&advisory), "fed_cancelled");
 
     // The module answers after the advisory; that answer is the truth.
-    daemon.send(crate::subc::scripted_daemon::reply(
-        subc_protocol::FrameType::Response,
-        request.header.channel,
-        request.header.epoch,
-        request.header.corr,
-        b"truth".to_vec(),
-    ));
+    daemon.send(module_reply(&request, false, true, b"truth"));
     tokio::time::timeout(TERMINAL_HANG_GUARD, async {
         while !matches!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
@@ -521,6 +604,7 @@ async fn ledgered_peer_cancel_sends_no_loopback_cancel_and_records_the_answer() 
     assert_eq!(
         store.ledger_lookup("fp", &effect(1)).unwrap(),
         LedgerAnswer::Recorded {
+            binary: true,
             kind: "response".to_string(),
             body: b"truth".to_vec(),
         }

@@ -399,8 +399,8 @@ impl LedgerAdmission {
 
     fn admit_pure(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
         match self.store.ledger_lookup(peer_fp, &call.effect) {
-            Ok(LedgerAnswer::Recorded { kind, body }) => match recorded_kind(&kind) {
-                Some(kind) => AdmissionDecision::ReplayRecorded { kind, body },
+            Ok(LedgerAnswer::Recorded { kind, body, binary }) => match recorded_kind(&kind) {
+                Some(kind) => AdmissionDecision::ReplayRecorded { kind, body, binary },
                 None => AdmissionDecision::Refuse {
                     code: "fed_internal",
                     message: format!(
@@ -472,15 +472,17 @@ impl EffectAdmission for LedgerAdmission {
 
         let decision = match result.decision {
             LedgerAdmitDecision::Admit => AdmissionDecision::Admit,
-            LedgerAdmitDecision::ReplayRecorded { kind, body } => match recorded_kind(&kind) {
-                Some(kind) => AdmissionDecision::ReplayRecorded { kind, body },
-                None => AdmissionDecision::Refuse {
-                    code: "fed_internal",
-                    message: format!(
-                        "unknown recorded outcome kind '{kind}' in the serving ledger"
-                    ),
-                },
-            },
+            LedgerAdmitDecision::ReplayRecorded { kind, body, binary } => {
+                match recorded_kind(&kind) {
+                    Some(kind) => AdmissionDecision::ReplayRecorded { kind, body, binary },
+                    None => AdmissionDecision::Refuse {
+                        code: "fed_internal",
+                        message: format!(
+                            "unknown recorded outcome kind '{kind}' in the serving ledger"
+                        ),
+                    },
+                }
+            }
             LedgerAdmitDecision::Expired => AdmissionDecision::Refuse {
                 code: "fed_outcome_expired",
                 message: "outcome expired from the serving ledger".to_string(),
@@ -521,8 +523,9 @@ impl EffectAdmission for LedgerAdmission {
         call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
+        binary: bool,
     ) -> Result<(), String> {
-        self.settle_audited(peer_fp, call, outcome_kind, body, &[])
+        self.settle_audited(peer_fp, call, outcome_kind, body, binary, &[])
             .map(|_| ())
     }
 
@@ -532,6 +535,7 @@ impl EffectAdmission for LedgerAdmission {
         call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
+        binary: bool,
         audit: &[AuditEvent],
     ) -> Result<bool, String> {
         if matches!(call.mutating, Some(true)) {
@@ -541,6 +545,7 @@ impl EffectAdmission for LedgerAdmission {
                     &call.effect,
                     outcome_kind,
                     body,
+                    binary,
                     delta,
                     audit,
                 )
@@ -600,6 +605,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup(peer, &effect).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".into(),
                 body: b"ok".to_vec()
             }
@@ -679,7 +685,10 @@ mod tests {
             _body: Vec<u8>,
         ) -> DispatchOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            DispatchOutcome::Response(b"dispatched".to_vec())
+            DispatchOutcome::Response {
+                body: b"dispatched".to_vec(),
+                binary: false,
+            }
         }
 
         async fn cancel(&self, _effect: &fed_core::frame::EffectRef) {}
@@ -759,7 +768,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record(peer_fp, effect, "response", b"ok", 0)
+            .ledger_record(peer_fp, effect, "response", b"ok", false, 0)
             .unwrap();
     }
 
@@ -1133,7 +1142,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending_ms = 5;
-        admission.settle(peer_fp, &call, "response", b"ok").unwrap();
+        admission
+            .settle(peer_fp, &call, "response", b"ok", false)
+            .unwrap();
         assert_eq!(
             store.ledger_row_reachable_stamps(peer_fp, &effect).unwrap(),
             (17, Some(22))

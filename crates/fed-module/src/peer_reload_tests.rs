@@ -192,7 +192,7 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
 
     shared
         .dispatch
-        .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response(b"ok".to_vec()));
+        .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: b"ok".to_vec(), binary: false });
     let header = call_header(
         INC_B,
         1,

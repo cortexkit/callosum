@@ -146,9 +146,7 @@ fn exact_decimal_compares_values_not_spellings() {
 async fn an_inexact_number_is_refused_bad_call_before_dispatch() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-        b"ok".to_vec(),
-    )));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false }));
     let (store, dir) = temp_store("inexact-number");
     let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 

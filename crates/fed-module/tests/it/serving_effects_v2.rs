@@ -340,7 +340,7 @@ async fn keepalive_confirmations_require_v2_and_admission() {
             .unwrap();
         harness
             .store
-            .ledger_record(&harness.peer_fp, &recorded, "response", b"ok", 0)
+            .ledger_record(&harness.peer_fp, &recorded, "response", b"ok", false, 0)
             .unwrap();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let mut state = PeerSessionState::Active;
@@ -537,7 +537,7 @@ async fn one_corrupt_list_item_discards_all_partial_answers() {
             .unwrap();
         harness
             .store
-            .ledger_record(&harness.peer_fp, effect, "response", b"ok", 0)
+            .ledger_record(&harness.peer_fp, effect, "response", b"ok", false, 0)
             .unwrap();
     }
     let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
@@ -567,7 +567,7 @@ async fn call_confirmations_are_gated_before_watermark_and_dispatch() {
         let recorded = EffectRef { incarnation: INC_B.into(), seq: 1 };
         harness.store.ledger_admit_typed(&harness.peer_fp, &recorded, 4096, fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER, fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER, 0, None, &mut || true)
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit)).unwrap();
-        harness.store.ledger_record(&harness.peer_fp, &recorded, "response", b"ok", 0).unwrap();
+        harness.store.ledger_record(&harness.peer_fp, &recorded, "response", b"ok", false, 0).unwrap();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let mut frame = inbound_call_frame(EffectRef { incarnation: INC_B.into(), seq: 3 }, "remote", false, watermark.clone());
         if let FedHeader::Call { confirmed_effects, .. } = &mut frame.header {

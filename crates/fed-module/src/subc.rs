@@ -1641,13 +1641,19 @@ impl LocalDispatch for PeerDispatch {
             // Nothing was sent, so the module cannot have run the call.
             return DispatchOutcome::Unavailable(CONSUMER_NOT_CONNECTED.to_string(), None);
         };
-        let (cancel, reply) = consumer.call_cancellable(target, identity, body, opts);
+        let (cancel, reply) = consumer.call_cancellable_with_reply(target, identity, body, opts);
         // The handle stays findable for exactly as long as this call can
         // still be cancelled: the SDK sends nothing for a call whose reply
         // future is gone.
         let _pending = self.pending_cancels.register(effect, cancel);
         match reply.await {
-            Ok(bytes) => DispatchOutcome::Response(bytes),
+            Ok(reply) => {
+                let binary = reply.is_binary();
+                DispatchOutcome::Response {
+                    body: reply.into_body(),
+                    binary,
+                }
+            }
             Err(error) => classify_call_error(error),
         }
     }

@@ -57,7 +57,7 @@ impl ReloadSession {
             session.authority_generation =
                 harness.admission.authority_snapshot().authority_generation;
         }
-        dispatch.set_scripted_outcome(DispatchOutcome::Response(b"{}".to_vec()));
+        dispatch.set_scripted_outcome(DispatchOutcome::Response { body: b"{}".to_vec(), binary: false });
         let mut watches = sender_local_module(
             "quota".into(),
             vec![],

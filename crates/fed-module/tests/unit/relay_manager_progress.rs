@@ -336,9 +336,7 @@ mod relay_manager_progress {
             }))));
         shared
             .dispatch
-            .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response(
-                b"{\"served\":true}".to_vec(),
-            ));
+            .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: b"{\"served\":true}".to_vec(), binary: false });
         let fixture = ActiveFixture {
             root,
             shared,

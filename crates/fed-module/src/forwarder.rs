@@ -253,8 +253,8 @@ impl SurfaceDispatch for ManagementSurface {
 /// wrapper (fed-wire §8.5 taxonomy).
 #[derive(Debug, Clone)]
 pub enum DispatchOutcome {
-    /// The module answered; bytes relay verbatim as `k:"response"`.
-    Response(Vec<u8>),
+    /// The module answered; bytes and its BINARY flag relay verbatim as `k:"response"`.
+    Response { body: Vec<u8>, binary: bool },
     /// The module emitted an Error frame. Bodies relay verbatim unless the
     /// module squats on the reserved `fed_` error-code prefix (§8.5).
     ModuleError(Vec<u8>),
@@ -372,8 +372,15 @@ pub trait LocalDispatch: Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionDecision {
     Admit,
-    Refuse { code: &'static str, message: String },
-    ReplayRecorded { kind: &'static str, body: Vec<u8> },
+    Refuse {
+        code: &'static str,
+        message: String,
+    },
+    ReplayRecorded {
+        kind: &'static str,
+        body: Vec<u8>,
+        binary: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +448,7 @@ pub trait EffectAdmission: Send + Sync + 'static {
         call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
+        binary: bool,
     ) -> Result<(), String>;
 
     /// [`EffectAdmission::settle`] with the call's audit rows. A policy that can
@@ -453,9 +461,10 @@ pub trait EffectAdmission: Send + Sync + 'static {
         call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
+        binary: bool,
         _audit: &[AuditEvent],
     ) -> Result<bool, String> {
-        self.settle(peer_fp, call, outcome_kind, body)
+        self.settle(peer_fp, call, outcome_kind, body, binary)
             .map(|()| false)
     }
 }
@@ -730,6 +739,7 @@ impl EffectAdmission for RingAdmission {
         call: &CallMeta,
         _outcome_kind: &str,
         _body: &[u8],
+        _binary: bool,
     ) -> Result<(), String> {
         self.settle_pure(&call.effect);
         Ok(())
@@ -743,6 +753,8 @@ pub struct OutboundCallFrame {
     pub effect: EffectRef,
     pub kind: &'static str,
     pub body: Vec<u8>,
+    /// The module's raw-body declaration; errors and omitted bodies are never binary.
+    pub binary: bool,
     /// A replay omitted its stored body because the current peer cap is smaller.
     pub body_omitted: bool,
     /// Keeps the inbound-dispatch guard alive until the session command is queued,
@@ -757,6 +769,7 @@ impl std::fmt::Debug for OutboundCallFrame {
             .field("effect", &self.effect)
             .field("kind", &self.kind)
             .field("body", &self.body)
+            .field("binary", &self.binary)
             .field("body_omitted", &self.body_omitted)
             .finish_non_exhaustive()
     }
@@ -767,6 +780,7 @@ impl PartialEq for OutboundCallFrame {
         self.effect == other.effect
             && self.kind == other.kind
             && self.body == other.body
+            && self.binary == other.binary
             && self.body_omitted == other.body_omitted
     }
 }
@@ -783,6 +797,7 @@ impl OutboundCallFrame {
                 "message": message,
             }))
             .expect("error body serialization cannot fail"),
+            binary: false,
             body_omitted: false,
             wire_handoff: None,
         }
@@ -1871,8 +1886,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .await,
                 );
             }
-            AdmissionDecision::ReplayRecorded { kind, body } => {
-                return Some(self.replay_recorded(&effect, &call, kind, body).await);
+            AdmissionDecision::ReplayRecorded { kind, body, binary } => {
+                return Some(
+                    self.replay_recorded(&effect, &call, kind, body, binary)
+                        .await,
+                );
             }
             AdmissionDecision::Admit => {}
         }
@@ -2082,8 +2100,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .await,
                 );
             }
-            Err(AdmissionDecision::ReplayRecorded { kind, body }) => {
-                return Some(self.replay_recorded(&effect, &call, kind, body).await);
+            Err(AdmissionDecision::ReplayRecorded { kind, body, binary }) => {
+                return Some(
+                    self.replay_recorded(&effect, &call, kind, body, binary)
+                        .await,
+                );
             }
             Err(AdmissionDecision::Admit) => unreachable!(),
         };
@@ -2760,6 +2781,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         call: &InboundCall,
         kind: &'static str,
         body: Vec<u8>,
+        binary: bool,
     ) -> OutboundCallFrame {
         self.audit(effect, &call.module, "", "replayed", Some(kind), None)
             .await;
@@ -2768,6 +2790,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             effect: effect.clone(),
             kind,
             body: if body_omitted { Vec::new() } else { body },
+            binary: binary && kind == "response" && !body_omitted,
             body_omitted,
             wire_handoff: None,
         }
@@ -3199,11 +3222,15 @@ fn dispatch_outcome_to_frame(
     ledgered: bool,
 ) -> DispatchFrame {
     let (frame, outcome_code, detail) = match outcome {
-        DispatchOutcome::Response(bytes) => (
+        DispatchOutcome::Response {
+            body: bytes,
+            binary,
+        } => (
             OutboundCallFrame {
                 effect: effect.clone(),
                 kind: "response",
                 body: bytes,
+                binary,
                 body_omitted: false,
                 wire_handoff: None,
             },
@@ -3228,6 +3255,7 @@ fn dispatch_outcome_to_frame(
                 OutboundCallFrame {
                     effect: effect.clone(),
                     kind: "error",
+                    binary: false,
                     body,
                     body_omitted: false,
                     wire_handoff: None,
@@ -3251,6 +3279,7 @@ fn dispatch_outcome_to_frame(
                     effect: effect.clone(),
                     kind: "error",
                     body: target_unavailable_error_body(hint.as_ref()),
+                    binary: false,
                     body_omitted: false,
                     wire_handoff: None,
                 },
@@ -3421,8 +3450,14 @@ impl LedgeredAudit<'_> {
                 duration_ms,
             ),
         ];
-        match admission.settle_audited(self.peer_fingerprint, call, frame.kind, &frame.body, &rows)
-        {
+        match admission.settle_audited(
+            self.peer_fingerprint,
+            call,
+            frame.kind,
+            &frame.body,
+            frame.binary,
+            &rows,
+        ) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 if let Err(error) = self.store.append_audit_batch(&rows) {
@@ -4088,6 +4123,7 @@ mod tests {
             _call: &CallMeta,
             _kind: &str,
             _body: &[u8],
+            _binary: bool,
         ) -> Result<(), String> {
             assert!(!self.panic, "scripted settlement panic");
             Err("private storage failure".to_string())
@@ -4136,8 +4172,9 @@ mod tests {
             call: &CallMeta,
             outcome_kind: &str,
             body: &[u8],
+            binary: bool,
         ) -> Result<(), String> {
-            self.inner.settle(peer_fp, call, outcome_kind, body)
+            self.inner.settle(peer_fp, call, outcome_kind, body, binary)
         }
     }
 
@@ -4207,8 +4244,9 @@ mod tests {
             call: &CallMeta,
             outcome_kind: &str,
             body: &[u8],
+            binary: bool,
         ) -> Result<(), String> {
-            self.inner.settle(peer_fp, call, outcome_kind, body)
+            self.inner.settle(peer_fp, call, outcome_kind, body, binary)
         }
     }
 
@@ -4324,8 +4362,9 @@ mod tests {
             call: &CallMeta,
             outcome_kind: &str,
             body: &[u8],
+            binary: bool,
         ) -> Result<(), String> {
-            self.inner.settle(peer_fp, call, outcome_kind, body)
+            self.inner.settle(peer_fp, call, outcome_kind, body, binary)
         }
     }
 
@@ -4398,8 +4437,9 @@ mod tests {
             call: &CallMeta,
             outcome_kind: &str,
             body: &[u8],
+            binary: bool,
         ) -> Result<(), String> {
-            self.inner.settle(peer_fp, call, outcome_kind, body)
+            self.inner.settle(peer_fp, call, outcome_kind, body, binary)
         }
     }
 
@@ -4423,6 +4463,7 @@ mod tests {
             _call: &CallMeta,
             _outcome_kind: &str,
             _body: &[u8],
+            _binary: bool,
         ) -> Result<(), String> {
             unreachable!("a refused call cannot settle")
         }
@@ -5152,9 +5193,10 @@ mod tests {
     async fn winning_replacement_refuses_effect_settled_on_loser_session() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ok".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pure-replacement-settled");
         let pure_dedup = PureDedupTracker::new();
         let budget = ExecutionBudget::new(2);
@@ -5307,9 +5349,10 @@ mod tests {
     async fn ledgered_response_audits_settled() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"result".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"result".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-audit-response");
         let (fwd, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -5333,6 +5376,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: b"result".to_vec(),
             }
@@ -5352,9 +5396,10 @@ mod tests {
     async fn mixed_pure_and_ledgered_audits_keep_chain_intact() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"result".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"result".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("mixed-audit-chain");
         let (fwd, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -5433,6 +5478,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "error".to_string(),
                 body: module_error.to_vec(),
             }
@@ -5466,9 +5512,10 @@ mod tests {
     async fn pure_success_writes_a_summary_only_when_flushed() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"result".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"result".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("allow");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
         let commits_before = store.durable_transaction_commit_count();
@@ -5603,9 +5650,10 @@ mod tests {
     async fn pure_audit_batch_failure_is_fail_open() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"result".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"result".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pure-audit-fail-open");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
         store.fault_hooks().arm(FaultPoint::BeforeAuditBatchCommit);
@@ -5630,7 +5678,10 @@ mod tests {
     async fn mutating_call_without_effects_v1_is_refused_without_state_or_dispatch() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let admission = Arc::new(RingAdmission::new());
         let (store, dir) = temp_store("ungated-mutating");
         let (tx, mut rx) = mpsc::channel(1);
@@ -5667,7 +5718,10 @@ mod tests {
     async fn stale_pure_tool_is_refused_without_dispatch() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("mutability-stale-tool");
         let (forwarder, mut incoming, _budget, catalog_tx) = catalog_forwarder(
             Arc::clone(&dispatch),
@@ -5713,7 +5767,10 @@ mod tests {
     async fn stale_pure_refusal_skips_ledger_and_execution_permit() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("mutability-stale-admission");
         let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
             Arc::clone(&store),
@@ -5757,7 +5814,10 @@ mod tests {
     async fn declared_pure_current_pure_tool_executes_without_ledger() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("mutability-current-pure");
         let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
             Arc::clone(&store),
@@ -5797,7 +5857,10 @@ mod tests {
     async fn declared_mutating_current_pure_tool_stays_ledgered() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("mutability-reverse-polarity");
         let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
             Arc::clone(&store),
@@ -5837,7 +5900,10 @@ mod tests {
     async fn unary_watch_is_refused_without_dispatch_but_startup_calls_still_work() {
         let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.set" }"#);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("unary-watch");
         let mut catalog = management_catalog(1, WireOpKind::Query);
         catalog.modules[0]
@@ -5909,7 +5975,10 @@ mod tests {
     async fn stale_pure_management_mutation_is_refused_without_dispatch() {
         let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.set" }"#);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("mutability-stale-management");
         let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
             Arc::clone(&dispatch),
@@ -5939,7 +6008,10 @@ mod tests {
     async fn legacy_absent_mutability_is_refused_for_current_mutating_tool() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("mutability-stale-legacy");
         let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
             Arc::clone(&dispatch),
@@ -5966,7 +6038,10 @@ mod tests {
         // fed_not_exposed AND the dispatch was never touched.
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -5996,7 +6071,10 @@ mod tests {
             false,
         );
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("unverified-management-refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -6014,7 +6092,10 @@ mod tests {
         let profile =
             profile_with_verified_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#, false);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("unverified-refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -6032,7 +6113,10 @@ mod tests {
     async fn unknown_module_is_refused_before_tool_check() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("unknown-module");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -6097,7 +6181,10 @@ mod tests {
             assert_pure_terminal_handoff_refuses_duplicate(
                 &format!("pure-handoff-response-{suffix}"),
                 effects_v1,
-                DispatchOutcome::Response(b"ok".to_vec()),
+                DispatchOutcome::Response {
+                    body: b"ok".to_vec(),
+                    binary: false,
+                },
                 "response",
                 b"ok",
             )
@@ -6117,9 +6204,10 @@ mod tests {
 
     async fn assert_authoritative_pure_recheck_rejects_stale_admit(tag: &str, effects_v1: bool) {
         let profile = Arc::new(test_peer());
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ok".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store(tag);
         let inner: Arc<dyn EffectAdmission> = if effects_v1 {
             Arc::new(LedgerAdmission::new(
@@ -6183,9 +6271,10 @@ mod tests {
     async fn pure_in_flight_owner_refuses_ledgered_collision_before_durable_admission() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"pure".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"pure".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pure-first-ledger-collision");
         let admission = Arc::new(LedgerAdmission::new(
             Arc::clone(&store),
@@ -6238,9 +6327,10 @@ mod tests {
     async fn pure_settled_ring_refuses_ledgered_collision_before_durable_admission() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"pure".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"pure".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pure-settled-ledger-collision");
         let admission = Arc::new(LedgerAdmission::new(
             Arc::clone(&store),
@@ -6279,9 +6369,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_ledgered_owner_refuses_reverse_pure_collision() {
         let profile = Arc::new(test_peer());
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ledgered".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ledgered".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-pending-pure-collision");
         let inner: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
             Arc::clone(&store),
@@ -6367,9 +6458,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn occupied_promotion_preserves_owner_and_abandons_committed_row() {
         let profile = Arc::new(test_peer());
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"must-not-dispatch".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"must-not-dispatch".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("occupied-ledger-promotion");
         let (forwarder, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -6477,7 +6569,10 @@ mod tests {
         let peer = &profile.peers[0];
         // Slow dispatch keeps effect 1 in flight for the first duplicate.
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(b"ok".to_vec()),
+            DispatchOutcome::Response {
+                body: b"ok".to_vec(),
+                binary: false,
+            },
             Duration::from_millis(200),
         ));
         let (store, dir) = temp_store("dup");
@@ -6511,7 +6606,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(vec![]),
+            DispatchOutcome::Response {
+                body: vec![],
+                binary: false,
+            },
             Duration::from_millis(300),
         ));
         let (store, dir) = temp_store("busy");
@@ -6554,9 +6652,10 @@ mod tests {
     async fn ledgered_advisory_keeps_shared_execution_permit_across_sessions() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-            b"truth".to_vec(),
-        )));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"truth".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("execution-advisory");
         let budget = ExecutionBudget::new(1);
         let pure_dedup = PureDedupTracker::new();
@@ -6621,6 +6720,7 @@ mod tests {
                     LedgerAnswer::Recorded {
                         ref kind,
                         ref body,
+                        ..
                     } if kind == "response" && body == b"truth"
                 ) {
                     break;
@@ -6634,6 +6734,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: b"truth".to_vec(),
             }
@@ -6646,7 +6747,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(Vec::new()),
+            DispatchOutcome::Response {
+                body: Vec::new(),
+                binary: false,
+            },
             Duration::from_millis(100),
         ));
         let (store, dir) = temp_store("execution-busy-row");
@@ -6687,7 +6791,10 @@ mod tests {
     async fn zero_dispatch_refusal_does_not_try_to_acquire_an_execution_slot() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("execution-zero-dispatch");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
 
@@ -6704,7 +6811,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(b"too late".to_vec()),
+            DispatchOutcome::Response {
+                body: b"too late".to_vec(),
+                binary: false,
+            },
             Duration::from_secs(30),
         ));
         let (store, dir) = temp_store("deadline");
@@ -6757,9 +6867,10 @@ mod tests {
         park: AdmissionPark,
     ) -> ParkedDeadlineRun {
         let profile = Arc::new(test_peer());
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"must-not-run".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"must-not-run".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store(tag);
         let (admission, handles) = SteppedLedgerAdmission::new(Arc::clone(&store), park);
         let SteppedLedgerAdmissionHandles {
@@ -6888,7 +6999,10 @@ mod tests {
     #[tokio::test]
     async fn pending_cancel_releases_a_late_committed_reservation() {
         let profile = Arc::new(test_peer());
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pending-admission-cancel");
         let admission = Arc::new(DelayedLedgerAdmission::new(
             Arc::clone(&store),
@@ -6930,7 +7044,10 @@ mod tests {
     #[tokio::test]
     async fn pending_shutdown_releases_a_late_committed_reservation() {
         let profile = Arc::new(test_peer());
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pending-admission-shutdown");
         let admission = Arc::new(DelayedLedgerAdmission::new(
             Arc::clone(&store),
@@ -6968,7 +7085,10 @@ mod tests {
     #[tokio::test]
     async fn owner_abort_after_commit_queues_release_without_restarting() {
         let profile = Arc::new(test_peer());
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pending-owner-abort");
         let admission = Arc::new(DelayedLedgerAdmission::new(
             Arc::clone(&store),
@@ -7016,7 +7136,10 @@ mod tests {
     async fn admission_failure_after_slot_acquisition_releases_permit_without_a_row() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pending-admission-store-failure");
         store
             .fault_hooks()
@@ -7061,9 +7184,10 @@ mod tests {
     async fn pure_expired_deadline_skips_dispatch_without_ledger_state() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"must not run".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"must not run".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("pure-expired-deadline");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
         let mut inbound = call(1, "stub", "stub_echo");
@@ -7083,7 +7207,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(br"{}".to_vec()),
+            DispatchOutcome::Response {
+                body: br"{}".to_vec(),
+                binary: false,
+            },
             Duration::from_millis(50),
         ));
         let (store, dir) = temp_store("membership-drain-terminal");
@@ -7114,7 +7241,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(vec![]),
+            DispatchOutcome::Response {
+                body: vec![],
+                binary: false,
+            },
             Duration::from_secs(30),
         ));
         let (store, dir) = temp_store("cancel");
@@ -7326,9 +7456,10 @@ mod tests {
     async fn fed_layer_busy_refusal_relays_as_itself() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"unused".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"unused".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("fed-layer-busy");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
 
@@ -7859,7 +7990,10 @@ mod tests {
 
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("sanitize-ledger-admission");
         rusqlite::Connection::open(dir.join("store.db"))
             .unwrap()
@@ -7896,7 +8030,10 @@ mod tests {
     async fn ledger_admission_decision_failure_is_sanitized() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("sanitize-ledger-decision");
         let (tx, mut rx) = mpsc::channel(1);
         let fwd = Forwarder::new(
@@ -7925,7 +8062,10 @@ mod tests {
     async fn bad_call_bodies_are_refused_before_dispatch() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("bad-call");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -7955,9 +8095,10 @@ mod tests {
     async fn unknown_surface_is_refused_and_the_next_call_still_dispatches() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ok".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("unknown-surface");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -7978,7 +8119,10 @@ mod tests {
     async fn management_surface_requires_mgmt_v1() {
         let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("mgmt-gate");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8040,7 +8184,10 @@ mod tests {
             crate::IDENTITY_READ_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-identity-read");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8062,7 +8209,10 @@ mod tests {
             crate::ACCOUNT_READ_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-account-read");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8084,7 +8234,10 @@ mod tests {
             crate::PUSH_DEVICE_READ_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-push-device-read");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8111,7 +8264,10 @@ mod tests {
             crate::PUSH_TARGETS_READ_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-push-targets-read");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
         fwd.on_call(
@@ -8136,7 +8292,10 @@ mod tests {
             crate::PAIRED_DEVICES_READ_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-paired-devices-read");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
         fwd.on_call(
@@ -8161,7 +8320,10 @@ mod tests {
             crate::DEVICES_READ_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-devices-read");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
         fwd.on_call(
@@ -8185,7 +8347,10 @@ mod tests {
                 r#"{{ "module": "callosum", "operation": "{op}" }}"#
             ));
             let peer = &profile.peers[0];
-            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: vec![],
+                binary: false,
+            }));
             let (store, dir) = temp_store("never-federate-pairing-qr");
             let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), store, 4);
             fwd.on_call(
@@ -8210,7 +8375,10 @@ mod tests {
             crate::PUSH_SUBMIT_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-push-submit");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
         fwd.on_call(
@@ -8232,7 +8400,10 @@ mod tests {
             PEER_KEYS_READ_OPERATION
         ));
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-peer-keys-read");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8252,7 +8423,10 @@ mod tests {
         let profile =
             profile_with_expose(r#"{ "module": "callosum", "operation": "callosum.health" }"#);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("never-federate-specific");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8271,7 +8445,10 @@ mod tests {
     async fn unexposed_management_operation_is_refused_with_zero_dispatch_calls() {
         let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("mgmt-refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8288,7 +8465,10 @@ mod tests {
     #[tokio::test]
     async fn valid_not_exposed_refusal_audits_canonical_operation_name() {
         let profile = test_peer();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("refusal-operation-name");
         let (forwarder, mut rx) = forwarder(Arc::clone(&dispatch), store, 1);
         let calls = [
@@ -8328,7 +8508,10 @@ mod tests {
     async fn authority_static_exposure_overrides_disagreeing_boot_peer_at_both_gates() {
         let configured = test_peer();
         let empty = profile_with_expose("");
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("snapshot-static-gates");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8357,7 +8540,10 @@ mod tests {
     async fn cross_axis_confusion_refuses_management_calls_with_tool_exposure_only() {
         let profile = profile_with_expose(r#"{ "module": "m", "tool": "x" }"#);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("axis-mgmt");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8373,7 +8559,10 @@ mod tests {
     async fn cross_axis_confusion_refuses_tool_calls_with_operation_exposure_only() {
         let profile = profile_with_expose(r#"{ "module": "m", "operation": "x" }"#);
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("axis-tool");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -8390,7 +8579,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(vec![]),
+            DispatchOutcome::Response {
+                body: vec![],
+                binary: false,
+            },
             Duration::from_secs(30),
         ));
         let (store, dir) = temp_store("shutdown");
@@ -8409,7 +8601,10 @@ mod tests {
     async fn recorded_hit_beats_expired_floor_and_replays_verbatim() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-recorded-floor");
         let recorded_body = br#"{  "answer" : true }"#.to_vec();
         let effect = effect(1);
@@ -8428,7 +8623,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record("fp", &effect, "response", &recorded_body, 0)
+            .ledger_record("fp", &effect, "response", &recorded_body, false, 0)
             .unwrap();
         store
             .ledger_meta_set(
@@ -8465,7 +8660,10 @@ mod tests {
     async fn expired_floor_beats_fence_for_mutating_calls() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-expired");
         let effect = effect(3);
 
@@ -8483,7 +8681,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record("fp", &effect, "response", b"ok", 0)
+            .ledger_record("fp", &effect, "response", b"ok", false, 0)
             .unwrap();
         store
             .ledger_note_confirmed_watermark("fp", &effect)
@@ -8513,7 +8711,10 @@ mod tests {
     async fn expired_mutating_effect_resent_as_pure_is_refused_without_dispatch() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-expired-pure");
         let expired_effect = effect(3);
 
@@ -8531,7 +8732,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record("fp", &expired_effect, "response", b"ok", 0)
+            .ledger_record("fp", &expired_effect, "response", b"ok", false, 0)
             .unwrap();
         store
             .ledger_note_confirmed_watermark("fp", &expired_effect)
@@ -8560,7 +8761,10 @@ mod tests {
     async fn lower_unseen_mutating_seq_is_fenced_above_the_floor() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-fence");
         let high_water = effect(5);
 
@@ -8578,7 +8782,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record("fp", &high_water, "response", b"ok", 0)
+            .ledger_record("fp", &high_water, "response", b"ok", false, 0)
             .unwrap();
 
         let (fwd, mut rx) = ledger_forwarder(
@@ -8602,9 +8806,10 @@ mod tests {
     async fn row_quota_refuses_the_third_mutating_call_until_prune_frees_space() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ok".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-quota");
         let (fwd, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -8659,9 +8864,10 @@ mod tests {
 
     #[tokio::test]
     async fn after_admitted_hook_reopens_as_an_orphan_with_zero_dispatch() {
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ok".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-admitted-hook");
         let (fwd, _rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -8709,9 +8915,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let recorded_body = br#"{ "spaced" : true }"#.to_vec();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            recorded_body.clone(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: recorded_body.clone(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-outcome-hook");
         // The dispatch bound is a hang guard here, not part of the test: with a
         // short bound, a slow outcome fsync on a loaded host lets the bound's
@@ -8752,6 +8959,7 @@ mod tests {
         assert_eq!(
             reopened.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: recorded_body,
             }
@@ -8764,9 +8972,10 @@ mod tests {
     async fn ledgered_deadline_keeps_dispatch_running_and_records_the_true_outcome_later() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-            b"truth".to_vec(),
-        )));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"truth".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-truth");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
@@ -8803,6 +9012,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: b"truth".to_vec(),
             }
@@ -8823,7 +9033,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(b"too-late".to_vec()),
+            DispatchOutcome::Response {
+                body: b"too-late".to_vec(),
+                binary: false,
+            },
             Duration::from_millis(40),
         ));
         let (store, dir) = temp_store("unreserved-settlement");
@@ -8867,9 +9080,10 @@ mod tests {
 
     async fn assert_settlement_failure_terminal(panic: bool) {
         let profile = test_peer();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"unpersisted".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"unpersisted".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("settle-failure-terminal");
         let (mut forwarder, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -9128,9 +9342,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let module_body = vec![b'x'; 5_000];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            module_body.clone(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: module_body.clone(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-oversized-response");
         let (fwd, mut rx) = ledger_forwarder_with_cap(
             Arc::clone(&dispatch),
@@ -9150,6 +9365,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "error".to_string(),
                 body: transmitted.body,
             }
@@ -9161,7 +9377,10 @@ mod tests {
     async fn replay_omits_body_only_when_current_peer_cap_is_too_small() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-replay-body-cap");
         let recorded_body = vec![b'r'; 5_000];
         let recorded_effect = effect(1);
@@ -9179,7 +9398,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record("fp", &recorded_effect, "response", &recorded_body, 0)
+            .ledger_record("fp", &recorded_effect, "response", &recorded_body, false, 0)
             .unwrap();
 
         let (small_cap_forwarder, mut small_cap_rx) = ledger_forwarder_with_cap(
@@ -9205,6 +9424,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &recorded_effect).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: recorded_body.clone(),
             }
@@ -9232,6 +9452,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &recorded_effect).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: replay.body,
             }
@@ -9244,9 +9465,10 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let response_body = br#"{  "kept" : [ 1 , 2 ] }"#.to_vec();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            response_body.clone(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: response_body.clone(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-smuggle");
         let (fwd, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -9276,9 +9498,10 @@ mod tests {
     async fn pure_effects_v1_calls_never_touch_the_serving_ledger() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ok".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-pure");
         let (fwd, mut rx) = ledger_forwarder(
             Arc::clone(&dispatch),
@@ -9308,9 +9531,10 @@ mod tests {
     async fn new_incarnation_low_seq_admits_while_the_old_incarnation_still_replays() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"new-incarnation".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"new-incarnation".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("ledger-incarnation");
         let old_effect = effect(1);
         store
@@ -9327,7 +9551,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record("fp", &old_effect, "response", b"old-incarnation", 0)
+            .ledger_record("fp", &old_effect, "response", b"old-incarnation", false, 0)
             .unwrap();
 
         let (fwd, mut rx) = ledger_forwarder(
@@ -9431,9 +9655,10 @@ mod tests {
     async fn draining_refuses_new_mutating_and_pure_calls_before_ledger_and_dispatch() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"ran".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ran".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("drain-refuses-new-calls");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
@@ -9489,9 +9714,10 @@ mod tests {
     async fn draining_still_replays_a_recorded_effect() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"truth".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"truth".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("drain-replays-recorded");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
@@ -9522,9 +9748,10 @@ mod tests {
     async fn a_call_admitted_before_the_drain_notice_completes_and_records() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-            b"held-truth".to_vec(),
-        )));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"held-truth".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("drain-admitted-call-records");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
@@ -9569,6 +9796,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: b"held-truth".to_vec(),
             }
@@ -9685,9 +9913,10 @@ mod tests {
     async fn ledgered_in_flight_gauge_holds_through_a_cancel_and_falls_on_the_late_record() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-            b"late-truth".to_vec(),
-        )));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"late-truth".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("drain-gauge-cancel");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
@@ -9713,6 +9942,7 @@ mod tests {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
+                binary: false,
                 kind: "response".to_string(),
                 body: b"late-truth".to_vec(),
             }
@@ -9723,9 +9953,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn late_completion_audit_does_not_block_async_heartbeat() {
         let profile = test_peer();
-        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-            b"late-truth".to_vec(),
-        )));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"late-truth".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("late-completion-progress");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
