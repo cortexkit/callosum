@@ -1373,6 +1373,8 @@ const MIGRATIONS: &[Migration] = &[
             );
             CREATE INDEX share_calls_retention ON share_calls (created_ms)
                 WHERE state != 'running';
+            CREATE INDEX share_calls_running ON share_calls (state)
+                WHERE state = 'running';
             CREATE INDEX share_calls_bodies ON share_calls (settled_ms)
                 WHERE state = 'recorded' AND outcome_body IS NOT NULL;
             CREATE TABLE share_prune_boundary (

@@ -10,6 +10,7 @@ pub(crate) struct ShareStoreState {
     ready: AtomicBool,
     process: String,
     counter: AtomicU64,
+    orphan_cursor: AtomicU64,
     live: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(test)]
     before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -23,6 +24,7 @@ impl Default for ShareStoreState {
             ready: AtomicBool::new(false),
             process: uuid::Uuid::new_v4().to_string(),
             counter: AtomicU64::new(0),
+            orphan_cursor: AtomicU64::new(0),
             live: Arc::new(Mutex::new(BTreeSet::new())),
             #[cfg(test)]
             before_commit: Mutex::new(None),
@@ -97,9 +99,32 @@ type StoredShareRow = (
     u64,
     Option<String>,
     Option<Vec<u8>>,
+    String,
 );
 
 impl FedStore {
+    fn with_share_maintenance_transaction<T>(
+        &self,
+        deadline: Instant,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.busy_timeout(within_bound(deadline)?)?;
+            let result = (|| {
+                let tx =
+                    rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                within_bound(deadline)?;
+                let result = f(&tx)?;
+                conn.busy_timeout(within_bound(deadline)?)?;
+                tx.commit()?;
+                within_bound(deadline)?;
+                Ok(result)
+            })();
+            let reset = conn.busy_timeout(Duration::from_secs(5));
+            result.and_then(|value| reset.map(|()| value))
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn set_share_ready_for_test(&self, ready: bool) {
         self.share.ready.store(ready, Ordering::Release);
@@ -142,6 +167,7 @@ impl FedStore {
 
     /// `authorize_and_reserve` runs only for new work, with the write lock held.
     /// Its owned permits and liveness registration are dropped on every commit error.
+    /// It must not take any lock a store waiter may hold while waiting for the connection.
     pub(crate) fn share_admit<T>(
         &self,
         request: ShareRequest<'_>,
@@ -160,12 +186,15 @@ impl FedStore {
                     return Err(rusqlite::Error::ExecuteReturnedResults);
                 }
                 let row: Option<StoredShareRow> = tx.query_row(
-                    "SELECT digest, state, owner, attempt, outcome_kind, outcome_body FROM share_calls WHERE peer_fp=?1 AND share_id=?2",
-                    params![request.peer, request.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    "SELECT digest, state, owner, attempt, outcome_kind, outcome_body, epoch FROM share_calls WHERE peer_fp=?1 AND share_id=?2",
+                    params![request.peer, request.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
                 ).optional()?;
                 let mut attempt = 1;
                 let existing = row.is_some();
-                if let Some((digest, state, owner, previous_attempt, kind, body)) = row {
+                if let Some((digest, state, owner, previous_attempt, kind, body, row_epoch)) = row {
+                    if row_epoch != request.epoch {
+                        return Ok(ShareAdmit::Reply(ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false)));
+                    }
                     if digest != request.digest {
                         return Ok(ShareAdmit::Reply(ShareReply::error(ERR_SHARE_ID_CONFLICT, false)));
                     }
@@ -281,7 +310,22 @@ impl FedStore {
     }
 
     pub(crate) fn share_prune(&self, now_ms: u64) -> Result<usize, StoreError> {
-        with_write_transaction(self, |tx| {
+        let deadline = Instant::now() + SHARE_STORE_BOUND;
+        let (pruned, cursor) = self.with_share_maintenance_transaction(deadline, |tx| {
+            let cursor = self.share.orphan_cursor.load(Ordering::Relaxed);
+            let live = self.share.live.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut candidates = tx.prepare("SELECT rowid, peer_fp, share_id, owner FROM share_calls INDEXED BY share_calls_running WHERE state='running' AND rowid > ?1 ORDER BY rowid LIMIT 128")?;
+            let running = candidates.query_map([cursor], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (_, peer, id, owner) in &running {
+                within_bound(deadline)?;
+                if !live.contains(owner) {
+                    let changed = tx.execute("UPDATE share_calls SET state='ambiguous' WHERE peer_fp=?1 AND share_id=?2 AND owner=?3 AND state='running'", params![peer, id, owner])?;
+                    if changed != 1 { return Err(rusqlite::Error::ExecuteReturnedResults); }
+                }
+            }
+            // Advance across live rows too, so they cannot hide later abandoned owners.
+            let cursor = if running.len() == 128 { running.last().unwrap().0 } else { 0 };
             let cutoff = now_ms.saturating_sub(SHARE_ROW_RETENTION.as_millis() as u64);
             let mut stmt = tx.prepare("SELECT peer_fp, share_id, uuid_ms FROM share_calls WHERE state!='running' AND created_ms < ?1 ORDER BY created_ms LIMIT 128")?;
             let rows = stmt
@@ -301,7 +345,9 @@ impl FedStore {
                 )?;
             }
             tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT 128)", [now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64)])?;
-            Ok(rows.len())
-        })
+            Ok((rows.len(), cursor))
+        })?;
+        self.share.orphan_cursor.store(cursor, Ordering::Relaxed);
+        Ok(pruned)
     }
 }

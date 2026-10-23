@@ -658,3 +658,185 @@ fn share_prune_floor_never_decreases_when_later_pruning_an_older_uuid() {
         .unwrap();
     assert_eq!(boundary, NOW + 1, "prune floor must be monotone");
 }
+
+#[test]
+fn share_foreign_epoch_not_run_is_ambiguous_without_a_run_owner() {
+    let f = Fixture::new();
+    let id = id(NOW, 11);
+    let (owner, _) = run(f.admit(&id, b"r", NOW, None));
+    f.finish(&id, &owner.id, "not_run", None).unwrap();
+    drop(owner);
+    f.sql("UPDATE share_calls SET epoch='another-epoch'");
+    for _ in 0..2 {
+        assert_code(
+            reply(f.admit(&id, b"r", NOW, None)),
+            ERR_DISPATCH_AMBIGUOUS,
+            false,
+        );
+        assert_eq!(f.state(&id).as_deref(), Some("not_run"));
+        assert!(f.store.share.live.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn share_zero_row_readmission_never_returns_a_dispatch_owner() {
+    let f = Fixture::new();
+    let id = id(NOW, 12);
+    let (owner, _) = run(f.admit(&id, b"r", NOW, None));
+    f.finish(&id, &owner.id, "not_run", None).unwrap();
+    drop(owner);
+    f.sql("CREATE TRIGGER ignore_readmission BEFORE UPDATE ON share_calls WHEN OLD.state='not_run' AND NEW.state='running' BEGIN SELECT RAISE(IGNORE); END;");
+    let result = f.store.share_admit(
+        ShareRequest {
+            peer: "phone",
+            id: &id,
+            digest: b"r",
+            epoch: f.store.ledger_epoch(),
+            now_ms: NOW,
+            deadline: Instant::now() + SHARE_STORE_BOUND,
+            module: "messages",
+            method: "messages.send",
+        },
+        || Ok(()),
+    );
+    assert!(
+        result.is_err(),
+        "a zero-row re-admission must never return Run"
+    );
+    assert_eq!(f.state(&id).as_deref(), Some("not_run"));
+    assert!(f.store.share.live.lock().unwrap().is_empty());
+}
+
+#[test]
+fn share_settlement_is_conditional_on_the_admission_epoch() {
+    let f = Fixture::new();
+    let id = id(NOW, 13);
+    let (owner, _) = run(f.admit(&id, b"r", NOW, None));
+    let terminal = ShareReply {
+        kind: ShareResultKind::Response,
+        body: b"answer".to_vec(),
+        never_ran: false,
+    };
+    let result = f.store.share_finish(
+        "phone",
+        &id,
+        &owner.id,
+        "another-epoch",
+        "recorded",
+        Some(&terminal),
+        NOW,
+        Instant::now() + SHARE_STORE_BOUND,
+        None,
+    );
+    assert!(
+        result.is_err(),
+        "a foreign-epoch terminal must not settle this admission"
+    );
+    assert_eq!(f.state(&id).as_deref(), Some("running"));
+    f.finish(&id, &owner.id, "recorded", Some(&terminal))
+        .unwrap();
+    assert_eq!(reply(f.admit(&id, b"r", NOW, None)), terminal);
+}
+
+#[test]
+fn share_maintenance_marks_only_dead_owners_and_releases_their_retention_barriers() {
+    let f = Fixture::new();
+    let live_id = id(NOW, 14);
+    let dead_id = id(NOW, 15);
+    let (_live, _) = run(f.admit(&live_id, b"r", NOW, None));
+    let (dead, _) = run(f.admit(&dead_id, b"r", NOW, None));
+    let owner = dead.id.clone();
+    drop(dead);
+    assert_eq!(f.store.share_prune(NOW).unwrap(), 0);
+    assert_eq!(f.state(&live_id).as_deref(), Some("running"));
+    assert_eq!(f.state(&dead_id).as_deref(), Some("ambiguous"));
+    assert!(
+        f.finish(&dead_id, &owner, "not_run", None).is_err(),
+        "late cleanup cannot undo the orphan sweep"
+    );
+    assert_eq!(
+        f.store
+            .share_prune(NOW + SHARE_ROW_RETENTION.as_millis() as u64 + 1)
+            .unwrap(),
+        1
+    );
+    assert!(f.state(&dead_id).is_none());
+    assert_eq!(f.state(&live_id).as_deref(), Some("running"));
+}
+
+#[test]
+fn share_maintenance_orphan_sweep_and_prune_share_one_bounded_transaction() {
+    let f = Fixture::new();
+    let id = id(NOW, 16);
+    let (owner, _) = run(f.admit(&id, b"r", NOW, None));
+    drop(owner);
+    assert!(f
+        .store
+        .with_share_maintenance_transaction(
+            Instant::now() - Duration::from_secs(1),
+            |_| -> rusqlite::Result<()> {
+                panic!("expired maintenance must not enter the transaction")
+            }
+        )
+        .is_err());
+    f.sql("CREATE TRIGGER fail_maintenance_delete BEFORE DELETE ON share_calls BEGIN SELECT RAISE(ABORT,'prune failed'); END;");
+    assert!(f
+        .store
+        .share_prune(NOW + SHARE_ROW_RETENTION.as_millis() as u64 + 1)
+        .is_err());
+    assert_eq!(
+        f.state(&id).as_deref(),
+        Some("running"),
+        "failed pruning rolls back the orphan transition too"
+    );
+    f.sql("DROP TRIGGER fail_maintenance_delete");
+    assert_eq!(
+        f.store
+            .share_prune(NOW + SHARE_ROW_RETENTION.as_millis() as u64 + 1)
+            .unwrap(),
+        1
+    );
+    assert!(f.state(&id).is_none());
+}
+
+#[test]
+fn share_maintenance_advances_past_live_owners_in_bounded_batches() {
+    let f = Fixture::new();
+    let mut owners = Vec::new();
+    for n in 0..128 {
+        let peer = format!("peer-{n}");
+        let id = id(NOW, n);
+        let admitted = f
+            .store
+            .share_admit(
+                ShareRequest {
+                    peer: &peer,
+                    id: &id,
+                    digest: b"r",
+                    epoch: f.store.ledger_epoch(),
+                    now_ms: NOW,
+                    deadline: Instant::now() + SHARE_STORE_BOUND,
+                    module: "messages",
+                    method: "messages.send",
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        owners.push(run(admitted).0);
+    }
+    let orphan = id(NOW, 1000);
+    drop(run(f.admit(&orphan, b"r", NOW, None)).0);
+    assert_eq!(f.store.share_prune(NOW).unwrap(), 0);
+    assert_eq!(
+        f.state(&orphan).as_deref(),
+        Some("running"),
+        "the first batch visits only the 128 live owners"
+    );
+    assert_eq!(f.store.share_prune(NOW).unwrap(), 0);
+    assert_eq!(
+        f.state(&orphan).as_deref(),
+        Some("ambiguous"),
+        "live owners must not permanently hide later abandoned rows"
+    );
+    drop(owners);
+}

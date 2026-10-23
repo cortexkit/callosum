@@ -34,16 +34,28 @@ pub(super) async fn maintenance(shared: Arc<Shared>) {
             () = shared.shutdown.cancelled() => return,
             _ = interval.tick() => {
                 let store = Arc::clone(&shared.store);
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = tokio::time::timeout(SHARE_STORE_BOUND, tokio::task::spawn_blocking(move || {
                     if !store.share_ready() { store.share_boot_sweep()?; }
                     store.share_prune(unix_now_ms())
-                }).await;
+                })).await;
             }
         }
     }
 }
 
 impl PeerAdmission {
+    fn share_transport_supported_locked(state: &PeerAdmissionState) -> bool {
+        !state.org_transport_gate.required()
+            && !matches!(
+                state.roster_entry.as_ref().map(|entry| &entry.provenance),
+                Some(Provenance::OrgGrant(_))
+            )
+    }
+
+    fn share_transport_supported(&self) -> bool {
+        Self::share_transport_supported_locked(&self.lock_state())
+    }
+
     /// Unlike ordinary dispatch, this fence has no dependency on the app's session generation.
     fn share_authorize(
         &self,
@@ -55,7 +67,8 @@ impl PeerAdmission {
         let _barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let state = self.lock_state();
-        if !local.allows_new
+        if !Self::share_transport_supported_locked(&state)
+            || !local.allows_new
             || !self.new_session_allowed_locked(&state, unix_now_ms())
             || !Self::effective_verified_locked(&state)
             || expected.is_some_and(|(snapshot, share_generation)| {
@@ -121,6 +134,7 @@ pub(super) async fn prepare(
             .iter()
             .any(|feature| feature == fed_core::session::FEATURE_SHARE_V1)
         || !context.admission.new_session_allowed()
+        || !context.admission.share_transport_supported()
         || context.shared.health.serving_drain().is_draining()
     {
         Some(BYE_SHARE_UNAVAILABLE)
@@ -195,11 +209,17 @@ async fn serve(
         tokio::select! {
             biased;
             () = shared.shutdown.cancelled() => { let _ = handle.bye(SHUTDOWN_BYE).await; return; }
-            () = membership.cancelled() => { let _ = handle.bye(FED_SUSPENDED_BYE).await; return; }
-            () = tombstone.cancelled() => { handle.fence(); return; }
             _ = replaced.changed() => {
                 let code = *replaced.borrow();
                 let _ = handle.bye(if code.is_empty() { SHUTDOWN_BYE } else { code }).await;
+                return;
+            }
+            () = tombstone.cancelled() => { let _ = handle.bye(RECIPIENT_TOMBSTONED_BYE).await; return; }
+            () = membership.cancelled() => {
+                let code = if admission.hard_fenced() { RECIPIENT_TOMBSTONED_BYE }
+                    else if admission.local_membership.gate().hard_fenced { SENDER_MEMBERSHIP_FENCED_BYE }
+                    else { FED_SUSPENDED_BYE };
+                let _ = handle.bye(code).await;
                 return;
             }
             () = tokio::time::sleep_until(lifetime), if !expired => {
@@ -297,6 +317,7 @@ async fn call(
         tokio::time::timeout(
             SHARE_STORE_BOUND,
             tokio::task::spawn_blocking(move || {
+                let pre_authorized = admission.share_authorize(&peer, &module, &method, None);
                 store.share_admit(
                     ShareRequest {
                         peer: &peer_fp,
@@ -309,12 +330,12 @@ async fn call(
                         method: &method,
                     },
                     || {
-                        let authority = admission.share_authorize(&peer, &module, &method, None)?;
+                        let authority = pre_authorized?;
+                        let gauge = drain.hold_ledgered();
                         if drain.is_draining() || shutdown.is_cancelled() {
                             return Err("fed_busy");
                         }
                         let permit = budget.try_acquire_share().ok_or("fed_busy")?;
-                        let gauge = drain.hold_ledgered();
                         Ok((permit, gauge, authority))
                     },
                 )

@@ -772,3 +772,653 @@ async fn share_failed_boot_sweep_retries_after_sixty_seconds_before_advertising(
     drop(session);
     h.cleanup();
 }
+
+fn stored_share(root: &Path, id: &str) -> (String, Option<Vec<u8>>) {
+    rusqlite::Connection::open(root.join("store.db"))
+        .unwrap()
+        .query_row(
+            "SELECT state,outcome_body FROM share_calls WHERE share_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+async fn recorded_share(root: &Path, id: &str) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if stored_share(root, id).0 == "recorded" {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("admitted share must settle after its connection closes");
+    assert_eq!(stored_share(root, id).1.as_deref(), Some(&b"answer"[..]));
+}
+
+#[test]
+fn audit_share_admission_deadlocks_against_accept_routing() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let wedged = rt.block_on(async {
+        let mut h = Harness::new(&[]).await;
+        let (context, session, events, dispatch) = context(&mut h);
+        let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+        phone.ready().await;
+        let router = AcceptRouter::new_with_roster(
+            Arc::clone(&context.shared.store),
+            RosterAuthority::new(),
+            Some(Arc::clone(&context.admission.local_membership)),
+        );
+        let key = DeviceKeypair::generate().unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        router.register(key.public(), tx);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *router.inner.before_route_store.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+        }));
+        let work = tokio::spawn(async move { accept_router_admits(&router, &mut rx, &key).await });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        phone
+            .send(
+                &share_call_header(&share_id(91), "messages").unwrap(),
+                br#"{"method":"messages.send","params":{}}"#,
+            )
+            .await;
+        let routed = timeout(Duration::from_secs(20), work).await.is_ok();
+        let store = Arc::clone(&context.shared.store);
+        let epoch = store.ledger_epoch().to_string();
+        let store_alive = timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || store.share_epoch_matches(&epoch)),
+        )
+        .await
+        .is_ok();
+        let wedged = !(routed && store_alive);
+        if wedged {
+            std::mem::forget((h, context, session, events, dispatch, phone));
+        }
+        wedged
+    });
+    // A regression must fail instead of hanging while dropping deadlocked blocking threads.
+    if wedged {
+        std::mem::forget(rt);
+    }
+    assert!(!wedged, "share admission (store connection -> admission barrier) deadlocked with AcceptRouter::route_checked (admission barrier -> store connection)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_app_dormant_partition_must_not_close_share_session() {
+    let RelayManagerFixture {
+        root,
+        shared: _shared,
+        mut manager,
+        peer_key,
+        ..
+    } = dormant_relay_test_manager("audit-share-dormant");
+    let context = manager.preparation_context();
+    let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
+    phone.ready().await;
+    manager
+        .partition_dormant("dormant reconnect grace elapsed")
+        .await;
+    let next = timeout(Duration::from_secs(2), phone.next()).await;
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        next.is_err(),
+        "the app session's dormant partition closed the share session: {:?}",
+        next.map(|frame| frame.header)
+    );
+}
+
+fn org_share_entry() -> RosterEntry {
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 0);
+    entry.provenance = Provenance::OrgGrant(crate::roster::OrgMembership::Member);
+    entry.org = Some("org-n1".into());
+    entry.account = Some("account-n1".into());
+    entry.membership_epoch = Some(1);
+    entry.grant_ref = Some("grant-n1".into());
+    entry.session_assertion_anchor_ms = Some(unix_now_ms());
+    entry
+}
+
+#[tokio::test]
+async fn audit_org_grant_peer_share_bypasses_org_transport_gate() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    assert!(context.admission.publish_roster_entry(org_share_entry()));
+    assert!(!context.admission.transport_gate_ready());
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    assert!(matches!(phone.next().await.header, FedHeader::Hello(_)));
+    assert!(
+        matches!(phone.next().await.header,FedHeader::Bye {code,..} if code==BYE_SHARE_UNAVAILABLE),
+        "org share transport must be refused before ready"
+    );
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_org_provenance_and_required_gate_are_independent_refusals() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    for org in [true, false] {
+        {
+            let mut state = context.admission.lock_state();
+            state.roster_entry = Some(if org {
+                org_share_entry()
+            } else {
+                RosterEntry::local(LocalTrust::Verified, 1)
+            });
+            state.org_transport_gate.set_required(!org);
+        }
+        let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+        assert!(matches!(phone.next().await.header, FedHeader::Hello(_)));
+        assert!(
+            matches!(phone.next().await.header,FedHeader::Bye {code,..} if code==BYE_SHARE_UNAVAILABLE)
+        );
+    }
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_authorize_refuses_org_gate_enabled_after_ready() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    context
+        .admission
+        .lock_state()
+        .org_transport_gate
+        .set_required(true);
+    error(
+        &phone.call(&share_id(93), "messages.send").await,
+        "fed_not_exposed",
+        true,
+    );
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_ambiguous_dispatch_never_readmits_or_claims_never_ran() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Ambiguous(
+        "request bytes may have reached module".into(),
+    ));
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let id = share_id(94);
+    error(
+        &phone.call(&id, "messages.send").await,
+        ERR_DISPATCH_AMBIGUOUS,
+        false,
+    );
+    assert_eq!(stored_share(&h.root, &id).0, "ambiguous");
+    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response(
+        b"must not execute".to_vec(),
+    ));
+    error(
+        &phone.call(&id, "messages.send").await,
+        ERR_DISPATCH_AMBIGUOUS,
+        false,
+    );
+    assert_eq!(
+        dispatch.dispatched_calls(),
+        1,
+        "an ambiguous attempt can never dispatch again"
+    );
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_internal_dispatch_is_definitive_not_run_and_readmits() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Internal(
+        "before route execution".into(),
+    ));
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let id = share_id(95);
+    error(
+        &phone.call(&id, "messages.send").await,
+        "fed_target_unavailable",
+        true,
+    );
+    assert_eq!(stored_share(&h.root, &id).0, "not_run");
+    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response(
+        b"answer".to_vec(),
+    ));
+    assert_eq!(phone.call(&id, "messages.send").await.body, b"answer");
+    assert_eq!(stored_share(&h.root, &id).0, "recorded");
+    assert_eq!(dispatch.dispatched_calls(), 2);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_final_fence_drain_refuses_admitted_work_without_dispatch() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let (entered, reached) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *h.admission.before_final_start.lock().unwrap() = Some((entered, wait));
+    let id = share_id(96);
+    phone
+        .send(
+            &share_call_header(&id, "messages").unwrap(),
+            br#"{"method":"messages.send","params":{}}"#,
+        )
+        .await;
+    reached.await.unwrap();
+    assert_eq!(stored_share(&h.root, &id).0, "running");
+    assert_eq!(h.health.serving_drain().ledgered_in_flight(), 1);
+    h.health.serving_drain().begin_draining();
+    release.send(()).unwrap();
+    error(&phone.next().await, "fed_busy", true);
+    assert_eq!(stored_share(&h.root, &id).0, "not_run");
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    assert_eq!(h.health.serving_drain().ledgered_in_flight(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_admission_gauge_is_taken_before_the_drain_latch_read() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let probe = h.health.serving_drain().begin_drain_at_next_latch_read();
+    error(
+        &phone.call(&share_id(97), "messages.send").await,
+        "fed_busy",
+        true,
+    );
+    assert_eq!(
+        probe.load(Ordering::SeqCst),
+        1,
+        "the drain must observe the admission's gauge unit"
+    );
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    assert_eq!(h.health.serving_drain().ledgered_in_flight(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[derive(Clone, Copy)]
+enum ShareClosePath {
+    Tombstone,
+    HardRoster,
+    Roster,
+    SoftMembership,
+    HardMembership,
+    Profile,
+    Snapshot,
+    Shutdown,
+    MembershipToken,
+    TombstoneToken,
+}
+
+async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: &'static str) {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted,
+        control_tx: _control,
+    } = dormant_relay_test_manager("share-close-path");
+    let mut peer = (*manager.runtime.peer).clone();
+    peer.expose = vec![operation("messages.send")];
+    peer.share_operations = peer.expose.clone();
+    manager.runtime.peer = Arc::new(peer);
+    manager.runtime.admission.lock_state().static_expose = vec![operation("messages.send")].into();
+    manager.runtime.admission.lock_state().share_operations =
+        vec![operation("messages.send")].into();
+    shared
+        .dispatch
+        .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response(
+            b"answer".to_vec(),
+        ));
+    let gate = shared.dispatch.gate_dispatches();
+    let context = manager.preparation_context();
+    let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
+    phone.ready().await;
+    let id = share_id(101);
+    phone
+        .send(
+            &share_call_header(&id, "messages").unwrap(),
+            br#"{"method":"messages.send","params":{}}"#,
+        )
+        .await;
+    dispatched(&shared.dispatch, 1).await;
+    assert_eq!(stored_share(&root, &id).0, "running");
+    let mut active = None;
+    let mut dormant = None;
+    match path {
+        ShareClosePath::Tombstone => {
+            manager
+                .apply_control(PeerControl::Tombstone, &mut active, &mut dormant)
+                .await
+        }
+        ShareClosePath::HardRoster => {
+            manager.link.admission.close_tombstone_admission();
+            manager
+                .apply_control(
+                    PeerControl::RosterChanged(RosterEntry::local(LocalTrust::Revoked, 2)),
+                    &mut active,
+                    &mut dormant,
+                )
+                .await;
+        }
+        ShareClosePath::Roster => {
+            manager
+                .apply_control(
+                    PeerControl::RosterChanged(RosterEntry::local(LocalTrust::Revoked, 2)),
+                    &mut active,
+                    &mut dormant,
+                )
+                .await
+        }
+        ShareClosePath::SoftMembership => {
+            manager
+                .apply_control(
+                    PeerControl::LocalMembershipChanged { hard_fence: false },
+                    &mut active,
+                    &mut dormant,
+                )
+                .await
+        }
+        ShareClosePath::HardMembership => {
+            manager
+                .apply_control(
+                    PeerControl::LocalMembershipChanged { hard_fence: true },
+                    &mut active,
+                    &mut dormant,
+                )
+                .await
+        }
+        ShareClosePath::Profile => {
+            let (done, closed) = oneshot::channel();
+            manager
+                .apply_control(
+                    PeerControl::ProfileWithdrawn(done),
+                    &mut active,
+                    &mut dormant,
+                )
+                .await;
+            closed.await.unwrap();
+        }
+        ShareClosePath::Snapshot => {
+            manager.runtime.origin = PeerOrigin::RendezvousDiscovered;
+            manager
+                .apply_control(PeerControl::SnapshotWithdrawn, &mut active, &mut dormant)
+                .await;
+        }
+        ShareClosePath::Shutdown => manager.close_active_for_shutdown(active, dormant).await,
+        ShareClosePath::MembershipToken => context.admission.membership_token().cancel(),
+        ShareClosePath::TombstoneToken => context.admission.tombstone_token().cancel(),
+    }
+    assert!(
+        matches!(phone.next().await.header,FedHeader::Bye {code,..} if code==expected),
+        "share close must carry its specific lifecycle reason"
+    );
+    gate.add_permits(1);
+    recorded_share(&root, &id).await;
+    assert_eq!(shared.dispatch.dispatched_calls(), 1);
+    shared.shutdown.cancel();
+    drop(phone);
+    drop(context);
+    drop(shared);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn share_tombstone_control_closes_with_tombstoned_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::Tombstone, RECIPIENT_TOMBSTONED_BYE)
+        .await;
+}
+#[tokio::test]
+async fn share_hard_roster_closes_with_tombstoned_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::HardRoster, RECIPIENT_TOMBSTONED_BYE)
+        .await;
+}
+#[tokio::test]
+async fn share_roster_downgrade_closes_with_suspended_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::Roster, FED_SUSPENDED_BYE).await;
+}
+#[tokio::test]
+async fn share_soft_membership_closes_with_suspended_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::SoftMembership, FED_SUSPENDED_BYE).await;
+}
+#[tokio::test]
+async fn share_hard_membership_closes_with_sender_fence_and_settles() {
+    share_close_path_settles_admitted_call(
+        ShareClosePath::HardMembership,
+        SENDER_MEMBERSHIP_FENCED_BYE,
+    )
+    .await;
+}
+#[tokio::test]
+async fn share_profile_withdrawal_closes_with_removal_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::Profile, SNAPSHOT_ABSENT_BYE).await;
+}
+#[tokio::test]
+async fn share_snapshot_withdrawal_closes_with_removal_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::Snapshot, SNAPSHOT_ABSENT_BYE).await;
+}
+#[tokio::test]
+async fn share_shutdown_closes_with_shutdown_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::Shutdown, SHUTDOWN_BYE).await;
+}
+#[tokio::test]
+async fn share_membership_token_closes_with_suspended_and_settles() {
+    share_close_path_settles_admitted_call(ShareClosePath::MembershipToken, FED_SUSPENDED_BYE)
+        .await;
+}
+#[tokio::test]
+async fn share_tombstone_token_closes_with_tombstoned_and_settles() {
+    share_close_path_settles_admitted_call(
+        ShareClosePath::TombstoneToken,
+        RECIPIENT_TOMBSTONED_BYE,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn share_pending_verification_is_refused_even_with_other_gates_open() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    context.admission.lock_state().roster_entry = Some(RosterEntry::local(LocalTrust::Pending, 1));
+    assert!(
+        context.admission.new_session_allowed(),
+        "transport freshness alone is not verification"
+    );
+    error(
+        &phone.call(&share_id(102), "messages.send").await,
+        "fed_not_exposed",
+        true,
+    );
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_ready_rechecks_new_session_authority_after_hello() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let (entered, reached) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *context.before_hello.lock().unwrap() = Some(TestStageWait {
+        entered,
+        release: wait,
+    });
+    let (mut phone, ()) = tokio::join!(
+        Phone::open(&context, &h.phone_keypair, false, Some("share")),
+        async {
+            reached.await.unwrap();
+            context.admission.lock_state().exposure_indeterminate = true;
+            release.send(()).unwrap();
+        }
+    );
+    assert!(matches!(phone.next().await.header, FedHeader::Hello(_)));
+    assert!(
+        matches!(phone.next().await.header,FedHeader::Bye {code,..} if code==BYE_SHARE_UNAVAILABLE),
+        "new-session refusal must never be followed by share_ready"
+    );
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_foreign_epoch_resend_is_ambiguous_without_dispatch() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let id = share_id(103);
+    rusqlite::Connection::open(h.root.join("store.db")).unwrap().execute(
+        "INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,created_ms) VALUES (?1,?2,?3,?4,'foreign-epoch','not_run',1,'old-owner',?3)",
+        rusqlite::params![h.peer_fp,id,unix_now_ms(),vec![0u8;32]],
+    ).unwrap();
+    for _ in 0..2 {
+        error(
+            &phone.call(&id, "messages.send").await,
+            ERR_DISPATCH_AMBIGUOUS,
+            false,
+        );
+    }
+    assert_eq!(stored_share(&h.root, &id).0, "not_run");
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_real_exposure_applier_fences_withdrawal_and_reexposure() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let (_runtimes, _router, runtime) = build_runtimes_with_control(Arc::clone(&context.shared));
+    runtime
+        .peers
+        .lock()
+        .unwrap()
+        .get_mut(&context.peer.public_key)
+        .unwrap()
+        .admission = Arc::clone(&context.admission);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let (entered, reached) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *context.admission.before_final_start.lock().unwrap() = Some((entered, wait));
+    let id = share_id(104);
+    phone
+        .send(
+            &share_call_header(&id, "messages").unwrap(),
+            br#"{"method":"messages.send","params":{}}"#,
+        )
+        .await;
+    reached.await.unwrap();
+    for share in [Vec::<ExposeEntry>::new(), vec![operation("messages.send")]] {
+        let raw = serde_json::json!({"device_key_path":"/tmp/fed-test.key","listen_addr":"127.0.0.1:7841",
+            "expose_profiles":{"test":{"expose":[operation("messages.send")],"share_operations":share}},
+            "peers":[{"name":"peer","public_key_hex":h.peer_public.to_hex(),"expose_profile":"test","bind_identity":{"session":"peer-session"}}]});
+        let profile = Profile::parse(&raw.to_string(), runtime.shared.keypair.public()).unwrap();
+        let applier = Arc::clone(&runtime);
+        assert_eq!(
+            tokio::task::spawn_blocking(move || applier.apply(&profile))
+                .await
+                .unwrap(),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        &*context.admission.lock_state().share_operations,
+        &[operation("messages.send")]
+    );
+    release.send(()).unwrap();
+    error(&phone.next().await, "fed_not_exposed", true);
+    assert_eq!(stored_share(&h.root, &id).0, "not_run");
+    assert_eq!(
+        dispatch.dispatched_calls(),
+        0,
+        "real profile reload must invalidate captured share authority"
+    );
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_maintenance_sweeps_stranded_rows_while_serving_is_ready() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _dispatch) = context(&mut h);
+    assert!(h.store.share_ready());
+    let id = share_id(105);
+    rusqlite::Connection::open(h.root.join("store.db")).unwrap().execute(
+        "INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,created_ms) VALUES (?1,?2,?3,?4,?5,'running',1,'dead-owner',?3)",
+        rusqlite::params![h.peer_fp,id,unix_now_ms(),vec![0u8;32],h.store.ledger_epoch()],
+    ).unwrap();
+    let sweep = tokio::spawn(share_serving::maintenance(Arc::clone(&context.shared)));
+    timeout(Duration::from_secs(10), async {
+        while stored_share(&h.root, &id).0 != "ambiguous" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("periodic maintenance must recover dead owners without a restart or resend");
+    assert!(h.store.share_ready());
+    context.shared.shutdown.cancel();
+    sweep.await.unwrap();
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_replay_precedes_fresh_pre_authorization_refusal() {
+    let mut h=Harness::new(&[]).await;
+    let (context,session,_events,dispatch)=context(&mut h);
+    let mut phone=Phone::open(&context,&h.phone_keypair,false,Some("share")).await;phone.ready().await;
+    let id=share_id(106);
+    assert_eq!(phone.call(&id,"messages.send").await.body,b"answer");
+    context.admission.lock_state().share_operations=Arc::from([]);
+    assert_eq!(phone.call(&id,"messages.send").await.body,b"answer","replay must not consume a failed pre-authorization result");
+    error(&phone.call(&share_id(107),"messages.send").await,"fed_not_exposed",true);
+    assert_eq!(dispatch.dispatched_calls(),1);
+    drop(session);h.cleanup();
+}
+
+#[tokio::test]
+async fn share_static_peer_snapshot_loss_is_not_peer_removal() {
+    let RelayManagerFixture {root,shared,mut manager,peer_key,accepted_tx:_accepted,control_tx:_control}=dormant_relay_test_manager("share-static-snapshot");
+    let context=manager.preparation_context();
+    let mut phone=Phone::open(&context,&peer_key,false,Some("share")).await;phone.ready().await;
+    assert_eq!(manager.runtime.origin,PeerOrigin::StaticProfile);
+    manager.apply_control(PeerControl::SnapshotWithdrawn,&mut None,&mut None).await;
+    assert!(!manager.withdrawn);
+    assert!(timeout(Duration::from_secs(2),phone.next()).await.is_err(),"losing discovery must not remove a statically configured peer's share");
+    shared.shutdown.cancel();drop(phone);drop(context);drop(manager);drop(shared);
+    let _=std::fs::remove_dir_all(root);
+}

@@ -101,6 +101,8 @@ pub struct ServingDrain {
     drain_started: tokio::sync::Notify,
     #[cfg(test)]
     completion_changed: tokio::sync::Notify,
+    #[cfg(test)]
+    latch_probe: StdMutex<Option<Arc<AtomicU64>>>,
 }
 
 impl ServingDrain {
@@ -119,7 +121,19 @@ impl ServingDrain {
     }
 
     pub fn is_draining(&self) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = self.latch_probe.lock().unwrap().take() {
+            probe.store(self.ledgered_in_flight(), AtomicOrdering::SeqCst);
+            self.begin_draining();
+        }
         self.draining.load(AtomicOrdering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_drain_at_next_latch_read(&self) -> Arc<AtomicU64> {
+        let probe = Arc::new(AtomicU64::new(u64::MAX));
+        *self.latch_probe.lock().unwrap() = Some(Arc::clone(&probe));
+        probe
     }
 
     /// Resolves once the drain latch is set, at once if it already is.

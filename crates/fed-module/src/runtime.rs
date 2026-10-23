@@ -14201,7 +14201,6 @@ impl ConnectionManager {
     }
 
     async fn cancel_preparations(&mut self) {
-        self.link.share_slot.close(SHUTDOWN_BYE);
         // Abort and drain also discard completed results. A removed or
         // partitioned peer must not inherit a hello from its previous lifetime.
         self.preparations.shutdown().await;
@@ -16591,6 +16590,9 @@ impl ConnectionManager {
                 self.backoff = DIAL_BACKOFF_INITIAL;
             }
             PeerControl::SnapshotWithdrawn => {
+                if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
+                    self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
+                }
                 self.cancel_pending_connections().await;
                 self.live_offers.clear();
                 self.close_active_for_snapshot_withdrawal(active, dormant)
@@ -16600,6 +16602,7 @@ impl ConnectionManager {
                 }
             }
             PeerControl::ProfileWithdrawn(done) => {
+                self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
                 self.cancel_preparations().await;
                 self.cancel_pending_connections().await;
                 self.close_active_for_snapshot_withdrawal(active, dormant)
@@ -16691,6 +16694,7 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
+        self.link.share_slot.close(FED_SUSPENDED_BYE);
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
@@ -16749,6 +16753,7 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
+        self.link.share_slot.close(RECIPIENT_TOMBSTONED_BYE);
         self.link
             .admission
             .close_session_admission(RECIPIENT_TOMBSTONED_BYE);
@@ -16779,6 +16784,7 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
+        self.link.share_slot.close(SENDER_MEMBERSHIP_FENCED_BYE);
         self.link
             .admission
             .close_session_admission(SENDER_MEMBERSHIP_FENCED_BYE);
@@ -16810,6 +16816,7 @@ impl ConnectionManager {
         mut active: Option<ActivePeerSession>,
         dormant: Option<DormantPeerState>,
     ) {
+        self.link.share_slot.close(SHUTDOWN_BYE);
         self.cancel_pending_connections().await;
         self.link.admission.close("peer runtime shutting down");
         if dormant.is_some() {
