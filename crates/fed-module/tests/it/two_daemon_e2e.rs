@@ -322,10 +322,11 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
     let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(error.code, "fed_not_exposed");
 
-    // ...and the stub provably never saw a second call. A further exposed
-    // call on the same route is the barrier: once its terminal is recorded,
-    // the serving side has finished with everything sent before it, so the
-    // count can only have grown by that one call.
+    // ...and the stub never saw a second call. Instead of sleeping before
+    // the absence check, make one more exposed call on the same route and
+    // wait until the stub records it. The refused call was answered before
+    // that call was sent, so a stray dispatch of it would by then normally
+    // have been recorded too, and the count would be more than one higher.
     let frame = tool_call(&mut consumer, route, 4, "stub_echo", READ_TIMEOUT).await;
     assert_eq!(
         frame.header.ty,

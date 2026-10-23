@@ -1020,7 +1020,24 @@ mod relay_manager_progress {
         relay.opened().await;
         grant(&fixture, &relay, "01ARZ3NDEKTSV4RRFFQ69G5FAW").await;
         relay.opened().await;
-        let attempts = fixture.shared.store.rdv_relay_attempts().unwrap();
+        // Stage stamps are written by background blocking tasks, so the second
+        // open can be observed before its pipe-open stamp lands. Wait for the
+        // stamps rather than reading the rows once.
+        let attempts = timeout(HANG_GUARD, async {
+            loop {
+                let attempts = fixture.shared.store.rdv_relay_attempts().unwrap();
+                if attempts.len() == 2
+                    && attempts
+                        .iter()
+                        .all(|row| row.local_pipe_open_at_ms.is_some())
+                {
+                    return attempts;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both relay attempts must record their pipe-open stamps");
         assert_eq!(attempts.len(), 2);
         // PendingRelay withholds RelayReady until shutdown, so the second open proves
         // it started while the first dial was still stalled; event order, not elapsed

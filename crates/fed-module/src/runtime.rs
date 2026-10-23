@@ -26322,7 +26322,8 @@ mod tests {
         assert_eq!(health.snapshot()["audit"]["reason"], "audit_chain_broken");
         assert_eq!(health.snapshot()["audit"]["row_id"], 2);
         let selections = store.audit_prune_target_selection_count();
-        // Every pass ends by writing the oldest retained row into health, so a
+        // A pass that reads the retention snapshot ends by writing the oldest
+        // retained row into health, so a
         // sentinel there that a pass overwrites marks a finished pass. The
         // first overwrite may come from a pass already running; the second
         // comes from a pass that started after the latch, and only such a
