@@ -18906,6 +18906,12 @@ impl PeerSession {
                 // No outbound list query exists yet; unsolicited results have no recipient.
             }
             FedHeader::Unknown { .. } => {}
+            // The session driver already closes an ordinary session that
+            // receives a share frame (fed-wire §3.7, §12). Should one ever get
+            // here, it is still a protocol violation, never an ignored frame.
+            FedHeader::ShareReady | FedHeader::ShareCall { .. } | FedHeader::ShareResult { .. } => {
+                return self.begin_protocol_close().await;
+            }
         }
         PeerSessionState::Active
     }
@@ -30686,6 +30692,7 @@ mod tests {
             peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
             peer_connection_attempt_id: None,
             peer_announcement: HelloAnnouncement::default(),
+            peer_session_kind: Default::default(),
         }
     }
 
@@ -33114,6 +33121,7 @@ mod tests {
                 peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
                 peer_connection_attempt_id: None,
                 peer_announcement: HelloAnnouncement::default(),
+                peer_session_kind: Default::default(),
             },
             demand_gate: manager.link.enter_dormant(deadline, 1),
         };
@@ -42014,6 +42022,7 @@ mod tests {
                 peer_features: vec![FEATURE_EFFECTS_V1.into()],
                 peer_connection_attempt_id: None,
                 peer_announcement: HelloAnnouncement::default(),
+                peer_session_kind: Default::default(),
             },
             demand_gate,
         };

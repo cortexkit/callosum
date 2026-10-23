@@ -36,6 +36,7 @@ use crate::{
         EffectStatusKind, EffectStatusListItem, FedFrame, FedHeader, FrameAssembler,
         FrameEncodeError, FrameError, HelloAnnouncement, MAX_CATALOG_BODY_BYTES,
     },
+    share::{SessionKind, SESSION_KIND_SHARE},
     transport::{
         read_outer_record, write_preframed_outer_record, NoiseSession, OuterRecordReadState,
         TransportError, MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
@@ -56,6 +57,10 @@ pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
 pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
+/// Share sessions (fed-wire §3.7). Not in [`SUPPORTED_FEATURES`]: a side lists
+/// it only while it can serve share sessions, and this build has no share
+/// serving yet.
+pub const FEATURE_SHARE_V1: &str = "share-v1";
 /// Both participants must offer management and subscription semantics.
 pub fn subscriptions_negotiated(ours: &[String], theirs: &[String]) -> bool {
     [ours, theirs].iter().all(|features| {
@@ -97,6 +102,10 @@ pub struct NegotiatedSession {
     /// The peer's validated identity fields (`machine_id`, `key_record`,
     /// `key_record_seen`). Each is a claim to check, never an authority.
     pub peer_announcement: HelloAnnouncement,
+    /// The session the peer's hello asked for (fed-wire §6). Only a Noise
+    /// initiator may ask for a share session; [`exchange_hello`] refuses a
+    /// responder that does.
+    pub peer_session_kind: SessionKind,
 }
 
 impl NegotiatedSession {
@@ -126,6 +135,20 @@ impl NegotiatedSession {
                 .iter()
                 .any(|feature| feature == FEATURE_EFFECTS_V2)
     }
+}
+
+/// Build a share hello (fed-wire §6): an ordinary hello plus
+/// `session_kind: "share"`. It never carries `connection_attempt_id`; the
+/// receiver refuses one, because share sessions are never arbitrated.
+pub fn encode_share_hello(params: &HelloParams, announce: &HelloAnnouncement) -> Vec<u8> {
+    assert!(
+        params.connection_attempt_id.is_none(),
+        "a share hello must not carry connection_attempt_id"
+    );
+    let mut hello: serde_json::Value =
+        serde_json::from_slice(&params.encode_with(announce)).expect("our hello is JSON");
+    hello["session_kind"] = serde_json::Value::String(SESSION_KIND_SHARE.to_string());
+    serde_json::to_vec(&hello).expect("hello serialization cannot fail")
 }
 
 /// Our side's hello parameters (profile + store facts).
@@ -703,6 +726,15 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
             return Err(HelloError::VersionUnsupported);
         };
+        let peer_session_kind = theirs
+            .session_kind()
+            .map_err(|e| HelloError::LimitsUnsupported(e.to_string()))?;
+        if peer_session_kind == SessionKind::Share && noise.is_initiator() {
+            // Only the phone, which dials, opens a share session.
+            return Err(HelloError::Protocol(
+                "share hello from the Noise responder".to_string(),
+            ));
+        }
         return Ok(NegotiatedSession {
             version,
             peer_max_body_bytes: theirs.max_body_bytes,
@@ -724,6 +756,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
                 .collect(),
             peer_connection_attempt_id: theirs.connection_attempt_id,
             peer_announcement,
+            peer_session_kind,
         });
     }
 }
@@ -1606,6 +1639,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             FedHeader::Bye { code, .. } => {
                 Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
             }
+            FedHeader::ShareReady | FedHeader::ShareCall { .. } | FedHeader::ShareResult { .. } => {
+                // This driver runs ordinary sessions, where share frames have
+                // no meaning (fed-wire §3.7, §12). Like `pairing_result`, they
+                // must close the session rather than be ignored.
+                Dispatch::Close(CloseReason::Violation {
+                    what: "share frame on ordinary session".into(),
+                })
+            }
             FedHeader::Unknown { type_name } if type_name == "pairing_result" => {
                 // A pairing grant has no meaning on an ordinary session. Unlike
                 // additive unknown types, it must not be silently discarded.
@@ -2171,6 +2212,7 @@ pub fn debug_assert_header_valid(header_json: &[u8]) {
 mod tests {
     include!("session_subscription_tests.rs");
     include!("session_notice_tests.rs");
+    include!("session_share_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};

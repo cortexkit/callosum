@@ -1,6 +1,6 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** r6.7 adds §8.9, subscriptions: under the new `subscribe-v1` feature, a paired origin can hold a live subscription to a serving module's watch operation and receive its change notices, instead of polling. It adds six frame types (§5.1), the `max_subscriptions` hello field and profile knob (§6, §13) and the catalog `delivery` field (§7.1); sessions that don't negotiate the feature are unchanged. Earlier: r6.4 adds §3.6, QR pairing sessions: a separate, strict mini-protocol behind an open pairing window. Ordinary sessions are unchanged. Earlier: r6.3, final after five adversarial review rounds. (r6.3 reserves `fed_` for fed-layer errors and wraps a module's squatting error; r6.2 adds audit retention; r5 plus two hardening amendments from the batch-4 audit loop: §8.7 restates `max_in_flight` as a serving-EXECUTION-concurrency bound, ledgered-background-inclusive; §7.2 adds per-peer catalog cardinality caps — normative Class-A wire caps with sender suppression, plus receiver-local Class-B resource guards. ENCODING-identical to r5 (no frame reshape, no new field) but NOT unconditionally additive in accepted behavior: an r5 peer that sends a catalog exceeding a Class-A cap — legal under r5's negotiated body cap alone — is closed by an r6 receiver as a protocol violator. r5↔r6 interoperability is therefore conditional on the r5 catalog already satisfying the r6 limits; real catalogs are KiB-scale, so this is a deliberate safety incompatibility affecting only degenerate legacy senders. r3 message ENCODING is unchanged on TCP; the sole behavioral exception is the §7.2 Class-A catalog tightening noted above, tracked as the one declared v1 exception in §11.)
+**Status:** r6.8 adds §3.7, share sessions: under the new `share-v1` feature, a phone's share extension can open a short-lived second session beside the app's own one and run a few management calls exactly once, without entering duplicate-session arbitration. It adds the hello's `session_kind` field (§6), three frame types (§5.1), share-call admission and settlement (§8.10), and new bye and error codes; ordinary sessions are unchanged. Earlier: r6.7 adds §8.9, subscriptions: under the new `subscribe-v1` feature, a paired origin can hold a live subscription to a serving module's watch operation and receive its change notices, instead of polling. It adds six frame types (§5.1), the `max_subscriptions` hello field and profile knob (§6, §13) and the catalog `delivery` field (§7.1); sessions that don't negotiate the feature are unchanged. Earlier: r6.4 adds §3.6, QR pairing sessions: a separate, strict mini-protocol behind an open pairing window. Ordinary sessions are unchanged. Earlier: r6.3, final after five adversarial review rounds. (r6.3 reserves `fed_` for fed-layer errors and wraps a module's squatting error; r6.2 adds audit retention; r5 plus two hardening amendments from the batch-4 audit loop: §8.7 restates `max_in_flight` as a serving-EXECUTION-concurrency bound, ledgered-background-inclusive; §7.2 adds per-peer catalog cardinality caps — normative Class-A wire caps with sender suppression, plus receiver-local Class-B resource guards. ENCODING-identical to r5 (no frame reshape, no new field) but NOT unconditionally additive in accepted behavior: an r5 peer that sends a catalog exceeding a Class-A cap — legal under r5's negotiated body cap alone — is closed by an r6 receiver as a protocol violator. r5↔r6 interoperability is therefore conditional on the r5 catalog already satisfying the r6 limits; real catalogs are KiB-scale, so this is a deliberate safety incompatibility affecting only degenerate legacy senders. r3 message ENCODING is unchanged on TCP; the sole behavioral exception is the §7.2 Class-A catalog tightening noted above, tracked as the one declared v1 exception in §11.)
 **Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), plus callosum's internal charter and phase-2 plan (not published).
 **Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding (tool + management surfaces), the at-most-once effect ledger, management subscriptions (§8.9), keepalive/partition.
 
@@ -62,6 +62,7 @@ Binds the outer protocol identity + version into the handshake hash: a peer spea
 - The initiator verifies the responder's static key by IK construction (the handshake cannot complete against a different static). A completed handshake IS mutual authentication against the profile's pinned keys.
 - Phase 1 (profile v0, manual key exchange) has **no unknown-key acceptance path at all**: both statics are explicit in both profiles before first contact. The TOFU/verification-code ceremony (design §5.3) belongs to the cloud-introduction tier and is out of scope here; manual pairing is structurally immune to key substitution because the profile file is the out-of-band channel.
 - **The one exception is an open QR pairing window (§3.6).** An unpinned initiator gets message 2 only if its message 1 proves the window's secret and every §3.6 check passes; otherwise this section's rule holds unchanged, and the initiator gets zero bytes.
+- **Share sessions (§3.7) are pinned exactly like ordinary ones.** Nothing in the handshake tells them apart: a share session is an ordinary §3.1 handshake whose initiator's hello carries `session_kind: "share"` and no `connection_attempt_id` (§6).
 
 ### 3.4 Handshake hardening
 
@@ -89,6 +90,7 @@ Binds the outer protocol identity + version into the handshake hash: a peer spea
 
   A call that has been handed to a session (a mutating call's transmit token, or a pure call accepted by the session's send queue) is not parked; §9 governs it.
 - A responder MUST tolerate **2** concurrent established sessions per pinned peer key for simultaneous dial or a successor arriving while a rotation-byed session is still closing. A session that has sent or received a rotation bye no longer counts as established for this cap or duplicate-session arbitration. A third concurrent established session from the same key is refused (close after handshake, `bye {code:"fed_duplicate_session"}`).
+- **Share sessions are outside all of this (r6.8).** A share session (§3.7) is not an established session for the two-per-key cap, is never arbitrated against another session (neither the §2.1 initiator rule nor the `connection_attempt_id` rule applies to it), and is exempt from rotation: no message count or age triggers a rekey drain on it, and it never sends or expects a rotation bye. Its own lifetime bound (§3.7) ends it first.
 - Hard backstop: a session whose send nonce would exceed 2^48 is closed immediately (never approached if rekey works; fail-loud if it doesn't).
 
 ### 3.6 Pairing sessions (QR pairing, v1)
@@ -112,6 +114,94 @@ A computer pairs a new phone by showing a QR code. The QR carries the computer's
   - `bye {code:"fed_pairing_expired"}`: no decision within 120 s, or a newer window replaced this one.
   Both byes have no body and no `message`. With no frame at all, the phone treats the attempt as no answer: a wrong, expired or used secret and an unreachable computer look the same by design.
 - **Strictness (exception to §5's additive rule).** On a pairing session, any frame from the computer other than those three, unknown fields on `pairing_result`, an `outcome` other than `granted`, or a nonzero `body_len` is a protocol violation, and the phone closes without pinning. So is a `bye` whose `code` is not `fed_pairing_declined` or `fed_pairing_expired`, or that carries any field besides `type` and `code`; that includes `fed_goodbye` and `fed_rekey`, because a session that never exchanged `hello` has no ordinary close codes. A `pairing_result` on an ordinary session is a protocol violation (§12). New pairing vocabulary comes with a new QR version, never as an additive field.
+
+### 3.7 Share sessions (r6.8, requires `share-v1`)
+
+A share session is a short-lived second session from a phone to a paired computer, opened by a process that is not the phone's app (on iOS, the share extension) while the app may hold its own ordinary session to the same computer. It exists to run a few management calls, each at most once, without disturbing the app's session. It carries no catalog, no `call` and no subscription. The serving side is the computer; the phone only dials.
+
+Its limits are named in §10 and their values appear only there. The share-v1 vectors (`test-vectors/share-v1/`) are normative for the bytes of the share hello, the three share frames, the new bye and error codes, and the disposition table below.
+
+**Discovery.**
+- A computer that can serve share sessions lists `share-v1` in the features of **every** hello it sends (§6), on every session, so a phone learns it from any session. A computer that cannot serve them right now (§8.10 Restart) omits it.
+- The phone records, per computer, whether that computer's latest hello listed `share-v1`, somewhere both of its processes can read (on iOS, the App Group). It opens share sessions only to computers recorded as listing it. A share whose id has no rule-T mark (below) and whose computer is not recorded as listing `share-v1` goes the ordinary way instead; a marked id never does.
+
+**The share hello.**
+- The phone (always the Noise initiator) sends an ordinary §6 hello with `session_kind: "share"`, and MUST NOT include `connection_attempt_id`. The other fields carry the app's persisted values (`incarnation`, `ledger_epoch`), so that a computer predating r6.8 can read it as an ordinary hello. A computer that understands `session_kind` ignores the share hello's `incarnation`, `ledger_epoch`, `key_record` and `key_record_seen`, and never stores them.
+- A share hello that carries `connection_attempt_id`, and a hello whose `session_kind` is anything other than the string `"share"`, are refused with `bye {code:"fed_limits_unsupported"}` and closed (§6). Neither is ever arbitrated.
+- A hello with `session_kind: "share"` from the Noise responder is a protocol violation (§12). Pairing sessions (§3.6) carry no hello at all.
+- Without `session_kind`, a session is ordinary, exactly as before r6.8. A phone that predates r6.8 therefore gets ordinary sessions from an r6.8 computer.
+- *Non-normative: a computer predating r6.8* ignores `session_kind` and treats a share hello as an ordinary session. With no `connection_attempt_id`, §2.1 arbitration falls to the initiator-key tie-break. When the app's session was also dialed by the phone, both initiator keys are the phone's, the incumbent session wins, and the share session gets `fed_duplicate_session`. When the app's session was dialed by the computer over a relay, the keys differ, and the share session may win and cut the app's session once (the app redials). This happens only when the phone's `share-v1` record is stale for a computer that has dropped back below r6.8; the promise that a share session never cuts the app's session is made only for computers that currently list `share-v1`.
+
+**The ready gate.** Both hellos are sent at once (§6), so the computer cannot answer a share request in its hello. After both hellos it sends exactly one of:
+- `share_ready`: the computer took the peer's share slot (below), and calls may follow;
+- `bye {code:"fed_share_unsupported_transport"}`: the session arrived over a relay pipe (§2.0.1). Share sessions run only on direct connections in v1;
+- `bye {code:"fed_share_unavailable"}`: the computer cannot serve share sessions now (§8.10 Restart).
+
+The phone MUST NOT send any frame other than `keepalive` or `bye` before `share_ready`. When the computer's hello lacks `share-v1`, the phone closes without sending any frame. The phone treats a session that closes before `share_ready`, for any reason, as "not attempted on this session"; rule T says what that allows.
+
+**Frames on a share session.** Only these types are legal, in these directions:
+- `share_ready`: computer → phone, once, first after the hellos;
+- `share_call`: phone → computer, only after `share_ready`;
+- `share_result`: computer → phone, one per `share_call`;
+- `keepalive` and `bye`: both directions.
+
+Any other type, including a type the receiver doesn't know, is a protocol violation on a share session. This is a deliberate exception to §5's unknown-type rule: share vocabulary grows by a new feature. No catalog is exchanged (§7.1 does not apply). On an ordinary session, `share_ready`, `share_call` and `share_result` are protocol violations (§12).
+
+Headers (bodies in §5.1):
+
+```
+{"type":"share_ready"}
+{"type":"share_call","share_id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","module":"alfonso-core"}
+   body: {"method":"messages.send","params":{"text":"hello"}}
+{"type":"share_result","share_id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","k":"error","never_ran":true}
+   body: {"code":"fed_busy","message":"no capacity for a share call"}
+```
+
+- **Closed headers.** Each share header has exactly the members shown: `share_ready` has only `type`; `share_call` has `type`, `share_id` and `module`; `share_result` has `type`, `share_id`, `k` and optionally `never_ran`. A missing member, an extra member, or a member outside its rule is a header-schema violation (§12).
+- **`share_id`** is a canonical UUIDv7: 36 characters, lowercase hex, hyphenated 8-4-4-4-12, version digit `7`, variant digit `8`, `9`, `a` or `b`. Any other spelling, including uppercase or braces, is a violation, so one id has exactly one wire form. The phone mints one per share per target computer, and persists it before the first write (rule T). Its first 48 bits are a Unix time in milliseconds, which §8.10 admission reads.
+- **`module`** follows the §7.1 module-id rules. The body is the management call `{"method": …, "params": …}`, parsed, checked and re-serialized under §8.3; the operation is the parsed `method`. There is no operation member in the header, so nothing can name one operation and run another. A body that fails the §8.3 parse is answered `error fed_bad_call`, not a violation.
+- **`k`** is `response` (the module's recorded response), `error` (the module's recorded error, rewrapped under §8.5, or a federation refusal), or `in_progress` (another attempt of this id is still running; the answer for this request on this session is final, and the phone resends later under the same id).
+- **`never_ran`** is absent, or the JSON value `true` on a `k:"error"`. `never_ran: false`, any non-boolean, and `never_ran` on `response` or `in_progress` are violations. `never_ran: true` is the computer's own proof that no attempt of this `share_id` has ever run (§8.10). It is never set on `fed_dispatch_ambiguous`, `fed_share_id_conflict`, `fed_share_expired_id`, `fed_share_outcome_withheld`, or on any error whose `code` does not start with `fed_` (a module error proves the module ran); a `share_result` that carries it there is a violation.
+- **Bodies.** `share_ready` and `in_progress` have none. An `error` body is the §8.5 error object: §5.0 strict JSON with a non-empty string `code` and, if present, a string `message`; anything else is a violation. A `response` body is the module's recorded bytes, verbatim. Both caps are checked against the declared length before buffering (§5): `SHARE_CALL_BODY_MAX` for `share_call` and `SHARE_RESULT_BODY_MAX` for `share_result`, each also bounded by the receiver's negotiated `max_body_bytes`.
+
+**Calls, lifetime and limits.**
+- The phone sends at most `SHARE_CALLS_MAX` `share_call`s per session, one at a time: it MUST wait for each `share_result` before sending the next. A `share_call` while another is unanswered, or past the limit, is a protocol violation.
+- A share session lives `SHARE_LIFETIME` from `share_ready`. At that point the computer admits no new call, lets the outstanding one reach its `share_result`, and sends `bye {code:"fed_share_expired"}`. A call that arrives after the lifetime gets no `share_result`. The phone closes with `bye {code:"fed_share_done"}` after its last result.
+- §9 keepalive and staleness apply as on any session. Rotation does not (§3.5).
+- **One share slot per peer key; the newest wins.** A new share session from a key that already has one replaces it, and the older one gets `bye {code:"fed_share_replaced"}`. Calls the older session admitted keep running to their recorded outcome (§8.10). A killed extension's leftover connection therefore can't block the app taking over.
+- A share session changes nothing about the peer's ordinary session: it does not enter arbitration (§3.5), count toward the two-per-key cap, occupy or replace the ordinary session's slot, touch its recovery or catalog state, resize its §8.7 budget (the share hello's `max_in_flight` is ignored), or count toward its subscriptions. Closing a share session runs none of the ordinary close path: no dial backoff, no admission close, no partition handling.
+- Revocation, key change, peer removal, suspension and shutdown close the share slot exactly as they close the ordinary session. A call already dispatched still runs to its true outcome and is recorded (§8.10).
+- **Epoch binding.** A share session is bound to the serving-store epoch the computer's own hello announced (`ledger_epoch`, §8.8). If that epoch changes while the session is open (a restore), the computer closes the session; a call admitted under the old epoch is recorded against that epoch's store or reported ambiguous.
+- Opening a share session is limited only by the §3.4 per-source msg1 bucket; newest-wins and `SHARE_PERMITS_MAX` (§8.10) bound the rest. A computer SHOULD queue at least `SHARE_ACCEPT_QUEUE` authenticated connections per peer, so a share dial, an app redial and a rotation successor fit together. The queue fills before the hello is read, so this is headroom, not isolation.
+
+**Exposure (wire view).** A share call is allowed only when its `(module, method)` is listed in the peer's expose profile under `share_operations` **and** passes the ordinary §8.3 exposure check for that peer. The full rule is in §8.10.
+
+**The once-only contract, as the wire sees it.**
+- A share call reaches the module at most once per (phone static key, `share_id`, serving-store epoch). That holds across kills, resends, two share sessions at once, the app taking over, pruning (even with the computer's clock stepped back), and a restart of the computer. Like §8.8, it cannot see a same-epoch rollback of the store; every supported restore path mints a new epoch.
+- Every `share_call` gets exactly one of: the module's recorded answer (`response`, or an `error` that isn't a federation refusal), a refusal with `never_ran: true`, or an answer that leaves the outcome unknown (any other refusal, `in_progress`, or no answer at all). The computer never runs a share call twice to resolve an unknown.
+- A resend uses the same `share_id` and the same `module` and body. The phone persists the computer's hello `ledger_epoch` with each id and resends only to a computer announcing that same epoch; under any other epoch the id's outcome is unknown and it is never resent.
+
+**Disposition table (the phone's obligation).** The phone MUST treat each answer to an attempt as follows. A "refusal" is an `error` whose `code` starts with `fed_`; a module error is any other `error`.
+
+| answer | phone outcome |
+|---|---|
+| `response` | sent |
+| `error`, module error (rewrapped under §8.5) | sent: the module ran, and its answer is shown |
+| `error` `fed_share_outcome_withheld` | sent: the module ran, and its answer is unavailable |
+| any refusal with `never_ran: true`, on the newest claim | refused: no attempt of this id ran, and the id may move to the outbox |
+| any answer on a superseded claim | discarded |
+| any refusal without `never_ran` (`fed_busy`, `fed_not_exposed`, `fed_target_unavailable`, `fed_unknown_module`, `fed_bad_call`, `fed_share_expired_id`, or a code the phone doesn't know) | unknown (report as sent), because an earlier attempt may have run |
+| `error` `fed_share_id_conflict` | unknown (report as sent): a phone bug, so the id is never reused |
+| `error` `fed_dispatch_ambiguous` | unknown (report as sent) |
+| `in_progress` | unknown (report as sent); resend later under the same id |
+| session closed after the mark, before a `share_result` | unknown (report as sent) |
+| session closed before `share_ready`, no mark for this id | the id goes to the outbox |
+| session closed before `share_ready`, id already marked | unknown; retry only as a share |
+
+**Rule T: the app taking over (the phone's obligation).**
+- **The mark.** Before an attempt writes the first byte of a `share_call`, the phone durably records for that `share_id`: the transport mode `share`, the destination computer's static key, the phone's own static key, the immutable request (`module` and body), and the computer's `ledger_epoch`. From then on, every retry of that id, by either of the phone's processes, goes **only** through a share session under the same id, to the same computer, with the same own key and epoch. That holds even if the computer's `share-v1` record later changes, the app restarts, or a later session closes before `share_ready`. A silent close after the mark is unknown, never permission to use the ordinary session. A change of the phone's own key, like a change of epoch, leaves the id unknown and never resent.
+- **Attempt claims.** The phone keeps a claim counter per id, in storage both processes share. Every attempt, from either process, takes a new claim under one lock before it writes, and moving an id to the outbox takes the same lock. An answer is acted on only if its claim is still the newest for that id; an answer to a superseded claim is discarded. A delayed refusal from an older attempt therefore can't be read after a newer attempt was admitted.
+- **The outbox fallback** applies only to an id with no mark, or to a marked id whose answer carried `never_ran: true` **and** belongs to the newest claim, checked and acted on under that same lock. Such an id may move to the app's outbox and travel as an ordinary call under the module's own idempotency ids. So a share that reaches a computer as a share has exactly one record there, and the at-most-once promise doesn't depend on module-side deduplication.
 
 ## 4. Peer identity and fingerprints
 

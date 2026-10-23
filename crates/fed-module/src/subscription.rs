@@ -3820,6 +3820,7 @@ mod tests {
             peer_features: features.clone(),
             peer_connection_attempt_id: None,
             peer_announcement: Default::default(),
+            peer_session_kind: Default::default(),
         };
         let ours = HelloParams {
             max_body_bytes: PEER_MAX_BODY_BYTES,
