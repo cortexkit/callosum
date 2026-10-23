@@ -543,6 +543,13 @@ async fn share_admission_store_error_never_dispatches_and_closes_unknown() {
 
 #[tokio::test(start_paused = true)]
 async fn share_dispatch_bound_marks_ambiguous_and_releases_permit_and_drain_once() {
+    // A blocking SQLite completion must not let the paused clock auto-advance
+    // through peer staleness while this test waits for the recorded terminal.
+    let clock_guard = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
     let mut h = Harness::new(&[]).await;
     let (context, session, _events, dispatch) = context(&mut h);
     let _gate = dispatch.gate_dispatches();
@@ -558,7 +565,20 @@ async fn share_dispatch_bound_marks_ambiguous_and_releases_permit_and_drain_once
     dispatched(&dispatch, 1).await;
     assert_eq!(h.health.serving_drain().ledgered_in_flight(), 1);
     tokio::time::advance(SHARE_DISPATCH_BOUND + Duration::from_secs(1)).await;
-    error(&phone.next().await, ERR_DISPATCH_AMBIGUOUS, false);
+    let terminal = {
+        let pending = phone.next();
+        tokio::pin!(pending);
+        let wall_bound = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            tokio::select! {
+                reply = &mut pending => break reply,
+                () = tokio::task::yield_now() => {
+                    assert!(std::time::Instant::now() < wall_bound, "dispatch bound must produce a recorded terminal");
+                }
+            }
+        }
+    };
+    error(&terminal, ERR_DISPATCH_AMBIGUOUS, false);
     error(
         &phone.call(&id, "messages.send").await,
         ERR_DISPATCH_AMBIGUOUS,
@@ -575,6 +595,7 @@ async fn share_dispatch_bound_marks_ambiguous_and_releases_permit_and_drain_once
         context.execution_budget.available_permits(),
         DEFAULT_MAX_IN_FLIGHT as usize
     );
+    clock_guard.abort();
     drop(session);
     h.cleanup();
 }
