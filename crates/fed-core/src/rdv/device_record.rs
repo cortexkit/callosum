@@ -6,11 +6,11 @@
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::canonical_payload_digest;
+use super::{canonical_payload_digest, DecimalString};
 
 /// A4 is intentionally long-lived relative to a per-call assertion.
 pub const A4_TTL_MS: u64 = 3_600_000;
@@ -43,10 +43,19 @@ impl FedCloudKeyPin {
             field: "ed25519_pubkey_hex".to_string(),
             reason: "fed cloud public key must be 32 bytes".to_string(),
         })?;
-        VerifyingKey::from_bytes(&bytes).map_err(|_| DeviceRecordError::WrongKey {
+        let key = VerifyingKey::from_bytes(&bytes).map_err(|_| DeviceRecordError::WrongKey {
             field: "ed25519_pubkey_hex".to_string(),
             reason: "fed cloud public key is not a valid Ed25519 key".to_string(),
-        })
+        })?;
+        // A small-order public key verifies forged signatures for every
+        // message under a non-strict check, so it can never be a real signer.
+        if key.is_weak() {
+            return Err(DeviceRecordError::WrongKey {
+                field: "ed25519_pubkey_hex".to_string(),
+                reason: "fed cloud public key is a small-order point".to_string(),
+            });
+        }
+        Ok(key)
     }
 }
 
@@ -259,8 +268,11 @@ pub fn verify_device_record(
     let signature_bytes = hex::decode(&raw.sig_hex).map_err(|_| DeviceRecordError::BadSignature)?;
     let signature =
         Signature::from_slice(&signature_bytes).map_err(|_| DeviceRecordError::BadSignature)?;
+    // Strict verification also refuses a small-order `R`, which an RFC 8032
+    // signer never produces; the TypeScript-authored vectors in
+    // `test-vectors/rdv-wire/device-record.jsonl` verify under it.
     verifying_key
-        .verify(&digest, &signature)
+        .verify_strict(&digest, &signature)
         .map_err(|_| DeviceRecordError::BadSignature)?;
     if let Some(envelope_type) = raw.envelope_type.as_deref() {
         if envelope_type != "signed" {
@@ -357,18 +369,18 @@ fn required_string<'a>(
         })
 }
 
+/// Read a required rdv-wire decimal-string integer.
+///
+/// The rule for what counts as a canonical decimal string lives in
+/// [`DecimalString`]; A4 reuses it so the two cannot disagree about, say, a
+/// leading zero.
 fn required_u64(
     object: &Map<String, Value>,
     field: &'static str,
 ) -> Result<u64, DeviceRecordError> {
     let raw = required_string(object, field)?;
-    if raw != "0" && (raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit())) {
-        return Err(DeviceRecordError::BadSchema {
-            field: field.to_string(),
-            reason: "required field must be an unsigned decimal string".to_string(),
-        });
-    }
-    raw.parse::<u64>()
+    DecimalString::new(raw)
+        .and_then(|decimal| decimal.parse_u64())
         .map_err(|_| DeviceRecordError::BadSchema {
             field: field.to_string(),
             reason: "required field must be an unsigned decimal string".to_string(),
@@ -404,29 +416,10 @@ fn deserialize_decimal_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct DecimalVisitor;
-    impl<'de> de::Visitor<'de> for DecimalVisitor {
-        type Value = u64;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an unsigned decimal string")
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-        where
-            E: de::Error,
-        {
-            if value != "0"
-                && (value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()))
-            {
-                return Err(E::custom("invalid unsigned decimal string"));
-            }
-            value
-                .parse::<u64>()
-                .map_err(|_| E::custom("invalid unsigned decimal string"))
-        }
-    }
-    deserializer.deserialize_str(DecimalVisitor)
+    let raw = String::deserialize(deserializer)?;
+    DecimalString::new(raw)
+        .and_then(|decimal| decimal.parse_u64())
+        .map_err(|_| de::Error::custom("invalid unsigned decimal string"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,7 +432,6 @@ pub enum DeviceRecordError {
     WrongTyp(String),
     BadSchema { field: String, reason: String },
     WrongAccount { expected: String, actual: String },
-    WrongDevice { expected: String, actual: String },
     MissingRecordedPayload,
     Message(super::MessageError),
 }
@@ -468,10 +460,6 @@ impl fmt::Display for DeviceRecordError {
                 formatter,
                 "A4 account mismatch: expected {expected}, got {actual}"
             ),
-            Self::WrongDevice { expected, actual } => write!(
-                formatter,
-                "A4 device mismatch: expected {expected}, got {actual}"
-            ),
             Self::MissingRecordedPayload => {
                 formatter.write_str("equal A4 epoch requires the recorded device payload")
             }
@@ -489,8 +477,13 @@ impl From<super::MessageError> for DeviceRecordError {
 }
 
 #[cfg(test)]
+#[path = "device_record/signature_strictness_tests.rs"]
+mod signature_strictness_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::Verifier;
     use serde_json::json;
 
     const SEED: [u8; 32] = [0x42; 32];

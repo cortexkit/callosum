@@ -7,10 +7,11 @@
 //! `test-vectors/authority-digests/` are the shared artifact that holds both
 //! sides to it.
 //!
-//! `F12-*` markers name invariants defined in
-//! `.cortexkit/internal-docs/designs/f12-authority-domains.md`, which is the normative source. Rules
-//! are cited rather than restated: a rule written twice goes stale in the copy
-//! nobody edits.
+//! `F12-*` markers name invariants of the org-authority design note
+//! (`f12-authority-domains.md`), which is kept with the internal design
+//! documents and is not part of this repository. Nothing here depends on
+//! reading it: the byte grammar is fixed by this module and pinned by the
+//! golden vectors above, which are what another implementation must match.
 
 use std::cmp::Ordering;
 

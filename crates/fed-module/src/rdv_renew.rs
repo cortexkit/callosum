@@ -10,7 +10,6 @@ use std::{
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use ed25519_dalek::Signer as _;
 use fed_core::identity::DeviceKeypair;
 use fed_core::rdv::DecimalString;
 use serde::{Deserialize, Serialize};
@@ -448,7 +447,6 @@ impl Renewal {
             .keypair
             .require_cloud_signing_key()
             .map_err(|_| Failure::LocalTerminal("exchange.missing_signing_key"))?;
-        let signing = ed25519_dalek::SigningKey::from_bytes(&signing.private_key_bytes());
         let mut exhausted = RetryReason::at("exchange.challenge_attempts_exhausted");
         for _ in 0..MAX_CHALLENGES {
             let result = async {
@@ -472,7 +470,7 @@ impl Renewal {
                 let bytes = transcript(old, &challenge)?;
                 let body = RenewRequest {
                     challenge_id: challenge.challenge_id,
-                    ed25519_sig_hex: hex::encode(signing.sign(&bytes).to_bytes()),
+                    ed25519_sig_hex: hex::encode(signing.sign(&bytes)),
                 };
                 let reply: RenewReply = parse_reply(
                     self.http

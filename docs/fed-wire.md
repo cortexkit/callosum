@@ -801,7 +801,7 @@ Top-level fields:
 
 | field | type | default | constraint / meaning |
 |---|---|---|---|
-| `device_key_path` | string | required | JSON key file `{private_key_hex, public_key_hex}`; MUST be mode `0600` and the private key never leaves it |
+| `device_key_path` | string | required | JSON key file `{private_key_hex, public_key_hex, ed25519_private_hex?}` (the optional Ed25519 seed is rdv-wire §2.1's companion signing key); MUST be mode `0600` and the private keys never leave it |
 | `listen_addr` | string | absent | omit on a dial-only node |
 | `audit_retention_ms` | integer | `2592000000` (30 d) | minimum `3600000` (1 h); age window for local serving-audit rows — older rows are pruned in bounded batches behind a chain checkpoint that keeps the retained audit log tamper-verifiable |
 | `audit_max_rows` | integer | `500000` | minimum `1000`; local serving-audit row target — a storage-safety backstop allowed to prune rows still inside the age window under pressure |
@@ -830,6 +830,10 @@ Per-peer fields:
 
 Validation and semantics:
 
+- **Explicit `null` is a load error for every optional numeric field** (the
+  two audit knobs and every per-peer integer above). Omit a field to get its
+  default; `null` is refused rather than read as "default", so a templated
+  or half-deleted value cannot quietly run as a setting nobody chose.
 - **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST decode to 32 bytes; the profile is REJECTED if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected. `snow` performs no all-zero or small-order check of its own (it completes a handshake whose Diffie-Hellman results are all zero), so rejecting them is the implementation's own job and is required, not optional: at profile load, and again for a remote static as it is received (callosum checks in the IK pin check and in both pairing trials).
 - Deny-all default: a peer with no `expose` list can connect, exchange catalogs (receiving an **empty** snapshot from us), and call nothing. `expose` entries are structured objects, not delimited strings — no split-character ambiguity, and both fields are validated against the §7.1 identifier rules at load.
 - **Verified gate (both directions):** `verified: false` does NOT block Noise session establishment or keepalive. It only makes the exposure set behave as empty in both directions: (1) the serving side advertises no tools or management operations to that peer and refuses every forwarded call at the exposure boundary, and (2) the receiving side builds no `fed:<fp>:*` loopback providers from that peer's advertised snapshot.
@@ -862,6 +866,23 @@ verify_code:    96328 80093 81453 53119 85971 44568
 Sorting makes the code order-independent by construction: both machines print
 the same value for the same pinned-key pair. Swapping either pinned key changes
 the code.
+
+**v2: binding the machine ids.** When both sides of a pairing know each
+other's machine id (16 bytes, carried as 32 lowercase hex characters), the code
+also binds those ids, so matching codes mean the operators compared key and
+machine together:
+
+1. Sort the two public keys byte-wise ascending, as in v1. Each machine id
+   travels with its own key: it is ordered by its key, never by its own value.
+2. Compute `SHA-256("fed-verify-v2" || lower_key || higher_key ||
+   id_of_lower_key || id_of_higher_key)`, where each id is its 16 raw bytes
+   (the 32 hex characters decoded).
+3. Render the digest exactly as v1 steps 3 and 4.
+
+If either side has no machine id (a phone has none), the code is v1,
+unchanged. Vectors for both versions are in
+`test-vectors/fed-wire/verification-code.jsonl`; callosum's tests check them
+against its production function.
 
 ## 14. Conformance checklist (phase-1 gate)
 

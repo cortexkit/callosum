@@ -4,7 +4,7 @@ use std::{error::Error, fmt, net::SocketAddr, str::FromStr};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use serde::{
     de::{self, DeserializeOwned},
@@ -99,11 +99,19 @@ impl AccountSigningKeyPin {
     pub fn verifying_key(&self) -> Result<VerifyingKey, EnvelopeVerificationError> {
         let bytes = decode_hex::<ED25519_KEY_LEN>(&self.ed25519_pubkey_hex, "ed25519_pubkey_hex")
             .map_err(EnvelopeVerificationError::Message)?;
-        VerifyingKey::from_bytes(&bytes).map_err(|e| {
+        let key = VerifyingKey::from_bytes(&bytes).map_err(|e| {
             EnvelopeVerificationError::Message(MessageError::Crypto(format!(
                 "invalid account signing public key: {e}"
             )))
-        })
+        })?;
+        // A small-order public key verifies forged signatures for every
+        // message under a non-strict check, so it can never be a real signer.
+        if key.is_weak() {
+            return Err(EnvelopeVerificationError::Message(MessageError::Crypto(
+                "invalid account signing public key: small-order point".into(),
+            )));
+        }
+        Ok(key)
     }
 }
 
@@ -245,6 +253,11 @@ impl RegistryRow {
         self.validate_structure()
     }
 
+    /// Every row check except the candidate list, which [`Self::validate`]
+    /// covers through `validate_candidates` (cap and per-candidate shape).
+    /// Kept apart so a caller that must judge the candidate count separately,
+    /// such as the tolerant snapshot parser, checks each candidate exactly
+    /// once instead of parsing every address again here.
     fn validate_structure(&self) -> Result<(), MessageError> {
         validate_x25519_pubkey_hex(&self.x25519_pubkey_hex, "registry row x25519_pubkey_hex")?;
         if self.capabilities.len() > 8 {
@@ -268,9 +281,6 @@ impl RegistryRow {
             return Err(MessageError::Validation(
                 "registry row capabilities must be sorted and unique".into(),
             ));
-        }
-        for candidate in &self.candidates {
-            candidate.validate()?;
         }
         if let Some(generation) = &self.supersession_generation {
             // Cannot fail on decoded input: `deserialize_optional_u64_decimal`
@@ -993,8 +1003,12 @@ pub fn verify_payload_signature(
             "invalid signature bytes: {e}"
         )))
     })?;
+    // Strict verification also refuses a signature whose `R` is a
+    // small-order point. A signer following RFC 8032 never produces one, so
+    // this refuses nothing the rendezvous worker's signer emits; the
+    // cross-language vectors in `test-vectors/rdv-wire/` verify under it.
     verifying_key
-        .verify(&digest, &signature)
+        .verify_strict(&digest, &signature)
         .map_err(|_| EnvelopeVerificationError::BadSignature)
 }
 
@@ -1089,6 +1103,9 @@ pub fn parse_signed_payload_value_tolerating_oversized_snapshot_rows(
         // Validate every non-cardinality property before considering a row for
         // dropping. An oversized row with a malformed address or lineage must
         // still reject the whole signed payload.
+        for candidate in &row.candidates {
+            candidate.validate()?;
+        }
         row.validate_structure()?;
         if row.candidate_cap_exceeded() {
             dropped.push(row);
@@ -1096,10 +1113,12 @@ pub fn parse_signed_payload_value_tolerating_oversized_snapshot_rows(
             kept.push(row);
         }
     }
+    // Each kept row has now passed everything `RegistryRow::validate` checks
+    // (structure, every candidate, and the candidate cap), and the device
+    // count was refused above, before decoding. So the snapshot is not
+    // re-validated as a whole, which would parse every address a second time.
     snapshot.devices = kept;
-    let payload = SignedPayload::RegistrySnapshot(snapshot);
-    payload.validate()?;
-    Ok((payload, dropped))
+    Ok((SignedPayload::RegistrySnapshot(snapshot), dropped))
 }
 
 // Check the raw field before serde so malformed list shapes use the same typed
@@ -1367,7 +1386,7 @@ fn prove_context<T: Serialize>(
     let signing = device
         .require_cloud_signing_key()
         .map_err(MessageError::Identity)?;
-    let signature = signing.signing_key().sign(&context_hash);
+    let signature = signing.sign(&context_hash);
     let shared = x25519_shared_secret(device.private_bytes(), server_eph_x25519_pubkey_hex)?;
     let pop_key = Sha256::digest([POP_HMAC_DOMAIN, shared.as_slice()].concat());
     let mut mac = HmacSha256::new_from_slice(&pop_key)
@@ -1377,7 +1396,7 @@ fn prove_context<T: Serialize>(
     Ok(PopProof {
         canonical_context,
         context_hash_hex,
-        ed25519_sig_hex: hex::encode(signature.to_bytes()),
+        ed25519_sig_hex: hex::encode(signature),
         x25519_proof_hex: hex::encode(proof),
     })
 }
@@ -1399,6 +1418,9 @@ fn x25519_shared_secret(
 
 #[cfg(test)]
 mod small_order_tests;
+
+#[cfg(test)]
+pub(crate) mod signature_strictness_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeToken {

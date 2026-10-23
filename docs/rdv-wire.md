@@ -141,14 +141,18 @@ All rdv-wire JSON (HTTP bodies, WS text messages, signed payloads):
 
 ### 2.1 Companion signing key
 
-The device key file (fed-wire §4) gains an optional Ed25519 keypair:
+The device key file (fed-wire §4, §13) gains an optional Ed25519 keypair:
 
 ```jsonc
 {
-  "x25519_private_hex": "…",           // existing, unchanged
-  "ed25519_private_hex": "…"           // NEW, optional
+  "private_key_hex": "…",              // existing X25519 private key, unchanged
+  "public_key_hex": "…",               // existing X25519 public key, unchanged
+  "ed25519_private_hex": "…"           // NEW, optional: the 32-byte Ed25519 seed
 }
 ```
+
+All three values are lowercase hex of 32 bytes. The Ed25519 public key is
+derived from the seed and is not stored.
 
 - Fingerprint, verify-code, Noise, and all fed-wire behavior key on the
   X25519 static exactly as before. The Ed25519 key exists ONLY for
@@ -949,10 +953,22 @@ the account JWKS before fan-out, so a device MUST NOT attempt signature
 verification (it holds no account JWKS); the signed rendezvous envelope
 is the courier attestation. A device parses the compact JWS payload
 segment for `{typ:"epoch_push", org, account, new_epoch, reason}` where
-`new_epoch` is a decimal string and `reason` is one of `revoked`,
-`compromised`, `org_dissolved`. A `typ` other than `epoch_push`, an
-empty `org`/`account`, or an unrecognized `reason` MUST be refused
-(fail closed), never ignored.
+`reason` is one of `revoked`, `compromised`, `org_dissolved`. A `typ`
+other than `epoch_push`, an empty `org`/`account`, or an unrecognized
+`reason` MUST be refused (fail closed), never ignored.
+
+`new_epoch` is the one claim here that is not a decimal string: the
+credential producer emits it as a JSON number, and that number is its
+canonical form. A device MUST accept a non-negative integer number no
+greater than 2^53 − 1 (`9007199254740991`) and SHOULD also accept a §1.2
+decimal string for older emitters; both mean the same epoch. Any other
+value is refused: a fraction, an exponent or any float-typed spelling
+(even `7.0`), a negative number, a number above 2^53 − 1, a non-canonical
+decimal string, or another JSON type. The JWS payload is CKCRED's JSON,
+not an rdv-wire signed payload, so §1.2's no-numbers rule does not apply
+to it. Refusing the producer's own number would drop a revocation and
+leave the device serving, so the tolerance is deliberate and limited to
+this claim.
 
 An epoch push is a membership-authority change for the RECEIVING
 device's own org — not a peer registry update. A device with no
@@ -989,13 +1005,18 @@ never by an ad-hoc vendor denylist:
   address in the IANA Special-Purpose Address Registry, which subsumes
   every cloud-metadata endpoint (169.254.169.254 ⊂ link-local,
   100.100.100.200 ⊂ 100.64.0.0/10, 192.0.0.192 ⊂ 192.0.0.0/24,
-  fd00:ec2::254 ⊂ fc00::/7) without naming any vendor. Rejected IPv4:
+  fd00:ec2::254 ⊂ fc00::/7) without naming any vendor. The registry is
+  the rule; the lists below are what callosum rejects today, and a
+  block IANA adds later is rejected too. Rejected IPv4:
   `0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
-  172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24,
-  192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,
-  224.0.0.0/4, 240.0.0.0/4`. Rejected IPv6: `::/128, ::1/128,
-  ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/23,
-  2001:db8::/32, fc00::/7, fe80::/10, ff00::/8`.
+  172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.31.196.0/24,
+  192.52.193.0/24, 192.88.99.0/24, 192.168.0.0/16, 192.175.48.0/24,
+  198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4,
+  240.0.0.0/4` (the last also covers the limited broadcast address
+  255.255.255.255). Rejected IPv6: `::/128, ::1/128, ::ffff:0:0/96,
+  64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 100:0:0:1::/64, 2001::/23,
+  2001:db8::/32, 2002::/16, 2620:4f:8000::/48, 3fff::/20, 5f00::/16,
+  fc00::/7, fe80::/10, ff00::/8`.
 - **`lan`** — accept only RFC1918/ULA (`10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, fc00::/7`) that is ALSO within the dialer's own
   observed private subnets (any private IPv4 subnet or ULA prefix on its
