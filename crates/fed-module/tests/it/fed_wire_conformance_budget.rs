@@ -245,7 +245,7 @@ impl RedialRefusal {
         match self {
             Self::Handshake(TransportError::Io(_))
             | Self::Hello(HelloError::Transport(TransportError::Io(_))) => true,
-            Self::Hello(HelloError::Protocol(what)) => what == "first frame was not hello",
+            Self::Hello(HelloError::Protocol { what, .. }) => what == "first frame was not hello",
             _ => false,
         }
     }
