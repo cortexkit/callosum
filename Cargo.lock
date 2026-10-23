@@ -555,7 +555,6 @@ dependencies = [
  "default-net",
  "ed25519-dalek",
  "fed-core",
- "fs2",
  "futures-util",
  "hex",
  "hostname",

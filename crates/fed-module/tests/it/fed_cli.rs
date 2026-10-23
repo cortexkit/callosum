@@ -1648,7 +1648,7 @@ fn trust_import_refuses_derived_and_enumerated_lease_holders() {
         .write(true)
         .open(&foreign_path)
         .unwrap();
-    fs2::FileExt::try_lock_exclusive(&foreign_holder).unwrap();
+    foreign_holder.try_lock().unwrap();
     let refused = import_trust(&document_path, &foreign_target);
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("different-daemon.lease"));
