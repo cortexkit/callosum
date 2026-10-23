@@ -43,7 +43,7 @@ async fn assert_ledgered_call_outlives_its_wire_arm(end: WireArmEnd, expected_co
 
     match end {
         WireArmEnd::Deadline => {}
-        WireArmEnd::PeerCancel => fwd.on_cancel(&effect(1)).await,
+        WireArmEnd::PeerCancel => fwd.on_cancel(&effect(1)),
         WireArmEnd::SessionClose => fwd.shutdown(),
     }
     let advisory = recv_frame(&mut rx, "the wire arm's advisory").await;
@@ -226,7 +226,7 @@ async fn assert_pure_abandon_cancels_the_live_call(end: PureAbandon, expected_co
 
     match end {
         PureAbandon::Deadline => {}
-        PureAbandon::PeerCancel => fwd.on_cancel(&effect(1)).await,
+        PureAbandon::PeerCancel => fwd.on_cancel(&effect(1)),
         PureAbandon::SessionClose => fwd.shutdown(),
     }
     let terminal = recv_frame(&mut rx, "the abandoned pure call's terminal").await;
@@ -322,7 +322,7 @@ async fn ledgered_bound_after_an_advisory_cancels_the_module_call_without_a_seco
     fwd.on_call(peer, inbound).await;
     dispatch.wait_call_entered().await;
 
-    fwd.on_cancel(&effect(1)).await;
+    fwd.on_cancel(&effect(1));
     let advisory = recv_frame(&mut rx, "the peer-cancel advisory").await;
     assert_eq!(error_code(&advisory), "fed_cancelled");
     assert_eq!(
@@ -446,7 +446,7 @@ async fn assert_pure_abandon_sends_a_real_cancel(peer_cancels: bool, expected_co
     let request = daemon.next_of(subc_protocol::FrameType::Request).await;
 
     if peer_cancels {
-        fwd.on_cancel(&effect(1)).await;
+        fwd.on_cancel(&effect(1));
     }
     let terminal = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
         .await
@@ -493,7 +493,7 @@ async fn ledgered_peer_cancel_sends_no_loopback_cancel_and_records_the_answer() 
     fwd.on_call(peer, inbound).await;
     let request = daemon.next_of(subc_protocol::FrameType::Request).await;
 
-    fwd.on_cancel(&effect(1)).await;
+    fwd.on_cancel(&effect(1));
     let advisory = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
         .await
         .expect("the advisory reaches the peer")

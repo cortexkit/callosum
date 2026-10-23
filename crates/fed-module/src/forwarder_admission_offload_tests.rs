@@ -42,14 +42,6 @@ impl EffectAdmission for PureAdmitGate {
         self.inner.admit(peer_fp, call)
     }
 
-    fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-        self.inner.pure_is_settled(effect)
-    }
-
-    fn settle_pure(&self, effect: &EffectRef) {
-        self.inner.settle_pure(effect);
-    }
-
     fn admit_ledgered(
         &self,
         peer_fp: &str,
@@ -303,7 +295,7 @@ async fn ledgered_admission_completes_before_on_session_call_returns() {
 
     // So the CANCEL the loop reads next reaches the in-flight call: the peer
     // gets the advisory and the mutation still runs to its recorded outcome.
-    fwd.on_cancel(&effect(1)).await;
+    fwd.on_cancel(&effect(1));
     assert_eq!(
         error_code(&recv_frame(&mut rx, "the cancel advisory").await),
         "fed_cancelled"
