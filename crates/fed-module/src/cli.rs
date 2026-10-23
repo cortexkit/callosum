@@ -956,7 +956,7 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
 ///   device removal recorded here but not yet in the store would otherwise be
 ///   forgotten, and the removed device could be trusted again.
 /// - `device_joined` and `acked_device_fingerprints`: the daemon now keeps join
-///   notices and acknowledgements in its store and no longer reads these, so
+///   notices and acknowledgements in its store and no longer uses these, so
 ///   keeping them loses nothing an older daemon wrote and costs nothing.
 ///
 /// A missing or unreadable credential, including the legacy plain-token file
@@ -1721,9 +1721,9 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 /// The store the daemon on this machine uses: an explicit `--store`, then
-/// `FED_STORE_PATH`, then `<data home>/cortexkit/callosum/store.db`. The
-/// pairing commands fall back to that last default; the older commands
-/// require the store to be named.
+/// `FED_STORE_PATH`, then `<data home>/cortexkit/callosum/store.db`. Only the
+/// interactive and QR pairing flows fall back to that last default; the other
+/// commands, including `pair <profile>`, need `--store` or `FED_STORE_PATH`.
 fn daemon_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     resolve_store_path(explicit).or_else(|| {
         data_home().map(|path| path.join("cortexkit").join("callosum").join("store.db"))
@@ -1976,8 +1976,8 @@ pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
 /// name, which need not exist yet. A relative link target is resolved against
 /// the directory that holds the link, as the operating system does.
 fn resolve_symlink_target(path: &Path) -> Result<PathBuf, CliError> {
-    // Linux refuses a path lookup after 40 links (ELOOP); a longer chain is
-    // almost certainly a loop.
+    // Linux stops resolving a path after 40 symbolic links (ELOOP), so a
+    // longer chain, looped or not, would not open anyway.
     const MAX_LINK_HOPS: usize = 40;
     let mut current = path.to_path_buf();
     for _ in 0..MAX_LINK_HOPS {

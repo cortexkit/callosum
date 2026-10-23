@@ -144,17 +144,13 @@ fn atomic_replace_writes_through_a_symbolic_link() {
 
     atomic_replace(&outer, b"new\n").unwrap();
 
-    assert!(fs::symlink_metadata(&outer)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert!(
-        fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink(),
-        "the edit replaced the symbolic link with a regular file"
-    );
+    for kept in [&outer, &link] {
+        assert!(
+            fs::symlink_metadata(kept).unwrap().file_type().is_symlink(),
+            "the edit replaced the symbolic link with a regular file: {}",
+            kept.display()
+        );
+    }
     assert_eq!(fs::read(&real).unwrap(), b"new\n");
     fs::remove_dir_all(root).unwrap();
 }
