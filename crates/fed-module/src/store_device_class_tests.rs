@@ -64,7 +64,9 @@ fn upgrade_rewrites_a_stored_mac_class_as_computer() {
     store
         .store
         .with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?, DEVICE_CLASS_COMPUTER_SCHEMA);
+            // Opening runs every later migration too, so the store is at or
+            // past the rename; this test only needs the rename to have run.
+            assert!(current_schema_version(conn)? >= DEVICE_CLASS_COMPUTER_SCHEMA);
             let facts: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM peer_facts WHERE peer_pubkey_hex = ?1",
                 [computer.to_hex()],

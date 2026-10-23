@@ -15271,7 +15271,8 @@ mod tests {
                     [],
                 )?;
                 assert_eq!(name("new-missing")?, None);
-                assert_eq!(current_schema_version(conn)?, SHARE_SESSIONS_SCHEMA);
+                // Every later migration runs too; this test needs only v47's.
+                assert!(current_schema_version(conn)? >= 47);
                 assert!(conn
                     .execute(
                         "INSERT INTO qr_account_devices VALUES ('missing', NULL)",
