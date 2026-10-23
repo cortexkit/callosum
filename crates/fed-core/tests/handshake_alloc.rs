@@ -138,7 +138,11 @@ async fn msg1_wrong_lengths_are_refused_before_reading_or_allocating_record() {
         let result = respond(&mut record, &key, &[]).await;
         let (_, _, peak) = RECORD_BUFFERS.with(|state| state.replace((false, 0, 0)));
         assert!(
-            matches!(result, Err(TransportError::HandshakePayload)),
+            matches!(
+                result,
+                Err(TransportError::HandshakeRecordLength { expected: 96, declared })
+                    if declared == length
+            ),
             "wrong msg1 length must be refused at its prefix: {result:?}"
         );
         assert_eq!(
@@ -162,7 +166,11 @@ async fn msg2_wrong_lengths_are_refused_before_reading_or_allocating_record() {
         let result = initiate(&mut record, &local, remote.public()).await;
         let (_, _, peak) = RECORD_BUFFERS.with(|state| state.replace((false, 0, 0)));
         assert!(
-            matches!(result, Err(TransportError::HandshakePayload)),
+            matches!(
+                result,
+                Err(TransportError::HandshakeRecordLength { expected: 48, declared })
+                    if declared == length
+            ),
             "wrong msg2 length must be refused at its prefix: {result:?}"
         );
         assert_eq!(

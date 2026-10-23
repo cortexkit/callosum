@@ -96,7 +96,7 @@ async fn subscription_invalid_hello_caps_get_limits_bye_and_close() {
                 let error = exchange_hello(&mut a, &mut na, &params("alice", INC_A))
                     .await
                     .unwrap_err();
-                assert!(matches!(error, HelloError::LimitsUnsupported(_)));
+                assert!(matches!(error, HelloError::LimitsUnsupported { .. }));
                 assert!(send_hello_refusal_bye(&mut a, &mut na, &error)
                     .await
                     .unwrap());

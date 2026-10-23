@@ -12849,18 +12849,21 @@ impl ExactSession {
 }
 
 impl TransmitToken {
+    /// A full session queue that does not free a slot before `deadline` is
+    /// `Busy`, as for every other origin send: the session is still up, so it
+    /// is not reported as closed.
     async fn send(
         self,
         frame: OutboundFrame,
         deadline: Duration,
-    ) -> Result<ExactSession, SessionSendError> {
+    ) -> Result<ExactSession, PeerLinkSendError> {
         tracing::trace!(target: "runtime",
             "transmitting through peer session generation {}",
             self.generation
         );
         tokio::time::timeout(deadline, self.handle.send(frame))
             .await
-            .map_err(|_| SessionSendError::Closed)??;
+            .map_err(|_| PeerLinkSendError::Busy)??;
         Ok(ExactSession {
             handle: self.handle,
             generation: self.generation,
@@ -17070,7 +17073,13 @@ fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseCla
             tracing::warn!(target: "runtime", "federation session closed due to local receiver overload: queue={queue}");
             SessionCloseClass::Partition
         }
-        CloseReason::LocalBye { code } | CloseReason::PeerBye { code } if code == SHUTDOWN_BYE => {
+        // A local close is classified by the bye we meant to send, whether or
+        // not it reached the peer: the class describes why we ended it.
+        CloseReason::LocalBye { code }
+        | CloseReason::LocalClose { code }
+        | CloseReason::PeerBye { code }
+            if code == SHUTDOWN_BYE =>
+        {
             SessionCloseClass::Graceful
         }
         CloseReason::TransportClosed { code: Some(4000) } => match carrier {
@@ -17079,7 +17088,9 @@ fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseCla
                 unreachable!("TCP sessions cannot carry WebSocket dormant close code 4000")
             }
         },
-        CloseReason::LocalBye { code } | CloseReason::PeerBye { code }
+        CloseReason::LocalBye { code }
+        | CloseReason::LocalClose { code }
+        | CloseReason::PeerBye { code }
             if code == FED_REKEY_BYE || code == FED_REKEY_NEEDED_BYE =>
         {
             SessionCloseClass::Rotation
@@ -18052,7 +18063,7 @@ impl PeerSession {
                     }
                 }
             }
-        } else if !matches!(&close_reason, CloseReason::LocalBye { code } | CloseReason::PeerBye { code } if code == FED_REKEY_BYE || code == FED_REKEY_NEEDED_BYE)
+        } else if !matches!(&close_reason, CloseReason::LocalBye { code } | CloseReason::LocalClose { code } | CloseReason::PeerBye { code } if code == FED_REKEY_BYE || code == FED_REKEY_NEEDED_BYE)
         {
             forwarder.shutdown();
         }
@@ -20859,7 +20870,7 @@ impl ReexportHandler {
                     .await
                 {
                     Ok(session) => (Ok(()), Some(session)),
-                    Err(error) => (Err(PeerLinkSendError::from(error)), None),
+                    Err(error) => (Err(error), None),
                 }
             }
             None => (
@@ -21830,6 +21841,9 @@ mod tests {
     }
     mod dial_planning_churn {
         include!("dial_planning_churn_tests.rs");
+    }
+    mod transmit_token_busy {
+        include!("transmit_token_busy_tests.rs");
     }
     use std::{
         collections::VecDeque,
