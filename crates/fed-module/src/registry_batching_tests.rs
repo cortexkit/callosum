@@ -20,6 +20,11 @@ fn finish(root: PathBuf, shared: Arc<Shared>) {
 fn idle_peer(registry: &RendezvousRuntime) -> (PublicKey, PeerRuntime) {
     let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
     let key = peer.public_key;
+    registry
+        .shared
+        .store
+        .roster_commit(key, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
     let mut runtime = registry.add_peer_runtime(peer, PeerOrigin::StaticProfile);
     while runtime.control_rx.try_recv().is_ok() {}
     (key, runtime)

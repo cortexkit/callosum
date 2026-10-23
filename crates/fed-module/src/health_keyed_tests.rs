@@ -248,12 +248,12 @@ fn peer_admission_without_exposure_context_mirrors_gate_under_real_key() {
     let peer_name = "no-exposure-context-peer";
     let health = Arc::new(HealthState::default());
     health.set_for_peer(peer_key, peer_name, "established");
-    let admission = PeerAdmission::new_for_peer(
+    let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
         peer_key,
         Arc::clone(&health),
         peer_name.to_string(),
         DEFAULT_MAX_BODY_BYTES,
-    );
+    ));
 
     assert!(admission.exposure_context.is_none());
     admission.mirror_gate(&MutationGateState::Closed(GateCloseReason::from(
