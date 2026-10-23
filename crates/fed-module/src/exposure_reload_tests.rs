@@ -430,10 +430,15 @@ async fn trust_changes_still_fence_live_calls_and_confirming_keepalives() {
                 .await
                 .expect("trust change must close the session")
                 .unwrap();
+            // A tombstone fences the session without a bye reaching the peer,
+            // which the session reports as a local close.
             assert!(
                 matches!(
                     reason,
                     CloseReason::LocalBye { .. } | CloseReason::PeerBye { .. }
+                ) || matches!(
+                    reason,
+                    CloseReason::LocalClose { ref code } if code == "fed_admission_fenced"
                 ),
                 "{change}, keepalive={keepalive}: {reason:?}"
             );
