@@ -62,8 +62,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     require_terminal(&options, terminal)?;
     let profile = default_profile_path()?;
-    let store = resolve_store_path(options.store.clone())
-        .or_else(|| data_home().map(|path| path.join("cortexkit/callosum/store.db")))
+    let store = daemon_store_path(options.store.clone())
         .ok_or_else(|| CliError::usage("could not resolve the daemon store; set FED_STORE_PATH"))?;
     execute(
         options,
@@ -73,16 +72,6 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
     )
-}
-
-pub(super) fn default_profile_path() -> Result<PathBuf, CliError> {
-    std::env::var_os(FED_PROFILE_ENV)
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".config/cortexkit/fed-profile.json"))
-        })
-        .ok_or_else(|| CliError::usage("could not resolve the profile; set FED_PROFILE"))
 }
 
 fn require_terminal(options: &Options, terminal: bool) -> Result<(), CliError> {
@@ -265,13 +254,6 @@ fn code_for(loaded: &LoadedProfile, key: PublicKey) -> String {
         key,
         None,
     )
-}
-
-fn normalized_code(code: &str) -> String {
-    code.chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
 }
 
 fn check_code(typed: &str, expected: &str, writer: &mut impl Write) -> Result<(), CliError> {
