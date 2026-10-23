@@ -553,7 +553,11 @@ update grants no admission or trust authority.
     `registry_snapshot` — the session barrier; every backlog item,
     receipt, queued offer, and live message queues behind it. The
     client cursor is uninitialized until that snapshot verifies, then
-    `expected_next = snapshot.server_seq + 1`. The snapshot embedded in
+    `expected_next = snapshot.server_seq + 1`. A server_seq-carrying
+    frame that arrives before the barrier breaks this rule: the client
+    does not act on it, closes, and reconnects for a fresh barrier.
+    `epoch_push`, being outside the server_seq domain, neither seeds nor
+    advances the cursor wherever it arrives. The snapshot embedded in
     the enrollment HTTP response is CURSOR-INERT: it carries account
     state but is outside the server_seq domain (its server_seq field,
     if present, MUST be ignored for cursor purposes; only a control-WS
@@ -596,6 +600,12 @@ update grants no admission or trust authority.
     that n (the dispatcher crash-redelivery case); a DIFFERENT payload
     at an already-seen n is a signing-authority violation → drop,
     count, close.
+    PRECEDENCE: the exact-duplicate rule is checked BEFORE the snapshot
+    exception. A byte-identical redelivery of an already-acted-on n is
+    dropped even when it is a `registry_snapshot`, so a dispatcher crash
+    redelivery never re-applies a snapshot. A verified snapshot that
+    differs from the frame seen at that n, or arrives at an n not seen,
+    is authoritative under the exception.
   - An authoritative `registry_snapshot` RESETS the recipient cursor:
     `expected_next = snapshot.server_seq + 1`, even across a gap;
     backlog items are freshly dispatched (new contiguous numbers)
@@ -1004,6 +1014,14 @@ never by an ad-hoc vendor denylist:
   not dialable; /31 point-to-point and /32 host routes have neither.
   The Mac uses only this observed-subnet rule, not the optional
   routed-private extension below.
+- **Tailnet CGNAT (`lan` only).** The rendezvous accepts a `lan`
+  candidate in `100.64.0.0/10` and refuses one in `public_candidates`.
+  Callosum publishes such an address only from an interface that also
+  carries the Tailscale ULA prefix `fd7a:115c:a1e0::/48`, so it names a
+  tailnet address rather than a carrier's NAT pool. It is not RFC1918,
+  so a dialer that applies only the own-subnet rule above, callosum's
+  included, never dials it; it serves dialers that know they share the
+  tailnet. Each such address takes one of the device's `lan` slots.
 - **Unverified peer:** the `lan` class is not dialed at all — public +
   relay only. This is the SSRF/port-scan closure (design [#9]): a
   malicious sibling cannot make the dialer probe internal addresses.
@@ -1264,6 +1282,13 @@ exist so later billing needs no wire or DO change.
 `target_unknown`, `target_tombstoned`, `target_offline`,
 `not_initiator`, `duplicate_rejected`, `enroll_conflict`,
 `enroll_limit`, `bad_request`, `internal`.
+
+A `candidate_update` is refused only with `bad_request`: the same
+advertisement would be refused again, so the client ends the control
+session and reconnects, and repeated refusals reach its health surface.
+Should a server answer one with `rate_limited` or `internal`, the client
+keeps the session and resends its current advertisement after
+`retry_after_ms`.
 
 ### 8.2 Authority table (R6 made executable — Oracle 8)
 

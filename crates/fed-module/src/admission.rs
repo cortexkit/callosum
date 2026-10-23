@@ -419,6 +419,9 @@ pub fn verify_org_transport_binding(
             inputs.roster_entry.account.as_deref().ok_or_else(|| {
                 OrgBindingRefusal::A4Refused("membership account is absent".into())
             })?;
+        // Both account checks report `expected` as the roster's membership
+        // account and `actual` as the account the A4 side presents, so one
+        // refusal reads the same way whichever check raised it.
         if roster_account != a4.expected_account_ulid {
             return Err(OrgBindingRefusal::A4WrongAccount {
                 expected: roster_account.to_string(),
@@ -428,7 +431,7 @@ pub fn verify_org_transport_binding(
         let record = verify_device_record_for_account(
             a4.envelope,
             a4.fed_cloud_key,
-            a4.expected_account_ulid,
+            roster_account,
             inputs.now_ms,
         )
         .map_err(|error| match error {
@@ -587,13 +590,40 @@ fn jwt_error_message(error: JwtVerificationError) -> String {
 }
 
 fn parse_decimal(raw: &str, field: &str) -> Result<u64, OrgBindingRefusal> {
-    if raw != "0" && (raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit())) {
+    // An empty string has no digit to reject, so it is refused by name rather
+    // than left to the range check, which would misreport it as out of range.
+    if raw.is_empty()
+        || (raw != "0" && (raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit())))
+    {
         return Err(OrgBindingRefusal::BadBinding(format!(
             "{field} must be an unsigned decimal string"
         )));
     }
     raw.parse::<u64>()
         .map_err(|_| OrgBindingRefusal::BadBinding(format!("{field} is outside the u64 range")))
+}
+
+#[cfg(test)]
+mod parse_decimal_tests {
+    use super::{parse_decimal, OrgBindingRefusal};
+
+    #[test]
+    fn empty_decimal_is_refused_as_malformed_not_out_of_range() {
+        assert_eq!(
+            parse_decimal("", "iat"),
+            Err(OrgBindingRefusal::BadBinding(
+                "iat must be an unsigned decimal string".to_string()
+            )),
+            "an empty decimal is malformed, not out of range"
+        );
+        assert_eq!(parse_decimal("0", "iat"), Ok(0));
+        assert_eq!(
+            parse_decimal("18446744073709551616", "exp"),
+            Err(OrgBindingRefusal::BadBinding(
+                "exp is outside the u64 range".to_string()
+            ))
+        );
+    }
 }
 
 fn validate_lower_hex(raw: &str, bytes: usize, field: &str) -> Result<(), OrgBindingRefusal> {

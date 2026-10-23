@@ -375,6 +375,8 @@ pub enum ClientMessage {
     RelayOpen(RelayOpen),
     #[serde(rename = "tombstone_ack")]
     TombstoneAck(TombstoneAck),
+    #[serde(rename = "device_joined_ack")]
+    DeviceJoinedAck(DeviceJoinedAck),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +437,13 @@ pub struct TombstoneAck {
     pub seq: DecimalString,
     pub x25519_pubkey_hex: String,
     pub generation: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceJoinedAck {
+    pub seq: DecimalString,
+    pub join_event_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -789,6 +798,10 @@ pub struct DeviceJoined {
     pub server_seq: DecimalString,
     pub device: RegistryRow,
     pub issued_at_ms: DecimalString,
+    /// Names the enrollment event, minted once per enrollment (rdv-wire.md
+    /// section 5.3). It is the acknowledgement key, so a notice without one
+    /// could never be acknowledged and is refused at parse.
+    pub join_event_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1028,7 +1041,10 @@ impl ClientMessage {
                 }
             }
             Self::ConnectAccept(accept) => validate_candidates(&accept.candidates)?,
-            Self::ConnectRequest(_) | Self::RelayOpen(_) | Self::TombstoneAck(_) => {}
+            Self::ConnectRequest(_)
+            | Self::RelayOpen(_)
+            | Self::TombstoneAck(_)
+            | Self::DeviceJoinedAck(_) => {}
         }
         Ok(())
     }
@@ -1717,7 +1733,8 @@ mod tests {
                 "type": kind, "server_seq": "1", "change": "updated", "device": row
             }),
             "device_joined" => serde_json::json!({
-                "type": kind, "server_seq": "1", "issued_at_ms": "1", "device": row
+                "type": kind, "server_seq": "1", "issued_at_ms": "1", "device": row,
+                "join_event_id": "01J4K9M3T2D0RZ1P1A9P7D6V5Q"
             }),
             _ => unreachable!(),
         }
@@ -2600,6 +2617,7 @@ mod tests {
                 server_seq: DecimalString::from(1),
                 device: registry_row(candidates),
                 issued_at_ms: DecimalString::from(1),
+                join_event_id: "join".to_string(),
             })
         };
         type Build = fn(Vec<Candidate>) -> SignedPayload;

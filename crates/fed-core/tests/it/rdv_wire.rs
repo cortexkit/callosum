@@ -489,6 +489,7 @@ fn sample_signed_payloads() -> Vec<SignedPayload> {
             server_seq: DecimalString::from(13),
             device: registry_row(),
             issued_at_ms: DecimalString::from(1_783_419_580_300),
+            join_event_id: "01J4K9P5M7Q8R2S3T4V6W1X0YZ".into(),
         }),
         SignedPayload::DeviceJoinedReceipt(DeviceJoinedReceipt {
             server_seq: DecimalString::from(14),

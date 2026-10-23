@@ -62,10 +62,12 @@ async fn deliver(
         claims: &claims,
     };
     let mut sink = RecordingSink::default();
+    let mut state = SessionState::new();
+    seed_cursor_before_first_frame(&mut state, &message);
     let result = handle_server_message(
         &mut sink,
         context,
-        &mut SessionState::new(),
+        &mut state,
         &mut PendingRelayGrants::new(),
         message,
         &[],
