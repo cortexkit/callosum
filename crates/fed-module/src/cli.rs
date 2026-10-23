@@ -469,8 +469,23 @@ fn referencing_peers<'a>(profile: &'a Profile, name: &str) -> Vec<&'a fed_core::
 }
 
 // Validate the roster read path even when no peer references an exposure profile.
+// The store is opened read-only and must already exist: a plain open would
+// create an empty database at a mistyped `--store` path and leave it behind.
 fn ensure_roster_readable(path: &Path) -> Result<(), CliError> {
-    let conn = rusqlite::Connection::open(path).map_err(|e| {
+    if !path.is_file() {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "read roster authority failed: fed store '{}' does not exist",
+                path.display()
+            ),
+        ));
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!("read roster authority failed: open fed store: {e}"),
@@ -886,8 +901,12 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
     // If publishing the credential file or active key is interrupted, the next
     // enroll invocation finishes the switch recorded in this journal. The
     // previously active key remains available throughout and after that switch.
-    write_credential(credential_path, &credential)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
+    publish_sign_in(
+        credential_path,
+        credential.device_token,
+        credential.account_signing_key,
+    )
+    .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
     staged
         .replace(&active_path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("publish enrollment key: {e}")))?;
@@ -928,6 +947,44 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
     sync_parent_directory(&journal)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment transition: {e}")))?;
     Ok(())
+}
+
+/// Publish a newly issued device token and account-key pin to the credential
+/// at `path`. Only those two fields come from the new sign-in; a credential
+/// that is already readable keeps its three lists:
+/// - `tombstones`: the daemon replays these into its store at startup, so a
+///   device removal recorded here but not yet in the store would otherwise be
+///   forgotten, and the removed device could be trusted again.
+/// - `device_joined` and `acked_device_fingerprints`: the daemon now keeps join
+///   notices and acknowledgements in its store and no longer reads these, so
+///   keeping them loses nothing an older daemon wrote and costs nothing.
+///
+/// A missing or unreadable credential, including the legacy plain-token file
+/// that `login` exists to repair, is replaced outright.
+fn publish_sign_in(
+    path: &Path,
+    device_token: String,
+    account_signing_key: AccountSigningKeyPin,
+) -> Result<(), String> {
+    if crate::rdv_control::load_credential(path).is_err() {
+        return write_credential(
+            path,
+            &RendezvousCredential {
+                device_token,
+                account_signing_key,
+                device_joined: Vec::<DeviceJoinedNotice>::new(),
+                acked_device_fingerprints: Vec::new(),
+                tombstones: Vec::new(),
+            },
+        );
+    }
+    // The update re-reads the credential under the writer lock, so the lists
+    // kept are the ones on disk at the moment of writing, not this early probe.
+    crate::rdv_control::update_credential(path, |current| {
+        current.device_token = device_token;
+        current.account_signing_key = account_signing_key;
+        Ok(())
+    })
 }
 
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
@@ -976,17 +1033,11 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
             return Err(CliError::usage("missing required --token or --token-file"));
         }
     };
-    let credential = RendezvousCredential {
-        device_token: token,
-        account_signing_key: AccountSigningKeyPin {
-            key_id: require_flag(key_id, "--account-key-id")?,
-            ed25519_pubkey_hex: require_flag(account_pubkey, "--account-key-pubkey")?,
-        },
-        device_joined: Vec::<DeviceJoinedNotice>::new(),
-        acked_device_fingerprints: Vec::new(),
-        tombstones: Vec::new(),
+    let pin = AccountSigningKeyPin {
+        key_id: require_flag(key_id, "--account-key-id")?,
+        ed25519_pubkey_hex: require_flag(account_pubkey, "--account-key-pubkey")?,
     };
-    write_credential(credential_path, &credential)
+    publish_sign_in(credential_path, token, pin)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("login failed: {e}")))?;
     println!("wrote rendezvous credential: {}", credential_path.display());
     Ok(())
@@ -994,14 +1045,9 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
 
 fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
     let usage = "usage: ck callosum devices [--store <store-path>] | ck callosum devices ack <fingerprint> [--store <store-path>]";
-    let is_ack = args
-        .first()
-        .map(|arg| string_arg(arg, "devices subcommand"))
-        .transpose()?
-        .is_some_and(|command| command == "ack");
     let mut store_path = None;
     let mut positional = Vec::new();
-    let mut i = usize::from(is_ack);
+    let mut i = 0;
     while i < args.len() {
         if string_arg(&args[i], "devices argument")? == "--store" {
             i += 1;
@@ -1014,16 +1060,30 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         }
         i += 1;
     }
-    if (!is_ack && !positional.is_empty()) || (is_ack && positional.len() > 1) {
+    // The subcommand is the first word that is not a flag, so
+    // `devices --store <path> ack <fingerprint>` is an ack like the flag-last form.
+    let is_ack = positional.first().is_some_and(|word| word == "ack");
+    if is_ack {
+        positional.remove(0);
+    }
+    // The two shapes that older releases accepted, `devices <credential-path>`
+    // and `devices ack <credential-path> <fingerprint>`, get a pointer to the
+    // replacement flag. Any other stray word gets the usage line.
+    let legacy_shape = if is_ack {
+        positional.len() == 2
+    } else {
+        positional.len() == 1
+    };
+    if legacy_shape {
         return Err(CliError::usage(
             "devices no longer accepts a credential path; use --store <store-path>",
         ));
     }
+    if (!is_ack && !positional.is_empty()) || (is_ack && positional.len() != 1) {
+        return Err(CliError::usage(usage));
+    }
     let store_path = resolve_store_path(store_path);
     if is_ack {
-        if positional.len() != 1 {
-            return Err(CliError::usage(usage));
-        }
         let fingerprint = string_arg(
             positional.last().expect("validated fingerprint"),
             "fingerprint",
@@ -1105,12 +1165,7 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
     })?;
     let artifact = export_trust_document(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust export failed: {error}")))?;
-    fs::write(&output_path, artifact.bytes).map_err(|error| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("write trust export '{}': {error}", output_path.display()),
-        )
-    })?;
+    write_trust_export(&output_path, &artifact.bytes)?;
     println!(
         "trust export source_incarnation={} digest={} output={}",
         artifact.source_incarnation,
@@ -1118,6 +1173,21 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
         output_path.display()
     );
     Ok(())
+}
+
+/// Write the export by temp file and rename, so an interrupted write never
+/// leaves a truncated document where an earlier, complete export used to be.
+fn write_trust_export(output_path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    atomic_replace(output_path, bytes).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "write trust export '{}': {}",
+                output_path.display(),
+                error.message
+            ),
+        )
+    })
 }
 
 fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
@@ -1536,7 +1606,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         println!("rerun with --confirm-code <verify-code>; bare yes/no is refused");
         return Ok(());
     };
-    if confirm_code != code {
+    if normalized_code(&confirm_code) != normalized_code(&code) {
         rdv_cli_delete_pairing_window(&store_path, &peer_pubkey_hex)
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
         return Err(CliError::new(
@@ -1548,6 +1618,16 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, peer_id.as_ref(), &class)?;
     println!("paired {peer_name} for {code}");
     Ok(())
+}
+
+/// The verification code with its spacing and dashes removed, so a code typed
+/// as one run of digits, or with dashes between the groups, still matches the
+/// space-separated form this tool prints.
+fn normalized_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// The verification code for this pairing: v2, covering both machine ids,
@@ -1638,6 +1718,28 @@ fn confirm_pairing_ceremony(
 
 fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     explicit.or_else(|| std::env::var_os(FED_STORE_PATH_ENV).map(PathBuf::from))
+}
+
+/// The store the daemon on this machine uses: an explicit `--store`, then
+/// `FED_STORE_PATH`, then `<data home>/cortexkit/callosum/store.db`. The
+/// pairing commands fall back to that last default; the older commands
+/// require the store to be named.
+fn daemon_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    resolve_store_path(explicit).or_else(|| {
+        data_home().map(|path| path.join("cortexkit").join("callosum").join("store.db"))
+    })
+}
+
+/// The daemon's profile: `FED_PROFILE`, then
+/// `$HOME/.config/cortexkit/fed-profile.json`.
+fn default_profile_path() -> Result<PathBuf, CliError> {
+    std::env::var_os(FED_PROFILE_ENV)
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".config/cortexkit/fed-profile.json"))
+        })
+        .ok_or_else(|| CliError::usage("could not resolve the profile; set FED_PROFILE"))
 }
 
 /// The data home the daemon keeps its files under, from the same shared resolver
@@ -1779,7 +1881,13 @@ fn write_validated_profile(
     atomic_replace(path, rendered.as_bytes())
 }
 
+/// Replace `path`'s contents by writing a temp file beside it and renaming it
+/// into place. When `path` is a symbolic link, the file it points to is
+/// replaced and the link is kept: renaming over the link itself would turn it
+/// into a regular file and silently detach it from the file it pointed to.
 pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
+    let resolved = resolve_symlink_target(path)?;
+    let path = resolved.as_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -1862,6 +1970,47 @@ pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
         )
     })?;
     Ok(())
+}
+
+/// Follow `path` through any chain of symbolic links to the file they finally
+/// name, which need not exist yet. A relative link target is resolved against
+/// the directory that holds the link, as the operating system does.
+fn resolve_symlink_target(path: &Path) -> Result<PathBuf, CliError> {
+    // Linux refuses a path lookup after 40 links (ELOOP); a longer chain is
+    // almost certainly a loop.
+    const MAX_LINK_HOPS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = fs::read_link(&current).map_err(|e| {
+                    CliError::new(
+                        EXIT_FAILURE,
+                        format!("could not read symbolic link '{}': {e}", current.display()),
+                    )
+                })?;
+                current = match current.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(e) => {
+                return Err(CliError::new(
+                    EXIT_FAILURE,
+                    format!("could not inspect '{}': {e}", current.display()),
+                ))
+            }
+        }
+    }
+    Err(CliError::new(
+        EXIT_FAILURE,
+        format!(
+            "'{}' leads through more than {MAX_LINK_HOPS} symbolic links",
+            path.display()
+        ),
+    ))
 }
 
 fn read_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
@@ -2556,3 +2705,7 @@ mod project_root_tests;
 #[cfg(test)]
 #[path = "cli_login_token_tests.rs"]
 mod login_token_file;
+
+#[cfg(test)]
+#[path = "cli/hygiene_tests.rs"]
+mod hygiene_tests;

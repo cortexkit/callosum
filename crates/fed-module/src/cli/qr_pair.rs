@@ -56,10 +56,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
             "QR pairing requires a terminal; use the typed code for scripted pairing",
         ));
     }
-    let path = registry_pair::default_profile_path()?;
-    let store = resolve_store_path(options.store)
-        .or_else(|| data_home().map(|path| path.join("cortexkit/callosum/store.db")))
-        .ok_or_else(|| failure("set FED_STORE_PATH"))?;
+    let path = default_profile_path()?;
+    let store = daemon_store_path(options.store).ok_or_else(|| failure("set FED_STORE_PATH"))?;
     let opened = open_window(&path, &store, &options.class, &options.group, None)?;
     let id = opened.window_id;
     let text = opened.qr_payload;
