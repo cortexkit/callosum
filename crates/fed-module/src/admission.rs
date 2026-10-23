@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fed_core::{
     rdv::canonical_payload_digest,
     rdv::{
@@ -502,7 +502,7 @@ fn verify_binding(
         .payload_digest()
         .map_err(OrgBindingRefusal::BadBinding)?;
     verifying_key
-        .verify(&digest, &signature)
+        .verify_strict(&digest, &signature)
         .map_err(|_| OrgBindingRefusal::BadBinding("binding signature refused".to_string()))?;
     if now_ms > exp.saturating_add(CLOCK_SKEW_MS) {
         return Err(OrgBindingRefusal::BadBinding(
@@ -815,7 +815,7 @@ pub fn maximal_member_admission_facts() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::{Signer, SigningKey, Verifier};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -971,6 +971,35 @@ mod tests {
         let digest = binding.payload_digest().unwrap();
         binding.sig_hex = hex::encode(key.sign(&digest).to_bytes());
         binding
+    }
+
+    #[test]
+    fn service_binding_refuses_an_identity_r_signature() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let mut binding = binding(&key);
+        let enrolled_key = hex::encode(key.verifying_key().to_bytes());
+        verify_binding(&binding, &enrolled_key, 1_500).unwrap();
+
+        // For this binding and seed [9; 32], choose R = identity and s = k*a,
+        // where a is the clamped secret scalar and k = SHA512(R || A || digest)
+        // reduced modulo the group order. The non-strict equation holds even
+        // with a normal enrolled key, but strict verification must reject R.
+        binding.sig_hex = concat!(
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "1de02f668ce0f0316304c7cd86896320a8d180aa9a257ceabd6895ba0e93df0d"
+        )
+        .into();
+        let signature = Signature::from_slice(&hex::decode(&binding.sig_hex).unwrap()).unwrap();
+        key.verifying_key()
+            .verify(&binding.payload_digest().unwrap(), &signature)
+            .expect("the identity-R fixture must pass non-strict verification");
+        assert_eq!(
+            verify_binding(&binding, &enrolled_key, 1_500),
+            Err(OrgBindingRefusal::BadBinding(
+                "binding signature refused".into()
+            )),
+            "a service binding with identity R must be refused"
+        );
     }
 
     #[test]

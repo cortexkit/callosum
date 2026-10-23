@@ -223,7 +223,10 @@ async fn deadline_answers_with_a_grant_the_store_reports_late() {
     let words = confirmation_words(state.get_handshake_hash().try_into().unwrap()).join(" ");
     let mut transport = state.into_transport_mode().unwrap();
     // The operator's confirmation commits just as the deadline fires.
-    assert!(qr_cli_confirm(&fixture.path, id, &words, now_ms()).unwrap());
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, &words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
     // The expiry's first read of the window is held up for longer than a
     // second, as by a busy store.
     let held = Arc::new(AtomicBool::new(false));
