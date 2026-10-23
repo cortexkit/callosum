@@ -1427,8 +1427,10 @@ returns 201 (connection lost), the wrapper reattaches to the same job, up to 8
 times with growing waits, and then reports the job id to reattach by hand. It
 returns the suites' exit code and never falls back to a local build.
 `scripts/remote-gate.sh` uses the same refusal retry and reattach. Its clean
-commit checkout defaults to `callosum-remote-gate` inside the repository's
-common Git directory; set `CALLOSUM_GATE_DIR` to put it elsewhere.
+commit checkout defaults to `~/Work/Projects/CortexKit-scratch/callosum-remote-gate`;
+set `CALLOSUM_GATE_DIR` to put it elsewhere. It must sit outside the
+repository: the build server refuses nested workspaces, and the script refuses
+a gate path inside the repository for that reason.
 `scripts/e2e-gates.sh` is the standalone Linux daemon-rig job entrypoint.
 Full gates retain every test and catalogue
 check, print per-stage timings/log paths, and fail if any stage fails. GitHub CI

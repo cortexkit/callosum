@@ -54,7 +54,7 @@ class SubmissionTests(unittest.TestCase):
         sibling = pathlib.Path(temp.name) / "subconscious"
         sibling.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                        TRACE=str(self.trace), TMPDIR=temp.name, JOB_ID=JOB_ID,
+                        TRACE=str(self.trace), TMPDIR=temp.name, JOB_ID=JOB_ID, HOME=temp.name,
                         SUBCONSCIOUS_ROOT=str(sibling), PYTHONDONTWRITEBYTECODE="1",
                         CALLOSUM_MOTOR_REFUSED_DELAY_S="0", CALLOSUM_MOTOR_REATTACH_DELAY_S="0")
         self.env.pop("CALLOSUM_GATE_DIR", None)
@@ -140,16 +140,28 @@ class SubmissionTests(unittest.TestCase):
                               env=self.env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=60)
 
-    def test_remote_gate_passes_and_defaults_its_checkout_into_the_git_directory(self):
+    def test_remote_gate_passes_and_uses_its_checkout_outside_the_repository(self):
         self.init_git()
+        gate = self.root.parent / (self.root.name + "-gate")
+        self.env["CALLOSUM_GATE_DIR"] = str(gate)
         self.outcomes([0])
         result = self.remote_gate()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("passed build-server job " + JOB_ID, result.stdout)
-        gate = self.root / ".git" / "callosum-remote-gate"
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=gate), self.git("rev-parse", "HEAD"))
         run = self.calls()[0]
         self.assertEqual(pathlib.Path(run[run.index("--cwd") + 1]).resolve(), gate.resolve())
+
+    def test_remote_gate_refuses_a_checkout_inside_the_repository(self):
+        # The build server refuses a workspace nested in another one, and that
+        # refusal blocks every job from the repository while the gate runs.
+        self.init_git()
+        self.env["CALLOSUM_GATE_DIR"] = str(self.root / ".git" / "callosum-remote-gate")
+        self.outcomes([0])
+        result = self.remote_gate()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("is inside the repository", result.stdout)
+        self.assertEqual(self.calls(), [])
 
     def test_remote_gate_explains_a_missing_job_id(self):
         self.init_git()

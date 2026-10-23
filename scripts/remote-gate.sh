@@ -14,12 +14,25 @@ commit=$(git rev-parse --verify --end-of-options "$1^{commit}") || die "could no
 tree=$(git rev-parse "$commit^{tree}")
 
 # A clean detached checkout of exactly this commit, so the build server's
-# snapshot cannot pick up edits from the working checkout. By default it lives
-# inside this repository's common Git directory, which exists on every machine
-# that has the repository and is shared by all of its linked worktrees.
+# snapshot cannot pick up edits from the working checkout. It must sit outside
+# the repository: the build server refuses a job whose workspace is nested
+# inside another workspace it serves, and that refusal would also block every
+# other job submitted from this repository's checkouts while the gate runs.
+gate=${CALLOSUM_GATE_DIR:-$HOME/Work/Projects/CortexKit-scratch/callosum-remote-gate}
+# Compare physical paths (pwd -P), so a symlinked temp or home directory
+# cannot hide a gate path that is really inside the repository.
+repo_root=$(git rev-parse --show-toplevel) || die "could not find the repository root"
+repo_root=$(cd "$repo_root" && pwd -P) || die "could not resolve $repo_root"
 common=$(git rev-parse --git-common-dir) || die "could not find the Git directory"
-common=$(cd "$common" && pwd) || die "could not resolve the Git directory $common"
-gate=${CALLOSUM_GATE_DIR:-$common/callosum-remote-gate}
+common=$(cd "$common" && pwd -P) || die "could not resolve the Git directory $common"
+main_root=$(dirname "$common")
+gate_parent=$(mkdir -p "$(dirname "$gate")" && cd "$(dirname "$gate")" && pwd -P) || die "could not create the parent of $gate"
+gate_abs="$gate_parent/$(basename "$gate")"
+for root in "$repo_root" "$main_root"; do
+    case "$gate_abs/" in
+        "$root"/*) die "gate checkout $gate_abs is inside the repository $root; set CALLOSUM_GATE_DIR to a path outside it" ;;
+    esac
+done
 if [[ ! -e "$gate" ]]; then
     git worktree add --detach "$gate" "$commit" >/dev/null || die "could not create $gate"
 else
