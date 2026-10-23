@@ -1554,9 +1554,28 @@ where
         }
         message => message_bytes(message)?,
     };
-    let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
+    let server = match parse_server_message(&bytes) {
+        Ok(server) => server,
+        // The AccountDO answers a text `ping` with a text `pong` at the
+        // WebSocket layer, outside its dispatcher, so the reply carries no
+        // server_seq and can arrive at any moment, even before the barrier.
+        // It is not a control message: it never reaches the cursor.
+        Err(_) if is_unsequenced_pong(&bytes) => return Ok(true),
+        Err(error) => return Err(ControlError::Message(error)),
+    };
     handle_server_message(ws, context, state, pending_relay, server, &bytes).await?;
     Ok(true)
+}
+
+/// Whether a data frame is the service's WebSocket-layer `pong`, sent either
+/// as the bare text `pong` or as a JSON object of type `pong`.
+fn is_unsequenced_pong(bytes: &[u8]) -> bool {
+    if bytes.trim_ascii() == b"pong" {
+        return true;
+    }
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .is_some_and(|value| value.get("type").and_then(Value::as_str) == Some("pong"))
 }
 
 struct ControlSessionContext<'a> {
@@ -1606,6 +1625,16 @@ where
         CursorAction::Drop => return Ok(None),
         CursorAction::Close => return Err(ControlError::SequenceViolation),
     }
+    if is_device_joined_without_event_id(&raw.payload) {
+        // Backlog replay sends stored payloads verbatim, and rows stored
+        // before join_event_id existed lack it. Refusing the frame would close
+        // the session, and the reconnect would replay the same row and close
+        // again, forever. Without an id the notice can be neither stored nor
+        // acknowledged, so this one frame is dropped; its sequence slot is
+        // consumed, so the frames after it are processed normally.
+        warn_device_joined_without_event_id(&raw.payload);
+        return Ok(None);
+    }
     let ParsedSignedPayload {
         payload,
         dropped_registry_rows,
@@ -1615,6 +1644,45 @@ where
         dropped_registry_rows,
         is_snapshot,
     }))
+}
+
+fn is_device_joined_without_event_id(payload: &Value) -> bool {
+    payload.get("type").and_then(Value::as_str) == Some("device_joined")
+        && payload
+            .get("join_event_id")
+            .and_then(Value::as_str)
+            .is_none()
+}
+
+/// Devices already warned about, so a notice replayed on every reconnect
+/// logs once per device for the life of the process. Bounded because the
+/// key comes from the frame; past the bound the warning is no longer logged.
+static WARNED_JOINS_WITHOUT_EVENT_ID: LazyLock<std::sync::Mutex<HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+const WARNED_JOINS_WITHOUT_EVENT_ID_LIMIT: usize = 1024;
+
+fn warn_device_joined_without_event_id(payload: &Value) {
+    let device = payload.get("device");
+    let field = |name: &str| {
+        device
+            .and_then(|device| device.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or("<missing>")
+            .to_string()
+    };
+    let pubkey = field("x25519_pubkey_hex");
+    let first = {
+        let mut warned = WARNED_JOINS_WITHOUT_EVENT_ID
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        warned.len() < WARNED_JOINS_WITHOUT_EVENT_ID_LIMIT && warned.insert(pubkey.clone())
+    };
+    if first {
+        tracing::warn!(target: "rdv-control",
+            "dropping device_joined for device '{}' ({pubkey}) without join_event_id: it cannot be stored or acknowledged",
+            field("name")
+        );
+    }
 }
 
 fn log_dropped_registry_rows(rows: &[RegistryRow], local_pubkey: PublicKey) {

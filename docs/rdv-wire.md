@@ -459,6 +459,7 @@ update grants no admission or trust authority.
    | `refusal` (plain, unsigned) | YES |
    | `epoch_push` | NO — see below |
    | `hello_challenge`, `relay_challenge`, `relay_ready` | NO (connection-scoped handshake frames) |
+   | `pong` (the DO's WebSocket-layer auto-response to a text `ping`, sent outside the dispatcher at any time, even before the barrier) | NO |
 
    Being plain rather than signed does NOT imply exclusion: `relay_grant`
    and `refusal` are both unsigned and both allocate from the dispatch
@@ -692,7 +693,10 @@ un-dismissible notice until acknowledged (`ck callosum devices` banner +
 a stable `join_event_id` (ULID, minted once per enrollment EVENT — a
 re-enrollment of the same pubkey mints a NEW id, so fingerprint alone is
 never the ack key). The client acks with `device_joined_ack {type, seq,
-join_event_id}`. Semantics:
+join_event_id}`. A replayed backlog row stored before `join_event_id` existed can
+arrive without one; it can be neither stored nor acknowledged, so the client
+drops that frame (consuming its server_seq), logs it once per device, and
+keeps the session rather than closing into a reconnect-and-replay loop. Semantics:
 - IDEMPOTENCE lives in the BACKLOG MUTATION, not in receipt bytes: every
   syntactically valid ack with a fresh transport `seq` gets a FRESHLY
   DISPATCHED `device_joined_receipt {type, server_seq, join_event_id}`

@@ -183,42 +183,57 @@ async fn connect_accepted_must_carry_the_outstanding_request_nonce() {
     let (root, shared, old_runtime) = test_runtime_with_peer("accept-nonce", Some((peer, true)));
     drop(old_runtime);
     let (mut peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let account_key = AccountSigningKeyPair::from_seed("account-key-test", [46; 32]);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
     state.record_connect_request(peer, 1, "aa".repeat(16));
-    let accepted = |addr: &str, nonce: String| {
-        SignedPayload::ConnectAccepted(ConnectAccepted {
-            server_seq: DecimalString::from(2),
-            from: peer.to_hex(),
-            candidates: vec![registry_candidate(CandidateKind::Public, Some(addr), 2)],
-            offer_nonce: nonce,
-            issued_at_ms: DecimalString::from(1),
+    // The wire shape the rendezvous sends: the accept echoes the requester's
+    // nonce in a field named `offer_nonce`.
+    let accepted = |server_seq: u64, addr: &str, nonce: String| {
+        serde_json::json!({
+            "type": "connect_accepted",
+            "server_seq": server_seq.to_string(),
+            "from": peer.to_hex(),
+            "candidates": [registry_candidate(CandidateKind::Public, Some(addr), 2)],
+            "offer_nonce": nonce,
+            "issued_at_ms": "1",
         })
     };
 
-    deliver_payload(
+    deliver_signed_value(
         &runtime,
         &shared,
+        &account_key,
         &mut state,
         &mut sink,
-        accepted("203.0.113.7:7841", "bb".repeat(16)),
+        accepted(2, "203.0.113.7:7841", "bb".repeat(16)),
     )
-    .await;
+    .await
+    .expect("the live worker's connect_accepted shape must parse");
     assert!(
         peers[0].drain_live_candidates_for_test().is_empty(),
         "an accept for another request must not replace the peer's candidates"
     );
     assert!(state.requested.contains_key(&peer));
 
-    let fresh = accepted("203.0.113.8:7841", "aa".repeat(16));
-    deliver_payload(&runtime, &shared, &mut state, &mut sink, fresh).await;
+    deliver_signed_value(
+        &runtime,
+        &shared,
+        &account_key,
+        &mut state,
+        &mut sink,
+        accepted(3, "203.0.113.8:7841", "aa".repeat(16)),
+    )
+    .await
+    .expect("the live worker's connect_accepted shape must parse");
     assert_eq!(
         peers[0].drain_live_candidates_for_test(),
         vec![vec![registry_candidate(
             CandidateKind::Public,
             Some("203.0.113.8:7841"),
             2
-        )]]
+        )]],
+        "an accept echoing the request's offer_nonce is applied"
     );
     assert!(state.requested.is_empty());
 
@@ -526,6 +541,174 @@ async fn closed_candidate_producer_keeps_the_session_and_reports_health() {
     shared.shutdown.cancel();
     session.abort();
     let _ = session.await;
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Feeds one WebSocket frame through the session's frame handler, as the
+/// control loop does, with a fixed test credential.
+async fn process_frame(
+    runtime: &Arc<RendezvousRuntime>,
+    shared: &Arc<Shared>,
+    account_key: &AccountSigningKeyPair,
+    state: &mut SessionState,
+    message: Message,
+) -> Result<bool, ControlError> {
+    let (credential, claims, config, _) = authenticated_session_inputs(shared, account_key);
+    let context = ControlSessionContext {
+        shared,
+        runtime,
+        config: &config,
+        credential: &credential,
+        claims: &claims,
+    };
+    let mut sink = RecordingSink::default();
+    let mut liveness = ControlSocketLiveness::new();
+    process_control_message(
+        &mut sink,
+        context,
+        state,
+        &mut PendingRelayGrants::new(),
+        &mut liveness,
+        Some(Ok::<_, Infallible>(message)),
+    )
+    .await
+}
+
+fn pong_frames() -> Vec<Message> {
+    vec![
+        Message::Text("pong".into()),
+        Message::Text(r#"{"type":"pong"}"#.into()),
+        Message::Pong(Vec::new().into()),
+    ]
+}
+
+#[tokio::test]
+async fn pong_is_never_sequenced_before_or_after_the_barrier() {
+    let (root, shared, runtime) = test_runtime("pong-unsequenced");
+    let account_key = AccountSigningKeyPair::from_seed("account-key-test", [47; 32]);
+    let other = DeviceKeypair::generate().unwrap().public();
+    let mut state = SessionState::new();
+
+    for pong in pong_frames() {
+        let outcome = process_frame(&runtime, &shared, &account_key, &mut state, pong).await;
+        assert!(
+            matches!(outcome, Ok(true)),
+            "a pong before the barrier must keep the session: {outcome:?}"
+        );
+    }
+    assert_eq!(state.server_cursor.expected_next, None);
+    assert!(state.server_cursor.seen.is_empty());
+
+    let barrier = signed_frame(&account_key, empty_snapshot(1));
+    assert!(matches!(
+        process_frame(&runtime, &shared, &account_key, &mut state, barrier).await,
+        Ok(true)
+    ));
+    for pong in pong_frames() {
+        let outcome = process_frame(&runtime, &shared, &account_key, &mut state, pong).await;
+        assert!(
+            matches!(outcome, Ok(true)),
+            "a pong between sequenced frames must keep the session: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        state.server_cursor.expected_next,
+        Some(2),
+        "a pong consumes no cursor slot"
+    );
+    assert_eq!(state.server_cursor.seen.len(), 1);
+
+    let tombstone = server_message_frame(&signed_tombstone_at_seq(&account_key, other, 2));
+    assert!(matches!(
+        process_frame(&runtime, &shared, &account_key, &mut state, tombstone).await,
+        Ok(true)
+    ));
+    assert!(shared.store.rdv_is_tombstoned(other).unwrap());
+    assert_eq!(state.server_cursor.expected_next, Some(3));
+
+    shared.shutdown.cancel();
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn backlog_device_joined_without_join_event_id_is_dropped_and_the_session_continues() {
+    let log_mark = install_test_logger();
+    let (root, shared, runtime) = test_runtime("joined-without-event-id");
+    let account_key = AccountSigningKeyPair::from_seed("account-key-test", [48; 32]);
+    let joined_device = DeviceKeypair::generate().unwrap().public();
+    let other = DeviceKeypair::generate().unwrap().public();
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+    deliver_signed_value(
+        &runtime,
+        &shared,
+        &account_key,
+        &mut state,
+        &mut sink,
+        serde_json::to_value(empty_snapshot(1)).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // A notice stored before join_event_id existed, replayed verbatim, twice.
+    for server_seq in [2, 3] {
+        let mut joined = serde_json::to_value(SignedPayload::DeviceJoined(DeviceJoined {
+            server_seq: DecimalString::from(server_seq),
+            device: registry_row(joined_device, Vec::new()),
+            issued_at_ms: DecimalString::from(1),
+            join_event_id: String::new(),
+        }))
+        .unwrap();
+        joined.as_object_mut().unwrap().remove("join_event_id");
+        let outcome = deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            joined,
+        )
+        .await;
+        assert!(
+            outcome.is_ok(),
+            "a device_joined without join_event_id must not end the session: {outcome:?}"
+        );
+    }
+    assert!(
+        shared.store.rdv_join_notices().unwrap().is_empty(),
+        "a notice without an id is neither stored nor acknowledged"
+    );
+    assert!(sink.sent.is_empty(), "nothing is acknowledged for it");
+
+    deliver_signed_value(
+        &runtime,
+        &shared,
+        &account_key,
+        &mut state,
+        &mut sink,
+        serde_json::to_value(match signed_tombstone_at_seq(&account_key, other, 4) {
+            ServerMessage::Signed(raw) => raw.payload,
+            _ => unreachable!("signed_tombstone_at_seq builds a signed frame"),
+        })
+        .unwrap(),
+    )
+    .await
+    .expect("the next sequenced frame must be processed");
+    assert!(shared.store.rdv_is_tombstoned(other).unwrap());
+
+    let warnings = test_log_since(log_mark)
+        .into_iter()
+        .filter(|line| {
+            line.contains("without join_event_id") && line.contains(&joined_device.to_hex())
+        })
+        .count();
+    assert_eq!(warnings, 1, "one warning per device, however often it is replayed");
+
+    shared.shutdown.cancel();
     drop(runtime);
     drop(shared);
     std::fs::remove_dir_all(root).ok();
