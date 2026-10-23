@@ -12,6 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::source_scan::{strip_comments, test_only_mask};
+
 const GUARDED: &[&str] = &["peer_facts", "peer_machine_id"];
 
 /// `(file name, enclosing item)` pairs allowed to name a guarded literal.
@@ -55,7 +57,6 @@ const ALLOWED: &[(&str, &str)] = &[
 #[derive(Clone)]
 struct Scope {
     name: Option<String>,
-    test_only: bool,
 }
 
 struct Occurrence {
@@ -70,139 +71,13 @@ struct ScannedFile {
     item_bodies: BTreeMap<String, Vec<String>>,
 }
 
-/// Blank out comments, keeping line breaks, and mark which characters sit
-/// inside a string or char literal.
-fn strip_comments(source: &str) -> (Vec<char>, Vec<bool>) {
-    let chars: Vec<char> = source.chars().collect();
-    let mut out = Vec::with_capacity(chars.len());
-    let mut in_literal = Vec::with_capacity(chars.len());
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut i = 0;
-    let push = |out: &mut Vec<char>, lit: &mut Vec<bool>, c: char, literal: bool| {
-        out.push(c);
-        lit.push(literal);
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if c == '/' && next == Some('/') {
-            while i < chars.len() && chars[i] != '\n' {
-                push(&mut out, &mut in_literal, ' ', false);
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && next == Some('*') {
-            let mut depth = 0;
-            while i < chars.len() {
-                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
-                    depth += 1;
-                    push(&mut out, &mut in_literal, ' ', false);
-                    push(&mut out, &mut in_literal, ' ', false);
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    depth -= 1;
-                    push(&mut out, &mut in_literal, ' ', false);
-                    push(&mut out, &mut in_literal, ' ', false);
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                let blank = if chars[i] == '\n' { '\n' } else { ' ' };
-                push(&mut out, &mut in_literal, blank, false);
-                i += 1;
-            }
-            continue;
-        }
-        // Raw string: r"..." or r#"..."#, optionally b-prefixed.
-        // `r` opens a raw string only as a token of its own, or after `b`.
-        let byte_prefix = i > 0 && chars[i - 1] == 'b' && (i < 2 || !is_ident(chars[i - 2]));
-        let starts_token = i == 0 || !is_ident(chars[i - 1]) || byte_prefix;
-        if c == 'r' && starts_token {
-            let mut j = i + 1;
-            let mut hashes = 0;
-            while chars.get(j) == Some(&'#') {
-                hashes += 1;
-                j += 1;
-            }
-            if chars.get(j) == Some(&'"') {
-                for &opener in &chars[i..=j] {
-                    push(&mut out, &mut in_literal, opener, false);
-                }
-                i = j + 1;
-                loop {
-                    if i >= chars.len() {
-                        break;
-                    }
-                    if chars[i] == '"' && (0..hashes).all(|h| chars.get(i + 1 + h) == Some(&'#')) {
-                        for _ in 0..=hashes {
-                            push(&mut out, &mut in_literal, chars[i], false);
-                            i += 1;
-                        }
-                        break;
-                    }
-                    push(&mut out, &mut in_literal, chars[i], true);
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        if c == '"' {
-            push(&mut out, &mut in_literal, c, false);
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\\' {
-                    push(&mut out, &mut in_literal, chars[i], true);
-                    if let Some(escaped) = chars.get(i + 1) {
-                        push(&mut out, &mut in_literal, *escaped, true);
-                    }
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == '"' {
-                    push(&mut out, &mut in_literal, '"', false);
-                    i += 1;
-                    break;
-                }
-                push(&mut out, &mut in_literal, chars[i], true);
-                i += 1;
-            }
-            continue;
-        }
-        if c == '\'' {
-            // A char literal ('x' or an escape); anything else is a lifetime.
-            let end = if next == Some('\\') {
-                (i + 2..chars.len()).find(|&k| chars[k] == '\'')
-            } else if chars.get(i + 2) == Some(&'\'') {
-                Some(i + 2)
-            } else {
-                None
-            };
-            if let Some(end) = end {
-                push(&mut out, &mut in_literal, '\'', false);
-                for &content in &chars[i + 1..end] {
-                    push(&mut out, &mut in_literal, content, true);
-                }
-                push(&mut out, &mut in_literal, '\'', false);
-                i = end + 1;
-                continue;
-            }
-        }
-        push(&mut out, &mut in_literal, c, false);
-        i += 1;
-    }
-    (out, in_literal)
-}
-
 fn scan(source: &str) -> ScannedFile {
     let (chars, in_literal) = strip_comments(source);
+    // Test code is marked item by item before the walk, so an occurrence's
+    // test status never depends on what the walk has seen so far.
+    let test_only = test_only_mask(&chars, &in_literal);
     let mut stack: Vec<(Scope, usize)> = Vec::new();
     let mut pending_name: Option<String> = None;
-    let mut pending_test = false;
     let mut expect_name = false;
     // A `const` or `static` item runs to its `;`, not to a brace: its value
     // may hold many brace blocks (struct literals), all of them its own.
@@ -221,8 +96,7 @@ fn scan(source: &str) -> ScannedFile {
             .all(|(k, c)| chars.get(at + k) == Some(&c))
     };
     let enclosing = |stack: &Vec<(Scope, usize)>, current_const: &Option<(String, usize)>| {
-        let test_only = stack.iter().any(|(scope, _)| scope.test_only);
-        let item = match current_const {
+        match current_const {
             // A named item nested inside the const's value would win; none
             // does in practice, so the const itself encloses its literals.
             Some((name, depth)) => stack[*depth..]
@@ -231,8 +105,7 @@ fn scan(source: &str) -> ScannedFile {
                 .find_map(|(scope, _)| scope.name.clone())
                 .or_else(|| Some(name.clone())),
             None => stack.iter().rev().find_map(|(scope, _)| scope.name.clone()),
-        };
-        (test_only, item)
+        }
     };
     while i < chars.len() {
         let c = chars[i];
@@ -241,12 +114,11 @@ fn scan(source: &str) -> ScannedFile {
                 && (i == 0 || !is_ident(chars[i - 1]) || in_literal[i])
                 && !chars.get(i + literal.len()).copied().is_some_and(is_ident)
             {
-                let (test_only, item) = enclosing(&stack, &current_const);
-                if !test_only && !pending_test {
+                if !test_only[i] {
                     occurrences.push(Occurrence {
                         line,
                         literal,
-                        item,
+                        item: enclosing(&stack, &current_const),
                     });
                 }
             }
@@ -258,11 +130,6 @@ fn scan(source: &str) -> ScannedFile {
         }
         if in_literal[i] {
             i += 1;
-            continue;
-        }
-        if starts_with(i, "#[cfg(test)]") {
-            pending_test = true;
-            i += "#[cfg(test)]".len();
             continue;
         }
         if is_ident(c) && (i == 0 || !is_ident(chars[i - 1])) {
@@ -297,7 +164,6 @@ fn scan(source: &str) -> ScannedFile {
             '{' => {
                 let scope = Scope {
                     name: pending_name.take(),
-                    test_only: std::mem::take(&mut pending_test),
                 };
                 stack.push((scope, i));
             }
@@ -313,17 +179,13 @@ fn scan(source: &str) -> ScannedFile {
             }
             ';' => {
                 // An item without a body (`fn f();`, `mod m;`) ends here, and
-                // so does a const at its own depth; an attribute on either
-                // does not carry to the next item.
-                if pending_name.take().is_some() {
-                    pending_test = false;
-                }
+                // so does a const at its own depth.
+                pending_name = None;
                 if current_const
                     .as_ref()
                     .is_some_and(|(_, depth)| *depth == stack.len())
                 {
                     current_const = None;
-                    pending_test = false;
                 }
                 expect_name = false;
             }
@@ -447,7 +309,8 @@ fn t7_roster_entry_has_no_machine_id_or_facts_field() {
 }
 
 /// The scanner itself: attribution to the enclosing item, test code skipped,
-/// comments ignored, braces inside literals not counted.
+/// comments ignored, braces inside literals not counted. A test-only field of
+/// a struct literal is skipped without hiding the item after it.
 #[test]
 fn t7_scanner_attributes_occurrences_to_their_item() {
     let source = r##"
@@ -456,6 +319,8 @@ fn t7_scanner_attributes_occurrences_to_their_item() {
         // peer_machine_id in a comment is ignored
         fn allowed() { let s = "{"; let t = r#"peer_machine_id"#; }
         fn other<'a>(x: &'a str) { let c = '{'; call(|y| { "peer_facts" }); }
+        fn new() -> S { S { a: 1, #[cfg(test)] peer_facts: 0 } }
+        fn data_dir() { "peer_machine_id"; }
         #[cfg(test)]
         mod tests { fn t() { "peer_facts"; } }
         struct After { peer_machine_id: u8 }
@@ -472,6 +337,7 @@ fn t7_scanner_attributes_occurrences_to_their_item() {
             ("peer_facts", Some("LIST")),
             ("peer_machine_id", Some("allowed")),
             ("peer_facts", Some("other")),
+            ("peer_machine_id", Some("data_dir")),
             ("peer_machine_id", Some("After")),
         ]
     );
