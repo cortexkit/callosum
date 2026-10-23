@@ -51,7 +51,10 @@ async fn call_deadline_runs_from_frame_receipt_not_from_forwarder_entry() {
         .expect("the forwarder output channel stays open");
     assert_eq!(terminal.kind, "error");
     let body: serde_json::Value = serde_json::from_slice(&terminal.body).unwrap();
-    assert_eq!(body["code"], "fed_deadline", "{body}");
+    assert_eq!(
+        body["code"], "fed_deadline",
+        "the budget ran out before admission, so the call must be refused fed_deadline: {body}"
+    );
     assert_eq!(
         harness
             .store
@@ -60,7 +63,7 @@ async fn call_deadline_runs_from_frame_receipt_not_from_forwarder_entry() {
         LedgerAnswer::NotFound {
             ledger_complete: true
         },
-        "a call refused for its deadline must not leave an admitted row"
+        "the call must be refused fed_deadline before ledger admission, leaving no admitted row"
     );
 
     forwarder.shutdown();

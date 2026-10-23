@@ -92,7 +92,7 @@ async fn the_deadline_runs_from_the_receipt_instant_passed_in() {
     let refused = fwd
         .on_session_call_at(peer, call(1, "stub", "stub_echo"), received_at)
         .await
-        .expect("an expired call is refused inline");
+        .expect("an expired call must be refused fed_deadline inline");
     assert_eq!(error_code(&refused), "fed_deadline");
     assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
 

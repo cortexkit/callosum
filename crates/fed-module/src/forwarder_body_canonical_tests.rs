@@ -45,7 +45,7 @@ fn an_inexact_number_is_refused_wherever_it_sits() {
         r#"{"name":"t","arguments":{},"future_field":12345678901234567890123}"#,
         r#"{"name":"t","arguments":{},"progress_token":12345678901234567890123}"#,
     ] {
-        assert!(tool_body_refusal(body).is_some(), "{body}");
+        assert!(tool_body_refusal(body).is_some(), "{body} must be refused");
     }
 }
 
@@ -123,12 +123,17 @@ fn a_peer_supplied_preset_is_refused_on_the_management_surface_too() {
 
 #[test]
 fn exact_decimal_compares_values_not_spellings() {
+    const SAME: &str = "a spelling that keeps the value must be forwarded:";
     let value = |text: &str| ExactDecimal::parse(text).expect(text);
-    assert_eq!(value("1E2"), value("100.0"));
-    assert_eq!(value("100"), value("1e+2"));
-    assert_eq!(value("-0"), value("0.0"));
-    assert_eq!(value("0e999999999999999999999"), value("0"));
-    assert_eq!(value("0.0010"), value("1e-3"));
+    assert_eq!(value("1E2"), value("100.0"), "{SAME} 1E2");
+    assert_eq!(value("100"), value("1e+2"), "{SAME} 100");
+    assert_eq!(value("-0"), value("0.0"), "{SAME} -0");
+    assert_eq!(
+        value("0e999999999999999999999"),
+        value("0"),
+        "{SAME} 0e999999999999999999999"
+    );
+    assert_eq!(value("0.0010"), value("1e-3"), "{SAME} 0.0010");
     assert_ne!(value("0.1"), value("0.10000000000000000555"));
     assert_ne!(value("1"), value("-1"));
     // An exponent beyond i64 saturates instead of overflowing. Such a number
@@ -151,6 +156,10 @@ async fn an_inexact_number_is_refused_bad_call_before_dispatch() {
     inexact.body = br#"{"name":"stub_echo","arguments":{"n":12345678901234567890123}}"#.to_vec();
     fwd.on_call(peer, inexact).await;
     let frame = rx.recv().await.unwrap();
+    assert_eq!(
+        frame.kind, "error",
+        "an inexact number must be refused before dispatch: {frame:?}"
+    );
     assert_eq!(error_code(&frame), "fed_bad_call");
     assert!(
         error_message(&frame).contains("12345678901234567890123"),
