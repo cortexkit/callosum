@@ -1353,6 +1353,24 @@ const MIGRATIONS: &[Migration] = &[
             DROP INDEX send_log_compaction_eligible_by_age;
         ",
     },
+    Migration {
+        version: 47,
+        statements: "
+            -- A missing registry name must remain absent, not become a device label.
+            CREATE TABLE qr_account_devices_v47 (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                name TEXT NULL
+            );
+            INSERT INTO qr_account_devices_v47 (peer_pubkey_hex, name)
+                SELECT peer_pubkey_hex, NULLIF(name, 'Unnamed device')
+                FROM qr_account_devices;
+            DROP TABLE qr_account_devices;
+            ALTER TABLE qr_account_devices_v47 RENAME TO qr_account_devices;
+            -- Pending windows may already hold a copy of the old placeholder.
+            UPDATE qr_pairing_windows SET device_name = NULL
+                WHERE device_name = 'Unnamed device';
+        ",
+    },
 ];
 
 /// Store the cloud-reported platform hint for a registry peer.
@@ -15012,6 +15030,63 @@ mod tests {
             })
             .unwrap();
         prepares.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn qr_registry_name_migration_preserves_absence() {
+        let dir = temp_dir("qr-registry-null-name-migration");
+        let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..46]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO qr_account_devices VALUES
+                        ('missing', 'Unnamed device'), ('named', 'Actual phone'), ('empty', '');
+                     INSERT INTO qr_pairing_windows
+                        (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state, device_name)
+                        VALUES (zeroblob(32), 'phone', 'mobile', 1, 300000, 'pending', 'Unnamed device');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        legacy.migrate("fed", &MIGRATIONS[46..]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                let name = |peer: &str| -> rusqlite::Result<Option<String>> {
+                    conn.query_row(
+                        "SELECT name FROM qr_account_devices WHERE peer_pubkey_hex = ?1",
+                        [peer],
+                        |row| row.get(0),
+                    )
+                };
+                assert_eq!(name("missing")?, None);
+                assert_eq!(name("named")?.as_deref(), Some("Actual phone"));
+                assert_eq!(name("empty")?.as_deref(), Some(""));
+                let pending_name: Option<String> =
+                    conn.query_row("SELECT device_name FROM qr_pairing_windows", [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(
+                    pending_name, None,
+                    "pending windows must not retain the old placeholder"
+                );
+                conn.execute(
+                    "INSERT INTO qr_account_devices VALUES ('new-missing', NULL)",
+                    [],
+                )?;
+                assert_eq!(name("new-missing")?, None);
+                assert_eq!(current_schema_version(conn)?, 47);
+                assert!(conn
+                    .execute(
+                        "INSERT INTO qr_account_devices VALUES ('missing', NULL)",
+                        []
+                    )
+                    .is_err());
+                Ok(())
+            })
+            .unwrap();
+        drop(legacy);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

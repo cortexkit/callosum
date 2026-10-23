@@ -50,6 +50,104 @@ fn claimed_fingerprint_is_full_lowercase_hex() {
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
 }
 
+#[tokio::test]
+async fn registry_without_name_claims_and_watches_as_null() {
+    use crate::{qr_pairing::TrialLimits, runtime::qr_pairing_tests::Phone};
+    for snapshot in [true, false] {
+        let log_mark = crate::rdv_control::install_test_logger();
+        let f = Fixture::new();
+        let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+            .unwrap()
+            .unwrap();
+        let registry_row = (f.phone, &[][..], None, None, false);
+        if snapshot {
+            f.store
+                .rdv_apply_authoritative_registry_snapshot_bound(
+                    &[registry_row],
+                    2,
+                    &[],
+                    &[],
+                    Some(&binding),
+                )
+                .unwrap();
+        } else {
+            f.store
+                .rdv_apply_authoritative_registry_row_bound(
+                    registry_row,
+                    2,
+                    None,
+                    None,
+                    Some(&binding),
+                )
+                .unwrap();
+        }
+        let name: Option<String> = rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .query_row(
+                "SELECT name FROM qr_account_devices WHERE peer_pubkey_hex=?1",
+                [f.phone.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, None, "a missing registry name must be stored as NULL");
+        let service = setup(&f);
+        let id = f.open_with_distinct_log_id();
+        let (addr, shutdown, listener, _) = f.listener(TrialLimits::default()).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let watch_service = service.clone();
+        let watch = tokio::spawn(async move {
+            watch_service
+                .watch_loop(id, |notice| {
+                    let tx = tx.clone();
+                    async move { tx.send(notice).await.is_ok() }
+                })
+                .await
+        });
+        assert_eq!(next_notice(&mut rx).await, json!({"state":"open"}));
+        let mut phone = Phone::dial(&f, addr).await;
+        let claimed = next_notice(&mut rx).await;
+        assert_eq!(claimed["state"], "claimed");
+        assert_eq!(claimed["device_name"], Value::Null);
+        assert_eq!(claimed["fingerprint"], f.phone.fingerprint());
+        assert_eq!(claimed["source_addr"], "127.0.0.1");
+        assert!(f.row(id).name.is_none());
+        assert_eq!(
+            reply(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":phone.words}}),
+                        |summary| async move {
+                            assert!(summary.contains("(no name from the registry)"));
+                            Ok(())
+                        },
+                    )
+                    .await
+            ),
+            json!({"result":"granted"})
+        );
+        assert_eq!(next_notice(&mut rx).await, json!({"state":"granted"}));
+        assert!(matches!(watch.await.unwrap(), HandlerOutcome::Streamed));
+        assert!(rx.recv().await.is_none());
+        phone.result(&fed_core::pairing::granted_frame()).await;
+        shutdown.cancel();
+        listener.await.unwrap();
+        let prefix = format!("QR pairing window {id} claimed by (no name from the registry) (fp ");
+        assert_eq!(
+            crate::rdv_control::test_records_since(log_mark)
+                .iter()
+                .filter(|record| {
+                    record.target == "runtime"
+                        && record.level == tracing::Level::INFO
+                        && record.message.starts_with(&prefix)
+                })
+                .count(),
+            1,
+            "the claim log must describe the absence, not invent a name"
+        );
+    }
+}
+
 #[test]
 fn claimed_and_foreign_attempt_use_the_same_ip_without_port() {
     for (socket, ip) in [
@@ -179,8 +277,19 @@ fn generated_vectors() -> String {
 #[test]
 #[ignore = "prints the pairing-qr-watch vectors for regeneration"]
 fn print_pairing_qr_watch_vectors() {
+    let events = generated_vectors();
     println!("@@@ file events.json");
-    print!("{}", generated_vectors());
+    print!("{events}");
+    println!("@@@ file SHA256SUMS");
+    for (name, content) in [
+        (
+            "README.md",
+            std::fs::read(vector_path("README.md")).unwrap(),
+        ),
+        ("events.json", events.into_bytes()),
+    ] {
+        println!("{}  {name}", hex::encode(Sha256::digest(&content)));
+    }
     println!("@@@ end");
 }
 

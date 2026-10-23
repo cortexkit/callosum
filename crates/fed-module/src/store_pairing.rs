@@ -219,7 +219,7 @@ pub(super) fn snapshot(
         names_by_key.entry(*key).or_insert(*name);
     }
     for (peer, ..) in rows {
-        let name = names_by_key.get(peer).copied().unwrap_or("Unnamed device");
+        let name = names_by_key.get(peer).copied();
         // A conforming service never lists a key twice, but if it did, a
         // plain insert would fail and roll back the whole snapshot, so a
         // repeated key updates its row as `registry_row` does.
@@ -240,7 +240,7 @@ pub(super) fn registry_row(
 ) -> rusqlite::Result<()> {
     invalidate(tx, crate::qr_pairing::now_ms())?;
     if bound(tx)? && binding == selected_binding(tx)?.as_deref() {
-        tx.execute("INSERT INTO qr_account_devices VALUES (?1, ?2) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET name = excluded.name", rusqlite::params![peer.to_hex(), name.unwrap_or("Unnamed device")])?;
+        tx.execute("INSERT INTO qr_account_devices VALUES (?1, ?2) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET name = excluded.name", rusqlite::params![peer.to_hex(), name])?;
     }
     Ok(())
 }
@@ -328,7 +328,12 @@ fn query_window(
     .optional()
 }
 
-fn live_device(conn: &rusqlite::Connection, peer: PublicKey) -> rusqlite::Result<Option<String>> {
+// The outer option is account membership; the inner option is the registry name.
+// A device without a name is still eligible to pair.
+fn live_device(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<Option<Option<String>>> {
     if !bound(conn)? {
         return Ok(None);
     }
@@ -779,7 +784,7 @@ impl FedStore {
             Ok(QrClaimOutcome {
                 claimed,
                 foreign_attempt_recorded: false,
-                device_name: claimed.then_some(name),
+                device_name: claimed.then_some(name).flatten(),
             })
         })
     }

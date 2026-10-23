@@ -178,7 +178,7 @@ fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Resul
                     writeln!(
                         output,
                         "{} at {}",
-                        safe_label(row.name.as_deref().unwrap_or("Device")),
+                        safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
                         safe_label(row.source.as_deref().unwrap_or("unknown address"))
                     )
                     .map_err(failure)?;
@@ -282,7 +282,10 @@ fn confirm_window_with_output(
     let mut loaded = load_profile(profile)?;
     let device = RegistryPairingDevice {
         public_key: key,
-        name: row.name.clone().unwrap_or_else(|| "Phone".into()),
+        name: row
+            .name
+            .clone()
+            .unwrap_or_else(|| "(no name from the registry)".into()),
         platform: String::new(),
         unavailable: false,
     };

@@ -122,7 +122,7 @@ impl Fixture {
         .unwrap()
     }
 
-    fn open_with_distinct_log_id(&self) -> i64 {
+    pub(crate) fn open_with_distinct_log_id(&self) -> i64 {
         self.open();
         let sequence = 1_000_000 + (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
         let conn = rusqlite::Connection::open(&self.path).unwrap();

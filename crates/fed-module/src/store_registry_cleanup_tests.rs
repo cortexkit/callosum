@@ -173,12 +173,14 @@ fn a_bound_snapshot_naming_a_key_twice_still_commits() {
             let mut statement =
                 conn.prepare("SELECT peer_pubkey_hex, name FROM qr_account_devices")?;
             let rows = statement
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>();
             rows
         })
         .unwrap();
-    assert_eq!(members, vec![(f.phone.to_hex(), "First".to_string())]);
+    assert_eq!(members, vec![(f.phone.to_hex(), Some("First".to_string()))]);
     assert_eq!(f.store.rdv_candidates(f.phone).unwrap(), vec![candidate]);
 }
 

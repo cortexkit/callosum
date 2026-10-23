@@ -237,7 +237,10 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             // displayed name so a control character or newline in it can't
             // forge a log line.
             let device_name = fed_core::pairing::display_safe(
-                outcome.device_name.as_deref().unwrap_or("Unnamed device"),
+                outcome
+                    .device_name
+                    .as_deref()
+                    .unwrap_or("(no name from the registry)"),
             );
             tracing::info!(target: "runtime",
                 "QR pairing window {id} claimed by {device_name} (fp {}) from {source}; waiting up to 120 s for the operator to type the words",

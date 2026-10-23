@@ -285,7 +285,7 @@ impl PairingQr {
         let fingerprint = key.fingerprint();
         let summary = format!(
             "Pair \"{}\" (key {} {}) as a {} with \"{}\" access?",
-            display_safe(row.name.as_deref().unwrap_or("Phone")),
+            display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
             &fingerprint[..4],
             &fingerprint[4..8],
             row.class,

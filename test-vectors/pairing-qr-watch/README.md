@@ -43,13 +43,9 @@ compares the file byte for byte and pins its case count. Regenerate on Linux:
 cargo test --locked -p fed-module --lib print_pairing_qr_watch_vectors -- --ignored --nocapture
 ```
 
-Copy the `@@@ file events.json` block, excluding the marker lines, into
-`events.json`, then refresh both digests:
-
-```sh
-cd test-vectors/pairing-qr-watch
-sha256sum README.md events.json > SHA256SUMS
-```
+Copy each `@@@ file <name>` block, excluding the marker lines, into the named
+file. The printer generates `events.json` and `SHA256SUMS`; its digests cover
+the current README and the generated event bytes.
 
 `pairing_qr::tests::watch_events::vector_checksums` checks every digest and
 requires the manifest to name every file other than itself. The deterministic
