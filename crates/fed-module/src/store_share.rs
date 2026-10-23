@@ -10,7 +10,7 @@ pub(crate) struct ShareStoreState {
     ready: AtomicBool,
     process: String,
     counter: AtomicU64,
-    orphan_cursor: AtomicU64,
+    orphan_scan: Mutex<(u64, u64)>,
     live: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(test)]
     before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -24,7 +24,7 @@ impl Default for ShareStoreState {
             ready: AtomicBool::new(false),
             process: uuid::Uuid::new_v4().to_string(),
             counter: AtomicU64::new(0),
-            orphan_cursor: AtomicU64::new(0),
+            orphan_scan: Mutex::new((0, 0)),
             live: Arc::new(Mutex::new(BTreeSet::new())),
             #[cfg(test)]
             before_commit: Mutex::new(None),
@@ -311,11 +311,21 @@ impl FedStore {
 
     pub(crate) fn share_prune(&self, now_ms: u64) -> Result<usize, StoreError> {
         let deadline = Instant::now() + SHARE_STORE_BOUND;
-        let (pruned, cursor) = self.with_share_maintenance_transaction(deadline, |tx| {
-            let cursor = self.share.orphan_cursor.load(Ordering::Relaxed);
+        // Serialize scan progress before taking the store, never in the opposite order.
+        let mut scan = self
+            .share
+            .orphan_scan
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (pruned, cursor, ceiling) = self.with_share_maintenance_transaction(deadline, |tx| {
+            let (cursor, ceiling) = *scan;
+            // Freeze the pass boundary so new arrivals cannot postpone revisiting older owners.
+            let ceiling = if ceiling == 0 {
+                tx.query_row("SELECT COALESCE(MAX(rowid),0) FROM share_calls INDEXED BY share_calls_running WHERE state='running'", [], |row| row.get::<_,u64>(0))?
+            } else { ceiling };
             let live = self.share.live.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let mut candidates = tx.prepare("SELECT rowid, peer_fp, share_id, owner FROM share_calls INDEXED BY share_calls_running WHERE state='running' AND rowid > ?1 ORDER BY rowid LIMIT 128")?;
-            let running = candidates.query_map([cursor], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
+            let mut candidates = tx.prepare("SELECT rowid, peer_fp, share_id, owner FROM share_calls INDEXED BY share_calls_running WHERE state='running' AND rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT 128")?;
+            let running = candidates.query_map([cursor, ceiling], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (_, peer, id, owner) in &running {
                 within_bound(deadline)?;
@@ -325,7 +335,9 @@ impl FedStore {
                 }
             }
             // Advance across live rows too, so they cannot hide later abandoned owners.
-            let cursor = if running.len() == 128 { running.last().unwrap().0 } else { 0 };
+            let (cursor, ceiling) = if running.len() == 128 && running.last().unwrap().0 < ceiling {
+                (running.last().unwrap().0, ceiling)
+            } else { (0, 0) };
             let cutoff = now_ms.saturating_sub(SHARE_ROW_RETENTION.as_millis() as u64);
             let mut stmt = tx.prepare("SELECT peer_fp, share_id, uuid_ms FROM share_calls WHERE state!='running' AND created_ms < ?1 ORDER BY created_ms LIMIT 128")?;
             let rows = stmt
@@ -345,9 +357,9 @@ impl FedStore {
                 )?;
             }
             tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT 128)", [now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64)])?;
-            Ok((rows.len(), cursor))
+            Ok((rows.len(), cursor, ceiling))
         })?;
-        self.share.orphan_cursor.store(cursor, Ordering::Relaxed);
+        *scan = (cursor, ceiling);
         Ok(pruned)
     }
 }

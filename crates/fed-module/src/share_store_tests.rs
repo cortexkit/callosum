@@ -840,3 +840,47 @@ fn share_maintenance_advances_past_live_owners_in_bounded_batches() {
     );
     drop(owners);
 }
+
+#[test]
+fn share_maintenance_finishes_a_pass_when_new_rows_keep_arriving() {
+    let f = Fixture::new();
+    let old = id(NOW, 2000);
+    let (first, _) = run(f.admit(&old, b"r", NOW, None));
+    let mut owners = vec![first];
+    for n in 1..129 {
+        let peer = format!("held-peer-{n}");
+        let id = id(NOW, n);
+        owners.push(
+            run(f
+                .store
+                .share_admit(
+                    ShareRequest {
+                        peer: &peer,
+                        id: &id,
+                        digest: b"r",
+                        epoch: f.store.ledger_epoch(),
+                        now_ms: NOW,
+                        deadline: Instant::now() + SHARE_STORE_BOUND,
+                        module: "messages",
+                        method: "messages.send",
+                    },
+                    || Ok(()),
+                )
+                .unwrap())
+            .0,
+        );
+    }
+    f.store.share_prune(NOW).unwrap();
+    drop(owners.remove(0));
+    for n in 0..128 {
+        drop(run(f.admit(&id(NOW, 3000 + n), b"r", NOW, None)).0);
+    }
+    f.store.share_prune(NOW).unwrap();
+    f.store.share_prune(NOW).unwrap();
+    assert_eq!(
+        f.state(&old).as_deref(),
+        Some("ambiguous"),
+        "newer rows must not indefinitely extend a scan pass past an abandoned earlier owner"
+    );
+    drop(owners);
+}
