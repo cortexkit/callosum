@@ -43,8 +43,8 @@ const RELAY_POP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_READY_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 const RELAY_MAX_WS_RECORD_SIZE: usize = MAX_NOISE_MESSAGE + 4;
 
-pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-pub type RelayCarrier = WsCarrier<RelayWebSocket>;
+pub(crate) type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type RelayCarrier = WsCarrier<RelayWebSocket>;
 
 /// Local receipt evidence carried from the control socket to the dial worker.
 ///
@@ -214,8 +214,9 @@ pub enum RelayDialError {
     Protocol(String),
     RelayClosed {
         code: Option<u16>,
-        /// Relay's fixed close reason names its refusal site (for example,
-        /// `retired` or `consumed`) when the service supplied one.
+        /// The relay's close reason when it is one of the reasons rdv-wire
+        /// §7 defines (for example, `retired` or `consumed`); any other
+        /// non-empty reason reads `unrecognized`. See `known_close_reason`.
         reason: Option<String>,
         stage: &'static str,
     },
@@ -252,7 +253,8 @@ impl fmt::Display for RelayDialError {
     }
 }
 
-pub async fn connect_relay_noise(
+#[cfg(test)]
+async fn connect_relay_noise(
     keypair: &DeviceKeypair,
     peer_key: PublicKey,
     ticket: &RelayGrantTicket,
@@ -639,7 +641,8 @@ async fn read_relay_challenge(ws: &mut RelayWebSocket) -> Result<RelayChallenge,
     match parse_server_message(&bytes).map_err(|e| RelayDialError::Protocol(e.to_string()))? {
         ServerMessage::RelayChallenge(challenge) => Ok(challenge),
         other => Err(RelayDialError::Protocol(format!(
-            "expected relay_challenge, got {other:?}"
+            "expected relay_challenge, got {}",
+            server_message_type(&other)
         ))),
     }
 }
@@ -649,9 +652,45 @@ async fn read_relay_ready(ws: &mut RelayWebSocket) -> Result<RelayReady, RelayDi
     match parse_server_message(&bytes).map_err(|e| RelayDialError::Protocol(e.to_string()))? {
         ServerMessage::RelayReady(ready) => Ok(ready),
         other => Err(RelayDialError::Protocol(format!(
-            "expected relay_ready, got {other:?}"
+            "expected relay_ready, got {}",
+            server_message_type(&other)
         ))),
     }
+}
+
+/// The wire `type` of a server message. An unexpected message is reported by
+/// its type alone: its fields are server-supplied, and some (a relay grant's
+/// `pipe_token`, for one) are bearer credentials that must not reach logs.
+fn server_message_type(message: &ServerMessage) -> &'static str {
+    match message {
+        ServerMessage::HelloChallenge(_) => "hello_challenge",
+        ServerMessage::RelayChallenge(_) => "relay_challenge",
+        ServerMessage::RelayGrant(_) => "relay_grant",
+        ServerMessage::RelayReady(_) => "relay_ready",
+        ServerMessage::Refusal(_) => "refusal",
+        ServerMessage::Signed(_) => "signed",
+    }
+}
+
+/// Close reasons the relay sends (rdv-wire §7.2, §7.3), plus `retired` for a
+/// pipe that was torn down. The reason text is server-supplied and is logged
+/// and stored with the dial attempt, so only these fixed names pass through;
+/// any other text becomes `unrecognized` and the close code still says what
+/// happened.
+fn known_close_reason(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "" => return None,
+        "idle" => "idle",
+        "revoked" => "revoked",
+        "auth_failed" => "auth_failed",
+        "consumed" => "consumed",
+        "retired" => "retired",
+        "peer_closed" => "peer_closed",
+        "violation" => "violation",
+        "cap" => "cap",
+        "pressure" => "pressure",
+        _ => "unrecognized",
+    })
 }
 
 async fn read_relay_server_message(
@@ -676,8 +715,7 @@ async fn read_relay_server_message(
                 return Err(RelayDialError::RelayClosed {
                     code: frame.as_ref().map(|frame| u16::from(frame.code)),
                     reason: frame.and_then(|frame| {
-                        let reason = frame.reason.to_string();
-                        (!reason.is_empty()).then_some(reason)
+                        known_close_reason(frame.reason.as_str()).map(str::to_string)
                     }),
                     stage,
                 })
@@ -1417,3 +1455,9 @@ mod tests {
 #[cfg(test)]
 #[path = "rdv_relay_w1_09_tests.rs"]
 mod w1_09_tests;
+
+// Close reasons and unexpected messages from the relay are reduced to fixed
+// names before they reach logs or the store.
+#[cfg(test)]
+#[path = "rdv_relay_hygiene_tests.rs"]
+mod hygiene_tests;
