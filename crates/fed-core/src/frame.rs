@@ -1143,7 +1143,9 @@ fn parse_share_header(type_name: &str, obj: &Obj) -> Result<FedHeader, HeaderErr
 /// A `share_result` `error` body is a fed-wire §8.5 error object: strict JSON
 /// with a non-empty string `code` and, if present, a string `message`. With
 /// `never_ran`, the code must be a federation refusal that can prove no
-/// attempt ran ([`never_ran_allowed`]).
+/// attempt ran: a `fed_` code other than `fed_bad_call`,
+/// `fed_dispatch_ambiguous`, `fed_share_id_conflict`, `fed_share_expired_id`
+/// and `fed_share_outcome_withheld` ([`never_ran_allowed`]).
 fn validate_share_result_body(header: &FedHeader, body: &[u8]) -> Result<(), FrameError> {
     let FedHeader::ShareResult {
         kind: ShareResultKind::Error,

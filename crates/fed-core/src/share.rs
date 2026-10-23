@@ -114,6 +114,8 @@ pub const ERR_SHARE_ID_CONFLICT: &str = "fed_share_id_conflict";
 pub const ERR_SHARE_OUTCOME_WITHHELD: &str = "fed_share_outcome_withheld";
 /// The existing fed-wire §8.5 code for an outcome callosum cannot prove.
 pub const ERR_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
+/// The existing fed-wire §8.3 code for a body that is not a management call.
+pub const ERR_BAD_CALL: &str = "fed_bad_call";
 /// Every error code share calls add, in fed-wire §3.7 order.
 pub const SHARE_ERROR_CODES: [&str; 4] = [
     ERR_SHARE_CLOCK,
@@ -122,9 +124,12 @@ pub const SHARE_ERROR_CODES: [&str; 4] = [
     ERR_SHARE_OUTCOME_WITHHELD,
 ];
 
-/// fed-layer codes that never carry `never_ran: true`: each says an attempt of
-/// the id may have run, or did run (fed-wire §3.7).
-const NEVER_RAN_FORBIDDEN: [&str; 4] = [
+/// fed-layer codes that never carry `never_ran: true` (fed-wire §3.7). Four say
+/// an attempt of the id may have run, or did run. `fed_bad_call` is decided
+/// before the id's record is read, so it cannot know whether an earlier
+/// attempt ran.
+const NEVER_RAN_FORBIDDEN: [&str; 5] = [
+    ERR_BAD_CALL,
     ERR_DISPATCH_AMBIGUOUS,
     ERR_SHARE_ID_CONFLICT,
     ERR_SHARE_EXPIRED_ID,
@@ -391,6 +396,7 @@ mod tests {
             assert!(never_ran_allowed(code), "{code}");
         }
         for code in [
+            ERR_BAD_CALL,
             ERR_DISPATCH_AMBIGUOUS,
             ERR_SHARE_ID_CONFLICT,
             ERR_SHARE_EXPIRED_ID,

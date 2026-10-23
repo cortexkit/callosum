@@ -308,7 +308,7 @@ mod share {
                 assert_eq!(
                     parse_header(&bad),
                     Err(HeaderError::FieldRange { field: "share_id" }),
-                    "{id}"
+                    "share_id {id} must be refused"
                 );
             }
             assert!(
@@ -341,7 +341,7 @@ mod share {
             assert_eq!(
                 parse_header(&bad),
                 Err(HeaderError::FieldRange { field: "never_ran" }),
-                "{value}"
+                "never_ran {value} must be refused"
             );
         }
         for kind in ["response", "in_progress"] {
@@ -352,7 +352,7 @@ mod share {
             assert_eq!(
                 parse_header(&bad),
                 Err(HeaderError::FieldRange { field: "never_ran" }),
-                "{kind}"
+                "never_ran on {kind} must be refused"
             );
         }
     }
@@ -608,9 +608,9 @@ mod share {
             case("share_id_braced", "share_id has no braces", TO_PHONE, edited(&response, |o| { o.insert("share_id".into(), json!(format!("{{{SHARE_ID}}}"))); }), RESPONSE_BODY.to_vec(), false),
             case("share_id_not_a_string", "share_id is a string", TO_PHONE, edited(&response, |o| { o.insert("share_id".into(), json!(7)); }), RESPONSE_BODY.to_vec(), false),
             // Module id.
-            case("share_call_module_with_colon", "module follows the fed-wire §7.1 module-id rules", TO_COMPUTER, edited(&call, |o| { o.insert("module".into(), json!("bad:name")); }), CALL_BODY.to_vec(), false),
-            case("share_call_module_with_dot", "module follows the fed-wire §7.1 module-id rules", TO_COMPUTER, edited(&call, |o| { o.insert("module".into(), json!("bad.name")); }), CALL_BODY.to_vec(), false),
-            case("share_call_module_empty", "module follows the fed-wire §7.1 module-id rules", TO_COMPUTER, edited(&call, |o| { o.insert("module".into(), json!("")); }), CALL_BODY.to_vec(), false),
+            case("share_call_module_with_colon", "module follows the module-id rule subscribe uses (fed-wire §5.1): no colon, dot or whitespace", TO_COMPUTER, edited(&call, |o| { o.insert("module".into(), json!("share:bad")); }), CALL_BODY.to_vec(), false),
+            case("share_call_module_with_dot", "module follows the module-id rule subscribe uses (fed-wire §5.1): no colon, dot or whitespace", TO_COMPUTER, edited(&call, |o| { o.insert("module".into(), json!("share.bad")); }), CALL_BODY.to_vec(), false),
+            case("share_call_module_with_space", "module follows the module-id rule subscribe uses (fed-wire §5.1): no colon, dot or whitespace", TO_COMPUTER, edited(&call, |o| { o.insert("module".into(), json!("share bad")); }), CALL_BODY.to_vec(), false),
             // never_ran.
             case("never_ran_false", "never_ran is absent or true; false is a second encoding of absent", TO_PHONE, edited(&error, |o| { o.insert("never_ran".into(), json!(false)); }), error_body("fed_busy"), false),
             case("never_ran_not_a_boolean", "never_ran is the JSON value true", TO_PHONE, edited(&error, |o| { o.insert("never_ran".into(), json!(1)); }), error_body("fed_busy"), false),
@@ -620,6 +620,7 @@ mod share {
             case("never_ran_on_id_conflict", "fed_share_id_conflict never carries never_ran", TO_PHONE, never_ran.clone(), error_body(ERR_SHARE_ID_CONFLICT), false),
             case("never_ran_on_expired_id", "fed_share_expired_id never carries never_ran", TO_PHONE, never_ran.clone(), error_body(ERR_SHARE_EXPIRED_ID), false),
             case("never_ran_on_outcome_withheld", "fed_share_outcome_withheld never carries never_ran", TO_PHONE, never_ran.clone(), error_body(ERR_SHARE_OUTCOME_WITHHELD), false),
+            case("never_ran_on_bad_call", "fed_bad_call is decided before the record is read, so it never carries never_ran", TO_PHONE, never_ran.clone(), error_body(ERR_BAD_CALL), false),
             case("never_ran_on_module_error", "a module error proves the module ran", TO_PHONE, never_ran.clone(), br#"{"code":"executor_error","message":"module failed"}"#.to_vec(), false),
             // Bodies.
             case("share_ready_with_body", "share_ready has no body", TO_PHONE, ready.clone(), b"{}".to_vec(), false),
@@ -1043,7 +1044,7 @@ mod share {
             doc[key].as_array().unwrap().len()
         };
         assert_eq!(count("hellos.json", "cases"), 11);
-        assert_eq!(count("frames.json", "cases"), 46);
+        assert_eq!(count("frames.json", "cases"), 47);
         assert_eq!(count("codes.json", "byes"), 5);
         assert_eq!(count("codes.json", "errors"), 10);
         assert_eq!(count("dispositions.json", "rows"), 23);
