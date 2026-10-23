@@ -6039,6 +6039,19 @@ impl RendezvousRuntime {
         self.live_candidate_applications.load(Ordering::SeqCst)
     }
 
+    /// Whether `apply_live_candidates` for this peer would finish without
+    /// waiting: the peer has no runtime (the call is a no-op), its control
+    /// channel is closed, or the channel has a free slot. Only a hint for
+    /// skipping work while a channel stays full; the slot can be taken again
+    /// before the send, and it never stands in for an authority check.
+    pub(crate) fn live_candidates_send_ready(&self, pubkey: PublicKey) -> bool {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .is_none_or(|entry| entry.control.tx.is_closed() || entry.control.tx.capacity() > 0)
+    }
+
     pub async fn apply_relay_grant(&self, mut ticket: RelayGrantTicket) {
         let pubkey = match PublicKey::from_hex(&ticket.grant.peer) {
             Ok(pubkey) => pubkey,

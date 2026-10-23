@@ -1,0 +1,487 @@
+// Included into `rdv_control::tests` as the `startup_cost` submodule.
+//
+// Work the control client repeats on a timer or per frame, and work that sits
+// between process start and the first published candidate set: where it runs,
+// how often, and what it waits for.
+use super::*;
+
+fn write_session_token(config: &fed_core::profile::RendezvousConfig, token: &str) {
+    let mut credential = load_credential(&config.device_token_path).unwrap();
+    credential.device_token = token.to_string();
+    write_credential(&config.device_token_path, &credential).unwrap();
+}
+
+/// Credential loads for `path` recorded after the first `skip` entries.
+fn credential_loads_since(path: &std::path::Path, skip: usize) -> Vec<std::thread::ThreadId> {
+    credential_load_threads(path)
+        .into_iter()
+        .skip(skip)
+        .collect()
+}
+
+// The test runs on a current-thread runtime, so the test thread is the one
+// async worker. A load recorded on it would have stalled every other task.
+#[tokio::test]
+async fn session_start_loads_the_credential_off_the_async_worker() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, shared, runtime) =
+        test_runtime_with_control("credential-load-thread", listener.local_addr().unwrap());
+    let key = AccountSigningKeyPair::from_seed("account-test", [31; 32]);
+    let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
+    // A token that fails to decode ends the session right after the load,
+    // before any network traffic.
+    write_session_token(&config, "not-a-token");
+    let before = credential_load_threads(&config.device_token_path).len();
+    let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, mut updates) = watch::channel(CandidateSet::empty());
+
+    let result = run_control_session(
+        Arc::clone(&shared),
+        Arc::clone(&runtime),
+        &config,
+        &mut relay_requests,
+        &mut updates,
+    )
+    .await;
+
+    assert!(result.is_err(), "an undecodable token must end the session");
+    let loads = credential_loads_since(&config.device_token_path, before);
+    assert_eq!(loads.len(), 1, "session start loads the credential once");
+    let async_worker = std::thread::current().id();
+    let on_worker = loads
+        .iter()
+        .filter(|thread| **thread == async_worker)
+        .count();
+    assert_eq!(
+        on_worker, 0,
+        "session start loaded the credential on the async worker {on_worker} time(s)"
+    );
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn expired_credential_wait_loads_the_credential_off_the_async_worker() {
+    use crate::rdv_renew::tests::Harness;
+    let harness = Harness::new(-1);
+    let before = credential_load_threads(&harness.path).len();
+    // Cancelled up front: the wait loads the rejected token, loads again to
+    // look for a replacement, finds none, and then observes the shutdown.
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    shutdown.cancel();
+
+    let resumed = resume_after_credential_expired(&harness.renewal, &harness.path, &shutdown).await;
+
+    assert!(!resumed, "shutdown ends the wait without resuming");
+    let loads = credential_loads_since(&harness.path, before);
+    // Two loads by the wait itself, plus any the renewal check makes.
+    assert!(
+        loads.len() >= 2,
+        "one load for the rejected token and one per iteration, got {}",
+        loads.len()
+    );
+    let async_worker = std::thread::current().id();
+    let on_worker = loads
+        .iter()
+        .filter(|thread| **thread == async_worker)
+        .count();
+    assert_eq!(
+        on_worker, 0,
+        "the credential wait loaded the credential on the async worker {on_worker} time(s)"
+    );
+}
+
+#[tokio::test]
+async fn qr_binding_is_hashed_once_per_control_session() {
+    let (root, shared, runtime) = test_runtime("qr-binding-once");
+    let account_key = AccountSigningKeyPair::from_seed("qr-binding-once", [32; 32]);
+    let stranger = DeviceKeypair::generate().unwrap().public();
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+    let before = QR_BINDING_COMPUTATIONS.with(std::cell::Cell::get);
+
+    // Offers from an unknown peer are dropped after authentication, so each
+    // frame exercises only the per-frame work.
+    for _ in 0..3 {
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(connect_offer(stranger, Vec::new())).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let computed = QR_BINDING_COMPUTATIONS.with(std::cell::Cell::get) - before;
+    assert_eq!(
+        computed, 1,
+        "three signed frames in one session hashed the QR binding {computed} time(s)"
+    );
+    assert!(state.qr_binding.is_some());
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+fn pending_offer_candidates() -> Vec<Candidate> {
+    vec![registry_candidate(
+        CandidateKind::Public,
+        Some("203.0.113.9:7841"),
+        3,
+    )]
+}
+
+/// A peer (verified, or pending with an open pairing window) whose control
+/// channel is full, with one offer's candidates waiting in `state` for a free
+/// slot.
+async fn session_with_full_peer_channel(
+    tag: &str,
+    verified: bool,
+) -> (
+    PathBuf,
+    Arc<Shared>,
+    Arc<RendezvousRuntime>,
+    Vec<crate::runtime::PeerRuntime>,
+    PublicKey,
+    SessionState,
+    RecordingSink,
+) {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let (root, shared, old_runtime) = test_runtime_with_peer(tag, Some((peer, verified)));
+    drop(old_runtime);
+    if !verified {
+        // The roster row must exist in the store, as the CLI leaves it while a
+        // pairing is pending; otherwise every authority re-read would withdraw
+        // the peer instead of consulting its pairing window.
+        shared
+            .store
+            .roster_commit(
+                peer,
+                RosterEntry::local(crate::roster::LocalTrust::Pending, 0),
+            )
+            .unwrap();
+        rdv_cli_upsert_pairing_window(
+            &root.join("store.db"),
+            &peer.to_hex(),
+            unix_now_ms().saturating_add(60_000),
+        )
+        .unwrap();
+    }
+    let (peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    // Fill the channel without ever awaiting a full one: other control
+    // messages may already hold slots.
+    for _ in 0..64 {
+        if !runtime.live_candidates_send_ready(peer) {
+            break;
+        }
+        runtime.apply_live_candidates(peer, vec![]).await;
+    }
+    assert!(
+        !runtime.live_candidates_send_ready(peer),
+        "the peer's control channel must be full"
+    );
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+    deliver_payload(
+        &runtime,
+        &shared,
+        &mut state,
+        &mut sink,
+        connect_offer(peer, pending_offer_candidates()),
+    )
+    .await;
+    assert!(
+        state.pending_candidates.contains_key(&peer),
+        "a full channel must leave the offer's candidates pending"
+    );
+    assert!(sink.sent.is_empty());
+    (root, shared, runtime, peers, peer, state, sink)
+}
+
+#[tokio::test]
+async fn retry_tick_reads_no_authority_while_the_peer_channel_stays_full() {
+    let (root, shared, runtime, mut peers, peer, mut state, mut sink) =
+        session_with_full_peer_channel("pending-full-no-reads", true).await;
+    let reads_before = shared.store.roster_read_counts();
+
+    for _ in 0..3 {
+        retry_pending_candidates(&mut sink, &shared, &runtime, &mut state)
+            .await
+            .unwrap();
+    }
+
+    let reads_after = shared.store.roster_read_counts();
+    let point_reads = reads_after.1 - reads_before.1;
+    assert_eq!(
+        point_reads, 0,
+        "three ticks against a full channel made {point_reads} roster read(s)"
+    );
+    assert_eq!(reads_after.0, reads_before.0, "no full-roster scan either");
+    assert!(state.pending_candidates.contains_key(&peer));
+    assert!(sink.sent.is_empty());
+    assert!(
+        peers[0]
+            .drain_live_candidates_for_test()
+            .iter()
+            .all(Vec::is_empty),
+        "only the filler sets were delivered"
+    );
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn retry_tick_rechecks_authority_and_delivers_once_the_channel_frees() {
+    let (root, shared, runtime, mut peers, peer, mut state, mut sink) =
+        session_with_full_peer_channel("pending-freed-delivers", true).await;
+    assert!(!peers[0].drain_live_candidates_for_test().is_empty());
+    let reads_before = shared.store.roster_read_counts();
+
+    retry_pending_candidates(&mut sink, &shared, &runtime, &mut state)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        shared.store.roster_read_counts().1 - reads_before.1,
+        1,
+        "a deliverable handoff re-reads the sender's roster row first"
+    );
+    assert_eq!(
+        peers[0].drain_live_candidates_for_test(),
+        vec![pending_offer_candidates()]
+    );
+    assert!(!state.pending_candidates.contains_key(&peer));
+    assert!(matches!(
+        parse_client_message(&message_bytes(sink.sent.pop().unwrap()).unwrap()).unwrap(),
+        ClientMessage::ConnectAccept(_)
+    ));
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn retry_tick_never_delivers_after_the_pairing_window_closes() {
+    let (root, shared, runtime, mut peers, peer, mut state, mut sink) = timeout(
+        Duration::from_secs(10),
+        session_with_full_peer_channel("pending-window-closed", false),
+    )
+    .await
+    .expect("setup must not wait on a full channel");
+    // A tick while the channel is still full skips the peer, then the window
+    // closes, then the channel frees.
+    timeout(
+        Duration::from_secs(10),
+        retry_pending_candidates(&mut sink, &shared, &runtime, &mut state),
+    )
+    .await
+    .expect("a tick against a full channel must not wait")
+    .unwrap();
+    assert!(state.pending_candidates.contains_key(&peer));
+    shared
+        .store
+        .rdv_delete_pairing_window(&peer.to_hex())
+        .unwrap();
+    assert!(!peers[0].drain_live_candidates_for_test().is_empty());
+
+    timeout(
+        Duration::from_secs(10),
+        retry_pending_candidates(&mut sink, &shared, &runtime, &mut state),
+    )
+    .await
+    .expect("a tick after the window closed must not wait")
+    .unwrap();
+
+    assert!(
+        peers[0].drain_live_candidates_for_test().is_empty(),
+        "candidates must not reach a peer whose pairing window closed"
+    );
+    assert!(!state.pending_candidates.contains_key(&peer));
+    assert!(
+        sink.sent.is_empty(),
+        "no connect_accept after the window closed"
+    );
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// An IGD whose discovery never answers, so a mapping refresh runs until the
+/// controller's own refresh timeout.
+struct SilentIgd;
+
+#[async_trait::async_trait]
+impl IgdPortMapper for SilentIgd {
+    async fn discover(&mut self) -> Result<(), crate::wan_mapping::DiscoveryError> {
+        std::future::pending().await
+    }
+    async fn map_tcp(
+        &mut self,
+        _requested_external_port: u16,
+        _internal_addr: SocketAddr,
+        _lease: Duration,
+    ) -> Result<u16, String> {
+        Err("no IGD".to_string())
+    }
+    async fn delete_tcp(&mut self, _external_port: u16) -> Result<(), String> {
+        Err("no IGD".to_string())
+    }
+    async fn release_moved_tcp(&mut self, _old_external_port: u16, _internal_addr: SocketAddr) {}
+    async fn remove_stale_tcp(&mut self, _kept_external_port: u16, _internal_addr: SocketAddr) {}
+    async fn external_ip(&mut self) -> Result<IpAddr, String> {
+        Err("no IGD".to_string())
+    }
+    async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
+        Err("no IGD".to_string())
+    }
+}
+
+struct NoEcho;
+
+#[async_trait::async_trait]
+impl ObservedAddressEcho for NoEcho {
+    async fn observe(&self, _bind: &BoundInterface) -> Result<IpAddr, String> {
+        Err("no echo".to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl ReachabilityProbe for NoEcho {
+    async fn probe(
+        &self,
+        _bind: &BoundInterface,
+        _port: u16,
+        _nonce: [u8; crate::reachability::PROBE_NONCE_BYTES],
+    ) -> Result<crate::wan_mapping::ProbeDiagnostic, String> {
+        Err("no probe".to_string())
+    }
+}
+
+struct NoMemory;
+
+impl ReachabilityMemory for NoMemory {
+    fn verdict(
+        &self,
+        _fingerprint: &[u8; 32],
+    ) -> Result<Option<crate::store::WanReachabilityVerdictRow>, String> {
+        Ok(None)
+    }
+    fn record(&self, _row: &crate::store::WanReachabilityVerdictRow) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn silent_mapping() -> PortMappingController<SilentIgd, NoEcho, NoMemory> {
+    PortMappingController::new(
+        SilentIgd,
+        NoEcho,
+        NoMemory,
+        crate::reachability::ProbeWatch::default(),
+        7841,
+        Instant::now(),
+    )
+}
+
+// Time is paused and auto-advances while every task waits, so the elapsed
+// times below are the virtual delays the advertiser would impose: the silent
+// IGD holds the refresh for its full timeout.
+#[tokio::test(start_paused = true)]
+async fn first_advertisement_is_published_before_the_mapping_refresh() {
+    let (root, shared, _runtime) = test_runtime("advertise-before-mapping");
+    let keypair = DeviceKeypair::generate().unwrap();
+    let lan = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+    let mut publication = CandidatePublicationState::default();
+    let mut mdns = RecordingMdnsPublisher::default();
+    let (updates, receiver) = watch::channel(CandidateSet::empty());
+    let mut failures = 0;
+    let mut mapping = silent_mapping();
+    let (published, published_signal) = tokio::sync::oneshot::channel();
+    let started = Instant::now();
+
+    let (refresh_took, (published_after, seen)) = tokio::join!(
+        async {
+            publish_candidates_around_mapping_refresh(
+                &shared,
+                &mut publication,
+                false,
+                keypair.public(),
+                &mut mdns,
+                &updates,
+                &mut failures,
+                Some(&mut mapping),
+                Ok(lan.clone()),
+                Some(published),
+            )
+            .await;
+            started.elapsed()
+        },
+        async {
+            let _ = published_signal.await;
+            (started.elapsed(), receiver.borrow().clone())
+        },
+    );
+
+    assert!(
+        refresh_took >= Duration::from_secs(10),
+        "the silent IGD must hold the refresh (took {refresh_took:?})"
+    );
+    assert!(
+        published_after < Duration::from_secs(1),
+        "the first advertisement waited {published_after:?} for a refresh that took {refresh_took:?}"
+    );
+    assert_eq!(seen, lan, "the LAN set is published when the signal fires");
+    assert_eq!(publication.last_published, Some(lan));
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lan_change_beside_a_mapping_still_settles_for_one_interval() {
+    let (root, shared, _runtime) = test_runtime("advertise-settles-with-mapping");
+    let keypair = DeviceKeypair::generate().unwrap();
+    let old = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+    let new = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
+    let mut publication = CandidatePublicationState {
+        last_published: Some(old.clone()),
+        pending: None,
+    };
+    let mut mdns = RecordingMdnsPublisher::default();
+    let (updates, mut receiver) = watch::channel(old.clone());
+    receiver.borrow_and_update();
+    let mut failures = 0;
+    let mut mapping = silent_mapping();
+
+    publish_candidates_around_mapping_refresh(
+        &shared,
+        &mut publication,
+        false,
+        keypair.public(),
+        &mut mdns,
+        &updates,
+        &mut failures,
+        Some(&mut mapping),
+        Ok(new.clone()),
+        None,
+    )
+    .await;
+
+    assert!(
+        !receiver.has_changed().unwrap(),
+        "one sighting of a changed set must not publish, mapping or not"
+    );
+    assert_eq!(publication.last_published, Some(old));
+    assert_eq!(publication.pending, Some(new));
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn advertiser_teardown_outlasts_the_mapping_delete_it_waits_for() {
+    // The advertiser's own mapping delete may take a full SOAP timeout; an
+    // outer budget no longer than that aborts a router answering near its end.
+    assert!(
+        ADVERTISER_SHUTDOWN_TIMEOUT >= crate::wan_mapping::SOAP_TIMEOUT + Duration::from_secs(1),
+        "advertiser teardown budget {ADVERTISER_SHUTDOWN_TIMEOUT:?} leaves no margin over the {:?} mapping delete",
+        crate::wan_mapping::SOAP_TIMEOUT
+    );
+}

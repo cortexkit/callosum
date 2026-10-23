@@ -51,7 +51,8 @@ use crate::{
     rdv_renew::{CheckOutcome, Renewal},
     runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
     wan_mapping::{
-        BoundInterface, NativeIgdPortMapper, PortMappingController, RendezvousAddressEcho,
+        BoundInterface, IgdPortMapper, NativeIgdPortMapper, ObservedAddressEcho,
+        PortMappingController, ReachabilityMemory, ReachabilityProbe, RendezvousAddressEcho,
         StoredReachabilityMemory,
     },
 };
@@ -963,14 +964,19 @@ async fn resume_after_credential_expired(
     path: &Path,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
-    let rejected_token = load_credential(path)
+    let rejected_token = load_credential_off_worker(path)
+        .await
         .ok()
         .map(|credential| credential.device_token);
     loop {
-        if load_credential(path).ok().is_some_and(|credential| {
-            Some(&credential.device_token) != rejected_token.as_ref()
-                && decode_device_token_claims(&credential.device_token).is_ok()
-        }) {
+        if load_credential_off_worker(path)
+            .await
+            .ok()
+            .is_some_and(|credential| {
+                Some(&credential.device_token) != rejected_token.as_ref()
+                    && decode_device_token_claims(&credential.device_token).is_ok()
+            })
+        {
             return true;
         }
         let outcome = tokio::select! {
@@ -1086,8 +1092,9 @@ async fn run_control_session_with_health(
     healthy_since: &mut Option<Instant>,
 ) -> Result<(), ControlError> {
     let reconnect_generation = runtime.begin_control_reconnect();
-    let credential =
-        load_credential(&config.device_token_path).map_err(ControlError::LocalCredential)?;
+    let credential = load_credential_off_worker(&config.device_token_path)
+        .await
+        .map_err(ControlError::LocalCredential)?;
     // Dial even when the token's expiry is in the local past: the service
     // judges expiry, and a 401 or 4003 device_token_expired enters renewal.
     let claims = decode_device_token_claims(&credential.device_token)?;
@@ -1289,14 +1296,7 @@ where
             tokio::select! {
                 () = shared.shutdown.cancelled() => return Ok(()),
                 _ = candidate_retry.tick(), if !state.pending_candidates.is_empty() => {
-                    let peers = state.pending_candidates.keys().copied().collect::<Vec<_>>();
-                    for peer in peers {
-                        if !candidate_exchange_allowed(shared, runtime, peer).await {
-                            state.drop_connect_peer(peer);
-                            continue;
-                        }
-                        flush_pending_candidates(ws, runtime, &mut state, peer).await?;
-                    }
+                    retry_pending_candidates(ws, shared, runtime, &mut state).await?;
                 }
                 changed = candidate_updates.changed() => {
                     if changed.is_err() {
@@ -1549,10 +1549,14 @@ where
                 .iter()
                 .filter_map(|row| PublicKey::from_hex(&row.x25519_pubkey_hex).ok())
                 .collect();
-            state.qr_binding = Some(qr_binding_for_account(
-                context.credential,
-                &context.claims.account_id,
-            ));
+            // The credential and claims are fixed for the whole session, so the
+            // binding is hashed once, on the first authenticated frame.
+            if state.qr_binding.is_none() {
+                state.qr_binding = Some(qr_binding_for_account(
+                    context.credential,
+                    &context.claims.account_id,
+                ));
+            }
             let local_pubkey = context.shared.keypair.public();
             let self_row_capabilities = match &payload {
                 SignedPayload::RegistrySnapshot(snapshot) => {
@@ -1841,6 +1845,36 @@ async fn candidate_exchange_allowed(
 ) -> bool {
     runtime.refresh_roster_entry_from_store(peer).await;
     runtime.effective_verified(peer) == Some(true) || pairing_window_open(shared, peer).await
+}
+
+/// One retry pass over candidate handoffs still waiting for a full peer control
+/// channel. A peer whose channel is still full is skipped without touching the
+/// store. Otherwise authority (the roster row and, for an unverified peer, the
+/// pairing window) is re-read immediately before a non-blocking send, so a
+/// window that closed or a trust downgrade made since the offer still drops the
+/// candidates. A send that finds the channel full again leaves them pending.
+async fn retry_pending_candidates<W>(
+    ws: &mut W,
+    shared: &Shared,
+    runtime: &RendezvousRuntime,
+    state: &mut SessionState,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let peers = state.pending_candidates.keys().copied().collect::<Vec<_>>();
+    for peer in peers {
+        if !runtime.live_candidates_send_ready(peer) {
+            continue;
+        }
+        if !candidate_exchange_allowed(shared, runtime, peer).await {
+            state.drop_connect_peer(peer);
+            continue;
+        }
+        flush_pending_candidates(ws, runtime, state, peer).await?;
+    }
+    Ok(())
 }
 
 async fn pairing_window_open(shared: &Shared, peer: PublicKey) -> bool {
@@ -2866,6 +2900,10 @@ pub async fn spawn_local_candidate_advertiser(
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         let mut mapping = mapping_controller(&shared);
         candidate_refresh.tick().await;
+        // The caller waits for `ready` before starting the control client, so it
+        // fires after the first enumeration pass has been handed to
+        // publication, without waiting for the WAN mapping refresh that
+        // follows it.
         let _ = advertiser_refresh(
             &shared.shutdown,
             refresh_local_candidates_with_mapping(
@@ -2878,10 +2916,10 @@ pub async fn spawn_local_candidate_advertiser(
                 &mut consecutive_failures,
                 mapping.as_mut(),
                 listener_families,
+                Some(ready),
             ),
         )
         .await;
-        let _ = ready.send(());
         loop {
             tokio::select! {
                 biased;
@@ -2890,6 +2928,7 @@ pub async fn spawn_local_candidate_advertiser(
                     if !advertiser_refresh(&shared.shutdown, refresh_local_candidates_with_mapping(
                         &shared, &mut candidate_publication, mdns_advertise, transport_pubkey,
                         &mut mdns, &updates, &mut consecutive_failures, mapping.as_mut(), listener_families,
+                        None,
                     )).await { break; }
                 }
             }
@@ -2903,7 +2942,18 @@ pub async fn spawn_local_candidate_advertiser(
     (receiver, task)
 }
 
-pub const ADVERTISER_SHUTDOWN_TIMEOUT: Duration = crate::wan_mapping::SOAP_TIMEOUT;
+/// How long teardown waits for the advertiser before aborting it. After the
+/// advertiser leaves its loop it deletes any WAN mapping it holds, and that
+/// delete may itself take a full `SOAP_TIMEOUT`. An equal outer budget could
+/// abort the advertiser while a router is still answering the delete, leaving
+/// the mapping active until its lease expires, so the outer budget adds a
+/// margin.
+pub const ADVERTISER_SHUTDOWN_TIMEOUT: Duration =
+    crate::wan_mapping::SOAP_TIMEOUT.saturating_add(ADVERTISER_SHUTDOWN_MARGIN);
+
+/// Time beyond the mapping delete for the advertiser to leave its loop and
+/// stop mDNS.
+const ADVERTISER_SHUTDOWN_MARGIN: Duration = Duration::from_secs(1);
 
 async fn advertiser_refresh(
     shutdown: &tokio_util::sync::CancellationToken,
@@ -2971,6 +3021,7 @@ async fn refresh_local_candidates_with_mapping<M>(
         >,
     >,
     listener_families: ListenerFamilies,
+    published: Option<tokio::sync::oneshot::Sender<()>>,
 ) where
     M: MdnsPublisher,
 {
@@ -2979,27 +3030,114 @@ async fn refresh_local_candidates_with_mapping<M>(
         local_candidate_advertisement(listen_addr.as_deref(), listener_families)
     })
     .await;
-    let mut mode = CandidatePublicationMode::Settle;
-    let candidates = match base {
-        Ok(mut candidates) => {
-            if let Some(mapping) = mapping {
-                let update = mapping
-                    .refresh(Instant::now(), &mapping_lan_ips(&candidates))
-                    .await;
-                shared
-                    .health
-                    .set_wan_port_mapping(mapping.state().clone(), mapping.reachability());
-                if let Some(candidate) = mapping.candidate() {
-                    candidates.public_candidates.push(candidate);
-                }
-                if update.withdraw_immediately {
-                    mode = CandidatePublicationMode::Immediate;
-                }
-            }
-            Ok(candidates)
+    publish_candidates_around_mapping_refresh(
+        shared,
+        candidate_publication,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        updates,
+        consecutive_failures,
+        mapping,
+        base,
+        published,
+    )
+    .await;
+}
+
+/// Publishes one enumeration's candidates, then refreshes the WAN mapping and
+/// publishes again only if the mapped public candidate changed.
+///
+/// A mapping refresh can take up to `MAPPING_REFRESH_TIMEOUT` (UPnP discovery
+/// alone can take about eleven seconds on a network without a router that
+/// answers), so publishing only after it would hold back a LAN address change,
+/// and at startup the whole first advertisement, for that long. The first
+/// publication therefore carries the mapped candidate as it stood before the
+/// refresh, which is what was already published, so a stable mapping causes no
+/// extra change and each enumeration still counts once towards the one-interval
+/// settle rule. `published` fires right after that first publication.
+#[allow(clippy::too_many_arguments)]
+async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
+    shared: &Shared,
+    candidate_publication: &mut CandidatePublicationState,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    updates: &watch::Sender<CandidateSet>,
+    consecutive_failures: &mut usize,
+    mapping: Option<&mut PortMappingController<C, E, R>>,
+    base: Result<CandidateSet, CandidateEnumerationError>,
+    published: Option<tokio::sync::oneshot::Sender<()>>,
+) where
+    M: MdnsPublisher,
+    C: IgdPortMapper,
+    E: ObservedAddressEcho + ReachabilityProbe + Sync,
+    R: ReachabilityMemory,
+{
+    let signal_published = |published: Option<tokio::sync::oneshot::Sender<()>>| {
+        if let Some(published) = published {
+            let _ = published.send(());
         }
-        Err(error) => Err(error),
     };
+    let (base, mapping) = match (base, mapping) {
+        (Ok(base), Some(mapping)) => (base, mapping),
+        (base, _) => {
+            refresh_local_candidates_with(
+                shared,
+                candidate_publication,
+                CandidatePublicationMode::Settle,
+                mdns_advertise,
+                transport_pubkey,
+                mdns,
+                updates,
+                consecutive_failures,
+                || base,
+            );
+            signal_published(published);
+            return;
+        }
+    };
+    // Nothing has been published yet, so the first publication goes out
+    // without settling. If the refresh that follows then finds a mapped
+    // public candidate, publish it at once too rather than after another
+    // settle interval, so startup advertises the mapping as soon as it exists.
+    let first_publication = candidate_publication.last_published.is_none();
+    let with_mapped = |candidate: Option<PublicCandidate>| {
+        let mut candidates = base.clone();
+        candidates.public_candidates.extend(candidate);
+        candidates
+    };
+    let mapped_before = mapping.candidate();
+    let before_refresh = with_mapped(mapped_before.clone());
+    refresh_local_candidates_with(
+        shared,
+        candidate_publication,
+        CandidatePublicationMode::Settle,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        updates,
+        consecutive_failures,
+        || Ok(before_refresh),
+    );
+    signal_published(published);
+
+    let update = mapping
+        .refresh(Instant::now(), &mapping_lan_ips(&base))
+        .await;
+    shared
+        .health
+        .set_wan_port_mapping(mapping.state().clone(), mapping.reachability());
+    let mapped_after = mapping.candidate();
+    if mapped_after == mapped_before {
+        return;
+    }
+    let mode = if update.withdraw_immediately || first_publication {
+        CandidatePublicationMode::Immediate
+    } else {
+        CandidatePublicationMode::Settle
+    };
+    let after_refresh = with_mapped(mapped_after);
     refresh_local_candidates_with(
         shared,
         candidate_publication,
@@ -3009,7 +3147,7 @@ async fn refresh_local_candidates_with_mapping<M>(
         mdns,
         updates,
         consecutive_failures,
-        || candidates,
+        || Ok(after_refresh),
     );
 }
 
@@ -4009,7 +4147,44 @@ fn parse_credential_file(path: &Path, raw: &str) -> Result<RendezvousCredential,
 }
 
 pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
+    #[cfg(test)]
+    record_credential_load_thread(path);
     load_credential_file(path).map_err(CredentialFileError::into_string)
+}
+
+/// Load the credential on the blocking pool. The load stats, permission-checks,
+/// reads and parses a file, so on an async worker a slow disk would also stall
+/// every other task scheduled there, including control-session heartbeats.
+async fn load_credential_off_worker(path: &Path) -> Result<RendezvousCredential, String> {
+    let path = path.to_path_buf();
+    blocking_control_unit(move || load_credential(&path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Which thread each credential load ran on, keyed by path, so a test can tell
+/// whether a load ran on the async worker that awaited it.
+#[cfg(test)]
+static CREDENTIAL_LOAD_THREADS: std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_credential_load_thread(path: &Path) {
+    CREDENTIAL_LOAD_THREADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((path.to_path_buf(), std::thread::current().id()));
+}
+
+#[cfg(test)]
+fn credential_load_threads(path: &Path) -> Vec<std::thread::ThreadId> {
+    CREDENTIAL_LOAD_THREADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|(loaded, _)| loaded == path)
+        .map(|(_, thread)| *thread)
+        .collect()
 }
 
 pub(crate) fn selected_qr_credential_binding(path: &Path) -> Result<Option<String>, String> {
@@ -4026,9 +4201,18 @@ fn qr_binding(credential: &RendezvousCredential) -> Result<String, String> {
 }
 
 fn qr_binding_for_account(credential: &RendezvousCredential, account: &str) -> String {
+    #[cfg(test)]
+    QR_BINDING_COMPUTATIONS.with(|count| count.set(count.get() + 1));
     let identity = serde_json::to_vec(&(account, &credential.account_signing_key))
         .expect("string tuple serializes");
     blake3::hash(&identity).to_hex().to_string()
+}
+
+// Counts binding hashes on this thread, so a single-threaded test can see how
+// many signed frames recomputed it.
+#[cfg(test)]
+thread_local! {
+    static QR_BINDING_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Read the enrolled account id without treating token expiry as account loss.
@@ -4323,6 +4507,11 @@ mod tests {
     // that retrying cannot fix reach health. Kept in its own file.
     mod credential_clock {
         include!("rdv_control_credential_tests.rs");
+    }
+    // Where repeated control work runs and what the first candidate
+    // advertisement waits for. Kept in its own file.
+    mod startup_cost {
+        include!("rdv_control_startup_cost_tests.rs");
     }
 
     async fn assert_blocking_unit_keeps_heartbeat_running<F, Fut>(run: F)
