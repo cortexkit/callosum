@@ -106,10 +106,13 @@ exit "${MOCK_SUITE_EXIT:-0}"
         self.assertEqual(attach[-1], run[run.index("--secret-file") + 1])
 
     def test_refused_submission_does_not_run_suites_locally(self):
-        (self.base / "outcomes").write_text("[200]")
+        # A refusal (exit 200) is resubmitted 12 times before the wrapper gives
+        # up; even then it returns 200 rather than running the suites here.
+        (self.base / "outcomes").write_text(json.dumps([200] * 13))
+        self.env["CALLOSUM_MOTOR_REFUSED_DELAY_S"] = "0"
         self.assertEqual(self.run_wrapper().returncode, 200)
         self.assertFalse((self.base / "env").exists())
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual([call[:2] for call in self.calls()], [["motor", "run"]] * 13)
 
     def test_lost_connection_without_unique_job_id_is_not_success(self):
         for job_ids in ("no job id", "job_id=12345678-1234-1234-1234-123456789abc\n"
