@@ -223,6 +223,34 @@ async fn stub_until_admitted(
 
 // ---- vectors ---------------------------------------------------------------
 
+/// [`serving_14c_13_cross_session_budget`]'s pause between refused redials,
+/// so a server still holding the dropped session is not dialled in a tight loop.
+const REDIAL_PAUSE: Duration = Duration::from_millis(100);
+
+/// Why a redial of [`serving_14c_13_cross_session_budget`] was not admitted.
+#[derive(Debug)]
+enum RedialRefusal {
+    Handshake(fed_core::transport::TransportError),
+    Hello(fed_core::session::HelloError),
+}
+
+impl RedialRefusal {
+    /// The refusals a server may give a redial while it still holds the
+    /// dialler's previous session: it closes the connection during the Noise
+    /// handshake or the hello, or answers the hello with a `bye` (the
+    /// duplicate-session refusal), which the hello exchange reads as a first
+    /// frame that is not a hello.
+    fn is_held_session_refusal(&self) -> bool {
+        use fed_core::{session::HelloError, transport::TransportError};
+        match self {
+            Self::Handshake(TransportError::Io(_))
+            | Self::Hello(HelloError::Transport(TransportError::Io(_))) => true,
+            Self::Hello(HelloError::Protocol(what)) => what == "first frame was not hello",
+            _ => false,
+        }
+    }
+}
+
 /// fed-wire §14c 13: "fill the budget with short-deadline ledgered calls,
 /// replace the session (rekey or reconnect); the new session is answered
 /// `fed_busy` until the old dispatches reach terminal or bound — permits
@@ -298,24 +326,29 @@ async fn serving_14c_13_cross_session_budget() {
         let addr = rig.listen_addr.clone();
         let key = rig.peer_key.clone();
         let server = rig.serving_public_key.clone();
-        // Refused handshakes are retried. An unanswered handshake consumes
-        // the remaining hang budget and is aborted before this test fails.
-        let mut attempt = tokio::spawn(async move {
-            let mut peer =
-                ConformancePeer::dial(&addr, &key, &server, effects_hello(16 * MIB)).await;
-            let negotiated = peer.hello().await.clone();
-            (peer, negotiated)
-        });
-        let attempt = match tokio::time::timeout_at(redial_deadline, &mut attempt).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                attempt.abort();
-                let _ = attempt.await;
-                panic!("timed out awaiting redial Noise/hello admission");
+        // Only a refusal the server may give while it still holds the dropped
+        // session is retried, after a pause; anything else fails the test
+        // here, and an unanswered handshake fails it at the hang bound.
+        let attempt = tokio::time::timeout_at(redial_deadline, async {
+            let mut peer = ConformancePeer::try_dial(&addr, &key, &server, effects_hello(16 * MIB))
+                .await
+                .map_err(|(error, _)| RedialRefusal::Handshake(error))?;
+            let negotiated = peer
+                .try_hello()
+                .await
+                .map_err(RedialRefusal::Hello)?
+                .clone();
+            Ok::<_, RedialRefusal>((peer, negotiated))
+        })
+        .await
+        .expect("timed out awaiting redial Noise/hello admission");
+        let (mut peer, negotiated) = match attempt {
+            Ok(admitted) => admitted,
+            Err(refusal) if refusal.is_held_session_refusal() => {
+                tokio::time::sleep(REDIAL_PAUSE).await;
+                continue;
             }
-        };
-        let Ok((mut peer, negotiated)) = attempt else {
-            continue;
+            Err(refusal) => panic!("redial failed for an unexpected reason: {refusal:?}"),
         };
         assert!(negotiated.peer_supports_effects(), "C22 on the redial");
         peer.keepalives_during_hold(true);

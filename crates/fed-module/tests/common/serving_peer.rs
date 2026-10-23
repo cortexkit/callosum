@@ -86,7 +86,17 @@ async fn wait_for_stub(daemon: &DaemonRig, setup_timeout: Duration, read_timeout
 impl Drop for ServingPeerRig {
     fn drop(&mut self) {
         drop(self.daemon.take());
-        let _ = std::fs::remove_dir_all(&self.keys_dir);
+        // A failing test keeps its daemon rig for the post-mortem; keep the
+        // keys, profile and stub journal with it, since the rig's logs refer
+        // to them.
+        if std::thread::panicking() {
+            eprintln!(
+                "test failed; serving peer keys kept at {}",
+                self.keys_dir.display()
+            );
+        } else {
+            let _ = std::fs::remove_dir_all(&self.keys_dir);
+        }
     }
 }
 

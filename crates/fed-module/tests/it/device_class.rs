@@ -296,11 +296,12 @@ fn locate_store(root: &Path) -> Option<PathBuf> {
         .ok()
         .map(|_| root.to_path_buf())
 }
-async fn assert_session_stamp(
+/// Open one session, call the probe, and return the route identity the
+/// local handler was bound with.
+async fn observe_session_stamp(
     rig: &crate::common::serving_peer::ServingPeerRig,
     received: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-    expected: &str,
-) {
+) -> String {
     use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
     let mut peer = ConformancePeer::dial(
         &rig.listen_addr,
@@ -351,14 +352,36 @@ async fn assert_session_stamp(
             other => panic!("probe response missing: {other:?}"),
         }
     }
-    assert_eq!(
-        tokio::time::timeout(TIMEOUT, received.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        expected
-    );
+    let observed = tokio::time::timeout(TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
     peer.bye("done").await;
+    observed
+}
+
+/// Open sessions until one is stamped `expected`. The daemon applies a CLI
+/// roster write when its roster poller next runs, and a session takes its
+/// stamp when it opens, so sessions opened before that poll still carry the
+/// previous class. Polling for the stamp itself, rather than sleeping for one
+/// poll interval, holds on a host slow enough to miss that interval.
+async fn assert_session_stamp(
+    rig: &crate::common::serving_peer::ServingPeerRig,
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    expected: &str,
+) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let observed = observe_session_stamp(rig, received).await;
+        if observed == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sessions still stamped {observed:?}, not {expected:?}, after {TIMEOUT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 async fn stamp_rig(class: Option<&str>, repair: bool) {
     use subc_protocol::manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool};
@@ -375,7 +398,6 @@ async fn stamp_rig(class: Option<&str>, repair: bool) {
     let store = locate_store(&daemon.rig.join("data")).expect("rig roster store");
     if let Some(class) = class {
         pair(&store, key, class);
-        wait_for_roster_poll().await;
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let manifest = ModuleManifest::builder("class-probe", "1.0.0")
@@ -412,21 +434,11 @@ async fn stamp_rig(class: Option<&str>, repair: bool) {
     .await;
     if repair {
         pair(&store, key, "sim");
-        wait_for_roster_poll().await;
         assert_session_stamp(&rig, &mut rx, &format!("fed-sim:{}", key.fingerprint())).await;
     }
     task.abort();
 }
 
-async fn wait_for_roster_poll() {
-    // CLI writes are reconciled by the daemon's existing quiet-WAN roster
-    // poller, once per default keepalive interval. Start the next session only
-    // after that publication window; no restart or per-call store read is used.
-    tokio::time::sleep(Duration::from_millis(
-        fed_core::profile::DEFAULT_KEEPALIVE_MS + 500,
-    ))
-    .await;
-}
 #[tokio::test]
 #[ignore = "builds real daemon and binds loopback listener"]
 async fn phone_stamp_reaches_local_handler() {

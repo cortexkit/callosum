@@ -9,12 +9,15 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 pub(crate) const DEV_PREFIX: &str = "ckdev-";
 type BuildKey = (PathBuf, PathBuf, String);
-type ResolvedBuilds = Mutex<BTreeMap<BuildKey, PathBuf>>;
+/// One slot per build key. The map lock is held only to find or add a slot;
+/// the slot itself makes concurrent callers of one key wait for a single
+/// build, while callers of other keys build at the same time.
+type ResolvedBuilds = Mutex<BTreeMap<BuildKey, Arc<OnceLock<PathBuf>>>>;
 
 /// Source inputs are stable for a test process. Resolve each repo/target/name
 /// once, before later rig starts reuse the immutable content-addressed path.
@@ -90,16 +93,14 @@ fn resolve_once(
         .unwrap_or_else(|| root.join("target"));
     let target = target.canonicalize().unwrap_or(target);
     let key = (root.clone(), target.clone(), name.to_string());
-    // Hold the memo lock through resolution so concurrent rig starts build once.
-    let mut builds = builds
+    let slot = builds
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(path) = builds.get(&key) {
-        return path.clone();
-    }
-    let path = resolve(&root, &target, name);
-    builds.insert(key, path.clone());
-    path
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key)
+        .or_default()
+        .clone();
+    // A resolve that panics leaves the slot empty, so the next caller retries.
+    slot.get_or_init(|| resolve(&root, &target, name)).clone()
 }
 
 /// Build a binary from `../subconscious`, whose `ck-subc` daemon hosts the
@@ -173,6 +174,35 @@ mod tests {
             invocations, 4,
             "only identical build keys share a resolution"
         );
+    }
+
+    /// A slow build of one binary must not hold up the build of another: the
+    /// daemon and the stub fixture are built by different rigs at once.
+    #[test]
+    fn binary_resolution_of_one_key_does_not_wait_for_another() {
+        let dir = ScratchDir::new("binary-resolution-parallel");
+        let builds = ResolvedBuilds::new(BTreeMap::new());
+        let (other_started, started) = std::sync::mpsc::channel();
+        let (builds, dir) = (&builds, &dir);
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(move || {
+                resolve_once(builds, dir.path(), None, "slow", |_, _, _| {
+                    // Finishes only once the other key's build has begun,
+                    // which a lock held across this build would prevent.
+                    started
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("the other key's build waited for this one");
+                    dir.path().join("ckdev-slow")
+                })
+            });
+            // Let the slow build start first, so it is the one holding any lock.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            resolve_once(builds, dir.path(), None, "fast", |_, _, _| {
+                other_started.send(()).unwrap();
+                dir.path().join("ckdev-fast")
+            });
+            assert_eq!(slow.join().unwrap(), dir.path().join("ckdev-slow"));
+        });
     }
 
     #[test]

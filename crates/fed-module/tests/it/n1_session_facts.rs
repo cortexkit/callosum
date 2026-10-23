@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::common::TempDir;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::frame::{HelloAnnouncement, KeyRecord, VersionedKey};
 use fed_core::identity::{DeviceKeypair, PublicKey};
@@ -20,34 +21,9 @@ use fed_module::store::{
     SessionFactsSkip,
 };
 use subc_protocol::MachineId;
-struct TempDir {
-    path: PathBuf,
-}
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        // A process-wide counter keeps two directories apart even when they
-        // share a tag and the clock (whole microseconds on macOS) reads the
-        // same value for tests running in parallel.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "fed-n1-facts-{tag}-{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("fed-n1-facts-{tag}"))
 }
 
 fn now_ms() -> u64 {
@@ -155,7 +131,7 @@ struct VerifiedPeer {
 }
 
 fn verified_peer(tag: &str) -> VerifiedPeer {
-    let temp = TempDir::new(tag);
+    let temp = temp_dir(tag);
     let (store, path) = open_store(&temp.path);
     let key = new_key();
     pair(&path, key);
@@ -433,7 +409,7 @@ fn t6_a_new_kind_past_the_kind_limit_is_not_stored() {
 /// `name_withheld` with no `peer_keys` row under it.
 #[test]
 fn withheld_name_survives_a_dropped_key() {
-    let temp = TempDir::new("withheld-drop");
+    let temp = temp_dir("withheld-drop");
     let (store, path) = open_store(&temp.path);
     store
         .record_machine_id(&MachineId::parse("fedcba9876543210fedcba9876543210").unwrap())
@@ -519,7 +495,7 @@ fn columns(conn: &rusqlite::Connection, table: &str) -> Vec<(String, String, boo
 /// referencing `peer_facts` with a cascading delete.
 #[test]
 fn v36_schema_has_a_per_kind_peer_keys_table() {
-    let temp = TempDir::new("v36-schema");
+    let temp = temp_dir("v36-schema");
     let (_store, path) = open_store(&temp.path);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let owned = |rows: &[(&str, &str, bool, i64)]| -> Vec<(String, String, bool, i64)> {
@@ -641,7 +617,7 @@ fn t12_repair_while_the_writer_is_held_stores_nothing() {
 /// one of them.
 #[test]
 fn t13_non_verified_peers_get_nothing_stored_or_served() {
-    let temp = TempDir::new("t13");
+    let temp = temp_dir("t13");
     let (store, path) = open_store(&temp.path);
     let cases = [
         Provenance::Local(LocalTrust::Pending),

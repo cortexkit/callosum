@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent};
 use crate::common::{
-    catalog_modules, connect_consumer, fed_init, rig_profile, route_open, start_daemon, tool_call,
-    unique_temp_dir,
+    callosum_daemon_config, catalog_modules, connect_consumer, route_open, start_daemon, tool_call,
+    ScriptedOriginKeys,
 };
 use fed_core::{frame::FedHeader, session::HelloParams};
 use serde_json::{json, Value};
@@ -25,13 +25,8 @@ const T: Duration = Duration::from_millis(1000);
 #[ignore = "builds a sibling daemon and binds a loopback federation listener"]
 async fn origin_smoke_listening_role() {
     let subc = crate::common::ckdev_subc();
-    let keys = unique_temp_dir("fed-origin-smoke-keys");
-    std::fs::create_dir_all(&keys).unwrap();
-    let origin_key = keys.join("origin.key");
-    let (origin_pub, _) = fed_init(&origin_key);
-    let peer_key = keys.join("peer.key");
-    let (peer_pub, peer_fp) = fed_init(&peer_key);
-    let module_id = format!("fed:{peer_fp}:smoke");
+    let keys = ScriptedOriginKeys::new("fed-origin-smoke-keys");
+    let module_id = format!("fed:{}:smoke", keys.peer_fp);
     let hello = HelloParams {
         max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
         max_body_bytes: 16 * 1024 * 1024,
@@ -45,45 +40,22 @@ async fn origin_smoke_listening_role() {
     };
     // Binding before the daemon starts proves that its single address-bearing
     // peer entry, rather than an inbound connection, initiates this session.
-    let peer = ListeningPeer::bind(&peer_key, &origin_pub, hello).await;
-    let profile = keys.join("origin-profile.json");
-    let root = keys.join("origin-root");
-    std::fs::create_dir_all(&root).unwrap();
-    let profile_body = rig_profile(json!({
-        "device_key_path": origin_key,
-        "listen_addr": "127.0.0.1:0",
-        "peers": [{
-            "name": "scripted",
-            "public_key_hex": peer_pub,
-            "verified": true,
-            "address": peer.address().to_string(),
-            "keepalive_interval_ms": T.as_millis() as u64,
-            "bind_identity": {
-                "project_root": root,
-                "session": "scripted-peer"
-            }
-        }]
-    }));
+    let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, hello).await;
+    let profile = keys.write_origin_profile(
+        &peer.address().to_string(),
+        json!({"keepalive_interval_ms": T.as_millis() as u64}),
+    );
+    let profile_body: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
     assert_eq!(profile_body["peers"].as_array().unwrap().len(), 1);
     assert!(profile_body["peers"][0]["address"].is_string());
     assert!(
         profile_body.get("expose").is_none(),
         "catalog, not profile expose, must re-export the module"
     );
-    std::fs::write(&profile, serde_json::to_vec_pretty(&profile_body).unwrap()).unwrap();
     let daemon = start_daemon(
         &subc,
         "fed-origin-smoke",
-        json!({
-            "version": 1,
-            "storage": { "backend": "sqlite" },
-            "modules": { "callosum": {
-                "program": crate::common::ckdev_callosum(),
-                "env": { "FED_PROFILE": profile },
-                "reserved": true,
-                "reserved_prefixes": ["fed:"]
-            }}
-        }),
+        callosum_daemon_config(&profile),
         SETUP_TIMEOUT,
     )
     .await;
@@ -176,5 +148,5 @@ async fn origin_smoke_listening_role() {
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(body["content"][0]["text"], "scripted-peer-answered");
     drop(daemon);
-    let _ = std::fs::remove_dir_all(keys);
+    drop(keys);
 }

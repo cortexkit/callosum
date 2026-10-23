@@ -1,6 +1,12 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+// The script regressions live beside the shared helpers but run only in this
+// target: `common` is also compiled into other test targets, which would run
+// every script again.
+#[path = "../common/audit_scripts.rs"]
+mod audit_scripts;
+
 mod aft_federation_e2e;
 // Renaming the included child module would change test paths beyond the suite prefix.
 #[allow(clippy::module_inception)]
@@ -27,7 +33,6 @@ mod n1_structural_guards;
 mod qr_pairing;
 mod quota_federation_e2e;
 mod r2_structural_guards;
-mod rdv_acceptance;
 mod rig_ports;
 mod rig_profile_guard;
 mod room2_exposure_preflight;

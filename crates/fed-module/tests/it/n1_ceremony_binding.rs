@@ -27,34 +27,10 @@ use fed_module::store::{
 use serde_json::Value;
 use subc_protocol::MachineId;
 
-struct TempDir {
-    path: PathBuf,
-}
+use crate::common::TempDir;
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        // A process-wide counter keeps two directories apart even when they
-        // share a tag and the clock (whole microseconds on macOS) reads the
-        // same value for tests running in parallel.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "fed-n1-binding-{tag}-{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("fed-n1-binding-{tag}"))
 }
 
 const ID_X: &str = "0123456789abcdef0123456789abcdef";
@@ -205,7 +181,7 @@ fn retire(store: &Path, key: PublicKey) {
 /// and re-pair of the SAME key, where `roster_version` restarts at 1.
 #[test]
 fn ceremony_counter_comes_from_the_sequence_and_rises_across_retire_and_repair() {
-    let temp = TempDir::new("counter");
+    let temp = temp_dir("counter");
     let store = migrated_store(&temp.path);
     let first = new_key();
     let second = new_key();
@@ -233,7 +209,7 @@ fn ceremony_counter_comes_from_the_sequence_and_rises_across_retire_and_repair()
 /// no foreign key here, so no cascade can do the ceremony's work for it.
 #[test]
 fn ceremony_deletes_the_rows_peer_facts() {
-    let temp = TempDir::new("repair-facts");
+    let temp = temp_dir("repair-facts");
     let store = migrated_store(&temp.path);
     let repaired = new_key();
     let untouched = new_key();
@@ -298,7 +274,7 @@ fn replace_peer_facts_without_cascade(store: &Path) {
 
 #[test]
 fn retire_deletes_the_rows_peer_facts() {
-    let temp = TempDir::new("retire-facts");
+    let temp = temp_dir("retire-facts");
     let store = migrated_store(&temp.path);
     let retired = new_key();
     let kept = new_key();
@@ -321,7 +297,7 @@ fn retire_deletes_the_rows_peer_facts() {
 
 #[test]
 fn roster_delete_deletes_the_rows_peer_facts() {
-    let temp = TempDir::new("roster-delete-facts");
+    let temp = temp_dir("roster-delete-facts");
     let store = migrated_store(&temp.path);
     let deleted = new_key();
     let kept = new_key();
@@ -357,7 +333,7 @@ fn roster_delete_deletes_the_rows_peer_facts() {
 /// must keep working on it.
 #[test]
 fn retire_succeeds_on_a_store_without_peer_facts() {
-    let temp = TempDir::new("retire-no-facts");
+    let temp = temp_dir("retire-no-facts");
     let store = migrated_store(&temp.path);
     let key = new_key();
     pair(&store, key, None);
@@ -375,7 +351,7 @@ fn retire_succeeds_on_a_store_without_peer_facts() {
 /// re-pairs: the key rows' DELETE is skipped when their table is absent.
 #[test]
 fn retire_and_repair_succeed_on_a_store_without_peer_keys() {
-    let temp = TempDir::new("no-peer-keys");
+    let temp = temp_dir("no-peer-keys");
     let store = migrated_store(&temp.path);
     let retired = new_key();
     let repaired = new_key();
@@ -399,7 +375,7 @@ fn retire_and_repair_succeed_on_a_store_without_peer_keys() {
 
 #[test]
 fn t3_v2_ceremony_binds_the_pinned_id() {
-    let temp = TempDir::new("v2-binds");
+    let temp = temp_dir("v2-binds");
     let store = migrated_store(&temp.path);
     let key = new_key();
     pair(&store, key, Some(&machine_id(ID_X)));
@@ -410,7 +386,7 @@ fn t3_v2_ceremony_binds_the_pinned_id() {
 /// must write NULL explicitly or the old binding would survive forever.
 #[test]
 fn t3_v1_repair_of_a_bound_row_clears_the_id() {
-    let temp = TempDir::new("v1-repair");
+    let temp = temp_dir("v1-repair");
     let store = migrated_store(&temp.path);
     let key = new_key();
     pair(&store, key, Some(&machine_id(ID_X)));
@@ -424,7 +400,7 @@ fn t3_v1_repair_of_a_bound_row_clears_the_id() {
 /// Confirmation can only bind the id pinned when the window opened.
 #[test]
 fn t3_confirm_with_an_id_other_than_the_pinned_one_is_stale() {
-    let temp = TempDir::new("pinned-id");
+    let temp = temp_dir("pinned-id");
     let store = migrated_store(&temp.path);
     let key = new_key();
 
@@ -454,7 +430,7 @@ fn sequence_next(store: &Path) -> i64 {
 
 #[test]
 fn t5_ceremony_refuses_an_id_bound_to_another_row_naming_both_fingerprints() {
-    let temp = TempDir::new("clone");
+    let temp = temp_dir("clone");
     let store = migrated_store(&temp.path);
     let holder = new_key();
     let claimant = new_key();
@@ -497,7 +473,7 @@ fn t5_ceremony_refuses_an_id_bound_to_another_row_naming_both_fingerprints() {
 /// The unique index is the backstop behind the ceremony's pre-check.
 #[test]
 fn t5_unique_index_refuses_a_raw_duplicate_insert() {
-    let temp = TempDir::new("index");
+    let temp = temp_dir("index");
     let store = migrated_store(&temp.path);
     pair(&store, new_key(), Some(&machine_id(ID_X)));
 
@@ -521,7 +497,7 @@ fn t5_unique_index_refuses_a_raw_duplicate_insert() {
 /// it, whatever its provenance.
 #[test]
 fn t5_a_pending_row_holding_the_id_also_conflicts() {
-    let temp = TempDir::new("pending-holder");
+    let temp = temp_dir("pending-holder");
     let store = migrated_store(&temp.path);
     let pending = new_key();
     let claimant = new_key();
@@ -569,7 +545,7 @@ const PRE_V33_ROSTER: &str = "CREATE TABLE roster (
 
 #[test]
 fn t5_ceremony_refuses_a_roster_without_the_column_and_names_the_migration() {
-    let temp = TempDir::new("pre-v33");
+    let temp = temp_dir("pre-v33");
     let store = temp.path.join("store.db");
     let conn = rusqlite::Connection::open(&store).unwrap();
     conn.execute_batch(PRE_V33_ROSTER).unwrap();
@@ -680,7 +656,7 @@ fn cli_store_writes(store: &Path, key: PublicKey) -> Vec<(&'static str, String)>
 /// writes schema again fails here with the daemon's own error.
 #[test]
 fn cli_refuses_a_store_the_daemon_never_opened_and_creates_no_file() {
-    let temp = TempDir::new("never-opened");
+    let temp = temp_dir("never-opened");
     let store = temp.path.join("store.db");
     let key = new_key();
 
@@ -716,7 +692,7 @@ fn cli_refuses_a_store_the_daemon_never_opened_and_creates_no_file() {
 /// ledger cortexkit-store writes, and it must record the `fed` namespace.
 #[test]
 fn cli_refuses_a_file_without_a_fed_migration_record() {
-    let temp = TempDir::new("no-ledger");
+    let temp = temp_dir("no-ledger");
     let key = new_key();
 
     let empty = temp.path.join("empty.db");
@@ -765,7 +741,7 @@ fn cli_refuses_a_file_without_a_fed_migration_record() {
 /// the same named fix and leaves no file behind.
 #[test]
 fn cli_pair_refuses_a_path_with_no_store() {
-    let temp = TempDir::new("cli-never-opened");
+    let temp = temp_dir("cli-never-opened");
     let a = machine(&temp, "a", Some(ID_X));
     let b = machine(&temp, "b", Some(ID_Y));
     add_peer(&a, &b);
@@ -838,7 +814,7 @@ fn import(document: &Value, target: &Path) -> Result<(), String> {
 
 #[test]
 fn trust_export_carries_the_binding_but_not_the_ceremony_counter() {
-    let temp = TempDir::new("export");
+    let temp = temp_dir("export");
     let (mut document, bound, unbound) = exported_document(&temp);
     let row = row_for(&mut document, bound);
     assert_eq!(
@@ -854,7 +830,7 @@ fn trust_export_carries_the_binding_but_not_the_ceremony_counter() {
 
 #[test]
 fn trust_import_round_trips_a_bound_id() {
-    let temp = TempDir::new("import-bound");
+    let temp = temp_dir("import-bound");
     let (document, bound, unbound) = exported_document(&temp);
     let target = temp.path.join("target");
 
@@ -870,7 +846,7 @@ fn trust_import_round_trips_a_bound_id() {
 /// its rows read as unbound. Only that one column may be missing.
 #[test]
 fn trust_import_reads_a_document_without_the_column_as_unbound() {
-    let temp = TempDir::new("import-legacy");
+    let temp = temp_dir("import-legacy");
     let (mut document, bound, unbound) = exported_document(&temp);
     for row in roster_rows(&mut document) {
         row.as_object_mut().unwrap().remove("peer_machine_id");
@@ -893,7 +869,7 @@ fn trust_import_reads_a_document_without_the_column_as_unbound() {
 
 #[test]
 fn t5_trust_import_refuses_a_duplicate_id_by_name_before_any_insert() {
-    let temp = TempDir::new("import-duplicate");
+    let temp = temp_dir("import-duplicate");
     let (mut document, bound, unbound) = exported_document(&temp);
     row_for(&mut document, unbound).insert(
         "peer_machine_id".to_string(),
@@ -1022,7 +998,7 @@ fn id_bytes(value: &str) -> [u8; MACHINE_ID_LEN] {
 
 #[test]
 fn t3_cli_pair_uses_v2_when_both_ids_are_present_and_binds_the_peer_id() {
-    let temp = TempDir::new("cli-v2");
+    let temp = temp_dir("cli-v2");
     let a = machine(&temp, "a", Some(ID_X));
     let b = machine(&temp, "b", Some(ID_Y));
     add_peer(&a, &b);
@@ -1062,7 +1038,7 @@ fn t3_cli_pair_uses_v2_when_both_ids_are_present_and_binds_the_peer_id() {
 
 #[test]
 fn t3_cli_pair_refuses_a_peer_id_when_this_machine_has_none() {
-    let temp = TempDir::new("cli-no-local-id");
+    let temp = temp_dir("cli-no-local-id");
     let a = machine(&temp, "a", None);
     let b = machine(&temp, "b", Some(ID_Y));
     add_peer(&a, &b);
@@ -1084,7 +1060,7 @@ fn t3_cli_pair_refuses_a_peer_id_when_this_machine_has_none() {
 
 #[test]
 fn t3_cli_pair_without_a_peer_id_is_exactly_v1_and_binds_nothing() {
-    let temp = TempDir::new("cli-v1");
+    let temp = temp_dir("cli-v1");
     let a = machine(&temp, "a", Some(ID_X));
     let b = machine(&temp, "b", Some(ID_Y));
     add_peer(&a, &b);
@@ -1101,7 +1077,7 @@ fn t3_cli_pair_without_a_peer_id_is_exactly_v1_and_binds_nothing() {
 /// confirm is refused before anything is granted.
 #[test]
 fn t3_cli_confirm_refuses_an_id_other_than_the_pinned_one() {
-    let temp = TempDir::new("cli-pinned");
+    let temp = temp_dir("cli-pinned");
     let a = machine(&temp, "a", Some(ID_X));
     let b = machine(&temp, "b", Some(ID_Y));
     add_peer(&a, &b);

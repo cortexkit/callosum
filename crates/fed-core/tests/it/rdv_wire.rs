@@ -663,18 +663,17 @@ fn rust_signed_fixture_file_matches_generated_output() {
 }
 
 #[test]
-fn rust_and_optional_ts_signed_fixtures_verify() {
+fn rust_and_ts_signed_fixtures_verify() {
     let pin = account_key().pin();
     for file_name in ["rust-signed.jsonl", "ts-signed.jsonl"] {
         let path = vectors_dir().join(file_name);
-        if !path.exists() {
-            eprintln!(
-                "SKIP: {} not present yet; verification loop will close when slice B lands",
-                file_name
-            );
-            continue;
-        }
-        for line in fs::read_to_string(path).unwrap().lines() {
+        let fixtures = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} must be present: {error}", path.display()));
+        assert!(
+            fixtures.lines().next().is_some(),
+            "{file_name} has no fixtures"
+        );
+        for line in fixtures.lines() {
             let fixture: SignedFixtureLine = serde_json::from_str(line).unwrap();
             assert_eq!(
                 fixture.key_id, TEST_KEY_ID,
@@ -699,8 +698,13 @@ fn signed_envelope_verification_accepts_valid_and_rejects_mismatch_cases() {
     let raw = envelope.to_raw().unwrap();
     assert_eq!(raw.clone().verify(&pin).unwrap().payload, payload);
 
+    // Flip one bit of the signature. Overwriting a byte with a fixed value
+    // would leave a signature that already held that value unchanged.
     let mut bad_sig = raw.clone();
-    bad_sig.sig_hex.replace_range(..2, "00");
+    let mut sig = hex::decode(&bad_sig.sig_hex).unwrap();
+    sig[0] ^= 0x01;
+    bad_sig.sig_hex = hex::encode(sig);
+    assert_ne!(bad_sig.sig_hex, raw.sig_hex);
     assert!(matches!(
         bad_sig.verify(&pin),
         Err(EnvelopeVerificationError::BadSignature)
@@ -2433,7 +2437,7 @@ fn effects_v2_packed_reply_and_bodyless_headers_are_framed_by_assembler() {
 }
 
 #[test]
-#[ignore = "regenerate test-vectors/fed-wire/effects-v2.jsonl from production builders"]
+#[ignore = "with REGENERATE_VECTORS=1, rewrites test-vectors/fed-wire/effects-v2.jsonl from production builders"]
 fn print_generated_effects_v2_vectors() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/fed-wire/effects-v2.jsonl");
@@ -2445,5 +2449,17 @@ fn print_generated_effects_v2_vectors() {
         lines.push_str(&json!({ "name": name, "note": note, "header": header }).to_string());
         lines.push('\n');
     }
-    fs::write(path, lines).unwrap();
+    // Running every ignored test (`--include-ignored`) must not rewrite a
+    // committed vector file, so writing needs an explicit opt-in. Without it
+    // the file is only compared with what the builders produce.
+    if std::env::var_os("REGENERATE_VECTORS").is_some_and(|value| value == "1") {
+        fs::write(path, lines).unwrap();
+    } else {
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            lines,
+            "{} differs from the production builders; rerun with REGENERATE_VECTORS=1 to rewrite it",
+            path.display()
+        );
+    }
 }

@@ -2,12 +2,12 @@
 //! Origin §14b vectors. OC is the consumer terminal, OW the session-stamped
 //! listener log, and OS the read-only store after the daemon has exited.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
-    catalog_modules, connect_consumer, fed_init, read_origin_store, rig_profile, route_open,
-    start_daemon, tool_call, unique_temp_dir, OriginRig,
+    callosum_daemon_config, catalog_modules, connect_consumer, read_origin_store, route_open,
+    start_daemon, tool_call, OriginRig, ScriptedOriginKeys,
 };
 use fed_core::{
     frame::{CallSurface, EffectRef, FedHeader},
@@ -56,44 +56,21 @@ impl Fixture {
         parking_capacity: u64,
     ) -> Self {
         let subc = crate::common::ckdev_subc();
-        let keys = unique_temp_dir("fed-origin-14b-keys");
-        std::fs::create_dir_all(&keys).unwrap();
-        let origin_key = keys.join("origin.key");
-        let (origin_pub, _) = fed_init(&origin_key);
-        let peer_key = keys.join("peer.key");
-        let (peer_pub, peer_fp) = fed_init(&peer_key);
+        let keys = ScriptedOriginKeys::new("fed-origin-14b-keys");
         let mut params = hello(features);
         params.max_in_flight = parking_capacity;
-        let peer = ListeningPeer::bind(&peer_key, &origin_pub, params).await;
-        let module = format!("fed:{peer_fp}:vector");
-        let root = keys.join("origin-root");
-        std::fs::create_dir_all(&root).unwrap();
-        let profile = keys.join("origin-profile.json");
-        std::fs::write(
-            &profile,
-            serde_json::to_vec_pretty(&rig_profile(json!({
-                "device_key_path": origin_key,
-                "listen_addr": "127.0.0.1:0",
-                "peers": [{
-                    "name": "scripted", "public_key_hex": peer_pub, "verified": true,
-                    "address": peer.address().to_string(),
-                    "keepalive_interval_ms": T.as_millis() as u64,
-                    "default_deadline_ms": deadline_ms,
-                    "reconnect_grace_ms": reconnect_grace_ms,
-                    "max_in_flight": parking_capacity,
-                    "bind_identity": {"project_root": root, "session": "scripted-peer"}
-                }]
-            })))
-            .unwrap(),
-        )
-        .unwrap();
-        let config = json!({
-            "version": 1, "storage": {"backend": "sqlite"},
-            "modules": {"callosum": {
-                "program": crate::common::ckdev_callosum(), "env": {"FED_PROFILE": profile},
-                "reserved": true, "reserved_prefixes": ["fed:"]
-            }}
-        });
+        let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, params).await;
+        let module = format!("fed:{}:vector", keys.peer_fp);
+        let profile = keys.write_origin_profile(
+            &peer.address().to_string(),
+            json!({
+                "keepalive_interval_ms": T.as_millis() as u64,
+                "default_deadline_ms": deadline_ms,
+                "reconnect_grace_ms": reconnect_grace_ms,
+                "max_in_flight": parking_capacity,
+            }),
+        );
+        let config = callosum_daemon_config(&profile);
         let daemon = start_daemon(&subc, "fed-origin-14b", config.clone(), SETUP_TIMEOUT).await;
         let log = peer
             .wait_for("initial peer hello", |log| {
@@ -111,8 +88,8 @@ impl Fixture {
                 daemon,
                 config,
                 profile,
-                key_dir: keys,
-                peer_pub,
+                key_dir: keys.dir,
+                peer_pub: keys.peer_pub,
             },
             module,
             session,
@@ -154,10 +131,13 @@ impl Fixture {
         }
     }
 
-    async fn stop(self) -> (PathBuf, crate::common::OriginStore) {
+    /// Stop the origin and read its store. The rig is deleted once read; the
+    /// keys go with the rest of the fixture.
+    async fn stop(self) -> crate::common::OriginStore {
         let root = OriginRig::stop_retaining(self.origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
         let store = read_origin_store(&root);
-        (root, store)
+        let _ = std::fs::remove_dir_all(&root);
+        store
     }
 }
 
@@ -315,7 +295,7 @@ async fn origin_14b_6_ambiguous_settlement() {
         settled_anchor(&fixture.peer, fixture.session, &effect).await;
         effects.push(effect);
     }
-    let (_, store) = fixture.stop().await;
+    let store = fixture.stop().await;
     for effect in effects {
         assert_eq!(state_for(&store, &effect), "ambiguous");
     }
@@ -374,7 +354,7 @@ async fn origin_14b_11_peer_terminal_not_sent() {
     let log = next_call(&fixture.peer, "vector", 1).await;
     let effect = calls(&log, "vector")[0].2.clone();
     settled_anchor(&fixture.peer, fixture.session, &effect).await;
-    let (_, store) = fixture.stop().await;
+    let store = fixture.stop().await;
     assert_eq!(state_for(&store, &effect), "not_sent");
 }
 
@@ -472,10 +452,14 @@ async fn origin_14b_3_feature_downgrade() {
     fixture.peer.next_hello(downgraded.clone());
     fixture.peer.next_hello(downgraded);
     fixture.peer.drop_stream(fixture.session);
-    let _ = tokio::time::timeout(READ_TIMEOUT, pending)
+    let terminal = tokio::time::timeout(READ_TIMEOUT, pending)
         .await
         .expect("OC initial ledgered arm terminates")
         .unwrap();
+    // fed-wire §9: losing the session fails only the consumer arm of a
+    // ledgered effect, with `fed_partition` naming the effect.
+    assert_eq!(error_code(&terminal), "fed_partition");
+    assert_effect_suffix(&terminal);
     let log = fixture
         .peer
         .wait_for("feature-downgraded successor hello", |log| {
@@ -506,7 +490,7 @@ async fn origin_14b_3_feature_downgrade() {
             "downgraded session entered dispatch or recovery"
         );
     }
-    let (_, store) = fixture.stop().await;
+    let store = fixture.stop().await;
     assert!(
         matches!(state_for(&store, &effect).as_str(), "intent" | "sent"),
         "OS row settled during downgrade"
@@ -553,7 +537,7 @@ async fn origin_14b_9_ledgered_deadline() {
     assert!(
         matches!(&frame.header, FedHeader::Call { deadline_ms, .. } if *deadline_ms == (T * 2).as_millis() as u64)
     );
-    let (_, store) = fixture.stop().await;
+    let store = fixture.stop().await;
     assert!(matches!(
         state_for(&store, &call.2).as_str(),
         "intent" | "sent"
@@ -1265,7 +1249,7 @@ async fn assert_no_parked_writes(fixture: Fixture) {
         parked_call_count(&fixture.peer.log()) == 0,
         "OW parked calls wrote frames"
     );
-    let (_, store) = fixture.stop().await;
+    let store = fixture.stop().await;
     assert!(
         store.send_log.is_empty(),
         "OS parked calls created send-log rows: {:?}",
@@ -1356,7 +1340,7 @@ async fn origin_parked_capacity_full() {
         1,
         "OW only the call retaining the permit may be transmitted"
     );
-    let (_, store) = fixture.stop().await;
+    let store = fixture.stop().await;
     assert!(
         store.send_log.is_empty(),
         "OS pure calls must not create intent rows"
