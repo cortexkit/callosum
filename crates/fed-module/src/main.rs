@@ -1979,8 +1979,8 @@ mod tests {
         await_advertiser_shutdown(tokio::spawn(std::future::pending())).await;
         assert_eq!(
             start.elapsed(),
-            Duration::from_secs(3),
-            "mute advertiser deletion must be bounded"
+            fed_module::rdv_control::ADVERTISER_SHUTDOWN_TIMEOUT,
+            "mute advertiser deletion must be bounded by the teardown budget"
         );
     }
 
