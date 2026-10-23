@@ -1523,9 +1523,9 @@ fn shared_lease_files(
                     path.display()
                 ))
             })?;
-        match fs2::FileExt::try_lock_shared(&file) {
+        match file.try_lock_shared() {
             Ok(()) => handles.push(file),
-            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(std::fs::TryLockError::WouldBlock) => {
                 let name = path
                     .file_name()
                     .unwrap_or_else(|| path.as_os_str())
@@ -1534,7 +1534,7 @@ fn shared_lease_files(
                     "lease '{name}' is held by a daemon; stop it before trust export/import"
                 )));
             }
-            Err(error) => {
+            Err(std::fs::TryLockError::Error(error)) => {
                 return Err(trust_error(format!(
                     "acquire shared lease '{}': {error}",
                     path.display()

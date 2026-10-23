@@ -4267,7 +4267,8 @@ fn credential_writer(path: &Path) -> Result<fs::File, String> {
     let file = options
         .open(name)
         .map_err(|e| format!("credential writer lock: {e}"))?;
-    fs2::FileExt::lock_exclusive(&file).map_err(|e| format!("credential writer lock: {e}"))?;
+    file.lock()
+        .map_err(|e| format!("credential writer lock: {e}"))?;
     Ok(file)
 }
 
