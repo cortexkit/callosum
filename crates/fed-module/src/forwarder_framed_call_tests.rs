@@ -105,9 +105,10 @@ impl Rig {
     /// A forwarder over `catalog`. A ledgered rig has effects-v1 and the real
     /// ledger, so a mutating call that got past admission leaves a row.
     fn new(tag: &str, catalog: LocalCatalog, ledgered: bool) -> Self {
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"{\"ok\":true}".to_vec(),
-        )));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"{\"ok\":true}".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store(tag);
         let admission: Arc<dyn EffectAdmission> = if ledgered {
             Arc::new(LedgerAdmission::new(
@@ -351,7 +352,10 @@ async fn a_framed_call_without_a_local_catalog_is_not_accepted() {
     let peer = &profile.peers[0];
     // Before the first catalog.list answer no declaration is known, so a
     // framed call is refused rather than forwarded unchecked.
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+        body: Vec::new(),
+        binary: false,
+    }));
     let (store, dir) = temp_store("framed-no-catalog");
     let (forwarder, mut incoming) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
     let body = framed_body(br#"{"method":"chunk","params":{}}"#, b"x");
@@ -572,7 +576,7 @@ async fn the_module_receives_the_framed_body_with_flag_binary_on_the_request() {
             .expect("the call ends")
             .unwrap();
         assert!(
-            matches!(&outcome, DispatchOutcome::Response(bytes) if bytes == b"{}"),
+            matches!(&outcome, DispatchOutcome::Response { body, .. } if body == b"{}"),
             "seq {seq}: {outcome:?}"
         );
     }
