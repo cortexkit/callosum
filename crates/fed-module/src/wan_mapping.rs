@@ -49,6 +49,18 @@ const IGD_DISCOVERY_ATTEMPTS: u32 = 3;
 const IGD_DISCOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const IGD_MAPPING_DESCRIPTION: &str = "cortexkit-callosum";
 const GENERIC_MAPPING_SCAN_LIMIT: u32 = 128;
+/// Budget for reading the whole generic port-mapping list. Each row is its own
+/// SOAP request with its own [`SOAP_TIMEOUT`], so the list as a whole needs a
+/// larger budget than one request; with only one request's budget a router
+/// that answers each row promptly but holds a few dozen rows could never be
+/// listed. It stays capped so a slow router cannot use up the whole refresh.
+const GENERIC_MAPPING_LIST_TIMEOUT: Duration = Duration::from_secs(8);
+/// How far the wall clock may run ahead of the monotonic clock between two
+/// refreshes before the controller concludes the machine was asleep. The
+/// monotonic clock stops during sleep on macOS and Linux, so after a long
+/// sleep a lease deadline measured on it has not yet passed although the
+/// router has already dropped the mapping.
+const SUSPEND_DETECTION_THRESHOLD: Duration = Duration::from_secs(60);
 
 async fn soap_deadline<T>(
     operation: impl std::future::Future<Output = Result<T, String>>,
@@ -64,7 +76,6 @@ async fn soap_deadline<T>(
 pub enum MappingState {
     Unsupported,
     Mapped { external_port: u16 },
-    Renewing,
     Lost { reason: String, degraded: bool },
     Gated { reason: String },
     UnreachableFromProbeVantage { cached_until: u64 },
@@ -122,6 +133,16 @@ pub(crate) struct ProbeDiagnostic {
     connected: bool,
     preface_written: Option<bool>,
     reason: Option<String>,
+}
+
+impl ProbeDiagnostic {
+    /// Whether something at the mapped port accepted the rendezvous worker's
+    /// TCP connection. The worker connects, writes the probe preface and never
+    /// reads, so `connected` and `preface_written` both mean only that the port
+    /// accepted a connection. Neither says that this listener read the preface.
+    fn port_accepted(&self) -> bool {
+        self.connected || self.preface_written == Some(true)
+    }
 }
 
 #[async_trait]
@@ -186,6 +207,30 @@ fn windows_interface_binding_unavailable() -> Result<(), String> {
     Err("interface-bound rendezvous requests are unavailable: no safe Windows IP_UNICAST_IF API exists yet".to_string())
 }
 
+#[cfg(test)]
+type ParkedHook = Option<Box<dyn FnOnce() + Send>>;
+
+/// A test-only callback that blocking work runs before touching the disk or the
+/// store. Tests park it until an unrelated async task makes progress, which
+/// proves the work runs on the blocking pool and not on an async worker.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct BlockingHook(Arc<std::sync::Mutex<ParkedHook>>);
+
+#[cfg(test)]
+impl BlockingHook {
+    fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn run(&self) {
+        let hook = self.0.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// Uses a fresh interface-bound HTTPS connection for both address echo and
 /// reachability-probe requests, keeping Cloudflare's observed caller address on
 /// the same path as the mapping under test.
@@ -194,6 +239,8 @@ pub(crate) struct RendezvousAddressEcho<B = NativeSocketDeviceBinder> {
     credential_path: PathBuf,
     binder: B,
     tls_config: Arc<ClientConfig>,
+    #[cfg(test)]
+    blocking_hook: BlockingHook,
 }
 
 impl RendezvousAddressEcho {
@@ -230,6 +277,8 @@ where
             credential_path: credential_path.to_path_buf(),
             binder,
             tls_config: Arc::new(tls_config),
+            #[cfg(test)]
+            blocking_hook: BlockingHook::default(),
         })
     }
 
@@ -240,7 +289,19 @@ where
         path: &str,
         body: Bytes,
     ) -> Result<Bytes, String> {
-        let credential = load_credential(&self.credential_path)?;
+        // The credential is a file read (stat, permission check, read, parse).
+        // Run it on the blocking pool so a slow disk cannot stall the async
+        // worker that also drives the listener and the control socket.
+        let credential_path = self.credential_path.clone();
+        #[cfg(test)]
+        let blocking_hook = self.blocking_hook.clone();
+        let credential = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            blocking_hook.run();
+            load_credential(&credential_path)
+        })
+        .await
+        .map_err(|error| format!("rendezvous credential read failed: {error}"))??;
         let host = self
             .url
             .host_str()
@@ -400,8 +461,9 @@ where
 
 /// Domain tag for the network fingerprint. Version 1 also hashed the gateway's
 /// MAC address; version 2 drops it. Rows written under version 1 can never
-/// match a version 2 key, so they are simply never read again and age out
-/// within the 24-hour verdict TTL. No migration is needed.
+/// match a version 2 key, so they are never read again; once expired they are
+/// deleted with the other stale rows when a later verdict is stored (see
+/// `FedStore::wan_upsert_reachability_verdict`). No migration is needed.
 const NETWORK_FINGERPRINT_DOMAIN: &[u8] = b"cortexkit-wan-reachability-v2\0";
 
 /// Key under which a network's reachability verdict is cached: the bound
@@ -432,32 +494,71 @@ fn network_fingerprint(interface: &BoundInterface, echoed_ip: Ipv4Addr) -> [u8; 
     *hasher.finalize().as_bytes()
 }
 
+/// Per-network verdict cache. Both operations may touch SQLite, so they are
+/// async: the production store runs them on the blocking pool.
+#[async_trait]
 pub(crate) trait ReachabilityMemory: Send + Sync {
-    fn verdict(&self, fingerprint: &[u8; 32]) -> Result<Option<WanReachabilityVerdictRow>, String>;
-    fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String>;
+    async fn verdict(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<WanReachabilityVerdictRow>, String>;
+    async fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String>;
 }
 
 pub(crate) struct StoredReachabilityMemory {
     store: Arc<FedStore>,
+    #[cfg(test)]
+    blocking_hook: BlockingHook,
 }
 
 impl StoredReachabilityMemory {
     pub(crate) fn new(store: Arc<FedStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            #[cfg(test)]
+            blocking_hook: BlockingHook::default(),
+        }
+    }
+
+    /// Runs one store operation on the blocking pool. A store call waits on
+    /// the store's connection lock and on SQLite's own locks, and the mapping
+    /// refresh runs on the same async workers as the listener and the control
+    /// socket.
+    async fn off_async_worker<T, E, F>(&self, operation: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+        F: FnOnce(&FedStore) -> Result<T, E> + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        #[cfg(test)]
+        let blocking_hook = self.blocking_hook.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            blocking_hook.run();
+            operation(&store)
+        })
+        .await
+        .map_err(|error| format!("WAN reachability store task failed: {error}"))?
+        .map_err(|error| error.to_string())
     }
 }
 
+#[async_trait]
 impl ReachabilityMemory for StoredReachabilityMemory {
-    fn verdict(&self, fingerprint: &[u8; 32]) -> Result<Option<WanReachabilityVerdictRow>, String> {
-        self.store
-            .wan_reachability_verdict(fingerprint)
-            .map_err(|error| error.to_string())
+    async fn verdict(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<WanReachabilityVerdictRow>, String> {
+        let fingerprint = *fingerprint;
+        self.off_async_worker(move |store| store.wan_reachability_verdict(&fingerprint))
+            .await
     }
 
-    fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String> {
-        self.store
-            .wan_upsert_reachability_verdict(row)
-            .map_err(|error| error.to_string())
+    async fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String> {
+        let row = row.clone();
+        self.off_async_worker(move |store| store.wan_upsert_reachability_verdict(&row))
+            .await
     }
 }
 
@@ -472,9 +573,11 @@ pub(crate) trait IgdPortMapper: Send {
         lease: Duration,
     ) -> Result<u16, String>;
     async fn delete_tcp(&mut self, external_port: u16) -> Result<(), String>;
-    /// After a renewal moved to another port, delete the entry at the old port
-    /// if it is ours. Best effort: never fails.
-    async fn release_moved_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr);
+    /// Delete the entry at `external_port` only if the router lists it as
+    /// ours for `internal_addr`. Used whenever the gateway may no longer be the
+    /// one that holds our mapping: after a renewal moved ports, and after the
+    /// local address or network changed. Best effort: never fails.
+    async fn release_own_tcp(&mut self, external_port: u16, internal_addr: SocketAddr);
     /// Delete our other entries for `internal_addr`, keeping only
     /// `kept_external_port`. Best effort: never fails.
     async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr);
@@ -489,6 +592,9 @@ enum PreferredPortRefusal {
     /// `ConflictInMappingEntry`). Some routers return this even when the existing
     /// mapping is our own and we are only renewing its lease.
     Conflict(String),
+    /// The router accepts only permanent mappings (UPnP error 725,
+    /// `OnlyPermanentLeasesSupported`); the same request with lease 0 can work.
+    PermanentLeaseOnly(String),
     /// Any other refusal; reclaiming the port would not help.
     Other(String),
 }
@@ -497,6 +603,9 @@ impl std::fmt::Display for PreferredPortRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Conflict(message) => write!(f, "ConflictInMappingEntry: {message}"),
+            Self::PermanentLeaseOnly(message) => {
+                write!(f, "OnlyPermanentLeasesSupported: {message}")
+            }
             Self::Other(message) => f.write_str(message),
         }
     }
@@ -566,6 +675,10 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
             // igd-next maps SOAP error 718 (ConflictInMappingEntry) to `PortInUse`
             // in `common::parsing::convert_add_port_error`.
             igd_next::AddPortError::PortInUse => PreferredPortRefusal::Conflict(error.to_string()),
+            // And SOAP error 725 to `OnlyPermanentLeasesSupported`.
+            igd_next::AddPortError::OnlyPermanentLeasesSupported => {
+                PreferredPortRefusal::PermanentLeaseOnly(error.to_string())
+            }
             other => PreferredPortRefusal::Other(other.to_string()),
         })
     }
@@ -617,7 +730,7 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
     }
 
     async fn list_tcp_entries(&self) -> Result<Vec<ListedTcpEntry>, String> {
-        soap_deadline(async {
+        let listing = async {
             let mut entries = Vec::new();
             for index in 0..GENERIC_MAPPING_SCAN_LIMIT {
                 let entry =
@@ -639,8 +752,10 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
                 }
             }
             Ok(entries)
-        })
-        .await
+        };
+        timeout(GENERIC_MAPPING_LIST_TIMEOUT, listing)
+            .await
+            .map_err(|_| "IGD SOAP listing exceeded its total budget".to_string())?
     }
 }
 
@@ -664,42 +779,60 @@ fn maps_to_us(entry: &ListedTcpEntry, internal_addr: SocketAddr) -> bool {
 ///
 /// The list can still hold our entries from earlier processes or earlier
 /// renewals, at other external ports, until their leases expire. Those are not
-/// the lease we just set, so the row at the requested port wins. Only when no
+/// the lease we just set, so the row at the requested port wins. That row only
+/// has to be ours by [`is_own_entry`]: some routers misreport its internal
+/// port, and the router has just confirmed this exact port to us. Only when no
 /// such row is listed (a router that silently remapped the request) does the
-/// first row mapping to us count.
+/// first row mapping exactly to us count.
 fn pick_assigned_port(
     entries: &[ListedTcpEntry],
     internal_addr: SocketAddr,
     requested_external_port: u16,
 ) -> Option<u16> {
-    let mut ours = entries
+    let at_requested = entries.iter().any(|entry| {
+        entry.external_port == requested_external_port
+            && is_own_entry(&entry.internal_client, &entry.description, internal_addr)
+    });
+    if at_requested {
+        return Some(requested_external_port);
+    }
+    entries
         .iter()
-        .filter(|entry| maps_to_us(entry, internal_addr));
-    let first = ours.clone().next()?.external_port;
-    Some(
-        ours.find(|entry| entry.external_port == requested_external_port)
-            .map_or(first, |entry| entry.external_port),
-    )
+        .find(|entry| maps_to_us(entry, internal_addr))
+        .map(|entry| entry.external_port)
 }
 
 /// The external port the router actually assigned to our mapping of
 /// `internal_addr` after accepting `requested_external_port`.
+///
+/// When the list itself cannot be read (a transport error or a slow router),
+/// the router has still accepted the add, so the requested port is kept rather
+/// than deleted: on a renewal it is the live mapping. The reachability probe
+/// then checks it end to end. Only a list that was read and does not show our
+/// row counts as a failed verification, and that releases the requested port.
 async fn assigned_port<R: IgdRouterOps + ?Sized>(
     router: &R,
     internal_addr: SocketAddr,
     requested_external_port: u16,
     observed_entries: &mut Option<Vec<ListedTcpEntry>>,
 ) -> Result<u16, String> {
-    let result = router.list_tcp_entries().await.and_then(|entries| {
-        let port = pick_assigned_port(&entries, internal_addr, requested_external_port)
-            .ok_or_else(|| {
-                "IGD did not expose the assigned port for the requested mapping".to_string()
-            })?;
-        *observed_entries = Some(entries);
-        Ok(port)
-    });
+    let entries = match router.list_tcp_entries().await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::debug!(target: "wan-mapping",
+                "could not list mappings to confirm port {requested_external_port}; keeping it: {error}"
+            );
+            return Ok(requested_external_port);
+        }
+    };
+    let result =
+        pick_assigned_port(&entries, internal_addr, requested_external_port).ok_or_else(|| {
+            "IGD did not expose the assigned port for the requested mapping".to_string()
+        });
     if result.is_err() {
         let _ = router.remove_port(requested_external_port).await;
+    } else {
+        *observed_entries = Some(entries);
     }
     result
 }
@@ -772,8 +905,8 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
 ) -> Result<u16, String> {
     // Only a list from this successful mapping may be reused for its cleanup.
     *observed_entries = None;
-    let lease_seconds = lease.as_secs().try_into().unwrap_or(u32::MAX);
-    let refusal = match router
+    let mut lease_seconds = lease.as_secs().try_into().unwrap_or(u32::MAX);
+    let mut refusal = match router
         .add_port(requested_external_port, internal_addr, lease_seconds)
         .await
     {
@@ -788,6 +921,32 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         }
         Err(refusal) => refusal,
     };
+    if matches!(refusal, PreferredPortRefusal::PermanentLeaseOnly(_)) {
+        // Some routers accept only lease 0, a mapping that never expires on
+        // its own. That is still safe: this controller deletes the mapping on
+        // shutdown, on a network change and on an unreachable verdict, and the
+        // next process removes our leftovers after a crash. Every later request
+        // in this attempt uses lease 0 as well.
+        lease_seconds = 0;
+        refusal = match router
+            .add_port(requested_external_port, internal_addr, lease_seconds)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(target: "wan-mapping",
+                    "the router accepts only permanent mappings; mapped port {requested_external_port} without a lease"
+                );
+                return assigned_port(
+                    router,
+                    internal_addr,
+                    requested_external_port,
+                    observed_entries,
+                )
+                .await;
+            }
+            Err(refusal) => refusal,
+        };
+    }
     let reclaim_failure = match &refusal {
         PreferredPortRefusal::Conflict(_) => {
             match reclaim_own_entry(
@@ -808,7 +967,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
                 ReclaimOutcome::NotReclaimed(reason) => Some(reason),
             }
         }
-        PreferredPortRefusal::Other(_) => None,
+        PreferredPortRefusal::PermanentLeaseOnly(_) | PreferredPortRefusal::Other(_) => None,
     };
     let not_kept = match &reclaim_failure {
         Some(reason) => {
@@ -817,9 +976,22 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         None => format!("preferred port {requested_external_port} refused ({refusal})"),
     };
     match router.add_any_port(internal_addr, lease_seconds).await {
+        // Port 0 is not a mapping; a router that answers it has mapped nothing
+        // usable, and publishing it would only fail the probe.
+        Ok(0) => {
+            tracing::info!(target: "wan-mapping",
+                "lost the mapping: {not_kept}; router-assigned fallback returned port 0"
+            );
+            Err(format!(
+                "{not_kept}; router-assigned fallback returned port 0"
+            ))
+        }
         Ok(assigned) => {
-            tracing::info!(target: "wan-mapping", "moved to port {assigned}: {not_kept}");
-            Ok(assigned)
+            // Confirm the router's answer against its own list, as for the
+            // requested port, so a misreported port is never published.
+            let verified = assigned_port(router, internal_addr, assigned, observed_entries).await?;
+            tracing::info!(target: "wan-mapping", "moved to port {verified}: {not_kept}");
+            Ok(verified)
         }
         Err(assigned_error) => {
             tracing::info!(target: "wan-mapping",
@@ -832,12 +1004,14 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
     }
 }
 
-/// Delete the entry at `old_external_port` after a renewal moved our mapping to
-/// another port, so the router does not keep forwarding a port we no longer
-/// publish until its lease runs out. The entry is only deleted when it is ours
-/// by [`is_own_entry`]; anything else at that port is left alone. Failures are
-/// logged and otherwise ignored: the entry still expires with its lease.
-async fn release_moved_entry<R: IgdRouterOps + ?Sized>(
+/// Delete the entry at `old_external_port` when it is ours by
+/// [`is_own_entry`], and leave anything else at that port alone. Used after a
+/// renewal moved our mapping to another port, so the router does not keep
+/// forwarding a port we no longer publish, and after a local address or
+/// network change, when the remembered gateway address may now belong to a
+/// different router whose entry at that port is someone else's. Failures are
+/// logged and otherwise ignored: our entry still expires with its lease.
+async fn release_own_entry<R: IgdRouterOps + ?Sized>(
     router: &R,
     old_external_port: u16,
     internal_addr: SocketAddr,
@@ -998,11 +1172,11 @@ impl IgdPortMapper for NativeIgdPortMapper {
         .await
     }
 
-    async fn release_moved_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
+    async fn release_own_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
         if let Ok(gateway) = self.gateway() {
             let _ = timeout(
                 SOAP_TIMEOUT,
-                release_moved_entry(gateway, old_external_port, internal_addr),
+                release_own_entry(gateway, old_external_port, internal_addr),
             )
             .await;
         }
@@ -1074,6 +1248,31 @@ pub(crate) struct PortMappingController<C, E, M> {
     unix_origin_ms: u64,
     last_network_ips: Vec<IpAddr>,
     gateway_route_failing: bool,
+    /// A first mapping request in flight: the external port asked for and
+    /// the internal address it targets. The router may hold that mapping
+    /// before the request returns, so if the refresh budget cancels the
+    /// request, [`Self::shutdown`] deletes the requested port when the router
+    /// lists it as ours. A router-chosen fallback port is not known until the
+    /// request returns, so it is not covered and expires with its lease.
+    pending_mapping: Option<(u16, SocketAddr)>,
+    /// Reads the wall clock in Unix milliseconds. Compared with the monotonic
+    /// clock to notice that the machine slept; replaceable in tests.
+    wall_clock: WallClock,
+    wall_origin_ms: u64,
+    /// Total time the machine was found to have slept since construction. The
+    /// monotonic clock does not count it, so it is added back to Unix times.
+    slept: Duration,
+}
+
+type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 impl<C, E, M> PortMappingController<C, E, M>
@@ -1090,12 +1289,6 @@ where
         listen_port: u16,
         now: Instant,
     ) -> Self {
-        let unix_origin_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX);
         Self::new_with_unix_ms(
             client,
             echo,
@@ -1103,7 +1296,7 @@ where
             probe_watch,
             listen_port,
             now,
-            unix_origin_ms,
+            system_unix_ms(),
         )
     }
 
@@ -1116,6 +1309,8 @@ where
         now: Instant,
         unix_origin_ms: u64,
     ) -> Self {
+        let wall_clock: WallClock = Arc::new(system_unix_ms);
+        let wall_origin_ms = wall_clock();
         Self {
             client,
             echo,
@@ -1140,16 +1335,50 @@ where
             unix_origin_ms,
             last_network_ips: Vec::new(),
             gateway_route_failing: false,
+            pending_mapping: None,
+            wall_clock,
+            wall_origin_ms,
+            slept: Duration::ZERO,
         }
     }
 
     fn unix_ms(&self, now: Instant) -> u64 {
+        let awake = now.saturating_duration_since(self.monotonic_origin);
         self.unix_origin_ms.saturating_add(
-            now.saturating_duration_since(self.monotonic_origin)
+            (awake + self.slept)
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
         )
+    }
+
+    /// Notices that the machine slept since the last refresh: the wall clock
+    /// moved further than the monotonic clock plus the sleep already counted.
+    /// A lease deadline kept on the monotonic clock has then not passed yet,
+    /// although the router dropped the mapping while the machine slept, so a
+    /// held mapping is renewed and its address and reachability checked again
+    /// at once. A wall clock that jumps forward for another reason costs the
+    /// same single early renewal.
+    fn account_for_sleep(&mut self, now: Instant) {
+        let wall_elapsed =
+            Duration::from_millis((self.wall_clock)().saturating_sub(self.wall_origin_ms));
+        let counted = now.saturating_duration_since(self.monotonic_origin) + self.slept;
+        let gap = wall_elapsed.saturating_sub(counted);
+        if gap <= SUSPEND_DETECTION_THRESHOLD {
+            return;
+        }
+        self.slept += gap;
+        // The echo throttle is measured on the monotonic clock too; the real
+        // time since the last echo is at least the sleep.
+        self.last_echo_at = None;
+        if let Some(held) = self.held.as_mut() {
+            tracing::info!(target: "wan-mapping",
+                "the machine slept for about {} s; renewing the WAN mapping on port {} now",
+                gap.as_secs(),
+                held.external_port
+            );
+            held.renew_at = now;
+        }
     }
 
     pub(crate) fn state(&self) -> &MappingState {
@@ -1185,11 +1414,14 @@ where
     }
 
     async fn refresh_inner(&mut self, now: Instant, lan_ips: &[IpAddr]) -> MappingUpdate {
-        let Some(internal_ip) = lan_ips.iter().copied().find(IpAddr::is_ipv4) else {
+        self.account_for_sleep(now);
+        // Only the presence of an IPv4 address is checked here; the address
+        // to map is the one on the gateway's subnet, found by `gateway_lan_ip`.
+        if !lan_ips.iter().any(IpAddr::is_ipv4) {
             return self
                 .drop_stale_mapping(now, "no usable local LAN address")
                 .await;
-        };
+        }
         let mut network_ips = lan_ips.to_vec();
         network_ips.sort_unstable();
         network_ips.dedup();
@@ -1201,11 +1433,18 @@ where
             };
             let internal_addr = SocketAddr::new(internal_ip, self.listen_port);
             if held.internal_ip != internal_ip {
-                let old_port = held.external_port;
-                let _ = self.client.delete_tcp(old_port).await;
+                // The old mapping targets an address this host no longer
+                // uses on the gateway's subnet; delete it only if the router
+                // still lists it as ours.
+                self.client
+                    .release_own_tcp(
+                        held.external_port,
+                        SocketAddr::new(held.internal_ip, self.listen_port),
+                    )
+                    .await;
                 self.held = None;
                 self.echoed_ip = None;
-                return self.acquire(now, internal_addr, true, network_ips).await;
+                return self.acquire(now, true, network_ips).await;
             }
             if now < held.renew_at {
                 if matches!(self.state, MappingState::Gated { .. }) && now >= self.echo_retry_at {
@@ -1213,7 +1452,7 @@ where
                 }
                 return MappingUpdate::UNCHANGED;
             }
-            self.state = MappingState::Renewing;
+            let was_mapped = matches!(self.state, MappingState::Mapped { .. });
             let requested_port = held.external_port;
             return match self
                 .client
@@ -1224,7 +1463,7 @@ where
                     let port_changed = external_port != requested_port;
                     if port_changed {
                         self.client
-                            .release_moved_tcp(requested_port, internal_addr)
+                            .release_own_tcp(requested_port, internal_addr)
                             .await;
                     }
                     self.held = Some(HeldMapping {
@@ -1233,6 +1472,14 @@ where
                         renew_at: now + MAPPING_RENEW_AFTER,
                     });
                     self.ever_held = true;
+                    if !port_changed && was_mapped && self.echo_throttled(now) {
+                        // The same port was renewed and its address and
+                        // reachability were verified less than a minute ago
+                        // (a gated echo retry just before the renewal). Keep
+                        // publishing it rather than withdrawing a verified
+                        // candidate only because the echo is rate limited.
+                        return MappingUpdate::UNCHANGED;
+                    }
                     let echo_update = self.refresh_echo(now).await;
                     MappingUpdate {
                         candidate_changed: port_changed || echo_update.candidate_changed,
@@ -1252,13 +1499,7 @@ where
         if now < self.retry_at && !network_changed {
             return MappingUpdate::UNCHANGED;
         }
-        self.acquire(
-            now,
-            SocketAddr::new(internal_ip, self.listen_port),
-            false,
-            network_ips,
-        )
-        .await
+        self.acquire(now, false, network_ips).await
     }
 
     async fn gateway_lan_ip(&mut self, lan_ips: &[IpAddr]) -> Result<IpAddr, String> {
@@ -1273,7 +1514,6 @@ where
     async fn acquire(
         &mut self,
         now: Instant,
-        internal_addr: SocketAddr,
         replaced_mapping: bool,
         network_ips: Vec<IpAddr>,
     ) -> MappingUpdate {
@@ -1330,7 +1570,7 @@ where
         self.discovery_failing = false;
         self.failed_discovery_lan_ips = None;
         let internal_addr = match self.gateway_lan_ip(&network_ips).await {
-            Ok(ip) => SocketAddr::new(ip, internal_addr.port()),
+            Ok(ip) => SocketAddr::new(ip, self.listen_port),
             Err(reason) => {
                 if self.gateway_route_failing {
                     tracing::debug!(target: "wan-mapping", "refusing WAN mapping: {reason}");
@@ -1344,11 +1584,50 @@ where
         };
         self.gateway_route_failing = false;
         self.last_network_ips = network_ips;
-        match self
+        // While the last verdict says this network is unreachable, look at the
+        // public address before touching the router. If the cached negative
+        // verdict for that address is still live, a new mapping would only be
+        // deleted again without probing, so none is requested.
+        let pre_observed = if self.last_verdict.is_some_and(|report| {
+            report.verdict == WanReachabilityVerdict::UnreachableFromProbeVantage
+        }) {
+            if let Some(last) = self
+                .last_echo_at
+                .filter(|last| now.saturating_duration_since(*last) < ECHO_MIN_INTERVAL)
+            {
+                self.retry_at = last + ECHO_MIN_INTERVAL;
+                return MappingUpdate::UNCHANGED;
+            }
+            let previous = self.echoed_ip;
+            match self.observe_public_ip(now).await {
+                Ok((interface, observed_ip)) => {
+                    let fingerprint = network_fingerprint(&interface, observed_ip);
+                    let stored = self.lookup_verdict(&fingerprint).await;
+                    if let Some(cached_until) =
+                        self.live_negative_until(&fingerprint, stored.as_ref(), self.unix_ms(now))
+                    {
+                        return self
+                            .mark_unreachable(now, previous, cached_until, false)
+                            .await;
+                    }
+                    Some((interface, observed_ip))
+                }
+                Err(reason) => {
+                    let update = self.gate_echo(now, previous, reason);
+                    self.retry_at = self.echo_retry_at;
+                    return update;
+                }
+            }
+        } else {
+            None
+        };
+        self.pending_mapping = Some((self.listen_port, internal_addr));
+        let mapped = self
             .client
             .map_tcp(self.listen_port, internal_addr, MAPPING_LEASE)
-            .await
-        {
+            .await;
+        self.pending_mapping = None;
+        match mapped {
             Ok(external_port) => {
                 self.held = Some(HeldMapping {
                     internal_ip: internal_addr.ip(),
@@ -1371,7 +1650,15 @@ where
                 }
                 self.retry_at = now;
                 self.ever_held = true;
-                let update = self.refresh_echo(now).await;
+                // An address observed just before mapping is reused rather
+                // than echoed again within the echo rate limit.
+                let update = match pre_observed {
+                    Some((interface, observed_ip)) => {
+                        self.verify_reachability(now, None, interface, observed_ip)
+                            .await
+                    }
+                    None => self.refresh_echo(now).await,
+                };
                 MappingUpdate {
                     candidate_changed: update.candidate_changed || replaced_mapping,
                     withdraw_immediately: update.withdraw_immediately
@@ -1379,10 +1666,11 @@ where
                 }
             }
             Err(error) => {
-                self.retry_at = now + MAPPING_RETRY_AFTER;
                 if self.ever_held || replaced_mapping {
+                    // `withdraw` starts the lost-mapping backoff.
                     self.withdraw(now, format!("mapping request failed: {error}"))
                 } else {
+                    self.retry_at = now + MAPPING_RETRY_AFTER;
                     self.state = MappingState::Unsupported;
                     MappingUpdate::UNCHANGED
                 }
@@ -1414,11 +1702,67 @@ where
         }
     }
 
-    async fn refresh_echo(&mut self, now: Instant) -> MappingUpdate {
-        if self
-            .last_echo_at
+    fn echo_throttled(&self, now: Instant) -> bool {
+        self.last_echo_at
             .is_some_and(|last| now.saturating_duration_since(last) < ECHO_MIN_INTERVAL)
-        {
+    }
+
+    /// One address echo over the gateway's interface. Counts against the echo
+    /// rate limit whether or not it succeeds.
+    async fn observe_public_ip(
+        &mut self,
+        now: Instant,
+    ) -> Result<(BoundInterface, Ipv4Addr), String> {
+        self.last_echo_at = Some(now);
+        let interface: BoundInterface = self.client.bound_interface().await?;
+        let observed = self
+            .echo
+            .observe(&interface)
+            .await
+            .map_err(|error| format!("echo unavailable: {error}"))?;
+        match observed {
+            IpAddr::V4(ip) if is_global_unicast(IpAddr::V4(ip)) => Ok((interface, ip)),
+            ip => Err(format!("echo returned unusable address {ip}")),
+        }
+    }
+
+    async fn lookup_verdict(&self, fingerprint: &[u8; 32]) -> Option<WanReachabilityVerdictRow> {
+        match self.memory.verdict(fingerprint).await {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}");
+                None
+            }
+        }
+    }
+
+    /// The Unix time until which a stored negative verdict for `fingerprint`
+    /// is still trusted, if it is trusted at all at `unix_ms`.
+    fn live_negative_until(
+        &self,
+        fingerprint: &[u8; 32],
+        stored: Option<&WanReachabilityVerdictRow>,
+        unix_ms: u64,
+    ) -> Option<u64> {
+        let row = stored?;
+        if row.verdict != WanReachabilityVerdict::UnreachableFromProbeVantage {
+            return None;
+        }
+        // A persisted miss is not yet confirmed in this process. Bound
+        // its trust from startup, so old long-lived rows recover promptly.
+        let cached_until = if self.consecutive_probe_misses.contains_key(fingerprint) {
+            row.expires_unix_ms
+        } else {
+            row.expires_unix_ms.min(
+                self.unix_origin_ms
+                    .saturating_add(NETWORK_NEGATIVE_INITIAL_TTL.as_millis() as u64),
+            )
+        };
+        (cached_until > unix_ms).then_some(cached_until)
+    }
+
+    async fn refresh_echo(&mut self, now: Instant) -> MappingUpdate {
+        if self.echo_throttled(now) {
             let withdrew = self.echoed_ip.is_some();
             self.echo_retry_at = self
                 .last_echo_at
@@ -1433,26 +1777,12 @@ where
                 withdraw_immediately: withdrew,
             };
         }
-        self.last_echo_at = Some(now);
         let previous = self.echoed_ip;
-        let interface = match self.client.bound_interface().await {
-            Ok(interface) => interface,
-            Err(reason) => return self.gate_echo(now, previous, reason),
-        };
-        let observed = self
-            .echo
-            .observe(&interface)
-            .await
-            .map_err(|error| format!("echo unavailable: {error}"));
-        match observed {
-            Ok(IpAddr::V4(ip)) if is_global_unicast(IpAddr::V4(ip)) => {
-                self.verify_reachability(now, previous, interface, ip).await
+        match self.observe_public_ip(now).await {
+            Ok((interface, observed_ip)) => {
+                self.verify_reachability(now, previous, interface, observed_ip)
+                    .await
             }
-            Ok(ip) => self.gate_echo(
-                now,
-                previous,
-                format!("echo returned unusable address {ip}"),
-            ),
             Err(reason) => self.gate_echo(now, previous, reason),
         }
     }
@@ -1466,46 +1796,33 @@ where
     ) -> MappingUpdate {
         let unix_ms = self.unix_ms(now);
         let fingerprint = network_fingerprint(&interface, observed_ip);
-        let stored_verdict = match self.memory.verdict(&fingerprint) {
-            Ok(row) => row,
-            Err(error) => {
-                tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}");
-                None
-            }
-        };
-        if let Some(row) = &stored_verdict {
-            if row.verdict == WanReachabilityVerdict::UnreachableFromProbeVantage {
-                // A persisted miss is not yet confirmed in this process. Bound
-                // its trust from startup, so old long-lived rows recover promptly.
-                let cached_until = if self.consecutive_probe_misses.contains_key(&fingerprint) {
-                    row.expires_unix_ms
-                } else {
-                    row.expires_unix_ms.min(
-                        self.unix_origin_ms
-                            .saturating_add(NETWORK_NEGATIVE_INITIAL_TTL.as_millis() as u64),
-                    )
-                };
-                if cached_until > unix_ms {
-                    return self
-                        .mark_unreachable(now, previous, cached_until, false)
-                        .await;
-                }
-            }
+        let stored_verdict = self.lookup_verdict(&fingerprint).await;
+        if let Some(cached_until) =
+            self.live_negative_until(&fingerprint, stored_verdict.as_ref(), unix_ms)
+        {
+            return self
+                .mark_unreachable(now, previous, cached_until, false)
+                .await;
         }
 
         let mut nonce = [0u8; PROBE_NONCE_BYTES];
         rand::rng().fill(&mut nonce);
-        let receiver = match self.probe_watch.arm(nonce, now) {
-            Ok(receiver) => receiver,
+        // Dropping the arm ends the attribution window, so the listener's slot
+        // is freed even when the refresh budget cancels this future mid-probe.
+        let mut armed = match self.probe_watch.arm(nonce, now) {
+            Ok(armed) => armed,
             Err(reason) => return self.gate_echo(now, previous, reason),
         };
         let external_port = self.held.as_ref().expect("mapping is held").external_port;
         let (diagnostic, knock) = tokio::join!(
             self.echo.probe(&interface, external_port, nonce),
-            timeout(PROBE_WINDOW, receiver),
+            timeout(PROBE_WINDOW, &mut armed),
         );
-        self.probe_watch.disarm(&nonce);
+        drop(armed);
         let probe_failed = diagnostic.is_err();
+        let port_accepted = diagnostic
+            .as_ref()
+            .is_ok_and(ProbeDiagnostic::port_accepted);
         match diagnostic {
             Ok(diagnostic) => tracing::debug!(target: "wan-mapping",
                 "WAN reachability worker diagnostic: connected={}, preface_written={:?}, reason={:?}",
@@ -1524,6 +1841,20 @@ where
                 now,
                 previous,
                 "reachability probe request unavailable".into(),
+            );
+        }
+        if !knocked && port_accepted {
+            // The worker's connection reached something at the mapped port,
+            // but this listener did not attribute the preface: it was busy
+            // (its half-open slots full) or dropped the connection unread.
+            // That says nothing about whether the network is reachable, so
+            // no negative verdict is stored and the mapping is kept; the
+            // probe is retried on the gated-echo backoff.
+            self.last_verdict = None;
+            return self.gate_echo(
+                now,
+                previous,
+                "reachability probe reached the port but was not attributed".into(),
             );
         }
         let prior_misses = self.consecutive_probe_misses.get(&fingerprint).copied();
@@ -1609,7 +1940,7 @@ where
             verified_unix_ms: unix_ms,
             expires_unix_ms,
         };
-        if let Err(error) = self.memory.record(&row) {
+        if let Err(error) = self.memory.record(&row).await {
             tracing::debug!(target: "wan-mapping", "could not store WAN reachability verdict: {error}");
         }
 
@@ -1674,7 +2005,15 @@ where
         let Some(held) = self.held.take() else {
             return MappingUpdate::UNCHANGED;
         };
-        let _ = self.client.delete_tcp(held.external_port).await;
+        // The gateway that holds the mapping may no longer be on-link: the
+        // remembered gateway address can now belong to another network's
+        // router, so delete only an entry that router lists as ours.
+        self.client
+            .release_own_tcp(
+                held.external_port,
+                SocketAddr::new(held.internal_ip, self.listen_port),
+            )
+            .await;
         self.withdraw(now, reason.to_string())
     }
 
@@ -1697,14 +2036,19 @@ where
     }
 
     pub(crate) async fn shutdown(&mut self) {
-        let Some(held) = self.held.take() else {
-            return;
+        let held = self.held.take();
+        let pending = self.pending_mapping.take();
+        let client = &mut self.client;
+        let release = async move {
+            if let Some(held) = held {
+                let _ = client.delete_tcp(held.external_port).await;
+            } else if let Some((external_port, internal_addr)) = pending {
+                // The request was cut off before the router's answer was
+                // known; delete the entry only if the router lists it as ours.
+                client.release_own_tcp(external_port, internal_addr).await;
+            }
         };
-        let _ = timeout(
-            MAPPING_SHUTDOWN_TIMEOUT,
-            self.client.delete_tcp(held.external_port),
-        )
-        .await;
+        let _ = timeout(MAPPING_SHUTDOWN_TIMEOUT, release).await;
     }
 }
 #[cfg(test)]
@@ -1735,6 +2079,9 @@ mod tests {
         bound_interface: Result<BoundInterface, String>,
         requested: Vec<(u16, SocketAddr)>,
         deleted: Vec<u16>,
+        /// Ownership-checked releases: the port and the internal address it
+        /// must belong to.
+        released: Vec<(u16, SocketAddr)>,
         discover_calls: u32,
         external_ip_calls: u32,
         mapping_entries: Option<Vec<ListedTcpEntry>>,
@@ -1742,6 +2089,8 @@ mod tests {
         /// scripted router instead of answering from `mappings`.
         router: Option<FakeRouter>,
         mute_external_ip: bool,
+        /// Never answer a mapping request, like a router that parks the reply.
+        mute_map: bool,
     }
 
     /// A scripted router for `map_tcp_keeping_port`. Unscripted adds succeed.
@@ -1761,6 +2110,11 @@ mod tests {
         listed: Mutex<Vec<ListedTcpEntry>>,
         list_error: Option<String>,
         list_calls: Mutex<u32>,
+        /// Every add request: the external port and the lease in seconds.
+        add_leases: Mutex<Vec<(u16, u32)>>,
+        /// Accept adds without listing them, like a router whose list does not
+        /// show the mapping it just created.
+        unlisted_adds: bool,
     }
 
     impl FakeRouter {
@@ -1778,6 +2132,8 @@ mod tests {
                 listed: Mutex::new(listed.into_iter().collect()),
                 list_error: None,
                 list_calls: Mutex::new(0),
+                add_leases: Mutex::new(Vec::new()),
+                unlisted_adds: false,
             }
         }
 
@@ -1800,6 +2156,9 @@ mod tests {
         }
 
         fn list_ours(&self, external_port: u16, internal_addr: SocketAddr) {
+            if self.unlisted_adds {
+                return;
+            }
             let mut listed = self.listed.lock().unwrap();
             listed.retain(|entry| entry.external_port != external_port);
             listed.push(ListedTcpEntry {
@@ -1817,9 +2176,13 @@ mod tests {
             &self,
             external_port: u16,
             internal_addr: SocketAddr,
-            _lease_seconds: u32,
+            lease_seconds: u32,
         ) -> Result<(), PreferredPortRefusal> {
             self.added.lock().unwrap().push(external_port);
+            self.add_leases
+                .lock()
+                .unwrap()
+                .push((external_port, lease_seconds));
             let result = self
                 .add_results
                 .lock()
@@ -1881,11 +2244,13 @@ mod tests {
                 bound_interface: Ok(interface()),
                 requested: Vec::new(),
                 deleted: Vec::new(),
+                released: Vec::new(),
                 discover_calls: 0,
                 external_ip_calls: 0,
                 mapping_entries: None,
                 router: None,
                 mute_external_ip: false,
+                mute_map: false,
             }
         }
     }
@@ -1905,6 +2270,9 @@ mod tests {
         ) -> Result<u16, String> {
             self.requested
                 .push((requested_external_port, internal_addr));
+            if self.mute_map {
+                std::future::pending::<()>().await;
+            }
             if let Some(router) = self.router.as_ref() {
                 return map_tcp_keeping_port(
                     router,
@@ -1925,9 +2293,10 @@ mod tests {
             Ok(())
         }
 
-        async fn release_moved_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
+        async fn release_own_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
+            self.released.push((old_external_port, internal_addr));
             if let Some(router) = self.router.as_ref() {
-                release_moved_entry(router, old_external_port, internal_addr).await;
+                release_own_entry(router, old_external_port, internal_addr).await;
             }
         }
 
@@ -1965,6 +2334,11 @@ mod tests {
         probes: Mutex<Vec<(BoundInterface, u16, [u8; PROBE_NONCE_BYTES])>>,
         watch: ProbeWatch,
         probe_errors: Mutex<VecDeque<String>>,
+        /// Per probe: whether the worker reports that the port accepted its
+        /// connection although no knock reached the listener.
+        accepted_without_knock: Mutex<VecDeque<bool>>,
+        /// Per probe: how long the worker takes to answer.
+        probe_delays: Mutex<VecDeque<Duration>>,
     }
 
     impl FakeEcho {
@@ -1979,6 +2353,8 @@ mod tests {
                 probes: Mutex::new(Vec::new()),
                 watch,
                 probe_errors: Mutex::new(VecDeque::new()),
+                accepted_without_knock: Mutex::new(VecDeque::new()),
+                probe_delays: Mutex::new(VecDeque::new()),
             }
         }
 
@@ -2032,9 +2408,22 @@ mod tests {
             if let Some(error) = self.probe_errors.lock().unwrap().pop_front() {
                 return Err(error);
             }
+            let delay = self.probe_delays.lock().unwrap().pop_front();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            // The worker only reports a connection when something at the port
+            // accepted it; a plain miss is a refused or unanswered connect.
+            let accepted = knock
+                || self
+                    .accepted_without_knock
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(false);
             Ok(ProbeDiagnostic {
-                connected: true,
-                preface_written: Some(knock),
+                connected: accepted,
+                preface_written: Some(accepted),
                 reason: None,
             })
         }
@@ -2188,10 +2577,13 @@ mod tests {
         assert!(mapping.candidate().is_some());
     }
 
+    // A router that accepted the add but whose list, read successfully, does
+    // not show the mapping: the add is undone. (A list that cannot be read at
+    // all keeps the port instead; see the hardening tests.)
     #[tokio::test]
     async fn failed_assigned_port_verification_cleans_new_mapping() {
         let mut router = FakeRouter::listing([]);
-        router.list_error = Some("SOAP transport failed".into());
+        router.unlisted_adds = true;
         let result = map_tcp_keeping_port(
             &router,
             7841,
@@ -2326,8 +2718,9 @@ mod tests {
         assert!(matches!(mapping.state(), MappingState::Lost { .. }));
     }
 
+    #[async_trait]
     impl ReachabilityMemory for FakeMemory {
-        fn verdict(
+        async fn verdict(
             &self,
             fingerprint: &[u8; 32],
         ) -> Result<Option<WanReachabilityVerdictRow>, String> {
@@ -2335,7 +2728,7 @@ mod tests {
             Ok(self.rows.lock().unwrap().get(fingerprint).cloned())
         }
 
-        fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String> {
+        async fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String> {
             self.rows
                 .lock()
                 .unwrap()
@@ -2458,7 +2851,13 @@ mod tests {
         mapping
             .refresh(now + Duration::from_secs(60), &[ip([192, 168, 3, 9])])
             .await;
-        assert_eq!(mapping.client.deleted, vec![7841]);
+        // The old mapping is deleted only after the router confirms it is ours
+        // for the old address.
+        assert!(mapping.client.deleted.is_empty());
+        assert_eq!(
+            mapping.client.released,
+            vec![(7841, "192.168.3.4:7841".parse().unwrap())]
+        );
         assert_eq!(
             mapping.client.requested[1].1,
             "192.168.3.9:7841".parse().unwrap()
@@ -3063,8 +3462,11 @@ mod tests {
     ) -> WanReachabilityVerdictRow {
         let row = mapping
             .memory
-            .verdict(&default_fingerprint())
+            .rows
+            .lock()
             .unwrap()
+            .get(&default_fingerprint())
+            .cloned()
             .unwrap();
         assert_eq!(
             row.verdict,
@@ -3799,4 +4201,7 @@ mod tests {
         );
         std::fs::remove_dir_all(root).ok();
     }
+
+    // Regression tests for the mapping lifecycle's failure and cost edges.
+    mod hardening;
 }
