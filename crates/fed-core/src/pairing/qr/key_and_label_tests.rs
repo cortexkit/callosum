@@ -22,7 +22,9 @@ fn a_scan_with_a_small_order_computer_key_is_refused() {
     for small_order in [[0u8; 32], ORDER_EIGHT_POINT] {
         // The encoder writes whatever key it is given, which is what a
         // hostile or broken QR generator would do.
-        let scan = payload_with_key(PublicKey(small_order)).encode().unwrap();
+        let scan = payload_with_key(PublicKey::from_bytes_unchecked(small_order))
+            .encode()
+            .unwrap();
         assert_eq!(
             QrPayload::parse(&scan, now).err(),
             Some(QrError::SmallOrderKey),

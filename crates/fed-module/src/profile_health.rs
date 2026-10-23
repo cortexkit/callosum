@@ -617,7 +617,11 @@ mod tests {
         let boot = br#"{"device_key_path":"key","expose_profiles":{"unique_boot_unused_profile":{"expose":[]}},"peers":[]}"#;
         let edited = br#"{"device_key_path":"key","expose_profiles":{"unique_boot_unused_profile":{"expose":[]},"unique_reload_unused_profile":{"expose":[]}},"peers":[]}"#;
         let (path, now) = temp_profile("unused-logs", boot);
-        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            boot,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         let applier = Arc::new(TestApplier(Mutex::new(true)));
         gauge.install_applier(applier);
         gauge.check_at(now);
@@ -648,7 +652,11 @@ mod tests {
         let edited = br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[{"module":"stub","tool":"read"}]}},"peers":[]}"#;
         let refused = br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[{"module":"claustrum","tool":"read"}]}},"peers":[]}"#;
         let (path, now) = temp_profile("exposure-deferral", boot);
-        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            boot,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         let applier = Arc::new(TestApplier(Mutex::new(false)));
         gauge.install_applier(Arc::clone(&applier) as Arc<dyn ExposureApplier>);
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
@@ -687,7 +695,11 @@ mod tests {
         let edited =
             br#"{"device_key_path":"key","expose_profiles":{"new":{"expose":[]}},"peers":[]}"#;
         let (path, now) = temp_profile("fatal-restart", boot);
-        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            boot,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         gauge.install_applier(Arc::new(FatalApplier));
         std::fs::write(&path, edited).unwrap();
         assert!(
@@ -715,7 +727,11 @@ mod tests {
         let edited =
             br#"{"device_key_path":"key","expose_profiles":{"new":{"expose":[]}},"peers":[]}"#;
         let (path, now) = temp_profile("fatal-restore", boot);
-        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            boot,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         gauge.install_applier(Arc::new(FatalApplier));
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
         std::fs::write(&path, edited).unwrap();
@@ -738,7 +754,11 @@ mod tests {
     fn unmodified_profile_reports_current() {
         let bytes = br#"{"device_key_path":"key","peers":[]}"#;
         let (path, now) = temp_profile("current", bytes);
-        let gauge = ProfileHealthGauge::new(path.clone(), bytes, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            bytes,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
 
         let report = gauge.check_at(now);
         assert_eq!(report.status, ProfileHealthStatus::Current);
@@ -763,7 +783,11 @@ mod tests {
         let edited =
             br#"{"device_key_path":"key","expose_profiles":{"new":{"expose":[]}},"peers":[]}"#;
         let (path, _) = temp_profile("autonomous-reload", boot);
-        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            boot,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         let applier = Arc::new(CountingApplier(AtomicU64::new(0)));
         gauge.install_applier(Arc::clone(&applier) as Arc<dyn ExposureApplier>);
         std::fs::write(&path, edited).unwrap();
@@ -782,7 +806,11 @@ mod tests {
         let original = br#"{"device_key_path":"key","peers":[]}"#;
         let changed = br#"{"device_key_path":"key","mdns_advertise":false,"peers":[]}"#;
         let (path, now) = temp_profile("knob-drift", original);
-        let gauge = ProfileHealthGauge::new(path.clone(), original, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            original,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         let applier = Arc::new(CountingApplier(AtomicU64::new(0)));
         gauge.install_applier(Arc::clone(&applier) as Arc<dyn ExposureApplier>);
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
@@ -801,7 +829,9 @@ mod tests {
             r#"{{"device_key_path":"key","peers":[{{"name":"phone","public_key_hex":"{}","bind_identity":{{"project_root":".","session":"paired"}}}}]}}"#,
             "22".repeat(32)
         );
-        let parse = |raw: &str| Profile::parse(raw, PublicKey([0; 32])).unwrap();
+        let parse = |raw: &str| {
+            Profile::parse(raw, PublicKey::try_from_bytes([0x5a; 32]).unwrap()).unwrap()
+        };
         assert!(same_non_exposure(&parse(empty), &parse(&configured)));
         assert!(same_non_exposure(&parse(&configured), &parse(empty)));
         assert!(!same_non_exposure(
@@ -819,7 +849,11 @@ mod tests {
         let original = br#"{"device_key_path":"key","peers":[]}"#;
         let changed = br#"{"device_key_path":"key","listen_addr":"127.0.0.1:3000","peers":[]}"#;
         let (path, now) = temp_profile("drifted", original);
-        let gauge = ProfileHealthGauge::new(path.clone(), original, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            original,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
         std::fs::write(&path, changed).unwrap();
 
@@ -836,7 +870,11 @@ mod tests {
     fn identical_rewrite_reports_current_not_drifted() {
         let bytes = br#"{"device_key_path":"key","peers":[]}"#;
         let (path, now) = temp_profile("identical-rewrite", bytes);
-        let gauge = ProfileHealthGauge::new(path.clone(), bytes, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            bytes,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
         std::fs::write(&path, bytes).unwrap();
 
@@ -852,7 +890,11 @@ mod tests {
         let original = br#"{"device_key_path":"key","peers":[]}"#;
         let changed = br#"{"device_key_path":"key","listen_addr":"127.0.0.1:3000","peers":[]}"#;
         let (path, now) = temp_profile("edit-revert", original);
-        let gauge = ProfileHealthGauge::new(path.clone(), original, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            original,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
         std::fs::write(&path, changed).unwrap();
         std::fs::write(&path, original).unwrap();
@@ -868,7 +910,11 @@ mod tests {
     fn unreadable_profile_is_distinct_from_drifted() {
         let bytes = br#"{"device_key_path":"key","peers":[]}"#;
         let (path, now) = temp_profile("unreadable", bytes);
-        let gauge = ProfileHealthGauge::new(path.clone(), bytes, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            bytes,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
         std::fs::remove_file(&path).unwrap();
 
@@ -884,7 +930,11 @@ mod tests {
         let original = br#"{"device_key_path":"key","peers":[]}"#;
         let changed = br#"{"device_key_path":"key","listen_addr":"127.0.0.1:3000","peers":[]}"#;
         let (path, now) = temp_profile("cache", original);
-        let gauge = ProfileHealthGauge::new(path.clone(), original, PublicKey([0; 32]));
+        let gauge = ProfileHealthGauge::new(
+            path.clone(),
+            original,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
         std::fs::write(&path, changed).unwrap();
 

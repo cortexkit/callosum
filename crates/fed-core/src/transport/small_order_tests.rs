@@ -111,7 +111,7 @@ fn claimed_static_message1(
     .unwrap()
     .local_private_key(&[0x11; KEY_LEN])
     .unwrap()
-    .remote_public_key(&responder.0)
+    .remote_public_key(responder.as_bytes())
     .unwrap();
     if let Some(psk) = psk {
         builder = builder.psk(1, psk).unwrap();
@@ -135,7 +135,7 @@ fn honest_initiator(
         .unwrap()
         .local_private_key(initiator.private_bytes())
         .unwrap()
-        .remote_public_key(&responder.0)
+        .remote_public_key(responder.as_bytes())
         .unwrap();
     if let Some(psk) = psk {
         builder = builder.psk(1, psk).unwrap();
@@ -158,7 +158,12 @@ async fn respond_refuses_a_small_order_initiator_even_when_pinned() {
 
         // The key is pinned on purpose: refusal must not depend on the pin
         // set happening not to contain it.
-        let result = respond(&mut server, &local, &[PublicKey(claimed)]).await;
+        let result = respond(
+            &mut server,
+            &local,
+            &[PublicKey::from_bytes_unchecked(claimed)],
+        )
+        .await;
         match result {
             Err(TransportError::Noise(message)) if message.contains("small-order") => {}
             Err(other) => panic!("small-order initiator refused for the wrong reason: {other:?}"),
@@ -211,7 +216,7 @@ fn plain_ik_trial_refuses_a_small_order_static_even_when_pinned() {
     let local = DeviceKeypair::generate().unwrap();
     for claimed in SMALL_ORDER_SAMPLES {
         let message1 = claimed_static_message1(NOISE_PATTERN, local.public(), claimed, None);
-        let pinned = [PublicKey(claimed)];
+        let pinned = [PublicKey::from_bytes_unchecked(claimed)];
         assert!(
             matches!(
                 plain_ik_trial(&message1, &local, &pinned).unwrap(),

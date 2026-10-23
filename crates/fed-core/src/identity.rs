@@ -8,7 +8,7 @@ use std::{
 };
 
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use rand::random;
 use sha2::{Digest, Sha256};
 
@@ -34,8 +34,12 @@ pub const MACHINE_ID_LEN: usize = 16;
 const CLOUD_KEY_UPGRADE_HINT: &str = "ck callosum key upgrade <device-key-path>";
 
 /// A peer's authoritative identity: its 32-byte X25519 static public key.
+///
+/// The bytes are private so that every key built from outside input passes
+/// through [`PublicKey::from_hex`] or [`PublicKey::try_from_bytes`], which
+/// refuse small-order points; read them back with [`PublicKey::as_bytes`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PublicKey(pub [u8; KEY_LEN]);
+pub struct PublicKey([u8; KEY_LEN]);
 
 impl PublicKey {
     /// Parse from the profile's 64-hex-char encoding.
@@ -62,6 +66,18 @@ impl PublicKey {
 
     pub fn to_hex(self) -> String {
         hex::encode(self.0)
+    }
+
+    /// The raw 32 key bytes.
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+
+    /// Wrap 32 bytes without the small-order check, so tests can build the
+    /// hostile keys that the checked constructors refuse.
+    #[cfg(test)]
+    pub(crate) fn from_bytes_unchecked(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
     }
 
     /// fed-wire §4: lowercase hex of the first 16 bytes of SHA-256(pubkey).
@@ -214,7 +230,10 @@ fn render_verification_digest(digest: &[u8]) -> String {
 }
 
 /// Ed25519 companion keypair used only for rdv-wire signatures and proofs.
-#[derive(Clone)]
+///
+/// Deliberately not `Clone`: every copy of the seed is one more place the
+/// secret lives in memory. Callers that need a signature call
+/// [`CloudSigningKeypair::sign`] instead of copying the key out.
 pub struct CloudSigningKeypair {
     signing: SigningKey,
 }
@@ -238,16 +257,15 @@ impl CloudSigningKeypair {
         hex::encode(self.public_key_bytes())
     }
 
-    pub fn private_key_bytes(&self) -> [u8; ED25519_KEY_LEN] {
-        self.signing.to_bytes()
-    }
-
+    /// The private seed in hex, as the key file stores it. Public so tests can
+    /// check that no log or error ever contains it.
     pub fn private_key_hex(&self) -> String {
-        hex::encode(self.private_key_bytes())
+        hex::encode(self.signing.to_bytes())
     }
 
-    pub(crate) fn signing_key(&self) -> &SigningKey {
-        &self.signing
+    /// Sign `message` with Ed25519 (RFC 8032) and return the 64-byte signature.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.signing.sign(message).to_bytes()
     }
 }
 
@@ -438,16 +456,42 @@ impl DeviceKeypair {
     /// Append the rdv-wire Ed25519 companion key to an existing device-key file
     /// without changing the X25519 identity. The rewrite is atomic on the target
     /// path so a crash cannot leave a half-written key file behind.
+    ///
+    /// Nothing locks the file between the read and the rename, so two upgrades
+    /// of one file at once would each generate a different signing key and the
+    /// later rename would silently replace the earlier one. The file is read
+    /// back after the rename, and a run whose key is no longer there fails
+    /// instead of returning a signing key that is not on disk. That narrows the
+    /// race rather than closing it: a rename landing after the read-back still
+    /// goes unseen.
     pub fn upgrade_with_signing_key(path: &Path) -> Result<Self, IdentityError> {
         let raw = read_key_file(path)?;
         let mut parsed: KeyFile =
             serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
         Self::from_key_file(parsed.clone())?;
-        if parsed.ed25519_private_hex.is_none() {
-            parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex());
-            atomic_rewrite_key_file(path, &parsed)?;
+        if parsed.ed25519_private_hex.is_some() {
+            return Self::from_key_file(parsed);
         }
-        Self::from_key_file(parsed)
+        parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex());
+        let upgraded = Self::from_key_file(parsed.clone())?;
+        atomic_write_key_file(path, &parsed, false)?;
+        #[cfg(test)]
+        KEY_UPGRADE_PUBLISHED_HOOK.with(|hook| {
+            if let Some(after_publish) = hook.get() {
+                after_publish(path);
+            }
+        });
+        let on_disk = Self::load(path)?;
+        if on_disk.public != upgraded.public
+            || on_disk.cloud_signing_public_hex() != upgraded.cloud_signing_public_hex()
+        {
+            return Err(IdentityError::KeyFileIo(format!(
+                "'{}' was rewritten by another key upgrade while this one ran; \
+                 run the upgrade again to use the key that is now on disk",
+                path.display()
+            )));
+        }
+        Ok(upgraded)
     }
 
     fn from_key_file(parsed: KeyFile) -> Result<Self, IdentityError> {
@@ -715,30 +759,6 @@ fn atomic_write_key_file<T: serde::Serialize>(
     Ok(())
 }
 
-fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), IdentityError> {
-    let parent = path.parent().ok_or_else(|| {
-        IdentityError::KeyFileIo(format!("'{}' has no parent directory", path.display()))
-    })?;
-    let file_name = path.file_name().ok_or_else(|| {
-        IdentityError::KeyFileIo(format!("'{}' has no file name", path.display()))
-    })?;
-    let temp_path = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        random::<u64>()
-    ));
-    write_new_key_file(&temp_path, key_file)?;
-    if let Err(error) = fs::rename(&temp_path, path) {
-        // The synced copy under the temporary name holds the private key; do
-        // not leave it behind when it could not take the final name.
-        let _ = fs::remove_file(&temp_path);
-        return Err(IdentityError::KeyFileIo(error.to_string()));
-    }
-    sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 type KeyProtectionHook = fn(&Path) -> Result<(), IdentityError>;
 
@@ -746,6 +766,9 @@ type KeyProtectionHook = fn(&Path) -> Result<(), IdentityError>;
 thread_local! {
     static KEY_PUBLICATION_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
     static KEY_PROTECTION_HOOK: std::cell::Cell<Option<KeyProtectionHook>> = const { std::cell::Cell::new(None) };
+    /// Runs in [`DeviceKeypair::upgrade_with_signing_key`] right after its
+    /// rename, so a test can stand in for a second upgrade that wins the race.
+    static KEY_UPGRADE_PUBLISHED_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -797,6 +820,9 @@ impl Error for IdentityError {}
 
 #[cfg(test)]
 pub(crate) mod key_hygiene_tests;
+
+#[cfg(test)]
+mod upgrade_race_tests;
 
 #[cfg(test)]
 mod tests {

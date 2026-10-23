@@ -109,7 +109,7 @@ pub fn classify_candidate(
             let matching = own_private_subnets
                 .iter()
                 .filter(|subnet| subnet.contains(socket.ip()));
-            if !matching.clone().any(|_| true) {
+            if matching.clone().next().is_none() {
                 return CandidateDisposition::Rejected(CandidateRejectReason::NotOwnPrivateSubnet);
             }
             // Reject endpoints reserved by any matching interface, so a wider
@@ -159,7 +159,6 @@ pub struct DialAttempt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialPlan {
     attempts: Vec<DialAttempt>,
-    index: usize,
 }
 
 impl DialPlan {
@@ -202,21 +201,7 @@ impl DialPlan {
                 attempts.push(attempt);
             }
         }
-        Self { attempts, index: 0 }
-    }
-
-    pub fn new_with_private_subnets(
-        candidates: &[Candidate],
-        peer_verified: bool,
-        own_private_subnets: &[PrivateSubnet],
-        per_candidate_budget_ms: u64,
-    ) -> Self {
-        Self::new(
-            candidates,
-            peer_verified,
-            own_private_subnets,
-            per_candidate_budget_ms,
-        )
+        Self { attempts }
     }
 
     pub fn attempts(&self) -> &[DialAttempt] {
@@ -319,6 +304,11 @@ impl fmt::Display for PolicyError {
 impl std::error::Error for PolicyError {}
 
 fn decode_attempt_id(raw: &str) -> Result<[u8; 16], PolicyError> {
+    // The hello parser already refuses an uppercase id, so this only keeps the
+    // two in agreement: `hex::decode` alone would accept either case.
+    if raw.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(PolicyError::InvalidAttemptId);
+    }
     let bytes = hex::decode(raw).map_err(|_| PolicyError::InvalidAttemptId)?;
     bytes.try_into().map_err(|_| PolicyError::InvalidAttemptId)
 }
@@ -540,19 +530,14 @@ mod multi_lan_tests {
         ] {
             let candidate = lan_candidate(addr);
             assert_eq!(
-                DialPlan::new_with_private_subnets(
-                    std::slice::from_ref(&candidate),
-                    true,
-                    &subnets,
-                    500
-                )
-                .attempts()
-                .len(),
+                DialPlan::new(std::slice::from_ref(&candidate), true, &subnets, 500)
+                    .attempts()
+                    .len(),
                 1,
                 "verified candidate on an observed private interface must be dialable: {addr}"
             );
             assert!(
-                DialPlan::new_with_private_subnets(&[candidate], false, &subnets, 500)
+                DialPlan::new(&[candidate], false, &subnets, 500)
                     .attempts()
                     .is_empty(),
                 "unverified LAN candidate must be refused"
@@ -570,7 +555,7 @@ mod multi_lan_tests {
             "8.8.8.8:7841",
         ] {
             assert!(
-                DialPlan::new_with_private_subnets(&[lan_candidate(addr)], true, &subnets, 500)
+                DialPlan::new(&[lan_candidate(addr)], true, &subnets, 500)
                     .attempts()
                     .is_empty(),
                 "off-subnet or non-private LAN candidate must be refused: {addr}"
@@ -583,7 +568,7 @@ mod multi_lan_tests {
         let subnet = PrivateSubnet::new("192.168.1.0".parse().unwrap(), 24).unwrap();
         for addr in ["192.168.1.0:7841", "192.168.1.255:7841"] {
             assert!(
-                DialPlan::new_with_private_subnets(
+                DialPlan::new(
                     &[lan_candidate(addr)],
                     true,
                     std::slice::from_ref(&subnet),
@@ -601,7 +586,7 @@ mod multi_lan_tests {
         ] {
             let subnet = PrivateSubnet::new(network.parse().unwrap(), prefix).unwrap();
             assert_eq!(
-                DialPlan::new_with_private_subnets(&[lan_candidate(addr)], true, &[subnet], 500)
+                DialPlan::new(&[lan_candidate(addr)], true, &[subnet], 500)
                     .attempts()
                     .len(),
                 1
@@ -654,7 +639,7 @@ mod multi_lan_tests {
                 expires_at_ms: DecimalString::from(1000),
             })
             .collect();
-        let plan = DialPlan::new_with_private_subnets(&candidates, true, &subnets, 500);
+        let plan = DialPlan::new(&candidates, true, &subnets, 500);
         assert_eq!(
             plan.attempts()
                 .iter()
@@ -663,15 +648,14 @@ mod multi_lan_tests {
             ["10.0.0.20:7841", "192.168.1.20:7841"],
             "every matching local interface must be considered"
         );
-        assert!(
-            DialPlan::new_with_private_subnets(&candidates, false, &subnets, 500)
-                .attempts()
-                .is_empty()
-        );
-        assert!(
-            DialPlan::new_with_private_subnets(&candidates, true, &[], 500)
-                .attempts()
-                .is_empty()
-        );
+        assert!(DialPlan::new(&candidates, false, &subnets, 500)
+            .attempts()
+            .is_empty());
+        assert!(DialPlan::new(&candidates, true, &[], 500)
+            .attempts()
+            .is_empty());
     }
 }
+
+#[cfg(test)]
+mod attempt_id_tests;

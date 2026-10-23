@@ -2,7 +2,7 @@
 //! (fed-wire §7; design §6.5 — filter/translate BEFORE typed decode).
 //!
 //! Two directions, one module:
-//! - [`build_snapshot`] (serving side of future calls): produce the exposed
+//! - [`build_snapshot_with_exposure`] (serving side of future calls): produce the exposed
 //!   catalog body for a peer from the local catalog + its profile allowlist.
 //!   The unexposed surface is invisible, not merely refused.
 //! - [`translate_snapshot`] (receiving side): treat the peer's body as a raw
@@ -175,31 +175,11 @@ pub struct LocalTool {
 
 /// Serving side (§7.2 before-send): the exposed snapshot body for `peer`.
 ///
-/// Only surfaces in the peer's allowlist appear. Modules with zero exposed
-/// tools AND zero exposed operations are absent entirely. `management` is
-/// omitted without `mgmt-v1`; watch queries are omitted without negotiated
-/// `subscribe-v1`.
-pub fn build_snapshot(
-    local: &[LocalModule],
-    peer: &Peer,
-    verified: bool,
-    peer_mgmt_v1: bool,
-    peer_subscribe_v1: bool,
-) -> Value {
-    build_snapshot_with_exposure(
-        local,
-        peer,
-        verified,
-        &peer.expose,
-        None,
-        peer_mgmt_v1,
-        peer_subscribe_v1,
-    )
-}
-
-/// Build a peer-filtered catalog using the same optional org-grant exposure
-/// authority as inbound authorization. Keeping the legacy wrapper above
-/// preserves callers that intentionally use only static profile policy.
+/// Only surfaces in the effective exposure appear, read through the same
+/// optional org-grant authority as inbound authorization. Modules with zero
+/// exposed tools AND zero exposed operations are absent entirely.
+/// `management` is omitted without `mgmt-v1`; watch queries are omitted
+/// without negotiated `subscribe-v1`.
 pub fn build_snapshot_with_exposure(
     local: &[LocalModule],
     peer: &Peer,
@@ -216,32 +196,40 @@ pub fn build_snapshot_with_exposure(
             continue;
         }
 
-        let tools: Vec<Value> = module
-            .tools
-            .iter()
-            .filter(|tool| {
-                peer.exposes_tool(
-                    &module.module_id,
-                    &tool.name,
-                    verified,
-                    static_expose,
-                    org_grant_exposure,
-                )
-            })
-            .map(|tool| {
-                let mut obj = Map::new();
-                obj.insert("name".into(), Value::String(tool.name.clone()));
-                if let Some(description) = &tool.description {
-                    obj.insert("description".into(), Value::String(description.clone()));
-                }
-                obj.insert(
-                    "execution_mode".into(),
-                    Value::String(tool.execution_mode.as_str().into()),
-                );
-                obj.insert("schema".into(), tool.schema.clone());
-                Value::Object(obj)
-            })
-            .collect();
+        // fed-wire §7.1 sends a tool list only together with its concurrency
+        // class, and a receiver drops a module whose tools arrive without one.
+        // So a local module that lacks the class advertises no tools (its
+        // operations may still go out) instead of a list the peer would
+        // discard or a module this side would have to fail on.
+        let tool_surface = module.concurrency.and_then(|concurrency| {
+            let tools: Vec<Value> = module
+                .tools
+                .iter()
+                .filter(|tool| {
+                    peer.exposes_tool(
+                        &module.module_id,
+                        &tool.name,
+                        verified,
+                        static_expose,
+                        org_grant_exposure,
+                    )
+                })
+                .map(|tool| {
+                    let mut obj = Map::new();
+                    obj.insert("name".into(), Value::String(tool.name.clone()));
+                    if let Some(description) = &tool.description {
+                        obj.insert("description".into(), Value::String(description.clone()));
+                    }
+                    obj.insert(
+                        "execution_mode".into(),
+                        Value::String(tool.execution_mode.as_str().into()),
+                    );
+                    obj.insert("schema".into(), tool.schema.clone());
+                    Value::Object(obj)
+                })
+                .collect();
+            (!tools.is_empty()).then_some((concurrency, tools))
+        });
 
         let management = if peer_mgmt_v1 {
             module.management.as_ref().and_then(|surface| {
@@ -282,7 +270,7 @@ pub fn build_snapshot_with_exposure(
             None
         };
 
-        if tools.is_empty() && management.is_none() {
+        if tool_surface.is_none() && management.is_none() {
             continue;
         }
 
@@ -292,16 +280,10 @@ pub fn build_snapshot_with_exposure(
             "module_version".into(),
             Value::String(module.module_version.clone()),
         );
-        if !tools.is_empty() {
+        if let Some((concurrency, tools)) = tool_surface {
             obj.insert(
                 "concurrency".into(),
-                Value::String(
-                    module
-                        .concurrency
-                        .expect("tool surface requires concurrency")
-                        .as_str()
-                        .into(),
-                ),
+                Value::String(concurrency.as_str().into()),
             );
             obj.insert("tools".into(), Value::Array(tools));
         }
@@ -555,6 +537,26 @@ mod tests {
         );
         let mut profile = Profile::parse(&json, own).unwrap();
         profile.peers.remove(0)
+    }
+
+    /// The snapshot under the peer's own static exposure and no org grant,
+    /// which is what most of these tests need.
+    fn build_snapshot(
+        local: &[LocalModule],
+        peer: &Peer,
+        verified: bool,
+        peer_mgmt_v1: bool,
+        peer_subscribe_v1: bool,
+    ) -> Value {
+        build_snapshot_with_exposure(
+            local,
+            peer,
+            verified,
+            &peer.expose,
+            None,
+            peer_mgmt_v1,
+            peer_subscribe_v1,
+        )
     }
 
     fn local_catalog() -> Vec<LocalModule> {
@@ -1202,3 +1204,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "catalog/tool_surface_tests.rs"]
+mod tool_surface_tests;

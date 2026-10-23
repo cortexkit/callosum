@@ -279,7 +279,7 @@ fn first(fixture: &Fixture) -> (snow::HandshakeState, Vec<u8>) {
         .unwrap()
         .local_private_key(&private)
         .unwrap()
-        .remote_public_key(&fixture.local.public().0)
+        .remote_public_key(fixture.local.public().as_bytes())
         .unwrap()
         .psk(1, &psk)
         .unwrap()
@@ -678,7 +678,7 @@ async fn credential_rebinding_expires_pending_and_requires_fresh_snapshot() {
         .is_err(),
         "old signed list must not authorize a new account"
     );
-    let other = PublicKey([7; 32]);
+    let other = PublicKey::try_from_bytes([7; 32]).unwrap();
     fixture.seed(&[other]);
     let next = fixture.open();
     let (_, msg) = first(&fixture);
@@ -861,7 +861,7 @@ async fn pinned_plain_dial_uses_zero_store_statements() {
         .unwrap()
         .local_private_key(&private)
         .unwrap()
-        .remote_public_key(&fixture.local.public().0)
+        .remote_public_key(fixture.local.public().as_bytes())
         .unwrap()
         .build_initiator()
         .unwrap();

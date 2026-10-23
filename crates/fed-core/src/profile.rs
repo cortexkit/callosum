@@ -467,9 +467,9 @@ pub fn parse_federation_exposure_claim(
             "federation_exposure claim must be an array".to_string(),
         ));
     }
-    let bytes = serde_json::to_vec(claim)
+    let raw = Vec::<RawFederationEntry>::deserialize(claim)
         .map_err(|error| FederationExposureError::Parse(error.to_string()))?;
-    parse_federation_exposure(&bytes).map(Some)
+    parse_federation_exposure_entries(raw).map(Some)
 }
 
 /// Decode the consumer-facing exposure view from an A2-shaped JSON object.
@@ -517,75 +517,123 @@ fn parse_federation_exposure_entries(
     }
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
-        if !exposable_module(&entry.module) {
-            return Err(FederationExposureError::ConsumedService {
-                module: entry.module,
-            });
-        }
-        match (entry.tool, entry.operation) {
-            (Some(tool), Some(operation)) => {
-                return Err(FederationExposureError::EntryHasBothFields {
-                    module: entry.module,
+        push_expose_entry(&mut out, entry.module, entry.tool, entry.operation).map_err(
+            |fault| match fault {
+                ExposeEntryFault::ConsumedService { module } => {
+                    FederationExposureError::ConsumedService { module }
+                }
+                ExposeEntryFault::BothFields {
+                    module,
                     tool,
                     operation,
-                });
-            }
-            (None, None) => {
-                return Err(FederationExposureError::EntryMissingTarget {
-                    module: entry.module,
-                });
-            }
-            (Some(tool), None) => {
-                if !valid_identifier(&entry.module) || !valid_identifier(&tool) {
-                    return Err(FederationExposureError::BadEntry {
-                        module: entry.module,
-                        axis: "tool",
-                        name: tool,
-                    });
-                }
-                let built = ExposeEntry::Tool {
-                    module: entry.module,
+                } => FederationExposureError::EntryHasBothFields {
+                    module,
                     tool,
-                };
-                if out.contains(&built) {
-                    let ExposeEntry::Tool { module, tool } = &built else {
-                        unreachable!();
-                    };
-                    return Err(FederationExposureError::DuplicateEntry {
-                        module: module.clone(),
-                        axis: "tool",
-                        name: tool.clone(),
-                    });
-                }
-                out.push(built);
-            }
-            (None, Some(operation)) => {
-                if !valid_identifier(&entry.module) || !valid_operation_name(&operation) {
-                    return Err(FederationExposureError::BadEntry {
-                        module: entry.module,
-                        axis: "operation",
-                        name: operation,
-                    });
-                }
-                let built = ExposeEntry::Operation {
-                    module: entry.module,
                     operation,
-                };
-                if out.contains(&built) {
-                    let ExposeEntry::Operation { module, operation } = &built else {
-                        unreachable!();
-                    };
-                    return Err(FederationExposureError::DuplicateEntry {
-                        module: module.clone(),
-                        axis: "operation",
-                        name: operation.clone(),
-                    });
+                },
+                ExposeEntryFault::MissingTarget { module } => {
+                    FederationExposureError::EntryMissingTarget { module }
                 }
-                out.push(built);
-            }
-        }
+                ExposeEntryFault::BadIdentifier { module, axis, name } => {
+                    FederationExposureError::BadEntry { module, axis, name }
+                }
+                ExposeEntryFault::Duplicate { module, axis, name } => {
+                    FederationExposureError::DuplicateEntry { module, axis, name }
+                }
+            },
+        )?;
     }
     Ok(out)
+}
+
+/// Why one exposure entry is invalid.
+///
+/// The operator profile's `expose_profiles` and the org-signed
+/// `federation_exposure` claim describe the same thing, so they share one
+/// validator ([`push_expose_entry`]) and cannot drift apart; each caller maps
+/// the fault into its own error type.
+enum ExposeEntryFault {
+    ConsumedService {
+        module: String,
+    },
+    BothFields {
+        module: String,
+        tool: String,
+        operation: String,
+    },
+    MissingTarget {
+        module: String,
+    },
+    BadIdentifier {
+        module: String,
+        axis: &'static str,
+        name: String,
+    },
+    Duplicate {
+        module: String,
+        axis: &'static str,
+        name: String,
+    },
+}
+
+/// Validate one decoded exposure entry and append it to `out`.
+///
+/// Checks, in order: the module is not a consumed service, exactly one of
+/// `tool` / `operation` is set, the names follow the identifier rules for
+/// their axis, and the entry is not already in `out`.
+///
+/// How strictly unknown keys are treated is decided earlier, by the type the
+/// entry was decoded into: the operator profile uses [`RawExposeEntry`], which
+/// ignores extra keys beside a valid entry like the rest of the profile does,
+/// and the org claim uses [`RawFederationEntry`], whose shape is closed.
+fn push_expose_entry(
+    out: &mut Vec<ExposeEntry>,
+    module: String,
+    tool: Option<String>,
+    operation: Option<String>,
+) -> Result<(), ExposeEntryFault> {
+    if !exposable_module(&module) {
+        return Err(ExposeEntryFault::ConsumedService { module });
+    }
+    let entry = match (tool, operation) {
+        (Some(tool), Some(operation)) => {
+            return Err(ExposeEntryFault::BothFields {
+                module,
+                tool,
+                operation,
+            });
+        }
+        (None, None) => return Err(ExposeEntryFault::MissingTarget { module }),
+        (Some(tool), None) => {
+            if !valid_identifier(&module) || !valid_identifier(&tool) {
+                return Err(ExposeEntryFault::BadIdentifier {
+                    module,
+                    axis: "tool",
+                    name: tool,
+                });
+            }
+            ExposeEntry::Tool { module, tool }
+        }
+        (None, Some(operation)) => {
+            if !valid_identifier(&module) || !valid_operation_name(&operation) {
+                return Err(ExposeEntryFault::BadIdentifier {
+                    module,
+                    axis: "operation",
+                    name: operation,
+                });
+            }
+            ExposeEntry::Operation { module, operation }
+        }
+    };
+    if out.contains(&entry) {
+        let (module, axis, name) = match entry {
+            ExposeEntry::Tool { module, tool } => (module, "tool", tool),
+            ExposeEntry::Operation { module, operation } => (module, "operation", operation),
+        };
+        return Err(ExposeEntryFault::Duplicate { module, axis, name });
+    }
+    out.push(entry);
+    Ok(())
 }
 
 /// Raw deserialization shape for one `federation_exposure` entry. The manual
@@ -704,6 +752,11 @@ pub struct BindIdentityConfig {
 
 /// Keeps omitted optional fields distinct from explicit JSON `null`, which serde
 /// otherwise maps to the same `None` value.
+///
+/// Every optional numeric knob uses it. A `null` there is most likely an
+/// operator's attempt to unset or template a value, and quietly reading it as
+/// "use the default" would run the daemon with a setting nobody chose, so it
+/// is a load error instead; omitting the field is how to ask for the default.
 fn deserialize_non_null_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -773,25 +826,25 @@ struct RawPeer {
     )]
     legacy_verified: Option<bool>,
     bind_identity: RawBindIdentity,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     max_body_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     max_in_flight: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     max_subscriptions: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     keepalive_interval_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     default_deadline_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     ledger_retention_grace_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     max_ledger_rows_per_peer: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     max_ledger_bytes_per_peer: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     ledger_dispatch_max_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     reconnect_grace_ms: Option<u64>,
 }
 
@@ -850,73 +903,45 @@ impl Profile {
                             detail: format!("{entry}: {error}"),
                         })
                     })?;
-                let parsed = match (entry.tool, entry.operation) {
-                    (Some(tool), Some(operation)) => {
-                        return Err(fail(ExposeProfileErrorKind::Entry(
-                            PeerErrorKind::ExposeEntryHasBothFields {
-                                module: entry.module,
+                push_expose_entry(&mut expose, entry.module, entry.tool, entry.operation).map_err(
+                    |fault| {
+                        fail(match fault {
+                            ExposeEntryFault::ConsumedService { module } => {
+                                ExposeProfileErrorKind::ConsumedService { module }
+                            }
+                            ExposeEntryFault::BothFields {
+                                module,
                                 tool,
                                 operation,
-                            },
-                        )))
-                    }
-                    (None, None) => {
-                        return Err(fail(ExposeProfileErrorKind::Entry(
-                            PeerErrorKind::ExposeEntryMissingTarget {
-                                module: entry.module,
-                            },
-                        )))
-                    }
-                    (Some(tool), None) => {
-                        if !valid_identifier(&entry.module) || !valid_identifier(&tool) {
-                            return Err(fail(ExposeProfileErrorKind::Entry(
-                                PeerErrorKind::BadExposeEntry {
-                                    module: entry.module,
-                                    axis: "tool",
-                                    name: tool,
+                            } => ExposeProfileErrorKind::Entry(
+                                PeerErrorKind::ExposeEntryHasBothFields {
+                                    module,
+                                    tool,
+                                    operation,
                                 },
-                            )));
-                        }
-                        ExposeEntry::Tool {
-                            module: entry.module,
-                            tool,
-                        }
-                    }
-                    (None, Some(operation)) => {
-                        if !valid_identifier(&entry.module) || !valid_operation_name(&operation) {
-                            return Err(fail(ExposeProfileErrorKind::Entry(
-                                PeerErrorKind::BadExposeEntry {
-                                    module: entry.module,
-                                    axis: "operation",
-                                    name: operation,
-                                },
-                            )));
-                        }
-                        ExposeEntry::Operation {
-                            module: entry.module,
-                            operation,
-                        }
-                    }
-                };
-                if !exposable_module(parsed.module()) {
-                    return Err(fail(ExposeProfileErrorKind::ConsumedService {
-                        module: parsed.module().to_owned(),
-                    }));
-                }
-                if expose.contains(&parsed) {
-                    let (module, axis, name) = match &parsed {
-                        ExposeEntry::Tool { module, tool } => {
-                            (module.clone(), "tool", tool.clone())
-                        }
-                        ExposeEntry::Operation { module, operation } => {
-                            (module.clone(), "operation", operation.clone())
-                        }
-                    };
-                    return Err(fail(ExposeProfileErrorKind::Entry(
-                        PeerErrorKind::DuplicateExposeEntry { module, axis, name },
-                    )));
-                }
-                expose.push(parsed);
+                            ),
+                            ExposeEntryFault::MissingTarget { module } => {
+                                ExposeProfileErrorKind::Entry(
+                                    PeerErrorKind::ExposeEntryMissingTarget { module },
+                                )
+                            }
+                            ExposeEntryFault::BadIdentifier { module, axis, name } => {
+                                ExposeProfileErrorKind::Entry(PeerErrorKind::BadExposeEntry {
+                                    module,
+                                    axis,
+                                    name,
+                                })
+                            }
+                            ExposeEntryFault::Duplicate { module, axis, name } => {
+                                ExposeProfileErrorKind::Entry(PeerErrorKind::DuplicateExposeEntry {
+                                    module,
+                                    axis,
+                                    name,
+                                })
+                            }
+                        })
+                    },
+                )?;
             }
             expose_profiles.insert(profile, expose);
         }
@@ -1313,12 +1338,17 @@ const CONTROL_WS_PATH: &str = "/v1/ws";
 
 /// Split a `ws`/`wss` URL into scheme, authority and remainder, without taking
 /// on a URL-parsing dependency for two fields.
+///
+/// The authority ends at the first `/`, `?` or `#`, as in RFC 3986. Ending it
+/// only at `/` would read `wss://host?x=1` as a host named `host?x=1`, so a
+/// query or fragment would slip past the callers' checks on the remainder and
+/// end up inside the dialed host name.
 fn split_ws_url(value: &str) -> Option<(&str, &str, &str)> {
     let (scheme, rest) = value.split_once("://")?;
     if scheme.is_empty() || rest.is_empty() {
         return None;
     }
-    let (authority, path) = match rest.find('/') {
+    let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };
@@ -1387,10 +1417,15 @@ fn validate_relay_base_url(value: &str, allow_insecure: bool) -> Result<(), Prof
         value: value.to_string(),
         expected,
     };
-    let (scheme, authority, _) =
+    let (scheme, authority, rest) =
         split_ws_url(value).ok_or_else(|| reject("wss://<host>[:<port>]"))?;
     if authority.contains('@') {
         return Err(reject("a URL without userinfo"));
+    }
+    // The dialer refuses a base carrying a query, so it fails here at load
+    // rather than on every relay dial.
+    if rest.contains('?') || rest.contains('#') {
+        return Err(reject("a URL without a query or fragment"));
     }
     match scheme {
         "wss" => Ok(()),
@@ -1458,16 +1493,6 @@ pub enum PeerErrorKind {
     ExposeEntryMissingTarget {
         module: String,
     },
-    /// Redefined (spec §3, gate finding F-11): the legacy profile `verified`
-    /// field is already rejected by the roster spine (see [`PeerErrorKind::LegacyVerified`]),
-    /// and trust is roster-only — there is no profile `verified` bit. Static
-    /// `expose` may be EMPTY when an OrgGrant supplies capability, so an
-    /// OrgGrant-only peer (empty static `expose` + reconciled OrgGrant
-    /// exposure) is legal. This variant is retained for error-message
-    /// stability but is never constructed by the profile parser; the
-    /// `expose`-without-`verified` condition it once named is no longer a
-    /// profile-layer concern.
-    ExposeWithoutVerified,
     LegacyVerified,
     DuplicateExposeEntry {
         module: String,
@@ -1562,15 +1587,6 @@ impl fmt::Display for PeerErrorKind {
             ),
             Self::ExposeEntryMissingTarget { module } => {
                 write!(f, "expose entry for module '{module}' sets neither tool nor operation")
-            }
-            Self::ExposeWithoutVerified => {
-                // Redefined (spec §3): trust is roster-only; static expose may
-                // be empty under an OrgGrant. This variant is never constructed
-                // by the parser; the message is retained for stability.
-                write!(
-                    f,
-                    "peer has exposure entries but no live roster decision (redefined: trust is roster-only; static expose may be empty under an OrgGrant)"
-                )
             }
             Self::LegacyVerified => write!(
                 f,
@@ -3130,3 +3146,7 @@ mod tests {
 #[cfg(test)]
 #[path = "profile/project_root_tests.rs"]
 mod project_root_tests;
+
+#[cfg(test)]
+#[path = "profile/load_refusal_tests.rs"]
+mod load_refusal_tests;
