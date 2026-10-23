@@ -8,9 +8,9 @@
 //! mode; the SDK caches it and reuses it for HELLO and every route it opens.
 //!
 //! This scans the shipped source of every crate in the workspace. Comments and
-//! every item under `#[cfg(test)]` are skipped, wherever in the file it sits,
-//! since tests may name the variables to check the strip; everything else is
-//! scanned. A line that names either variable, or the `subc_os` constants for
+//! `#[cfg(test)]` items are skipped wherever in the file they sit (see
+//! `source_scan`), since tests may name the variables to check the strip;
+//! everything else is scanned. A line that names either variable, or the `subc_os` constants for
 //! them, is allowed only if it removes the variable from a child's environment
 //! (`env_remove`).
 
@@ -59,7 +59,7 @@ fn production_lines(raw: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Every shipped `src/` file in the workspace.
+/// Every shipped `.rs` file under a workspace crate's `src/`.
 fn production_sources() -> Vec<Source> {
     let mut files = Vec::new();
     for crate_dir in std::fs::read_dir(workspace_crates_dir()).expect("readable crates/") {

@@ -113,14 +113,13 @@ fn scan(source: &str) -> ScannedFile {
             if starts_with(i, literal)
                 && (i == 0 || !is_ident(chars[i - 1]) || in_literal[i])
                 && !chars.get(i + literal.len()).copied().is_some_and(is_ident)
+                && !test_only[i]
             {
-                if !test_only[i] {
-                    occurrences.push(Occurrence {
-                        line,
-                        literal,
-                        item: enclosing(&stack, &current_const),
-                    });
-                }
+                occurrences.push(Occurrence {
+                    line,
+                    literal,
+                    item: enclosing(&stack, &current_const),
+                });
             }
         }
         if c == '\n' {

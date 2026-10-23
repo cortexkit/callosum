@@ -7,8 +7,10 @@
 //! test-only struct fields and test-only fields of struct literals. A scanner
 //! that treats everything after the first `#[cfg(test)]` item as test code, or
 //! that lets the attribute leak onto the next production item, is blind to the
-//! production code that follows. This module marks exactly the item each
-//! `#[cfg(test)]` attribute applies to, by matching brackets.
+//! production code that follows. This module marks the item each
+//! `#[cfg(test)]` attribute applies to, by matching brackets. Where the
+//! lexical rules cannot tell where an item ends, they stop early, leaving a
+//! little test code to be scanned, and never run on into the code after it.
 
 /// Blank out comments, keeping line breaks, and mark which characters sit
 /// inside a string or char literal.
@@ -300,7 +302,8 @@ pub fn literal_free_text(source: &str) -> String {
         .collect()
 }
 
-/// The source with comments and every `#[cfg(test)]` item blanked out. Line
+/// The source with comments and the `#[cfg(test)]` items found by
+/// `test_only_mask` blanked out. Line
 /// breaks are kept, so line numbers still match the file.
 pub fn production_text(source: &str) -> String {
     let (chars, in_literal) = strip_comments(source);
