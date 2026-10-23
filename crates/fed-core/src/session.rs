@@ -63,7 +63,8 @@ pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
 /// serving yet.
 pub const FEATURE_SHARE_V1: &str = "share-v1";
 /// Framed management calls (fed-wire §8.1): a `call` may carry `framed: true`
-/// and a body of a JSON head followed by raw payload bytes. Negotiated only
+/// and a body of a 4-byte big-endian head length, a JSON head and raw payload
+/// bytes. Negotiated only
 /// when both hellos list it together with `mgmt-v1`, because only management
 /// operations accept payloads.
 pub const FEATURE_FRAMED_CALLS_V1: &str = "framed-calls-v1";

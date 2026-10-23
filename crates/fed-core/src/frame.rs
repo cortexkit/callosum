@@ -220,7 +220,8 @@ pub enum FedHeader {
         confirmed_effects: Option<Vec<ConfirmedRange>>,
         deadline_ms: u64,
         /// `framed: true` (fed-wire §8.1, requires `framed-calls-v1`): the
-        /// body is a JSON head plus raw payload bytes. Absent means false.
+        /// body is a 4-byte big-endian head length, the JSON head, then raw
+        /// payload bytes. Absent means false.
         framed: bool,
     },
     CallFrame {
