@@ -6,9 +6,15 @@ use crate::{
     store::{qr_cli_window, QrWindow, QrWindowWatch},
 };
 use fed_core::pairing::display_safe;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+};
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx, RouteHandle};
 use subc_protocol::Principal;
 use tokio::sync::Mutex;
@@ -169,14 +175,14 @@ impl PairingQr {
             biased;
             _ = ctx.cancelled() => HandlerOutcome::Streamed,
             outcome = self.watch_loop(id, |notice| async move {
-                ctx.emit(serde_json::to_vec(&notice).expect("QR notice")).await.is_ok()
+                ctx.emit(notice).await.is_ok()
             }) => outcome,
         }
     }
 
     async fn watch_loop<F, Fut>(&self, id: i64, mut emit: F) -> HandlerOutcome
     where
-        F: FnMut(Value) -> Fut,
+        F: FnMut(Vec<u8>) -> Fut,
         Fut: Future<Output = bool>,
     {
         let mut notices = Notices::default();
@@ -209,7 +215,7 @@ impl PairingQr {
                 _ => return error("fed_target_unavailable", "could not watch QR window"),
             };
             for notice in notices.update(&row, sources) {
-                if !emit(notice).await {
+                if !emit(notice.to_bytes()).await {
                     return HandlerOutcome::Streamed;
                 }
             }
@@ -336,6 +342,40 @@ async fn commit_confirmation<T: Send + 'static>(
     .await
 }
 
+/// The public watch projection, in wire field order. Store secrets never enter
+/// this type, and a claimed fingerprint cannot be null.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Notice {
+    Open,
+    ForeignAttempt {
+        source_addr: String,
+    },
+    Claimed {
+        device_name: Option<String>,
+        source_addr: String,
+        fingerprint: String,
+    },
+    Granted,
+    Declined,
+    Expired,
+}
+
+impl Notice {
+    fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("QR notice")
+    }
+}
+
+fn source_ip(source: &str) -> Option<String> {
+    source
+        .parse::<SocketAddr>()
+        .map(|address| address.ip())
+        .or_else(|_| source.parse::<IpAddr>())
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
 /// A per-subscription projection, not a serialization of the store row: the
 /// row contains the PSK and words hash, neither of which belongs on the wire.
 #[derive(Default)]
@@ -346,36 +386,56 @@ struct Notices {
 }
 
 impl Notices {
-    fn update(&mut self, row: &QrWindow, sources: Vec<String>) -> Vec<Value> {
+    fn inconsistent(&mut self, row: &QrWindow, reason: &str) -> Vec<Notice> {
+        tracing::error!(window_id = row.id, reason, "QR pairing store inconsistency");
+        self.ended = true;
+        vec![Notice::Expired]
+    }
+
+    fn update(&mut self, row: &QrWindow, sources: Vec<String>) -> Vec<Notice> {
         if self.ended {
             return vec![];
         }
         let mut notices = Vec::new();
         for source in sources {
-            if self.foreign.insert(source.clone()) {
-                notices
-                    .push(json!({"state":"foreign_attempt", "source_addr": display_safe(&source)}));
+            let Some(source_addr) = source_ip(&source) else {
+                return self.inconsistent(row, "foreign attempt has no valid source IP");
+            };
+            if self.foreign.insert(source_addr.clone()) {
+                notices.push(Notice::ForeignAttempt { source_addr });
             }
         }
         let state = row.state.as_str();
-        if self.last.as_deref() == Some(state) {
-            return notices;
-        }
         let notice = match state {
-            "open" => json!({"state":"open"}),
+            "open" => Notice::Open,
             "pending" => {
-                json!({"state":"claimed", "device_name":display_safe(row.name.as_deref().unwrap_or("Phone")),
-                "source_addr":display_safe(row.source.as_deref().unwrap_or("unknown address")),
-                "fingerprint":row.peer.map(|key| key.fingerprint())})
+                let Some(key) = row.peer else {
+                    return self.inconsistent(row, "pending claim has no peer key");
+                };
+                let Some(source_addr) = row.source.as_deref().and_then(source_ip) else {
+                    return self.inconsistent(row, "pending claim has no valid source IP");
+                };
+                Notice::Claimed {
+                    device_name: row.name.as_deref().map(display_safe),
+                    source_addr,
+                    fingerprint: key.fingerprint(),
+                }
             }
             "granted" | "declined" | "expired" => {
                 self.ended = true;
-                json!({"state":state})
+                match state {
+                    "granted" => Notice::Granted,
+                    "declined" => Notice::Declined,
+                    _ => Notice::Expired,
+                }
             }
             // The handshake has claimed the window but has not committed the
             // confirmation hash yet. Do not invite confirmation until pending.
             _ => return notices,
         };
+        if self.last.as_deref() == Some(state) {
+            return notices;
+        }
         self.last = Some(state.into());
         notices.push(notice);
         notices
@@ -387,6 +447,9 @@ mod tests {
     use super::*;
     mod integrity {
         include!("pairing_qr_integrity_tests.rs");
+    }
+    mod watch_events {
+        include!("pairing_qr_watch_tests.rs");
     }
     use crate::runtime::qr_pairing_tests::Fixture;
     use fed_core::pairing::{derive_psk, typed_words_audit_hash, QrPayload};
@@ -653,6 +716,7 @@ mod tests {
             assert_eq!(notices[1]["state"], "claimed");
             assert_eq!(notices[1]["device_name"], "Test phone");
             assert_eq!(notices[1]["fingerprint"], f.phone.fingerprint());
+            assert_eq!(notices[1]["source_addr"], "127.0.0.1");
             let words = if approve_words {
                 &phone.words
             } else {
@@ -692,11 +756,12 @@ mod tests {
         }
     }
 
-    async fn next_notice(rx: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
-        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+    async fn next_notice(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Value {
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
-            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     fn assert_no_words(notices: &[Value], words: &str) {
@@ -731,15 +796,14 @@ mod tests {
         let f = Fixture::new();
         let id = f.open();
         let mut notices = Notices::default();
-        assert_eq!(
-            notices.update(&f.row(id), vec![]),
-            vec![json!({"state":"open"})]
-        );
+        assert_eq!(notices.update(&f.row(id), vec![]), vec![Notice::Open]);
         assert!(notices.update(&f.row(id), vec![]).is_empty());
         let source = "192.0.2.9:7000".to_string();
         assert_eq!(
             notices.update(&f.row(id), vec![source.clone(), source.clone()]),
-            vec![json!({"state":"foreign_attempt","source_addr":source})]
+            vec![Notice::ForeignAttempt {
+                source_addr: "192.0.2.9".into()
+            }]
         );
         assert!(notices.update(&f.row(id), vec![source]).is_empty());
         assert!(f
@@ -749,10 +813,7 @@ mod tests {
         assert!(notices.update(&f.row(id), vec![]).is_empty());
         let mut terminal = f.row(id);
         terminal.state = "expired".into();
-        assert_eq!(
-            notices.update(&terminal, vec![]),
-            vec![json!({"state":"expired"})]
-        );
+        assert_eq!(notices.update(&terminal, vec![]), vec![Notice::Expired]);
         assert!(notices.update(&terminal, vec![]).is_empty());
     }
 

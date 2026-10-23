@@ -1,0 +1,217 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+fn window() -> QrWindow {
+    QrWindow {
+        id: 42,
+        psk: [0; 32],
+        class: "phone".into(),
+        group: "mobile".into(),
+        expires_at_ms: 300_000,
+        state: "pending".into(),
+        peer: Some(fed_core::identity::PublicKey::try_from_bytes([7; 32]).unwrap()),
+        source: Some("192.0.2.8:49153".into()),
+        name: Some("iPhone".into()),
+        claimed_at_ms: Some(1),
+        words_hash: Some(vec![1; 32]),
+        failed_trials: 0,
+    }
+}
+
+fn event(row: &QrWindow) -> Value {
+    let notices = Notices::default().update(row, vec![]);
+    assert_eq!(notices.len(), 1);
+    serde_json::from_slice(&notices[0].to_bytes()).unwrap()
+}
+
+#[test]
+fn claimed_without_registry_name_is_null() {
+    let mut row = window();
+    row.name = None;
+    let notice = event(&row);
+    assert_eq!(notice["state"], "claimed");
+    assert_eq!(notice["device_name"], Value::Null);
+    row.name = Some("i\u{202e}Phone\n\u{1b}[31m".into());
+    assert_eq!(event(&row)["device_name"], "iPhone[31m");
+    row.name = Some(String::new());
+    assert_eq!(event(&row)["device_name"], "");
+}
+
+#[test]
+fn claimed_fingerprint_is_full_lowercase_hex() {
+    let notice = event(&window());
+    let fingerprint = notice["fingerprint"]
+        .as_str()
+        .expect("fingerprint is a string");
+    assert_eq!(fingerprint, "4bb06f8e4e3a7715d201d573d0aa4237");
+    assert_eq!(fingerprint.len(), 32);
+    assert!(fingerprint
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+}
+
+#[test]
+fn claimed_and_foreign_attempt_use_the_same_ip_without_port() {
+    for (socket, ip) in [
+        ("192.0.2.8:49153", "192.0.2.8"),
+        ("[2001:db8::8]:49153", "2001:db8::8"),
+        ("2001:db8::8", "2001:db8::8"),
+    ] {
+        let mut row = window();
+        row.source = Some(socket.into());
+        let notices = Notices::default().update(&row, vec![socket.into(), ip.into()]);
+        assert_eq!(notices.len(), 2, "foreign attempts deduplicate by IP");
+        let foreign: Value = serde_json::from_slice(&notices[0].to_bytes()).unwrap();
+        let claimed: Value = serde_json::from_slice(&notices[1].to_bytes()).unwrap();
+        assert_eq!(foreign["state"], "foreign_attempt");
+        assert_eq!(foreign["source_addr"], ip);
+        assert_eq!(claimed["state"], "claimed");
+        assert_eq!(claimed["source_addr"], ip);
+    }
+}
+
+#[tokio::test]
+async fn inconsistent_pending_claim_expires_and_ends_stream() {
+    for missing in [
+        "peer_pubkey_hex=NULL",
+        "source=NULL",
+        "source='not an address'",
+    ] {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                &format!("UPDATE qr_pairing_windows SET {missing} WHERE id=?1"),
+                [id],
+            )
+            .unwrap();
+        let mut bytes = Vec::new();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.watch_loop(id, |notice| {
+                bytes.push(notice);
+                std::future::ready(true)
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, HandlerOutcome::Streamed));
+        assert_eq!(bytes, vec![br#"{"state":"expired"}"#.to_vec()]);
+    }
+}
+
+#[test]
+fn pending_claim_is_revalidated_after_first_notice() {
+    for missing_peer in [true, false] {
+        let mut row = window();
+        let mut notices = Notices::default();
+        assert!(matches!(
+            notices.update(&row, vec![])[0],
+            Notice::Claimed { .. }
+        ));
+        if missing_peer {
+            row.peer = None;
+        } else {
+            row.source = None;
+        }
+        assert_eq!(notices.update(&row, vec![]), vec![Notice::Expired]);
+        assert!(notices.ended);
+        assert!(notices.update(&row, vec![]).is_empty());
+    }
+}
+
+#[test]
+fn terminal_notices_end_once() {
+    for (state, bytes) in [
+        ("granted", r#"{"state":"granted"}"#),
+        ("declined", r#"{"state":"declined"}"#),
+        ("expired", r#"{"state":"expired"}"#),
+    ] {
+        let mut row = window();
+        row.state = state.into();
+        let mut notices = Notices::default();
+        assert_eq!(notices.update(&row, vec![])[0].to_bytes(), bytes.as_bytes());
+        assert!(notices.ended);
+        assert!(notices.update(&row, vec![]).is_empty());
+    }
+}
+
+fn vector_path(name: &str) -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/pairing-qr-watch")
+        .join(name)
+}
+
+fn generated_vectors() -> String {
+    let mut cases = Vec::new();
+    let mut add = |id: &str, row: &QrWindow, sources: Vec<String>| {
+        let notices = Notices::default().update(row, sources);
+        assert_eq!(notices.len(), 1, "one notice per vector");
+        cases.push(
+            json!({"id": id, "event_json": String::from_utf8(notices[0].to_bytes()).unwrap()}),
+        );
+    };
+    let mut row = window();
+    for state in ["open", "granted", "declined", "expired"] {
+        row.state = state.into();
+        add(state, &row, vec![]);
+    }
+    row.state = "claimed".into();
+    add("foreign_attempt", &row, vec!["192.0.2.9".into()]);
+    add("foreign_attempt_ipv6", &row, vec!["2001:db8::9".into()]);
+    row.state = "pending".into();
+    add("claimed_name_present", &row, vec![]);
+    row.name = None;
+    add("claimed_name_null", &row, vec![]);
+    row.name = Some("i\u{202e}Phone\n\u{1b}[31m \"\\".into());
+    add("claimed_display_safe", &row, vec![]);
+    row.name = Some("iPhone".into());
+    row.source = Some("[2001:db8::8]:49153".into());
+    add("claimed_ipv6", &row, vec![]);
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"cases": cases})).unwrap()
+    )
+}
+
+#[test]
+#[ignore = "prints the pairing-qr-watch vectors for regeneration"]
+fn print_pairing_qr_watch_vectors() {
+    println!("@@@ file events.json");
+    print!("{}", generated_vectors());
+    println!("@@@ end");
+}
+
+#[test]
+fn vectors_match_production_builder() {
+    let generated = generated_vectors();
+    let committed = std::fs::read_to_string(vector_path("events.json")).unwrap();
+    assert_eq!(
+        committed, generated,
+        "regenerate with print_pairing_qr_watch_vectors"
+    );
+    let doc: Value = serde_json::from_str(&committed).unwrap();
+    assert_eq!(doc["cases"].as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn vector_checksums() {
+    let manifest = std::fs::read_to_string(vector_path("SHA256SUMS")).unwrap();
+    let mut named = Vec::new();
+    for line in manifest.lines() {
+        let (digest, name) = line.split_once("  ").expect("sha256sum line format");
+        let content = std::fs::read(vector_path(name)).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&content)), digest, "{name}");
+        named.push(name);
+    }
+    named.sort_unstable();
+    let mut on_disk: Vec<_> = std::fs::read_dir(vector_path(""))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "SHA256SUMS")
+        .collect();
+    on_disk.sort();
+    assert_eq!(named, on_disk, "SHA256SUMS names every vector file");
+}

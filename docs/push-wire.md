@@ -1332,21 +1332,35 @@ Notices are current state followed by changes, not a replay log:
 
 ```json
 {"state":"open"}
-{"state":"foreign_attempt","source_addr":"192.168.1.9:49152"}
-{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8:49153","fingerprint":"a6d3b1040123456789abcdef01234567"}
+{"state":"foreign_attempt","source_addr":"192.168.1.9"}
+{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"a6d3b1040123456789abcdef01234567"}
 {"state":"granted"}
 ```
 
 `claimed` is emitted only once the store is **pending confirmation**, not during
-the intermediate handshake claim. `fingerprint` is the full 32-character key
-fingerprint. Device names and source labels pass through `display_safe`.
+the intermediate handshake claim. `fingerprint` is always the full 32-character
+lowercase hex key fingerprint, never null. `device_name` is the account registry
+name passed through `display_safe`, or JSON `null` when no name is available;
+an empty name stays empty. `source_addr` is the source IP without a port for
+both `claimed` and `foreign_attempt` (IPv6 has no socket brackets). No fallback
+device name or source address is invented. A pending claim missing a peer key
+or valid source IP is a store inconsistency: callosum logs an ERROR and emits
+`expired` instead of `claimed`, then ends the stream.
 Each foreign source is reported at most once per subscription. The only terminal
 notices are `granted`, `declined`, and `expired`; exactly one is emitted, then the
-subscription ends. A late subscriber receives the state currently observable in
+subscription ends with StreamEnd. Readers must skip unknown `state` values.
+A late subscriber receives the state currently observable in
 the store, so rapid transitions between polls can be coalesced. Words, word
 hashes and PSKs are never notice fields. Store polling is every 200 ms, only
 while a watch request remains open. Unsubscribe, route loss or connection loss
-cancels the handler and stops polling without declining the window.
+cancels the handler and stops polling without a terminal notice or declining
+the window.
+
+`test-vectors/pairing-qr-watch/events.json` pins exact serialized StreamData
+bodies generated from the production typed builder, including null and present
+device names. Field order is fixed: `state` first, then `source_addr` for
+`foreign_attempt`; for `claimed`, `device_name`, `source_addr`, `fingerprint`.
+See that directory's README for regeneration and reader rules.
 
 ### Confirm (mutate)
 
