@@ -30,9 +30,18 @@ on:
   schedule:
     - cron: "23 6 * * *"
 
+# Keyed on the event as well as the ref: the nightly run and a push to master
+# share github.ref, and without the event in the group a push would cancel the
+# in-flight nightly (or the reverse), so neither result would be recorded.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
+
+# No step pushes to the repository, writes to issues or pull requests, or
+# makes a release; the steps only read it. Caches and the uploaded report
+# artifacts use the runner's own token, not this one.
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -53,9 +62,12 @@ jobs:
         working-directory: subc-federation
     steps:
       - name: Checkout subc-federation
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: subc-federation
+          # No later step talks to the remote, so the token is not left in
+          # .git/config for the build and test code to read.
+          persist-credentials: false
 
       # Runs first and needs no siblings: a narrowed trigger, a path-gated job,
       # or a shared concurrency group would silently break the train gate on
@@ -63,10 +75,22 @@ jobs:
       - name: Train preconditions
         run: scripts/check-train-preconditions.sh
 
+      # .gitattributes keeps fixtures and Rust sources at their committed LF
+      # bytes. If that attribute is ever lost, Git converts them to CRLF on
+      # checkout and `git diff` hides the conversion, so the listing itself is
+      # asserted: any file whose working copy has CRLF fails the job.
       - name: Fixture checkout bytes
         run: |
           git --version
-          git ls-files --eol -- test-vectors '*.rs'
+          eol=$(git ls-files --eol -- test-vectors '*.rs')
+          printf '%s\n' "$eol"
+          test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
+          crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')
+          if [ -n "$crlf" ]; then
+            echo "checked-out files carry CRLF line endings:"
+            printf '%s\n' "$crlf"
+            exit 1
+          fi
           git diff --exit-code -- test-vectors
 
       # The subc wire crates and the commons crates come from crates.io, but the
@@ -75,13 +99,17 @@ jobs:
       # token. The rig finds it relative to the workspace, so it is checked out
       # next to this repository.
       - name: Checkout subconscious
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: cortexkit/subconscious
           path: subconscious
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned to a commit of the action's `stable` branch. A commit pin does
+      # not name a toolchain the way the branch name did, so it is passed in.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Record Rust compiler version
@@ -89,7 +117,7 @@ jobs:
         run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/cache
@@ -162,18 +190,30 @@ jobs:
         working-directory: subc-federation
     steps:
       - name: Checkout subc-federation
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: subc-federation
+          persist-credentials: false
 
+      # The same assertion as the Linux job; it matters most here, because
+      # Git on Windows converts to CRLF by default.
       - name: Fixture checkout bytes
         run: |
           git --version
-          git ls-files --eol -- test-vectors '*.rs'
+          eol=$(git ls-files --eol -- test-vectors '*.rs')
+          printf '%s\n' "$eol"
+          test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
+          crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')
+          if [ -n "$crlf" ]; then
+            echo "checked-out files carry CRLF line endings:"
+            printf '%s\n' "$crlf"
+            exit 1
+          fi
           git diff --exit-code -- test-vectors
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: stable
           components: clippy
 
       - name: Record Rust compiler version
@@ -181,7 +221,7 @@ jobs:
         run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/cache
@@ -198,7 +238,7 @@ jobs:
 
       - name: Restore pinned mutation runner
         id: mutate-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/ckdev-mutate.exe
           key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
@@ -224,7 +264,7 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: windows-directory-sync-mutation
@@ -254,21 +294,25 @@ jobs:
         working-directory: subc-federation
     steps:
       - name: Checkout subc-federation
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: subc-federation
           # --diff compares against origin/master, which a shallow clone lacks.
           fetch-depth: 0
+          persist-credentials: false
 
       # Rig rows build and spawn ck-subc from the sibling checkout, exactly as
       # the two-daemon e2e step above does.
       - name: Checkout subconscious
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: cortexkit/subconscious
           path: subconscious
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
 
       - name: Record Rust compiler version
         id: rustc-version
@@ -276,8 +320,10 @@ jobs:
 
       # Reuse the ordinary test build on the first run; save shard-specific
       # updates without having concurrent mutation jobs overwrite one another.
+      # The key names this job, so the nightly full and broad shards in
+      # mutations.yml, which use the same shard numbers, keep separate caches.
       - name: Cache mutation build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/cache
@@ -285,14 +331,14 @@ jobs:
             ~/.cargo/registry/index
             subc-federation/target
             subconscious/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-${{ github.sha }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-diff-${{ matrix.shard }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-${{ matrix.shard }}-
+            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-diff-${{ matrix.shard }}-
             ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Restore pinned mutation runner
         id: mutate-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/ckdev-mutate
           key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
@@ -314,7 +360,7 @@ jobs:
           ckdev-mutate --catalogue mutations.d run --diff origin/master --shard ${{ matrix.shard }}/4 \
             --report target/mutations/diff-${{ matrix.shard }}.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: mutations-diff-${{ matrix.shard }}
