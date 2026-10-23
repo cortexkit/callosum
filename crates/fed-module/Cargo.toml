@@ -25,6 +25,10 @@ path = "src/main.rs"
 
 [features]
 default = []
+# Compiles in the store's fault points and the CLI's environment-variable
+# fault seams (`CK_CALLOSUM_TEST_*`). Release and plain debug builds leave it
+# off, so a deployed binary has no way to inject a fault; every test build
+# turns it on through the self dev-dependency below.
 fault-hooks = []
 
 [dependencies]
@@ -90,6 +94,11 @@ netlink-packet-core = "0.7.0"
 netlink-packet-route = "0.17.1"
 
 [dev-dependencies]
+# The integration tests run the `ck-callosum` binary with the
+# `CK_CALLOSUM_TEST_*` seams set, so test builds must compile those seams in.
+# A dev-dependency on this package is how a test build turns on one of its
+# features; the normal (release) build graph never sees it.
+fed-module = { path = ".", features = ["fault-hooks"] }
 snow = { workspace = true }
 rusqlite = { version = "0.32", features = ["hooks"] }
 cortexkit-test-support = "0.1.1"

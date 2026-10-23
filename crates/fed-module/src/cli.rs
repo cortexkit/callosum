@@ -34,7 +34,8 @@ use crate::store::{
     rdv_cli_join_notices, rdv_cli_pairing_ceremony, rdv_cli_request_join_acks,
     rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_class_binding,
     roster_cli_class_peers, roster_cli_effective_verified, roster_cli_reenrolled_pending,
-    roster_cli_set_class, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
+    roster_cli_set_class, RdvPairingConfirmationOutcome, ReenrolledPending,
+    RosterRetirementOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -1065,13 +1066,27 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
             notice.join_event_id
         );
     }
-    for peer_pubkey_hex in roster_cli_reenrolled_pending(&path)
+    for reenrolled in roster_cli_reenrolled_pending(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
-        let fingerprint = PublicKey::from_hex(&peer_pubkey_hex)
-            .map(|key| key.fingerprint())
-            .unwrap_or(peer_pubkey_hex);
-        println!("previously removed device re-enrolling — re-pair required: {fingerprint}");
+        let fingerprint_of = |peer_pubkey_hex: String| {
+            PublicKey::from_hex(&peer_pubkey_hex)
+                .map(|key| key.fingerprint())
+                .unwrap_or(peer_pubkey_hex)
+        };
+        match reenrolled {
+            ReenrolledPending::RepairRequired { peer_pubkey_hex } => println!(
+                "previously removed device re-enrolling — re-pair required: {}",
+                fingerprint_of(peer_pubkey_hex)
+            ),
+            ReenrolledPending::Unreadable {
+                peer_pubkey_hex,
+                reason,
+            } => eprintln!(
+                "ck-callosum: warning: cannot tell whether removed device {} is re-enrolling: {reason}",
+                fingerprint_of(peer_pubkey_hex)
+            ),
+        }
     }
     Ok(())
 }
@@ -1621,6 +1636,15 @@ fn confirm_pairing_ceremony(
             })?;
     match outcome {
         RdvPairingConfirmationOutcome::Granted => Ok(()),
+        // Trust is committed; only the journal record that keeps a later
+        // trust import from retiring this peer again is missing.
+        RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason } => {
+            eprintln!(
+                "ck-callosum: warning: trust granted; journal repair failed: {reason} — a future \
+                 trust import will retire this peer; re-pair after fixing the journal"
+            );
+            Ok(())
+        }
         RdvPairingConfirmationOutcome::Expired => Err(CliError::new(
             EXIT_UNVERIFIED,
             "pairing window has expired; open a new pairing window before confirming",
