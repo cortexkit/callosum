@@ -8456,16 +8456,27 @@ impl CandidateSet {
             });
         }
 
+        // Freshness is judged one candidate at a time, each against its own
+        // receipt anchor. Planning then sees every fresh candidate together, so
+        // an address known both from the store and from a live offer is dialled
+        // once. Stored candidates go first, keeping the order they had when
+        // each source was planned on its own.
+        //
+        // Age is measured on this machine's clock only. A stored candidate is
+        // aged from the wall-clock time it was received; a live offer from 0,
+        // with its monotonic elapsed time as "now". Either way the age is
+        // compared with the lifetime the server granted (`expires_at -
+        // observed_at`), so a constant offset between the server's clock and
+        // ours cannot make a candidate look fresh or stale.
+        let mut fresh = Vec::new();
+        let mut sources = Vec::new();
         match shared.store.rdv_candidates_with_timing(peer.public_key) {
             Ok(candidates) => {
                 for (candidate, received_at_ms) in candidates {
-                    set.direct.extend(rendezvous_direct_candidates(
-                        std::slice::from_ref(&candidate),
-                        shared.roster.effective_verified(peer.public_key),
-                        CandidateSource::PersistedDiscovery,
-                        received_at_ms,
-                        now_ms,
-                    ));
+                    if candidate_is_fresh(&candidate, received_at_ms, now_ms) {
+                        fresh.push(candidate);
+                        sources.push(CandidateSource::PersistedDiscovery);
+                    }
                 }
             }
             Err(e) => tracing::warn!(target: "runtime",
@@ -8474,17 +8485,22 @@ impl CandidateSet {
             ),
         }
 
-        set.direct.extend(live_offers.iter().flat_map(|offer| {
-            rendezvous_direct_candidates(
-                std::slice::from_ref(&offer.candidate),
-                shared.roster.effective_verified(peer.public_key),
-                CandidateSource::LiveOffer,
-                0,
-                now.saturating_duration_since(offer.received_at)
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64,
-            )
-        }));
+        for offer in live_offers {
+            let age_ms = now
+                .saturating_duration_since(offer.received_at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            if candidate_is_fresh(&offer.candidate, 0, age_ms) {
+                fresh.push(offer.candidate.clone());
+                sources.push(CandidateSource::LiveOffer);
+            }
+        }
+
+        set.direct.extend(plan_rendezvous_candidates(
+            &fresh,
+            &sources,
+            shared.roster.effective_verified(peer.public_key),
+        ));
         set
     }
 }
@@ -8553,6 +8569,87 @@ fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64, now_ms: u64) -
         .is_some_and(|age| age < lifetime_ms)
 }
 
+/// Plan dial attempts over every fresh rendezvous candidate at once.
+/// `sources[i]` says where `fresh[i]` came from.
+///
+/// `DialPlan` drops a candidate whose kind and address an earlier attempt
+/// already covers, so planning both sources together dials such an address
+/// once. The attempt it keeps is the first in input order among the
+/// candidates with its kind, provenance and address, and it takes that
+/// candidate's source.
+fn plan_rendezvous_candidates(
+    fresh: &[Candidate],
+    sources: &[CandidateSource],
+    peer_verified: bool,
+) -> Vec<DirectCandidate> {
+    debug_assert_eq!(fresh.len(), sources.len());
+    #[cfg(test)]
+    count_dial_plan_build();
+    let plan = DialPlan::new(
+        fresh,
+        peer_verified,
+        &crate::rdv_control::own_private_subnets().borrow(),
+        DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
+    );
+    plan.attempts()
+        .iter()
+        .map(|attempt| {
+            let source = planned_attempt_source(attempt, fresh, sources);
+            debug_assert!(
+                source.is_some(),
+                "every planned attempt comes from a fresh candidate"
+            );
+            DirectCandidate {
+                source: source.unwrap_or(CandidateSource::PersistedDiscovery),
+                kind: DirectCandidateKind::Rendezvous(attempt.kind),
+                provenance: Some(attempt.provenance),
+                addr: attempt.addr.map(|addr| addr.to_string()),
+            }
+        })
+        .collect()
+}
+
+/// The source of the first fresh candidate that matches a planned attempt.
+fn planned_attempt_source(
+    attempt: &fed_core::rdv::DialAttempt,
+    fresh: &[Candidate],
+    sources: &[CandidateSource],
+) -> Option<CandidateSource> {
+    fresh
+        .iter()
+        .zip(sources)
+        .find(|(candidate, _)| {
+            let addr = candidate
+                .addr
+                .as_deref()
+                .map(|addr| addr.parse::<std::net::SocketAddr>().ok());
+            candidate.kind == attempt.kind
+                && candidate.provenance == attempt.provenance
+                && addr == attempt.addr.map(Some)
+        })
+        .map(|(_, source)| *source)
+}
+
+// Dial plans built on this thread, so a test can pin one build per candidate
+// refresh rather than one per candidate.
+#[cfg(test)]
+thread_local! {
+    static DIAL_PLAN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_dial_plan_build() {
+    DIAL_PLAN_BUILDS.with(|builds| builds.set(builds.get() + 1));
+}
+
+#[cfg(test)]
+fn dial_plan_builds() -> usize {
+    DIAL_PLAN_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Plan the fresh members of one source's candidates, as a candidate refresh
+/// does. Tests use it to check freshness and planning without a store.
+#[cfg(test)]
 fn rendezvous_direct_candidates(
     candidates: &[Candidate],
     peer_verified: bool,
@@ -8560,31 +8657,13 @@ fn rendezvous_direct_candidates(
     received_at_ms: u64,
     now_ms: u64,
 ) -> Vec<DirectCandidate> {
-    // Age is measured on this machine's clock only. A stored candidate passes the
-    // wall-clock time it was received as `received_at_ms`; a live offer passes 0 and
-    // its monotonic elapsed time as `now_ms`. Either way the age is compared with the
-    // lifetime the server granted (`expires_at - observed_at`), so a constant offset
-    // between the server's clock and ours cannot make a candidate look fresh or stale.
     let fresh = candidates
         .iter()
         .filter(|candidate| candidate_is_fresh(candidate, received_at_ms, now_ms))
         .cloned()
         .collect::<Vec<_>>();
-    let plan = DialPlan::new(
-        &fresh,
-        peer_verified,
-        &crate::rdv_control::own_private_subnets().borrow(),
-        DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
-    );
-    plan.attempts()
-        .iter()
-        .map(|attempt| DirectCandidate {
-            source,
-            kind: DirectCandidateKind::Rendezvous(attempt.kind),
-            provenance: Some(attempt.provenance),
-            addr: attempt.addr.map(|addr| addr.to_string()),
-        })
-        .collect()
+    let sources = vec![source; fresh.len()];
+    plan_rendezvous_candidates(&fresh, &sources, peer_verified)
 }
 
 struct RawConnection {
@@ -8619,6 +8698,33 @@ enum DialAttempt {
     Retry,
     Backoff,
     Shutdown,
+}
+
+/// What the connection manager's `run` loop learns before each turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnGate {
+    Tombstoned,
+    Membership(PeerMembershipStatus),
+}
+
+// Connection-manager lookups that left the async worker for the blocking pool.
+// Each costs a thread handoff and usually a SQLite read, so tests pin how many
+// one manager step takes. The count is per thread: the lookup's async wrapper
+// runs on the test's own thread under a current-thread runtime, so parallel
+// tests never see each other's lookups.
+#[cfg(test)]
+thread_local! {
+    static MANAGER_BLOCKING_HOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_manager_blocking_hop() {
+    MANAGER_BLOCKING_HOPS.with(|hops| hops.set(hops.get() + 1));
+}
+
+#[cfg(test)]
+fn manager_blocking_hops() -> usize {
+    MANAGER_BLOCKING_HOPS.with(std::cell::Cell::get)
 }
 
 enum DialControlAction {
@@ -9050,6 +9156,11 @@ impl PeerLinkHandle {
         let origin_call = kind == LinkFrameKind::Call;
         let wait_deadline = Instant::now() + wait_budget;
         let mut parked_permit = None;
+        // The frame stays here until a session's queue has a slot for it. A
+        // wait that is abandoned (the session was replaced, or the deadline
+        // passed) drops only its slot reservation, so the next pass sends the
+        // same frame without copying it.
+        let mut unsent = Some(frame);
         loop {
             // Register before observing state: notify_waiters does not retain a
             // permit for a waiter created after the state transition.
@@ -9086,22 +9197,27 @@ impl PeerLinkHandle {
 
             match snapshot {
                 PeerLinkSnapshot::Active(handle, generation) => {
-                    let send = handle.send(OutboundFrame {
-                        header_json: frame.header_json.clone(),
-                        body: frame.body.clone(),
-                    });
-                    tokio::pin!(send);
+                    // Size refusals come before any wait for a queue slot.
+                    handle
+                        .check_frame(
+                            unsent
+                                .as_ref()
+                                .expect("the frame is held until it is queued"),
+                        )
+                        .map_err(PeerLinkSendError::from)?;
+                    let reserve = handle.reserve_send();
+                    tokio::pin!(reserve);
                     // The written_on stamp records the session generation whose
                     // command queue accepted this call, not a completed socket write.
-                    // Poll SessionHandle::send and set that stamp while holding
-                    // PeerLinkHandle::state, the mutex also used to enter Draining.
-                    // Draining retires the current session for rotation; new origin
-                    // calls wait for its successor rather than enter the old queue.
-                    // A pending send waits for a command-queue slot and releases the
-                    // mutex. Dropping that pending future on a link-state wake leaves
-                    // the call unqueued, so this send wrote nothing. If the link is
-                    // draining, the loop parks the call until a successor is ready
-                    // or the call's wait budget expires.
+                    // Poll for a queue slot, queue the frame and set that stamp
+                    // while holding PeerLinkHandle::state, the mutex also used to
+                    // enter Draining. Draining retires the current session for
+                    // rotation; new origin calls wait for its successor rather than
+                    // enter the old queue. A pending reservation waits for a
+                    // command-queue slot and releases the mutex. Dropping it on a
+                    // link-state wake leaves the call unqueued, so this pass wrote
+                    // nothing. If the link is draining, the loop parks the call
+                    // until a successor is ready or the call's wait budget expires.
                     let enqueue = std::future::poll_fn(|cx| {
                         let state = self.state.lock().expect("peer link session slot poisoned");
                         let current = match &*state {
@@ -9116,8 +9232,11 @@ impl PeerLinkHandle {
                         if !current {
                             return std::task::Poll::Ready(None);
                         }
-                        match std::future::Future::poll(send.as_mut(), cx) {
-                            std::task::Poll::Ready(result) => {
+                        match std::future::Future::poll(reserve.as_mut(), cx) {
+                            std::task::Poll::Ready(Ok(slot)) => {
+                                let frame =
+                                    unsent.take().expect("the frame is held until it is queued");
+                                let result = slot.send(frame);
                                 if result.is_ok() {
                                     if let Some(stamp) = written_on {
                                         let _ = stamp.set(generation);
@@ -9125,14 +9244,30 @@ impl PeerLinkHandle {
                                 }
                                 std::task::Poll::Ready(Some(result))
                             }
+                            std::task::Poll::Ready(Err(SessionClosed)) => {
+                                std::task::Poll::Ready(Some(Err(SessionSendError::Closed)))
+                            }
                             std::task::Poll::Pending => std::task::Poll::Pending,
                         }
                     });
+                    // An origin call carries a deadline its caller is waiting
+                    // on, so a session that is up but back-pressured must not
+                    // hold it past that deadline; it answers Busy, as the
+                    // parked arms below do. Other frames (cancels, catalogs,
+                    // control) are sent with a zero budget that means "do not
+                    // park on a missing session", not "give up on a full
+                    // queue": dropping them there would lose a cancel, so they
+                    // still wait for a slot. `biased` polls the enqueue first so
+                    // a reservation that is ready wins over an expired deadline.
                     tokio::select! {
+                        biased;
                         result = enqueue => {
                             if let Some(result) = result { return result.map_err(PeerLinkSendError::from); }
                         }
                         () = notified => {},
+                        () = sleep(wait_deadline.saturating_duration_since(Instant::now())), if origin_call => {
+                            return Err(PeerLinkSendError::Busy);
+                        }
                     }
                 }
                 PeerLinkSnapshot::ClosedHandle => {
@@ -11060,22 +11195,6 @@ impl PeerAdmission {
 
     fn inbound_dispatches(&self) -> usize {
         self.lock_state().inbound_dispatches
-    }
-
-    async fn membership_status_with_store_async(
-        store: &Arc<FedStore>,
-        peer: &Peer,
-        admission: &Arc<Self>,
-        origin: PeerOrigin,
-    ) -> PeerMembershipStatus {
-        let store = Arc::clone(store);
-        let peer = peer.clone();
-        let admission = Arc::clone(admission);
-        tokio::task::spawn_blocking(move || {
-            Self::membership_status_with_store(&store, &peer, &admission, origin)
-        })
-        .await
-        .expect("manager roster lookup task panicked")
     }
 
     fn membership_status_with_store(
@@ -14393,37 +14512,30 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
-            if Self::is_tombstoned_async(&self.runtime.shared.store, peer, &self.runtime.admission)
-                .await
-            {
-                self.cancel_relay_dials().await;
-                self.close_active_for_tombstone(&mut active, &mut dormant)
-                    .await;
-                self.runtime.shared.health.set_for_peer(
-                    self.peer().public_key,
-                    &peer_name,
-                    "closed:tombstoned",
-                );
-                tokio::select! {
-                    () = sleep(TOMBSTONED_BACKOFF) => {},
-                    Some(command) = self.runtime.control_rx.recv() => {
-                        self.apply_control(command, &mut active, &mut dormant).await;
+            let membership_status = match self.turn_gate_async().await {
+                TurnGate::Tombstoned => {
+                    self.cancel_relay_dials().await;
+                    self.close_active_for_tombstone(&mut active, &mut dormant)
+                        .await;
+                    self.runtime.shared.health.set_for_peer(
+                        self.peer().public_key,
+                        &peer_name,
+                        "closed:tombstoned",
+                    );
+                    tokio::select! {
+                        () = sleep(TOMBSTONED_BACKOFF) => {},
+                        Some(command) = self.runtime.control_rx.recv() => {
+                            self.apply_control(command, &mut active, &mut dormant).await;
+                        }
+                        () = self.runtime.shared.shutdown.cancelled() => {
+                            self.close_active_for_shutdown(active, dormant).await;
+                            return;
+                        }
                     }
-                    () = self.runtime.shared.shutdown.cancelled() => {
-                        self.close_active_for_shutdown(active, dormant).await;
-                        return;
-                    }
+                    continue;
                 }
-                continue;
-            }
-
-            let membership_status = PeerAdmission::membership_status_with_store_async(
-                &self.runtime.shared.store,
-                peer,
-                &self.runtime.admission,
-                self.runtime.origin,
-            )
-            .await;
+                TurnGate::Membership(status) => status,
+            };
             if membership_status != PeerMembershipStatus::Allowed {
                 self.cancel_relay_dials().await;
                 self.close_active_for_roster(&mut active, &mut dormant)
@@ -14645,9 +14757,34 @@ impl ConnectionManager {
         let store = Arc::clone(store);
         let peer = peer.clone();
         let admission = Arc::clone(admission);
+        #[cfg(test)]
+        count_manager_blocking_hop();
         tokio::task::spawn_blocking(move || Self::is_tombstoned(&store, &peer, &admission))
             .await
             .expect("manager tombstone lookup task panicked")
+    }
+
+    /// The tombstone and membership checks that open every `run` turn, read in
+    /// one blocking-pool hop instead of one hop each. A tombstoned peer skips
+    /// the membership read, as it did when the two were separate.
+    async fn turn_gate_async(&self) -> TurnGate {
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer = self.peer().clone();
+        let admission = Arc::clone(&self.runtime.admission);
+        let origin = self.runtime.origin;
+        #[cfg(test)]
+        count_manager_blocking_hop();
+        tokio::task::spawn_blocking(move || {
+            if Self::is_tombstoned(&store, &peer, &admission) {
+                TurnGate::Tombstoned
+            } else {
+                TurnGate::Membership(PeerAdmission::membership_status_with_store(
+                    &store, &peer, &admission, origin,
+                ))
+            }
+        })
+        .await
+        .expect("manager turn gate lookup task panicked")
     }
 
     async fn dial_admitted_async(
@@ -14657,6 +14794,8 @@ impl ConnectionManager {
     ) -> bool {
         let store = Arc::clone(store);
         let admission = Arc::clone(admission);
+        #[cfg(test)]
+        count_manager_blocking_hop();
         tokio::task::spawn_blocking(move || Self::dial_admitted(&store, peer, &admission))
             .await
             .expect("dial admission lookup task panicked")
@@ -15242,6 +15381,12 @@ impl ConnectionManager {
         for candidate in candidates {
             // Re-read immediately before either relay-grant request or socket
             // creation; a wake from a parked select must not outrun a drain.
+            // Only synchronous work separates this check from the grant
+            // request or the connect below. A second read there could catch a
+            // revocation landing in those microseconds, but the race stays
+            // open just after it either way, so it is not worth another
+            // blocking-pool hop and SQLite read. The grant request does await,
+            // so a relay dial reads again once the grant arrives.
             if !Self::dial_admitted_async(&store, peer_key, &admission).await {
                 return None;
             }
@@ -15256,9 +15401,6 @@ impl ConnectionManager {
                     );
                     continue;
                 };
-                if !Self::dial_admitted_async(&store, peer_key, &admission).await {
-                    return None;
-                }
                 let grant =
                     tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
                 let ticket = match grant {
@@ -15296,9 +15438,6 @@ impl ConnectionManager {
             let Some(addr) = candidate.addr.as_deref() else {
                 continue;
             };
-            if !Self::dial_admitted_async(&store, peer_key, &admission).await {
-                return None;
-            }
             let connect =
                 tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(addr)).await;
             let Ok(Ok(mut stream)) = connect else {
@@ -21675,6 +21814,9 @@ mod tests {
     }
     mod admission_accounting {
         include!("admission_accounting_tests.rs");
+    }
+    mod dial_planning_churn {
+        include!("dial_planning_churn_tests.rs");
     }
     use std::{
         collections::VecDeque,
