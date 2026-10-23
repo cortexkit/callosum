@@ -56,8 +56,37 @@ fn help_lists_the_commands_and_exits_zero() {
         assert!(output.status.success(), "{flag} must exit 0: {output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(
-            stdout.contains("usage: ck callosum") && stdout.contains("expose"),
+            stdout.contains("usage: ck callosum")
+                && stdout.contains("expose")
+                && stdout.contains("--version"),
             "{flag} must print the usage: {stdout:?}"
+        );
+    }
+}
+
+/// Placement on another computer runs `ck-callosum --version` to confirm which
+/// build landed, so it prints exactly one line naming the crate version and the
+/// 12-hex commit the binary was built from, and exits 0. Tests run under a git
+/// checkout, so the commit is always known here.
+#[test]
+fn version_prints_the_crate_version_and_build_commit_and_exits_zero() {
+    let prefix = format!("ck-callosum {} (", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let output = cli_command().arg(flag).output().unwrap();
+        assert!(output.status.success(), "{flag} must exit 0: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "{flag} must print one line: {stdout:?}");
+        let sha = lines[0]
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{flag} printed {:?}, expected {prefix}<sha>)", lines[0]));
+        assert!(
+            sha.len() == 12
+                && sha
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{flag} must name a 12-hex build commit, got {sha:?}"
         );
     }
 }

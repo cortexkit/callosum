@@ -64,6 +64,19 @@ const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
 
 const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust|audit> ...";
 
+/// The one line `ck-callosum --version` prints: the crate version and the
+/// first 12 hex digits of the commit `build.rs` stamped into the binary. A copy
+/// placed on another computer answers this without opening a store, reading
+/// config or touching the network, so the placement can confirm which build
+/// landed. A build made outside a git checkout has no commit and says
+/// `unknown` there instead.
+fn version_line() -> String {
+    let short_sha = env!("CK_CALLOSUM_BUILD_GIT_SHA")
+        .get(..12)
+        .unwrap_or("unknown");
+    format!("ck-callosum {} ({short_sha})", env!("CARGO_PKG_VERSION"))
+}
+
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     if args.len() == 1 && args[0] == "--ck-domain" {
         println!("{CK_DOMAIN_HEADLINE}");
@@ -74,7 +87,13 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
     };
     match string_arg(command, "command")?.as_str() {
         "--help" | "-h" | "help" => {
-            println!("ck callosum — {CK_DOMAIN_HEADLINE}\n\n{TOP_LEVEL_USAGE}");
+            println!(
+                "ck callosum — {CK_DOMAIN_HEADLINE}\n\n{TOP_LEVEL_USAGE}\n       ck callosum --version | -V   (print the version and build commit)"
+            );
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("{}", version_line());
             Ok(())
         }
         "keygen" => cmd_keygen(&args[1..]),

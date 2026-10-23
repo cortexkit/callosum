@@ -40,6 +40,12 @@ The operator CLI is reached as `ck callosum <cmd>` (the umbrella `ck` transparen
 execs `ck-callosum <cmd>`) or as `ck-callosum <cmd>` directly. This runbook uses the
 `ck callosum` form; before the umbrella `ck` ships, run `ck-callosum <cmd>` directly.
 
+`ck callosum --help` (also `-h` or `help`) lists the commands.
+`ck callosum --version` (also `-V`) prints one line,
+`ck-callosum <crate version> (<first 12 hex of the build commit>)`, and exits 0;
+it opens no store, reads no config and touches no network or daemon, so it is
+the way to confirm which build a copied binary is.
+
 The subc wire crates and the commons crates (`cortexkit-store`,
 `cortexkit-store-types`, `cortexkit-log`) come from crates.io. Only the
 end-to-end rigs need a sibling checkout: they build `ck-subc` from
