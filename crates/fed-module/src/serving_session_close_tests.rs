@@ -7,7 +7,7 @@ use super::*;
 
 /// An activation that is cancelled or unwinds drops the barrier's sender
 /// without sending. Serving admission never opened for that session, so the
-/// wait must close it (with a BYE the peer can see) instead of reporting the
+/// wait must close it, queueing a BYE for the peer, instead of reporting the
 /// barrier as passed and going on to serve.
 #[tokio::test]
 async fn abandoned_startup_barrier_closes_the_session_fenced() {

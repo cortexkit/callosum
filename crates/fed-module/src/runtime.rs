@@ -18217,9 +18217,9 @@ impl PeerSession {
                 done = &mut barrier.done => match done {
                     Ok(()) => return None,
                     // Activation sends on the barrier only after serving admission
-                    // opened. A dropped sender means activation was cancelled or
-                    // unwound before that, so this session must close instead of
-                    // starting to serve.
+                    // opened. A dropped sender means activation failed, was
+                    // cancelled or unwound before that, so this session must close
+                    // instead of starting to serve.
                     Err(_) => return Some(self.startup_barrier_abandoned(&barrier.pending_status).await),
                 },
                 event = events.recv() => match event {
@@ -18301,9 +18301,10 @@ impl PeerSession {
             "session activation for {} ended without opening the startup barrier; closing fail-closed",
             self.peer().name
         );
-        // Queue the BYE without fencing the handle: a fence stops the driver at
-        // once and can drop the queued BYE, and the peer should learn why the
-        // session ended. Nothing else writes on this session after it returns.
+        // A best-effort BYE so the peer can learn why the session ended. The
+        // handle is not fenced, because a fence stops the driver at once and
+        // would drop the queued BYE. The session task still aborts the driver
+        // once this run loop returns, so delivery is not guaranteed.
         let _ = self.handle.bye("fed_admission_fenced").await;
         CloseReason::LocalBye {
             code: "fed_admission_fenced".to_string(),
@@ -19323,8 +19324,9 @@ fn effect_status_answer_for_session(
     }
 }
 
-/// The `busy` answer to an `effect_status` query: sent when the query limiter
-/// throttles it, or when the ledger lookup or its task fails.
+/// The `busy` answer to an `effect_status` query this daemon cannot answer
+/// now: the query limiter throttled it, the ledger lookup or its task failed,
+/// or the ledger row has a kind it cannot report.
 fn busy_effect_status(effect: &EffectRef, ledger_epoch: &str) -> (Vec<u8>, Vec<u8>) {
     // `ledger_complete` is schema-required but meaningless for busy; true
     // avoids implying an incomplete ledger for a throttled query.
