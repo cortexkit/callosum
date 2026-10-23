@@ -3,7 +3,7 @@
 use crate::{
     cli::qr_pair,
     qr_pairing::now_ms,
-    store::{qr_cli_foreign_sources, qr_cli_window, QrWindow},
+    store::{qr_cli_window, QrWindow, QrWindowWatch},
 };
 use fed_core::pairing::display_safe;
 use serde::Deserialize;
@@ -182,18 +182,30 @@ impl PairingQr {
         let mut notices = Notices::default();
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(200));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // One store connection for the whole watch, moved into each tick's
+        // blocking poll and back.
+        let mut watch: Option<QrWindowWatch> = None;
         loop {
             poll.tick().await;
             let store = self.store.clone();
+            let held = watch.take();
             let snapshot = tokio::task::spawn_blocking(move || {
-                let row = qr_cli_window(&store, id, now_ms())?;
-                let sources = qr_cli_foreign_sources(&store, id)?;
-                Ok::<_, cortexkit_store::StoreError>((row, sources))
+                let mut watch = match held {
+                    Some(watch) => watch,
+                    None => QrWindowWatch::open(&store, id)?,
+                };
+                let polled = watch.poll(now_ms())?;
+                Ok::<_, cortexkit_store::StoreError>((watch, polled))
             })
             .await;
             let (row, sources) = match snapshot {
-                Ok(Ok((Some(row), sources))) => (row, sources),
-                Ok(Ok((None, _))) => return error("fed_pairing_not_found", "QR window not found"),
+                Ok(Ok((held, polled))) => {
+                    watch = Some(held);
+                    match polled.window {
+                        Some(row) => (row, polled.foreign_sources),
+                        None => return error("fed_pairing_not_found", "QR window not found"),
+                    }
+                }
                 _ => return error("fed_target_unavailable", "could not watch QR window"),
             };
             for notice in notices.update(&row, sources) {

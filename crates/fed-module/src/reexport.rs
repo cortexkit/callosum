@@ -101,22 +101,104 @@ fn validate_class_a_counts(
     Ok(())
 }
 
+/// Serialized manifest sizes from the last preflight, kept per peer so a
+/// catalog generation that leaves a module unchanged does not serialize its
+/// manifest again only to measure it.
+///
+/// It holds only the modules of the most recent preflight: each preflight
+/// replaces the whole set, so a module that leaves the catalog leaves the
+/// cache with it and the cache never outgrows one catalog. Manifests are
+/// rebuilt rather than cached: building one costs about what cloning a
+/// cached copy would, and keeping only the size halves what the cache holds.
+#[derive(Default)]
+pub(crate) struct ManifestCache {
+    fingerprint: String,
+    entries: std::collections::HashMap<String, CachedManifestSize>,
+}
+
+struct CachedManifestSize {
+    /// The whole translated module the size was measured for. A hit requires
+    /// the incoming module to equal it field for field, so every input
+    /// `reexport_manifest` reads is part of the key; a hash of selected
+    /// fields could miss one, or collide.
+    module: RemoteModule,
+    /// The manifest's compact JSON length.
+    bytes: usize,
+}
+
+/// Counts bytes written without keeping them, so a manifest's serialized
+/// length is measured without allocating the serialized text.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Build every module's re-export manifest, and measure the byte length of
+/// the compact JSON array holding them all, which the per-peer manifest byte
+/// cap is checked against.
 pub(crate) fn preflight_manifests<'a>(
+    cache: &mut ManifestCache,
     fingerprint: &str,
     modules: impl Iterator<Item = &'a RemoteModule>,
 ) -> Result<(usize, std::collections::HashMap<String, ModuleManifest>), serde_json::Error> {
-    let staged: Vec<_> = modules
-        .map(|module| {
-            (
-                module.module_id.clone(),
-                reexport_manifest(fingerprint, module),
-            )
-        })
-        .collect();
-    let manifests: Vec<_> = staged.iter().map(|(_, manifest)| manifest).collect();
-    let bytes = serde_json::to_vec(&manifests)?.len();
-    Ok((bytes, staged.into_iter().collect()))
+    // Manifests embed the peer fingerprint, so sizes measured for another
+    // fingerprint do not apply.
+    if cache.fingerprint != fingerprint {
+        cache.fingerprint = fingerprint.to_string();
+        cache.entries.clear();
+    }
+    let mut previous = std::mem::take(&mut cache.entries);
+    let mut manifests = std::collections::HashMap::new();
+    let mut manifest_count: usize = 0;
+    let mut manifest_bytes: usize = 0;
+    for module in modules {
+        let manifest = reexport_manifest(fingerprint, module);
+        let entry = match previous.remove(&module.module_id) {
+            Some(entry) if entry.module == *module => entry,
+            _ => {
+                #[cfg(test)]
+                MANIFEST_SIZINGS.with(|count| count.set(count.get() + 1));
+                let mut count = ByteCount(0);
+                serde_json::to_writer(&mut count, &manifest)?;
+                CachedManifestSize {
+                    module: module.clone(),
+                    bytes: count.0,
+                }
+            }
+        };
+        manifest_count += 1;
+        manifest_bytes += entry.bytes;
+        manifests.insert(module.module_id.clone(), manifest);
+        cache.entries.insert(module.module_id.clone(), entry);
+    }
+    // Compact JSON array syntax: the two brackets plus one comma between
+    // each pair of manifests.
+    let separators = manifest_count.saturating_sub(1);
+    Ok((manifest_bytes + 2 + separators, manifests))
 }
+
+#[cfg(test)]
+thread_local! {
+    static MANIFEST_SIZINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many manifests this thread has serialized to measure their size.
+#[cfg(test)]
+pub(crate) fn manifest_sizings_for_test() -> usize {
+    MANIFEST_SIZINGS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+#[path = "reexport_manifest_cache_tests.rs"]
+mod manifest_cache_tests;
 
 /// True when this build can re-export the remote module through a loopback
 /// provider connection.

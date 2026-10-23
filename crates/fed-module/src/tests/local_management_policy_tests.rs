@@ -66,6 +66,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.push_device_read", "reserved:prefrontal-core"),
         ("callosum.push_targets_read", "reserved:prefrontal-core"),
         ("callosum.push_submit", "reserved:prefrontal-core"),
+        ("callosum.paired_devices_read", "reserved:occipital"),
     ];
     let source = include_str!("../main.rs");
     let structure = super::super::source_scan::code(source);
@@ -101,6 +102,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("devices_read::handle_value(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
+                || body.contains("paired_devices_read::handle_value(")
                 || (body.contains("handle_local_push_device_read_value(")
                     && structure.contains(
                         "push_submit::authorize_caller(caller, PUSH_DEVICE_READ_OPERATION)",
@@ -124,6 +126,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PUSH_DEVICE_READ_OPERATION" => "callosum.push_device_read",
                 "PUSH_TARGETS_READ_OPERATION" => "callosum.push_targets_read",
                 "PUSH_SUBMIT_OPERATION" => "callosum.push_submit",
+                "PAIRED_DEVICES_READ_OPERATION" => "callosum.paired_devices_read",
                 other => panic!("management arm uses an unlisted operation pattern: {other}"),
             };
             found_operations.push(operation);

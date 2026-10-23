@@ -3,6 +3,7 @@
 use std::{
     fmt,
     net::IpAddr,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -265,7 +266,7 @@ pub(crate) async fn connect_relay_noise_with_store(
     peer_key: PublicKey,
     ticket: &RelayGrantTicket,
     role: RelayNoiseRole,
-    store: Option<&FedStore>,
+    store: Option<&Arc<FedStore>>,
 ) -> Result<(RelayCarrier, NoiseSession), RelayDialError> {
     let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
         .map_err(|e| RelayDialError::BadGrant(format!("grant peer is not a public key: {e}")))?;
@@ -275,19 +276,31 @@ pub(crate) async fn connect_relay_noise_with_store(
         ));
     }
 
-    let mut carrier = connect_relay_carrier(keypair, ticket, store).await?;
-    let noise = match role {
-        RelayNoiseRole::Initiator => initiate(&mut carrier, keypair, peer_key)
-            .await
-            .map_err(map_noise_error)?,
-        RelayNoiseRole::Responder => {
-            let pinned = [peer_key];
-            respond(&mut carrier, keypair, &pinned)
+    let mut stamps = RelayStageStamps::new(store, ticket);
+    let result = async {
+        let ready_deadline = relay_setup_deadline(ticket)?;
+        let mut carrier =
+            connect_relay_carrier_with_ready_deadline(keypair, ticket, ready_deadline, &mut stamps)
+                .await?;
+        let noise = match role {
+            RelayNoiseRole::Initiator => initiate(&mut carrier, keypair, peer_key)
                 .await
-                .map_err(map_noise_error)?
-        }
-    };
-    Ok((carrier, noise))
+                .map_err(map_noise_error)?,
+            RelayNoiseRole::Responder => {
+                let pinned = [peer_key];
+                respond(&mut carrier, keypair, &pinned)
+                    .await
+                    .map_err(map_noise_error)?
+            }
+        };
+        Ok((carrier, noise))
+    }
+    .await;
+    // The caller records the attempt's outcome next, and a stage stamp written
+    // after the outcome is refused, so the stamps land first. By now the setup
+    // and Noise handshake are finished, so waiting here costs the dial nothing.
+    stamps.settle().await;
+    result
 }
 
 fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialError> {
@@ -422,13 +435,19 @@ fn same_relay_origin(
         == right.port_u16().or_else(|| default_port(&right_scheme))
 }
 
+#[cfg(test)]
 async fn connect_relay_carrier(
     keypair: &DeviceKeypair,
     ticket: &RelayGrantTicket,
-    store: Option<&FedStore>,
+    store: Option<&Arc<FedStore>>,
 ) -> Result<RelayCarrier, RelayDialError> {
     let ready_deadline = relay_setup_deadline(ticket)?;
-    connect_relay_carrier_with_ready_deadline(keypair, ticket, ready_deadline, store).await
+    let mut stamps = RelayStageStamps::new(store, ticket);
+    let result =
+        connect_relay_carrier_with_ready_deadline(keypair, ticket, ready_deadline, &mut stamps)
+            .await;
+    stamps.settle().await;
+    result
 }
 
 fn relay_setup_deadline(ticket: &RelayGrantTicket) -> Result<Instant, RelayDialError> {
@@ -475,7 +494,7 @@ async fn connect_relay_carrier_with_ready_deadline(
     keypair: &DeviceKeypair,
     ticket: &RelayGrantTicket,
     ready_deadline: Instant,
-    store: Option<&FedStore>,
+    stamps: &mut RelayStageStamps,
 ) -> Result<RelayCarrier, RelayDialError> {
     let relay_pipe_url = relay_pipe_url(ticket)?;
     let raw_token = URL_SAFE_NO_PAD
@@ -499,7 +518,7 @@ async fn connect_relay_carrier_with_ready_deadline(
     .map_err(|_| RelayDialError::WebSocket("connect timeout".to_string()))?
     .map_err(|e| RelayDialError::WebSocket(format!("connect: {e}")))?;
     let pop_deadline = relay_pop_deadline(ready_deadline, Instant::now());
-    record_relay_attempt_stage(store, ticket, RelayAttemptStage::PipeOpen);
+    stamps.stamp(RelayAttemptStage::PipeOpen);
 
     let challenge = tokio::time::timeout_at(pop_deadline, read_relay_challenge(&mut ws))
         .await
@@ -534,7 +553,7 @@ async fn connect_relay_carrier_with_ready_deadline(
     tokio::time::timeout_at(ready_deadline, read_relay_ready(&mut ws))
         .await
         .map_err(|_| RelayDialError::ReadyTimeout)??;
-    record_relay_attempt_stage(store, ticket, RelayAttemptStage::RelayReady);
+    stamps.stamp(RelayAttemptStage::RelayReady);
 
     Ok(WsCarrier::new(ws))
 }
@@ -545,27 +564,72 @@ async fn connect_relay_carrier_with_ready_timeout(
     ticket: &RelayGrantTicket,
     ready_timeout: Duration,
 ) -> Result<RelayCarrier, RelayDialError> {
-    connect_relay_carrier_with_ready_deadline(keypair, ticket, Instant::now() + ready_timeout, None)
-        .await
+    let mut stamps = RelayStageStamps::new(None, ticket);
+    connect_relay_carrier_with_ready_deadline(
+        keypair,
+        ticket,
+        Instant::now() + ready_timeout,
+        &mut stamps,
+    )
+    .await
 }
 
-fn record_relay_attempt_stage(
-    store: Option<&FedStore>,
-    ticket: &RelayGrantTicket,
-    stage: RelayAttemptStage,
-) {
-    let local_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    if let (Some(store), Some(row_id)) = (store, ticket.receipt.relay_attempt_row_id()) {
-        if let Err(error) = store.rdv_mark_relay_attempt_stage(row_id, stage, local_at_ms) {
-            // These timestamps only diagnose slow relay dials. Failing to
-            // store one must not stop the dial from using the relay grant.
-            tracing::warn!(target: "rdv-relay",
-                "dropping relay-attempt {stage:?} stamp for pipe {}: {error}",
-                ticket.grant.pipe_id
-            );
+/// Diagnostic timestamps for one relay attempt's setup stages.
+///
+/// Each stamp is an immediate SQLite write transaction, and the first one falls
+/// between the relay websocket opening and the PoP `relay_hello`, which the
+/// server allows only a few seconds for. Writing it on the dialing task would
+/// spend that window waiting for the store, so each stamp takes its time when
+/// the stage is reached and is written on the blocking pool while the dial
+/// carries on. `settle` waits for the writes once the dial is over.
+struct RelayStageStamps {
+    target: Option<(Arc<FedStore>, i64)>,
+    pipe_id: String,
+    writes: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl RelayStageStamps {
+    fn new(store: Option<&Arc<FedStore>>, ticket: &RelayGrantTicket) -> Self {
+        Self {
+            target: store
+                .zip(ticket.receipt.relay_attempt_row_id())
+                .map(|(store, row_id)| (Arc::clone(store), row_id)),
+            pipe_id: ticket.grant.pipe_id.clone(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn stamp(&mut self, stage: RelayAttemptStage) {
+        let Some((store, row_id)) = &self.target else {
+            return;
+        };
+        let local_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let store = Arc::clone(store);
+        let row_id = *row_id;
+        let pipe_id = self.pipe_id.clone();
+        let write = move || {
+            if let Err(error) = store.rdv_mark_relay_attempt_stage(row_id, stage, local_at_ms) {
+                // These timestamps only diagnose slow relay dials. Failing to
+                // store one must not stop the dial from using the relay grant.
+                tracing::warn!(target: "rdv-relay",
+                    "dropping relay-attempt {stage:?} stamp for pipe {pipe_id}: {error}"
+                );
+            }
+        };
+        self.writes.push(tokio::task::spawn_blocking(write));
+    }
+
+    async fn settle(self) {
+        for write in self.writes {
+            if let Err(error) = write.await {
+                tracing::warn!(target: "rdv-relay",
+                    "relay-attempt stamp write for pipe {} did not finish: {error}",
+                    self.pipe_id
+                );
+            }
         }
     }
 }
@@ -682,7 +746,7 @@ mod tests {
     const CLIENT_INCARNATION: &str = "1777d7c4-4245-476a-b5b0-658f375c8df6";
     const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
-    fn attempt_store() -> (std::path::PathBuf, FedStore) {
+    fn attempt_store() -> (std::path::PathBuf, Arc<FedStore>) {
         let dir = std::env::temp_dir().join(format!("relay-stamps-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = FedStore::open(&StorageDescriptor {
@@ -694,7 +758,7 @@ mod tests {
             },
         })
         .unwrap();
-        (dir, store)
+        (dir, Arc::new(store))
     }
 
     fn track_ticket(store: &FedStore, ticket: &mut RelayGrantTicket) {
@@ -899,7 +963,7 @@ mod tests {
 
     async fn relay_roundtrip(
         with_controls: bool,
-        store: Option<&FedStore>,
+        store: Option<&Arc<FedStore>>,
         fail_stage_writes: bool,
     ) {
         let client = DeviceKeypair::generate().unwrap();
@@ -1341,6 +1405,12 @@ mod tests {
                 .collect(),
             connection_attempt_id: None,
         }
+    }
+
+    // Setup-stage stamps are written beside the dial, not in its way. Kept in
+    // its own file.
+    mod stage_stamps {
+        include!("rdv_relay_stage_stamp_tests.rs");
     }
 }
 

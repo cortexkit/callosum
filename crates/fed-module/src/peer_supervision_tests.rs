@@ -11,9 +11,12 @@ async fn panicked_active_peer_is_reported_and_retired() {
     let peer = DeviceKeypair::generate().unwrap().public();
     let runtime = registry.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
     let admission = Arc::clone(&runtime.admission);
-    shared.health.set_established(&runtime.peer.name, CarrierKind::Tcp);
+    // Seed the row under the peer's real key, the key the retirement removes.
+    shared
+        .health
+        .set_established_for_peer(peer, &runtime.peer.name, CarrierKind::Tcp);
+    assert!(shared.health.peers.lock().unwrap().contains_key(&peer));
     shared.register_active_peer(&runtime.peer);
-    let name = runtime.peer.name.clone();
     let retired = registry.peers.lock().unwrap()[&peer].retired.clone();
     *registry.before_peer_run.lock().unwrap() = Some(Box::new(|| panic!("injected peer panic")));
     registry.spawn_peer_runtime(runtime);
@@ -22,7 +25,7 @@ async fn panicked_active_peer_is_reported_and_retired() {
         .expect("panicked active peer must be retired");
     assert_eq!(registry.peer_count(), 0);
     assert!(!registry.router.pinned_keys().contains(&peer));
-    assert!(!shared.health.peers.lock().unwrap().contains_key(&name), "panicked peer health row must not stay stale");
+    assert!(!shared.health.peers.lock().unwrap().contains_key(&peer), "panicked peer health row must not stay stale");
     assert_eq!(active_registry_len(&shared), 0);
     assert!(matches!(admission.lock_state().gate, MutationGateState::Closed(_)));
     assert!(crate::rdv_control::test_records_since(mark).iter().any(|record| {

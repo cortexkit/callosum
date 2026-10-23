@@ -38,10 +38,10 @@ env:
   CARGO_TERM_COLOR: always
   # The commons commit ckdev-mutate (the mutation-catalogue runner used by the
   # mutations-diff job below) is installed from.
-  # Keep it equal to the pin at the top of mutations.toml and to
+  # Keep it equal to the pin at the top of mutations.d/base.toml and to
   # mutations.yml's CK_MUTATE_REV. It must be a commit on commons' default
   # branch (master), never a train/* tip.
-  CK_MUTATE_REV: 0c99c7e16d8ae22b6e114136b6b7b68be6f1394e
+  CK_MUTATE_REV: 5d005f453c892a09147ffb5e991c06966ff9b4a2
 
 jobs:
   test:
@@ -216,7 +216,7 @@ jobs:
       - name: Windows directory-sync policy mutation
         run: |
           ckdev-mutate --version
-          ckdev-mutate run --only windows-directory-sync-does-not-open-parent \
+          ckdev-mutate --catalogue mutations.d run --only windows-directory-sync-does-not-open-parent \
             --report "$RUNNER_TEMP/windows-directory-sync.json"
 
       # Daemon-rig suites are ignored and require a sibling ck-subc build;
@@ -306,12 +306,12 @@ jobs:
       - name: Catalogue check
         run: |
           ckdev-mutate --version
-          ckdev-mutate check
+          ckdev-mutate --catalogue mutations.d check --strict
 
       - name: Replay rows touched since master's tip
         run: |
           mkdir -p target/mutations
-          ckdev-mutate run --diff origin/master --shard ${{ matrix.shard }}/4 \
+          ckdev-mutate --catalogue mutations.d run --diff origin/master --shard ${{ matrix.shard }}/4 \
             --report target/mutations/diff-${{ matrix.shard }}.json
 
       - uses: actions/upload-artifact@v4

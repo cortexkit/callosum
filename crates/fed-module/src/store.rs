@@ -1333,6 +1333,23 @@ const MIGRATIONS: &[Migration] = &[
             DROP TABLE IF EXISTS vault_push_seal_key;
         ",
     },
+    Migration {
+        version: 46,
+        statements: "
+            CREATE INDEX rdv_join_notices_unacked
+                ON rdv_join_notices (join_event_id) WHERE acked_at_ms IS NULL;
+            CREATE INDEX dedup_ledger_orphan_reservations
+                ON dedup_ledger (peer_fp, incarnation, seq)
+                WHERE state = 'admitted' AND reservation_bytes > 0;
+            -- Outcomes can finish out of sequence, so age cannot be inferred
+            -- from the lowest sequence number in a confirmed interval.
+            CREATE INDEX dedup_ledger_retention_age
+                ON dedup_ledger (peer_fp, incarnation,
+                    COALESCE(recorded_reachable_ms, admitted_reachable_ms), seq, state);
+            DROP INDEX account_standing_by_org;
+            DROP INDEX send_log_compaction_eligible_by_age;
+        ",
+    },
 ];
 
 fn upsert_registry_platform_tx(
@@ -1790,18 +1807,30 @@ fn nonempty_never_restore_table(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Option<&'static str>> {
     for table in NEVER_RESTORE_TABLES {
-        if table_exists(conn, table)? {
-            let count: i64 =
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })?;
-            if count != 0 {
-                return Ok(Some(table));
-            }
+        if table_exists(conn, table)? && table_has_rows(conn, table)? {
+            return Ok(Some(table));
         }
     }
     Ok(None)
 }
+
+/// Whether `table` holds at least one row.
+///
+/// The import gates only need "empty or not", so they stop at the first row.
+/// `COUNT(*)` would walk every page of the table, and the tables these gates
+/// inspect include the audit log and send log, which can hold hundreds of
+/// thousands of rows on a store that has served.
+fn table_has_rows(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+        [],
+        |row| row.get(0),
+    )
+}
+
+#[cfg(test)]
+#[path = "store_import_gate_tests.rs"]
+mod import_gate_tests;
 
 /// The first trust table already carrying rows, if any.
 ///
@@ -1824,14 +1853,8 @@ fn nonempty_trust_table(conn: &rusqlite::Connection) -> rusqlite::Result<Option<
         if spec.name == "fed_migration_markers" {
             continue;
         }
-        if table_exists(conn, spec.name)? {
-            let count: i64 =
-                conn.query_row(&format!("SELECT COUNT(*) FROM {}", spec.name), [], |row| {
-                    row.get(0)
-                })?;
-            if count != 0 {
-                return Ok(Some(spec.name));
-            }
+        if table_exists(conn, spec.name)? && table_has_rows(conn, spec.name)? {
+            return Ok(Some(spec.name));
         }
     }
     Ok(None)
@@ -3304,6 +3327,10 @@ impl AuditPruneContinuation {
 /// checkpoint advance, so a crash leaves either both effects or neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditPruneOutcome {
+    /// A corrupt prefix is left untouched; callers must latch audit pruning off.
+    pub chain_broken_at: Option<i64>,
+    /// The row cap removed at least one row still inside the age window.
+    pub cap_pruned_within_window: bool,
     /// Rows removed by this batch (never more than `batch_rows`).
     pub deleted_rows: u64,
     /// The `row_id` the checkpoint was sealed to (the batch boundary row), or
@@ -4898,11 +4925,12 @@ pub struct FedStore {
     ledger_epoch: String,
     seq: Mutex<CounterState>,
     generation: Mutex<CounterState>,
-    poisoned_epochs: Mutex<BTreeSet<(String, String)>>,
+    poisoned_epochs: Mutex<BTreeMap<String, BTreeSet<String>>>,
     orphan_releases: Mutex<BTreeSet<LedgerKey>>,
     /// Optional best-effort callback used to wake the process-global audit
     /// retention worker after a committed audit append or relay retention change.
     audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    audit_append_wake_rows: std::sync::atomic::AtomicU64,
     relay_retention: Mutex<RelayRetentionSchedule>,
     #[cfg(any(test, feature = "fault-hooks"))]
     fault_hooks: FaultHooks,
@@ -4922,6 +4950,13 @@ pub struct FedStore {
     audit_prune_target_selections: AtomicUsize,
     #[cfg(test)]
     authority_byte_limit: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) struct PairedDeviceState {
+    pub key: PublicKey,
+    pub entry: RosterEntry,
+    pub ceremony_counter: u64,
+    pub tombstoned: bool,
 }
 
 /// In-memory face of a block-reserved counter.
@@ -5020,10 +5055,12 @@ impl FedStore {
         let poisoned_epochs = store.with_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT peer_fp, peer_ledger_epoch FROM peer_epoch_poison")?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-            Ok(rows)
+            let mut epochs = BTreeMap::<String, BTreeSet<String>>::new();
+            for row in stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+                let (peer, epoch) = row?;
+                epochs.entry(peer).or_default().insert(epoch);
+            }
+            Ok(epochs)
         })?;
         // No dispatcher survives store open, so every live reservation left by a
         // prior process is now an orphan. Reading the keys is sufficient: the next
@@ -5061,6 +5098,7 @@ impl FedStore {
             poisoned_epochs: Mutex::new(poisoned_epochs),
             orphan_releases: Mutex::new(orphan_releases),
             audit_prune_wake: Mutex::new(None),
+            audit_append_wake_rows: std::sync::atomic::AtomicU64::new(0),
             relay_retention: Mutex::new(RelayRetentionSchedule::default()),
             #[cfg(any(test, feature = "fault-hooks"))]
             fault_hooks: FaultHooks::default(),
@@ -5796,6 +5834,30 @@ impl FedStore {
                 |row| row.get(0),
             )
             .optional()
+        })
+    }
+
+    /// Read eligibility and the pairing fence from one fresh SQLite snapshot,
+    /// so a concurrent re-pair cannot combine a new ceremony counter with an old class.
+    pub(crate) fn paired_devices_snapshot(&self) -> Result<Vec<PairedDeviceState>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut devices = Vec::new();
+            for (key, entry) in roster_entries_conn(&tx)? {
+                let ceremony_counter = tx.query_row(
+                    "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![key.to_hex()],
+                    |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
+                )?;
+                devices.push(PairedDeviceState {
+                    key,
+                    entry,
+                    ceremony_counter,
+                    tombstoned: rdv_is_tombstoned_conn(&tx, &key.to_hex())?,
+                });
+            }
+            tx.commit()?;
+            Ok(devices)
         })
     }
 
@@ -7152,7 +7214,21 @@ impl FedStore {
         let port = i64::from(*port);
         let verified_unix_ms = decimal_sql_value(*verified_unix_ms, "verified_unix_ms")?;
         let expires_unix_ms = decimal_sql_value(*expires_unix_ms, "expires_unix_ms")?;
+        // One day past expiry: a restart within a day still finds the row.
+        const WAN_VERDICT_EXPIRED_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+        // An expired verdict is still read for a while: after a restart its
+        // lifetime tells the mapping controller how many probes had already
+        // missed. Past that use it is dead weight, one row per network ever
+        // joined, so each upsert deletes rows that expired more than
+        // `WAN_VERDICT_EXPIRED_RETENTION_MS` before this verdict. The table is
+        // tiny, so the unindexed scan costs nothing.
+        let stale_before = verified_unix_ms.saturating_sub(WAN_VERDICT_EXPIRED_RETENTION_MS);
         self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM wan_reachability_verdicts
+                 WHERE expires_unix_ms < ?1 AND fingerprint != ?2",
+                rusqlite::params![stale_before, fingerprint.as_slice()],
+            )?;
             conn.execute(
                 "INSERT INTO wan_reachability_verdicts
                     (fingerprint, verdict, observed_ip, port, verified_unix_ms, expires_unix_ms)
@@ -7434,6 +7510,23 @@ impl FedStore {
         let max_rows = decimal_sql_value(max_rows, "relay-attempt max_rows")?;
         let low_water = decimal_sql_value(low_water, "relay-attempt low_water")?;
         let batch_rows = decimal_sql_value(batch_rows, "relay-attempt batch_rows")?;
+        {
+            let schedule = self
+                .relay_retention
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if schedule.policy == Some((max_rows, low_water))
+                && !schedule.dirty
+                && schedule.row_count.is_some_and(|count| {
+                    count <= max_rows || count <= low_water || schedule.oldest_terminal_ms.is_none()
+                })
+                && !schedule
+                    .oldest_terminal_ms
+                    .is_some_and(|stamp| stamp < cutoff_unix_ms)
+            {
+                return Ok(0);
+            }
+        }
         self.store.with_conn(|conn| {
             let mut schedule = self
                 .relay_retention
@@ -7827,8 +7920,72 @@ impl FedStore {
     /// stale summary opens admission only when the append-only history and its
     /// durable revision are also absent; every other inconsistency remains banned.
     pub fn rdv_is_tombstoned(&self, pubkey: PublicKey) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        RDV_TOMBSTONE_CHECKOUTS.with(|count| count.set(count.get() + 1));
         self.store
             .with_conn(|conn| rdv_is_tombstoned_conn(conn, &pubkey.to_hex()))
+    }
+
+    /// [`Self::rdv_is_tombstoned`] for many keys under one connection checkout,
+    /// so an inventory of N devices takes the store mutex once instead of N
+    /// times. Each key keeps its own result: one key whose history cannot be
+    /// evaluated must not hide the answer for the others, and the caller
+    /// decides how that key fails closed. The outer error means the connection
+    /// itself was unusable and no key was evaluated. No keys, no checkout.
+    pub fn rdv_tombstoned_many(
+        &self,
+        pubkeys: &[PublicKey],
+    ) -> Result<RdvTombstoneLookups, StoreError> {
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        RDV_TOMBSTONE_CHECKOUTS.with(|count| count.set(count.get() + 1));
+        self.store.with_conn(|conn| {
+            Ok(pubkeys
+                .iter()
+                .map(|pubkey| {
+                    let tombstoned = rdv_is_tombstoned_conn(conn, &pubkey.to_hex())
+                        .map_err(|error| StoreError::Backend(error.to_string()));
+                    (*pubkey, tombstoned)
+                })
+                .collect())
+        })
+    }
+
+    /// How many connection checkouts this thread's tombstone lookups
+    /// ([`Self::rdv_is_tombstoned`] and [`Self::rdv_tombstoned_many`]) have
+    /// made. Per thread, so tests running in parallel do not count each
+    /// other's lookups.
+    #[cfg(test)]
+    pub(crate) fn rdv_tombstone_checkouts_for_test() -> usize {
+        RDV_TOMBSTONE_CHECKOUTS.with(std::cell::Cell::get)
+    }
+
+    /// Leave `peer` with a tombstone history whose supersession watermark is
+    /// not a number, so every tombstone lookup for that key returns an error
+    /// while lookups for other keys still succeed.
+    #[cfg(test)]
+    pub(crate) fn corrupt_rdv_supersession_for_test(&self, peer: PublicKey) {
+        self.rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: "old".to_string(),
+            generation: fed_core::rdv::DecimalString::from(1),
+            supersession_generation: Some(fed_core::rdv::DecimalString::from(2)),
+            issued_at_ms: fed_core::rdv::DecimalString::from(1_000),
+        })
+        .unwrap();
+        self.store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO rdv_supersession
+                     (peer_pubkey_hex, superseded_through_generation,
+                      reenrollment_enrollment_id, authoritative_server_seq)
+                     VALUES (?1, 'not-decimal', 'new', '1')",
+                    rusqlite::params![peer.to_hex()],
+                )
+            })
+            .unwrap();
     }
 
     /// Persist a supersession watermark from a verified authoritative registry
@@ -8080,36 +8237,25 @@ impl FedStore {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
     }
 
+    fn notify_audit_append(&self, rows: u64) {
+        // The timer backstops sparse traffic and audit writers in other
+        // transactions. Bursts need a wake per batch, not per served call.
+        let prior = self
+            .audit_append_wake_rows
+            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        if prior == 0 || prior / 512 != prior.wrapping_add(rows) / 512 {
+            self.notify_audit_prune_wake();
+        }
+    }
+
     /// Append an audit row, chaining its hash to the previous row's.
     pub fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
         let result = with_audit_write_transaction(self, |transaction| {
-            let prev_hash = audit_predecessor_hash(transaction)?;
-            let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
-            transaction.execute(
-                "INSERT INTO fed_audit
-                 (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                  decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                rusqlite::params![
-                    event.ts_unix_ms as i64,
-                    event.peer_fingerprint,
-                    event.incarnation,
-                    event.seq as i64,
-                    event.module,
-                    event.tool,
-                    event.decision,
-                    event.outcome,
-                    event.duration_ms.map(|d| d as i64),
-                    event.detail,
-                    prev_hash,
-                    row_hash,
-                    AUDIT_HASH_VERSION,
-                ],
-            )?;
+            append_audit_rows_tx(transaction, std::slice::from_ref(event))?;
             Ok(())
         });
         if result.is_ok() {
-            self.notify_audit_prune_wake();
+            self.notify_audit_append(1);
         }
         result
     }
@@ -8120,32 +8266,7 @@ impl FedStore {
             return Ok(());
         }
         let result = with_write_transaction(self, |transaction| {
-            let mut prev_hash = audit_predecessor_hash(transaction)?;
-            let mut insert = transaction.prepare(
-                "INSERT INTO fed_audit
-                 (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                  decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?;
-            for event in events {
-                let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
-                insert.execute(rusqlite::params![
-                    event.ts_unix_ms as i64,
-                    event.peer_fingerprint,
-                    event.incarnation,
-                    event.seq as i64,
-                    event.module,
-                    event.tool,
-                    event.decision,
-                    event.outcome,
-                    event.duration_ms.map(|duration| duration as i64),
-                    event.detail,
-                    prev_hash,
-                    row_hash,
-                    AUDIT_HASH_VERSION,
-                ])?;
-                prev_hash = row_hash;
-            }
+            append_audit_rows_tx(transaction, events)?;
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeAuditBatchCommit) {
                 return Err(fault_error(FaultPoint::BeforeAuditBatchCommit));
@@ -8153,7 +8274,7 @@ impl FedStore {
             Ok(())
         });
         if result.is_ok() {
-            self.notify_audit_prune_wake();
+            self.notify_audit_append(events.len() as u64);
         }
         result
     }
@@ -8255,6 +8376,76 @@ impl FedStore {
         })
     }
 
+    /// Positional age boundary and exact production row count in two B-tree
+    /// endpoint probes. Audit writers only append and retention deletes prefixes;
+    /// no timestamp scan or write transaction is needed for an idle wake.
+    pub(crate) fn audit_retention_snapshot(&self) -> Result<(u64, Option<u64>), StoreError> {
+        self.store.with_conn(|conn| {
+            let first: Option<(i64, i64)> = conn
+                .query_row(
+                    counted_sql("SELECT row_id, ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1"),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let last: Option<i64> = conn.query_row(
+                counted_sql("SELECT MAX(row_id) FROM fed_audit"),
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(match (first, last) {
+                (Some((id, stamp)), Some(last)) => {
+                    ((last - id + 1) as u64, Some(stamp.max(0) as u64))
+                }
+                _ => (0, None),
+            })
+        })
+    }
+
+    /// Reclaim acknowledged notices and terminal QR diagnostics, child rows
+    /// first. Pending notices and active ceremonies are obligations, not garbage.
+    pub(crate) fn prune_pairing_diagnostics_batch(
+        &self,
+        cutoff_ms: i64,
+        batch_rows: u64,
+    ) -> Result<u64, StoreError> {
+        let limit = decimal_sql_value(batch_rows, "pairing retention batch_rows")?;
+        with_maybe_write_transaction(self, |tx| {
+            let notices = tx.execute(
+                "DELETE FROM rdv_join_notices WHERE join_event_id IN (
+                    SELECT join_event_id FROM rdv_join_notices n
+                    WHERE acked_at_ms < ?1 AND NOT EXISTS (
+                        SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)
+                    ORDER BY acked_at_ms, join_event_id LIMIT ?2)",
+                rusqlite::params![cutoff_ms, limit],
+            )?;
+            // Pending confirmation can outlive the advertised open-window
+            // expiry. Use the later of expiry and the pending deadline so a
+            // recently completed ceremony retains its diagnostics for a window.
+            let ids = {
+                let mut select = tx.prepare(
+                    "SELECT id FROM qr_pairing_windows
+                     WHERE state IN ('granted','declined','expired')
+                     AND MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + ?3) < ?1
+                     ORDER BY id LIMIT ?2",
+                )?;
+                let rows = select
+                    .query_map(
+                        rusqlite::params![cutoff_ms, limit, QR_PENDING_MS as i64],
+                        |row| row.get::<_, i64>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for id in &ids {
+                tx.execute("DELETE FROM qr_foreign_attempts WHERE window_id = ?1", [id])?;
+                tx.execute("DELETE FROM qr_pairing_windows WHERE id = ?1", [id])?;
+            }
+            let deleted = notices as u64 + ids.len() as u64;
+            Ok((deleted, deleted > 0))
+        })
+    }
+
     /// Run ONE bounded retention-prune batch against `fed_audit`.
     ///
     /// Retention prunes the oldest audit rows in bounded batches; the
@@ -8312,6 +8503,22 @@ impl FedStore {
         let batch_rows_i64 = decimal_sql_value(batch_rows, "batch_rows")?;
         let max_rows_i64 = decimal_sql_value(max_rows, "max_rows")?;
         let low_water_i64 = decimal_sql_value(low_water, "low_water")?;
+
+        if continuation_target.is_none() {
+            let (count, oldest) = self.audit_retention_snapshot()?;
+            if count <= max_rows
+                && !oldest.is_some_and(|stamp| (stamp as i128) < i128::from(cutoff_unix_ms))
+            {
+                return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: None,
+                    target_exhausted: true,
+                });
+            }
+        }
 
         let mut chain_broken = None;
         with_audit_write_transaction(self, |transaction| {
@@ -8389,6 +8596,8 @@ impl FedStore {
             // without touching the checkpoint.
             let Some(k_target) = continuation_target.target_row_id() else {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: None,
@@ -8426,6 +8635,8 @@ impl FedStore {
             )?;
             let Some(k_batch) = k_batch else {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: Some(continuation_target),
@@ -8436,15 +8647,17 @@ impl FedStore {
             // --- Monotonic-seal guard: a checkpoint already sealed at or past
             // this batch's boundary means this is a stale duplicate (a racing
             // pruner already advanced the seal). No-op without deleting.
-            let current_seal: Option<i64> = transaction
+            let checkpoint: Option<(i64, String, i64)> = transaction
                 .query_row(
-                    "SELECT sealed_row_id FROM fed_audit_checkpoint WHERE id = 1",
+                    counted_sql("SELECT sealed_row_id, sealed_row_hash, pruned_rows FROM fed_audit_checkpoint WHERE id = 1"),
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if current_seal.is_some_and(|sealed| sealed >= k_batch) {
+            if checkpoint.as_ref().is_some_and(|(sealed, _, _)| *sealed >= k_batch) {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: Some(continuation_target),
@@ -8452,13 +8665,6 @@ impl FedStore {
                 });
             }
 
-            let checkpoint: Option<(i64, String)> = transaction
-                .query_row(
-                    "SELECT sealed_row_id, sealed_row_hash FROM fed_audit_checkpoint WHERE id = 1",
-                    [],
-                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?)),
-                )
-                .optional()?;
             // This transaction deletes the oldest audit rows and stores the hash
             // of the last deleted row as the new checkpoint, so later readers
             // trust the chain from that hash onward. Verify the rows about to be
@@ -8466,10 +8672,10 @@ impl FedStore {
             // erase the evidence and make the break invisible.
             let (_, broken_at) = verify_audit_rows_through(
                 transaction,
-                checkpoint.as_ref().map(|(id, _)| *id),
+                checkpoint.as_ref().map(|(id, _, _)| *id),
                 checkpoint
                     .as_ref()
-                    .map(|(_, hash)| hash.clone())
+                    .map(|(_, hash, _)| hash.clone())
                     .unwrap_or_else(|| GENESIS_HASH.to_string()),
                 Some(k_batch),
             )?;
@@ -8489,6 +8695,12 @@ impl FedStore {
                 |row| row.get(0),
             )?;
 
+            let cap_pruned_within_window = continuation_target.cap_target_row_id.is_some()
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fed_audit WHERE row_id <= ?1 AND ts_unix_ms >= ?2)",
+                    rusqlite::params![k_batch, cutoff_unix_ms], |row| row.get::<_, bool>(0),
+                )?;
+
             // --- Bounded prefix delete: <= batch_rows rows by construction.
             let deleted = transaction.execute(
                 "DELETE FROM fed_audit WHERE row_id <= ?1",
@@ -8500,6 +8712,8 @@ impl FedStore {
             // anchor the chain to a non-existent predecessor).
             if deleted == 0 {
                 return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
                     continuation_target: Some(continuation_target),
@@ -8521,11 +8735,7 @@ impl FedStore {
             // --- Checkpoint UPSERT (co-commit with the delete). Read the prior
             // pruned_rows in this same transaction so the cumulative count
             // advances atomically with the seal (0 when no prior checkpoint).
-            let prior_pruned: i64 = transaction.query_row(
-                "SELECT COALESCE((SELECT pruned_rows FROM fed_audit_checkpoint WHERE id = 1), 0)",
-                [],
-                |row| row.get(0),
-            )?;
+            let prior_pruned = checkpoint.as_ref().map_or(0, |(_, _, count)| *count);
             let new_pruned = prior_pruned.checked_add(deleted as i64).ok_or_else(|| {
                 rusqlite::Error::ToSqlConversionFailure(
                     "pruned_rows cumulative count overflow".into(),
@@ -8549,15 +8759,29 @@ impl FedStore {
             )?;
 
             Ok(AuditPruneOutcome {
+                chain_broken_at: None,
+                cap_pruned_within_window,
                 deleted_rows: deleted,
                 sealed_row_id: Some(k_batch),
                 continuation_target: Some(continuation_target),
                 target_exhausted: !target_has_more,
             })
         })
-        .map_err(|error| match chain_broken {
-            Some(row_id) => StoreError::Backend(format!("audit_chain_broken at row_id {row_id}")),
-            None => error,
+        .or_else(|error| match chain_broken {
+            Some(row_id) => Ok(AuditPruneOutcome {
+                chain_broken_at: Some(row_id),
+                cap_pruned_within_window: false,
+                deleted_rows: 0,
+                sealed_row_id: None,
+                continuation_target: None,
+                target_exhausted: true,
+            }),
+            None => Err(error),
+        })
+        .inspect_err(|_| {
+            // A failed batch needs a prompt retry after the next committed
+            // append, even when it falls between the usual burst wake marks.
+            self.audit_append_wake_rows.store(0, std::sync::atomic::Ordering::Relaxed);
         })
     }
 
@@ -8810,8 +9034,8 @@ impl FedStore {
             )?;
             let mut stmt = conn.prepare(
                 "SELECT incarnation, seq
-                   FROM send_log
-                  WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
+                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
+                  WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                   ORDER BY seq ASC",
             )?;
             let unsettled_effects = stmt
@@ -9107,20 +9331,31 @@ impl FedStore {
             .map_err(|_| {
                 StoreError::Backend("epoch cache poisoned; durable poison retained".into())
             })?
-            .insert((peer_fp.to_string(), peer_ledger_epoch.to_string()));
+            .entry(peer_fp.to_string())
+            .or_default()
+            .insert(peer_ledger_epoch.to_string());
         Ok(())
     }
 
     pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {
         self.poisoned_epochs.lock().map_or(true, |epochs| {
-            epochs.contains(&(peer_fp.to_string(), peer_ledger_epoch.to_string()))
+            epochs
+                .get(peer_fp)
+                .is_some_and(|peer_epochs| peer_epochs.contains(peer_ledger_epoch))
         })
     }
 
     pub fn poisoned_peer_epochs(&self) -> Result<Vec<(String, String)>, StoreError> {
         self.poisoned_epochs
             .lock()
-            .map(|epochs| epochs.iter().cloned().collect())
+            .map(|epochs| {
+                epochs
+                    .iter()
+                    .flat_map(|(peer, epochs)| {
+                        epochs.iter().map(|epoch| (peer.clone(), epoch.clone()))
+                    })
+                    .collect()
+            })
             .map_err(|_| StoreError::Backend("epoch cache poisoned; reload the store".into()))
     }
 
@@ -9245,6 +9480,26 @@ impl FedStore {
             .iter()
             .filter(|key| key.peer_fp == peer_fp)
             .count()
+    }
+
+    /// Count every write transaction the writer connection commits from now
+    /// on, whichever store method runs it. Each such commit is one WAL fsync.
+    /// Installing a second counter replaces the first.
+    #[cfg(test)]
+    pub(crate) fn count_writer_commits(&self) -> Arc<AtomicUsize> {
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&commits);
+        self.store
+            .with_conn(|conn| {
+                // SQLite invokes the hook only for transactions that wrote.
+                conn.commit_hook(Some(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    false
+                }));
+                Ok(())
+            })
+            .expect("install the writer commit counter");
+        commits
     }
 
     /// Classify, reserve an execution slot, and durably admit in one immediate
@@ -9480,6 +9735,27 @@ impl FedStore {
         body: &[u8],
         reachable_delta_ms: u64,
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
+        self.ledger_record_audited(peer_fp, effect, kind, body, reachable_delta_ms, &[])
+    }
+
+    /// [`Self::ledger_record`] that also appends `audit` to the audit chain in
+    /// the same write transaction, in order.
+    ///
+    /// A serving ledgered call otherwise pays one commit (one WAL fsync) for
+    /// its outcome and one more for each audit row. Writing them together
+    /// halves the commits a ledgered call makes after admission, and makes the
+    /// outcome and its audit rows atomic: either both are durable or neither
+    /// is. When the record fails, nothing in `audit` is written, so a caller
+    /// that must keep some of those rows appends them on its own.
+    pub fn ledger_record_audited(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        kind: &str,
+        body: &[u8],
+        reachable_delta_ms: u64,
+        audit: &[AuditEvent],
+    ) -> Result<LedgerApplyResult, LedgerRecordError> {
         let recorded_ms = now_unix_ms();
         let release_keys = self.pending_release_keys(peer_fp);
         let mut state_error = None;
@@ -9511,6 +9787,7 @@ impl FedStore {
                     .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
                 if stored_kind == kind && stored_body == body {
                     accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+                    append_audit_rows_tx(conn, audit)?;
                     #[cfg(any(test, feature = "fault-hooks"))]
                     if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                         return Err(fault_error(FaultPoint::BeforeLedgerCommit));
@@ -9601,6 +9878,7 @@ impl FedStore {
             if let Some(next_usage) = next_usage {
                 update_usage_row(conn, peer_fp, next_usage)?;
             }
+            append_audit_rows_tx(conn, audit)?;
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
@@ -9613,16 +9891,27 @@ impl FedStore {
         }
         let result = result.map_err(LedgerRecordError::Store)?;
         self.acknowledge_releases(&release_keys);
+        if !audit.is_empty() {
+            self.notify_audit_append(audit.len() as u64);
+        }
         Ok(result)
     }
 
     /// Query one serving-side ledger effect answer.
+    ///
+    /// Runs on the read pool, not the writer connection. Pure-call admission
+    /// calls this for every inbound pure call, and the writer connection is
+    /// held across every other ledger and audit commit, fsync included, so a
+    /// lookup there waited out whatever commit was in flight. A WAL reader
+    /// never waits for a writer and still sees every commit that returned
+    /// before the read began. One read transaction also keeps the row and the
+    /// ledger metadata it consults on a single snapshot.
     pub fn ledger_lookup(
         &self,
         peer_fp: &str,
         effect: &EffectRef,
     ) -> Result<LedgerAnswer, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             let row: Option<(String, Option<String>, Option<Vec<u8>>)> = conn
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body
@@ -9691,15 +9980,7 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let row: Option<CappedLedgerSqlRow> = conn
                 .query_row(
-                    "SELECT state, outcome_kind, TYPEOF(outcome_body),
-                            LENGTH(CAST(outcome_body AS BLOB)),
-                            CASE
-                                WHEN LENGTH(CAST(outcome_body AS BLOB)) <= ?4
-                                THEN outcome_body
-                                ELSE NULL
-                            END
-                     FROM dedup_ledger
-                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    LEDGER_LOOKUP_CAPPED_SQL,
                     rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64, sql_max_body],
                     |row| {
                         let body_type = row.get::<_, String>(2)?;
@@ -10536,14 +10817,14 @@ fn has_eligible_retention_rows(
                    OR m.expired_floor_seq < -1 OR m.confirmed_watermark_seq < -1
                    OR m.reachable_time_ms > 9223372036854775807 - ?2
                    OR (m.reachable_time_ms + ?2 >= ?3 AND (EXISTS (
-                  SELECT 1 FROM dedup_ledger AS d
+                  SELECT 1 FROM dedup_ledger AS d INDEXED BY dedup_ledger_retention_age
                    WHERE d.peer_fp = m.peer_fp AND d.incarnation = m.incarnation
                      AND d.seq <= m.confirmed_watermark_seq
                      AND COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms)
                          <= m.reachable_time_ms + ?2 - ?3
               ) OR EXISTS (
                   SELECT 1 FROM ledger_confirmed_ranges AS r
-                  JOIN dedup_ledger AS d
+                  JOIN dedup_ledger AS d INDEXED BY dedup_ledger_retention_age
                     ON d.peer_fp = r.peer_fp AND d.incarnation = r.incarnation
                    AND d.seq BETWEEN r.from_seq AND r.to_seq
                    WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation
@@ -10595,14 +10876,14 @@ fn eligible_retention_candidates(
     };
     let mut exists_statement = conn.prepare_cached(
         "SELECT EXISTS(
-             SELECT 1 FROM dedup_ledger
-             WHERE peer_fp = ?1 AND incarnation = ?2 AND seq <= ?3
+             SELECT 1 FROM dedup_ledger INDEXED BY dedup_ledger_retention_age
+              WHERE peer_fp = ?1 AND incarnation = ?2 AND seq <= ?3
                AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
          )",
     )?;
     let mut range_statement = conn.prepare_cached(
         "SELECT EXISTS(
-             SELECT 1 FROM dedup_ledger AS d
+             SELECT 1 FROM dedup_ledger AS d INDEXED BY dedup_ledger_retention_age
              JOIN ledger_confirmed_ranges AS r
                ON r.peer_fp = d.peer_fp AND r.incarnation = d.incarnation
               AND d.seq BETWEEN r.from_seq AND r.to_seq
@@ -12388,64 +12669,17 @@ fn carry_forward_exposure_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
 ) -> rusqlite::Result<DurableExposureRecord> {
-    let record = exposure_record_conn(conn, peer_hex)?.unwrap_or(DurableExposureRecord {
-        org_grant_exposure: None,
-        exposure_provenance: ExposureProvenance::Local,
-        exposure_generation: 0,
-        authority_generation: 0,
-    });
-    let exposure_json = record
-        .org_grant_exposure
-        .as_deref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("serialize exposure record: {error}"),
-                )),
-            )
-        })?;
-    let provenance = match record.exposure_provenance {
-        ExposureProvenance::Local => "local",
-        ExposureProvenance::OrgGrant => "org_grant",
-    };
-    let exposure_generation = i64::try_from(record.exposure_generation).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            2,
-            rusqlite::types::Type::Integer,
-            Box::new(counter_error("exposure_generation exceeds SQLite INTEGER")),
-        )
-    })?;
-    let authority_generation = i64::try_from(record.authority_generation).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            3,
-            rusqlite::types::Type::Integer,
-            Box::new(counter_error("authority_generation exceeds SQLite INTEGER")),
-        )
-    })?;
+    // Existing exposure is authority state, not a roster projection to rewrite.
+    // In particular, preserve its stored JSON bytes rather than normalizing them.
     conn.execute(
         "INSERT INTO fed_exposure
             (peer_pubkey_hex, org_grant_exposure, exposure_provenance,
              exposure_generation, authority_generation)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-            org_grant_exposure = excluded.org_grant_exposure,
-            exposure_provenance = excluded.exposure_provenance,
-            exposure_generation = excluded.exposure_generation,
-            authority_generation = excluded.authority_generation",
-        rusqlite::params![
-            peer_hex,
-            exposure_json,
-            provenance,
-            exposure_generation,
-            authority_generation,
-        ],
+         VALUES (?1, NULL, 'local', 0, 0)
+         ON CONFLICT(peer_pubkey_hex) DO NOTHING",
+        rusqlite::params![peer_hex],
     )?;
-    Ok(record)
+    exposure_record_conn(conn, peer_hex)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 fn encode_provenance(provenance: Provenance) -> &'static str {
@@ -12629,6 +12863,50 @@ fn audit_predecessor_hash(transaction: &rusqlite::Transaction<'_>) -> rusqlite::
     Ok(checkpoint_hash.unwrap_or_else(|| GENESIS_HASH.to_string()))
 }
 
+/// Append `events` to the audit chain, in order, inside the caller's write
+/// transaction, and return how many rows were appended.
+///
+/// The audit append APIs and the audited ledger record insert through here,
+/// so each of their chained rows is hashed against the predecessor read
+/// inside the same transaction that inserts it. QR pairing's audit rows
+/// (`store_pairing.rs`) still insert on their own. The caller commits, and
+/// fires the audit prune wake only after that commit succeeds.
+fn append_audit_rows_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    events: &[AuditEvent],
+) -> rusqlite::Result<usize> {
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let mut prev_hash = audit_predecessor_hash(transaction)?;
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO fed_audit
+         (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+          decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    for event in events {
+        let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
+        insert.execute(rusqlite::params![
+            event.ts_unix_ms as i64,
+            event.peer_fingerprint,
+            event.incarnation,
+            event.seq as i64,
+            event.module,
+            event.tool,
+            event.decision,
+            event.outcome,
+            event.duration_ms.map(|duration| duration as i64),
+            event.detail,
+            prev_hash,
+            row_hash,
+            AUDIT_HASH_VERSION,
+        ])?;
+        prev_hash = row_hash;
+    }
+    Ok(events.len())
+}
+
 /// NULL-tolerant logical max for the prune targets: a mixed NULL/non-NULL
 /// pair selects the non-NULL value (never becomes NULL); both NULL -> None.
 /// This is `max(K_age, K_cap)` where either target may be absent.
@@ -12646,16 +12924,6 @@ fn verify_audit_rows(
     expected_prev: String,
 ) -> rusqlite::Result<(bool, Option<i64>)> {
     verify_audit_rows_through(transaction, sealed_row_id, expected_prev, None)
-}
-
-pub(crate) fn audit_chain_broken_row(error: &StoreError) -> Option<i64> {
-    match error {
-        StoreError::Backend(message) => message
-            .strip_prefix("audit_chain_broken at row_id ")?
-            .parse()
-            .ok(),
-        _ => None,
-    }
 }
 
 fn verify_audit_rows_through(
@@ -13132,6 +13400,16 @@ fn stored_key_record(keys: BTreeMap<String, VersionedKey>) -> rusqlite::Result<O
         .map(Some)
         .map_err(|error| counter_error(&format!("stored peer keys: {error}")))
 }
+/// Per-key answers from [`FedStore::rdv_tombstoned_many`], in input order.
+pub type RdvTombstoneLookups = Vec<(PublicKey, Result<bool, StoreError>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Connection checkouts made by the public tombstone lookups on this thread;
+    /// read through `FedStore::rdv_tombstone_checkouts_for_test`.
+    static RDV_TOMBSTONE_CHECKOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`FedStore::rdv_is_tombstoned`] on a caller's connection, so a transaction
 /// can evaluate it alongside the rows it re-reads.
 fn rdv_is_tombstoned_conn(conn: &rusqlite::Connection, pubkey_hex: &str) -> rusqlite::Result<bool> {
@@ -13990,6 +14268,25 @@ fn accrue_ledger_reachable_time(
 /// Classify an answer after both lookup paths have ruled out a recorded row.
 /// Keeping floor, orphan and range precedence here prevents a capped query from
 /// turning a confirmed outcome into a complete miss.
+/// The capped ledger lookup's query. `?4` is the peer's body cap.
+///
+/// The outcome body is measured with a bare `LENGTH(outcome_body)`. SQLite
+/// reads a bare BLOB column's length from the record header without loading
+/// the value, so an over-cap body is never read off disk; wrapping the column
+/// in `CAST(... AS BLOB)` loses that and loads the whole body just to measure
+/// it. The bare form is exact here: a BLOB's length is its byte count, and any
+/// other storage class is rejected by the `TYPEOF` check before the length or
+/// the body is used.
+const LEDGER_LOOKUP_CAPPED_SQL: &str = "SELECT state, outcome_kind, TYPEOF(outcome_body),
+        LENGTH(outcome_body),
+        CASE
+            WHEN LENGTH(outcome_body) <= ?4
+            THEN outcome_body
+            ELSE NULL
+        END
+     FROM dedup_ledger
+     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3";
+
 fn lookup_unrecorded_ledger_answer(
     conn: &rusqlite::Connection,
     peer_fp: &str,
@@ -15431,7 +15728,7 @@ mod tests {
         store
             .store
             .with_conn(|conn| {
-                assert_eq!(current_schema_version(conn)?, 45);
+                assert_eq!(current_schema_version(conn)? as usize, STORE_SCHEMA_VERSION);
                 assert!(
                     !vault_push_seal_key_table_exists(conn)?,
                     "migration 45 must drop the recorded vault push key"
@@ -15452,14 +15749,14 @@ mod tests {
         // The source must look like a store a schema-44 daemon served, with
         // the identity and migration markers its open wrote, because the
         // import checks those markers. Open it at the current schema, then
-        // rewind the last migration and replay migration 44's table.
+        // remove later migration markers and replay migration 44's table.
         let source = temp_dir("vault-push-key-export");
         drop(FedStore::open(&descriptor(&source)).unwrap());
         let rewind = open_sqlite(&descriptor(&source)).unwrap();
         rewind
             .with_conn(|conn| {
                 conn.execute(
-                    "DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version = 45",
+                    "DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 44",
                     [],
                 )?;
                 conn.execute_batch(MIGRATIONS[43].statements)?;
@@ -15484,7 +15781,7 @@ mod tests {
         restored
             .store
             .with_conn(|conn| {
-                assert_eq!(current_schema_version(conn)?, 45);
+                assert_eq!(current_schema_version(conn)? as usize, STORE_SCHEMA_VERSION);
                 assert!(!vault_push_seal_key_table_exists(conn)?);
                 Ok(())
             })
@@ -16367,6 +16664,19 @@ mod tests {
         include!("store_trust_tests.rs");
     }
 
+    mod schema_indexes {
+        include!("store_schema_index_tests.rs");
+    }
+    mod tombstoned_many {
+        include!("store_tombstoned_many_tests.rs");
+    }
+    mod retention_worker {
+        include!("store_retention_tests.rs");
+    }
+    mod ledger_read_and_audit {
+        include!("store_ledger_read_tests.rs");
+    }
+
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
             module_id: "callosum".to_string(),
@@ -16727,8 +17037,9 @@ mod tests {
             })
             .unwrap();
         let result = store.fed_audit_prune_batch(10_000, 100, 75, 3, None);
-        assert!(
-            result.is_err(),
+        assert_eq!(
+            result.unwrap().chain_broken_at,
+            Some(2),
             "corrupt prefix must not be sealed or deleted"
         );
         assert_eq!(store.audit_len().unwrap(), 4);
@@ -16756,10 +17067,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(
+        assert_eq!(
             store
                 .fed_audit_prune_batch(10_000, 100, 75, 3, None)
-                .is_err(),
+                .unwrap()
+                .chain_broken_at,
+            Some(3),
             "broken deletion links must preserve the remaining evidence"
         );
         assert_eq!(stored_audit_rows(&dir).len(), 3);
@@ -22560,9 +22873,10 @@ mod tests {
             }
         }
 
-        // Full serving mutating call: the exact four-commit sequence the forwarder
-        // runs per ledgered call (admit-with-accrual + audit_allowed before dispatch,
-        // then record-with-accrual + audit_settled before the terminal reply).
+        // Full serving mutating call: the exact two-commit sequence the forwarder
+        // runs per ledgered call (admit-with-accrual before dispatch, then
+        // record-with-accrual with the `allowed` and `settled` audit rows in the
+        // same transaction before the terminal reply).
         let mut full_us = Vec::new();
         for seq in (n + warmup + 1)..=(2 * (n + warmup)) {
             let effect = EffectRef {
@@ -22607,11 +22921,9 @@ mod tests {
                 )
                 .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
                 .unwrap();
-            store.append_audit(&allowed).unwrap();
             store
-                .ledger_record(peer, &effect, "response", b"ok", 1)
+                .ledger_record_audited(peer, &effect, "response", b"ok", 1, &[allowed, settled])
                 .unwrap();
-            store.append_audit(&settled).unwrap();
             if seq > n + 2 * warmup {
                 full_us.push(t.elapsed().as_micros());
             }
@@ -22623,8 +22935,8 @@ mod tests {
         report("ledger_admit (1 commit)", admit_us);
         report("ledger_record (1 commit)", record_us);
         report("append_audit (1 commit)", audit_us);
-        report("FULL mutating call (4 commits)", full_us);
-        println!("=== if 1-commit ~= premium/4 and FULL ~= premium, fsync is the cost; else it is not ===\n");
+        report("FULL mutating call (2 commits)", full_us);
+        println!("=== if 1-commit ~= premium/2 and FULL ~= premium, fsync is the cost; else it is not ===\n");
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
@@ -23191,38 +23503,40 @@ mod tests {
              ORDER BY peer_ledger_epoch ASC";
 
         let dir = temp_dir("send-log-compaction-epoch-plan");
+        let legacy_dir = temp_dir("send-log-compaction-epoch-plan-v45");
+        let legacy = open_sqlite(&descriptor(&legacy_dir)).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..45]).unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
-        let (old_plans, new_plans, old_opcodes, new_opcodes) = store
-            .store
-            .with_conn(|conn| {
-                let query_plans = |query: &str| -> rusqlite::Result<Vec<String>> {
-                    let explain = format!("EXPLAIN QUERY PLAN {query}");
-                    let mut statement = conn.prepare(&explain)?;
-                    let rows = statement
-                        .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
-                            row.get::<_, String>(3)
-                        })?
-                        .collect();
-                    rows
-                };
-                let opcodes = |query: &str| -> rusqlite::Result<Vec<String>> {
-                    let explain = format!("EXPLAIN {query}");
-                    let mut statement = conn.prepare(&explain)?;
-                    let rows = statement
-                        .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
-                            row.get::<_, String>(1)
-                        })?
-                        .collect();
-                    rows
-                };
-                Ok((
-                    query_plans(OLD_DISTINCT_QUERY)?,
-                    query_plans(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
-                    opcodes(OLD_DISTINCT_QUERY)?,
-                    opcodes(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
-                ))
-            })
-            .unwrap();
+        let explain = |conn: &rusqlite::Connection| {
+            let query_plans = |query: &str| -> rusqlite::Result<Vec<String>> {
+                let explain = format!("EXPLAIN QUERY PLAN {query}");
+                let mut statement = conn.prepare(&explain)?;
+                let rows = statement
+                    .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect();
+                rows
+            };
+            let opcodes = |query: &str| -> rusqlite::Result<Vec<String>> {
+                let explain = format!("EXPLAIN {query}");
+                let mut statement = conn.prepare(&explain)?;
+                let rows = statement
+                    .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
+                        row.get::<_, String>(1)
+                    })?
+                    .collect();
+                rows
+            };
+            Ok((
+                query_plans(OLD_DISTINCT_QUERY)?,
+                query_plans(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
+                opcodes(OLD_DISTINCT_QUERY)?,
+                opcodes(SEND_LOG_COMPACTION_EPOCHS_QUERY)?,
+            ))
+        };
+        let (old_plans, _, old_opcodes, _) = legacy.with_conn(explain).unwrap();
+        let (_, new_plans, _, new_opcodes) = store.store.with_conn(explain).unwrap();
 
         assert!(
             old_plans
@@ -23286,7 +23600,9 @@ mod tests {
         eprintln!("recursive skip-scan EXPLAIN QUERY PLAN: {new_plans:?}");
 
         drop(store);
+        drop(legacy);
         std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(legacy_dir).ok();
     }
 
     #[test]
@@ -24086,7 +24402,7 @@ mod tests {
             })
             .unwrap();
 
-        legacy.migrate("fed", &MIGRATIONS[25..]).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[25..26]).unwrap();
         legacy
             .with_conn(|conn| {
                 let checkpoint: (i64, i64, i64) = conn.query_row(

@@ -300,7 +300,7 @@ async fn generation_retirement_preserves_live_obligations_and_allows_disarmed_dr
                         MutationGuardState::Committing,
                         kind,
                     ));
-                    let entry = state.guards.get_mut(&id).unwrap();
+                    let mut entry = state.guards.get_mut(&id).unwrap();
                     entry.state = kind;
                     entry.effect = Some(effect.clone());
                     MutationGuard {

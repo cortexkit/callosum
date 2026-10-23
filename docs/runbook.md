@@ -1478,15 +1478,20 @@ that fixture checkout bytes match the index.
 
 ## Mutation catalogue: adding a row and replaying it (2026-10-07)
 
-`mutations.toml` at the repository root lists deliberate breaks of production
+`mutations.d/` at the repository root contains deliberate breaks of production
 guards, each with the test that must go red when the guard is removed. The
-runner is `ckdev-mutate`, pinned to one commons commit; the pin is the comment at
-the top of `mutations.toml`, and CI installs the same commit:
+runner is `ckdev-mutate` 0.12.7, pinned to one commons commit; the pin is the
+comment at the top of `mutations.d/base.toml`, and CI installs the same commit:
 
 ```sh
 cargo install --locked --git https://github.com/cortexkit/commons \
-  --rev 0c99c7e16d8ae22b6e114136b6b7b68be6f1394e cortexkit-mutate
+  --rev 5d005f453c892a09147ffb5e991c06966ff9b4a2 cortexkit-mutate
 ```
+
+Run the installation and every check or replay below via `runon: linux`, never
+on the Mac: even `check` builds test targets. Pass `--catalogue mutations.d`
+explicitly in callers. Version 0.12.7 also discovers `mutations.d/` by default
+when the old root file is absent, so no wrapper is needed.
 
 A row counts only when a replay grades it CAUGHT. A mutant that survives (its
 expected tests stay green) is a finding:
@@ -1502,11 +1507,17 @@ guard's own body; `prove` prints a hint when a body-only row needs it.
 
 ### Adding a row
 
-When you know which test should catch the break, `prove` replays it and appends
-the row only on CAUGHT:
+Put new rows in a **new file** `mutations.d/<short-change-name>.toml`; never
+append to `base.toml` or another change's file. Edit an existing row only when
+your change moves its source anchor or renames its test. Ids must be unique
+across all `*.toml` files in the directory. Do not use union merges: shared
+`[[control]]` headers can align and fuse different rows into invalid TOML.
+
+When you know which test should catch the break, `prove` replays it and writes
+a new `mutations.d/<id>.toml` file only on CAUGHT:
 
 ```sh
-ckdev-mutate prove --id authz-peer-supplied-preset-refused \
+ckdev-mutate --catalogue mutations.d prove --id authz-peer-supplied-preset-refused \
   --guards 'an inbound tool call carrying a preset is refused' \
   --file crates/fed-module/src/forwarder.rs \
   --old 'if obj.contains_key("preset") {' --new 'if false {' \
@@ -1520,14 +1531,16 @@ When you do not know, `explore` runs every test in the package (minutes per
 mutant for fed-module) and names every test that went red:
 
 ```sh
-ckdev-mutate explore --package fed-module --file crates/fed-module/src/store.rs \
+ckdev-mutate --catalogue mutations.d explore --package fed-module --file crates/fed-module/src/store.rs \
   --old 'if outcome.store_ahead() {' --new 'if false {' --report target/mutations/explore.json
 ```
 
 Then, by hand: narrow `expect_red` to the tests that state the property, add
 `expect_message` wherever the test could go red for another reason, and set
 `only = true` when the row's target holds exactly one guarding test. Run
-`ckdev-mutate check` before committing; it validates every anchor and test name.
+`ckdev-mutate --catalogue mutations.d check --strict` via `runon: linux` before
+committing; it validates every anchor and test name, rejects duplicate ids across
+files, and requires test-listing commands for active command rows.
 
 Daemon-rig tests are `#[ignore]`d. Their cargo rows use `ignored = "only"` and
 `select = "expected"`; ckdev-mutate exact-matches the row's `expect_red` names
@@ -1542,18 +1555,19 @@ rig's fixture build captures cargo's output (`tests/common/binary_cache.rs`)
 and shows it only when the build fails, so cargo's progress lines stay out of
 libtest's `test NAME ... ok` lines.
 
-### Replaying locally
+### Replaying on the Linux build server
 
 ```sh
-ckdev-mutate check                                        # anchors and names, no mutation
-ckdev-mutate run --only <row-id>                          # one row (one id per --only)
-ckdev-mutate run --diff origin/master                     # rows touched since master
-ckdev-mutate run --all --report target/mutations/all.json # everything
+ckdev-mutate --catalogue mutations.d check --strict        # anchors and names, no mutation
+ckdev-mutate --catalogue mutations.d run --only <row-id>    # one row (one id per --only)
+ckdev-mutate --catalogue mutations.d run --diff origin/master # rows touched since master
+ckdev-mutate --catalogue mutations.d run --all --report target/mutations/all.json # everything
 ```
 
 `--only` takes a single id. To replay a subset, copy those rows into a
-temporary catalogue and pass `--catalogue /path/to/subset.toml`; paths inside
-it still resolve from the repository root.
+temporary catalogue and replace `--catalogue mutations.d` with
+`--catalogue /path/to/subset.toml`; paths inside it still resolve from the
+repository root.
 
 The full replay is long: most rows rebuild fed-module and run its whole
 library test target single-threaded (about 160 s per row on its own). The
@@ -1569,7 +1583,7 @@ left, restore each mutated file with `git checkout -- <file>`.
 
 - Every push and pull request (`ci.yml`, job `Mutation proofs (diff)`): rows
   whose edited file, test file or catalogue entry changed since master's tip,
-  `ckdev-mutate run --diff origin/master`, sharded. On a master push the selection
+  `ckdev-mutate --catalogue mutations.d run --diff origin/master`, sharded. On a master push the selection
   is empty, because master only moves to a train tip that already ran it.
 - Nightly and on demand (`mutations.yml`): the full catalogue, and the
   `--broad` audit that runs every test target of a row's package, both against

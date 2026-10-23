@@ -13,8 +13,17 @@
 //! This pass asks the peer's serving ledger what happened to old `intent`/`sent`
 //! rows. Each durable answer settles exactly one send-log row; rows with no
 //! answer stay unsettled for the next reconnect.
+//!
+//! Recovery's SQLite reads and settlement writes run on tokio's blocking pool,
+//! one unit at a time, and the async side awaits each unit before it moves on.
+//! Rows therefore still settle in row order, and the whole pass still finishes
+//! before the runtime opens the session to catalog or call traffic.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_util::{stream::FuturesUnordered, StreamExt};
 
@@ -146,7 +155,10 @@ impl EffectStatusQueryPacer {
 }
 
 pub(crate) struct RecoveryPermit {
-    _guard: OwnedMutexGuard<()>,
+    /// Shared so a store unit on the blocking pool can keep the peer's
+    /// recovery lock held after the recovery future itself is dropped (see
+    /// [`store_unit`]).
+    guard: Arc<OwnedMutexGuard<()>>,
     #[cfg(test)]
     probe: Option<Arc<TestRecoveryProbe>>,
 }
@@ -155,6 +167,8 @@ pub(crate) struct RecoveryPermit {
 struct TestRecoveryProbe {
     progress: tokio::sync::watch::Sender<(usize, usize)>,
     watermarks: std::sync::atomic::AtomicUsize,
+    /// Settlement units that have started on the blocking pool.
+    settle_units: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct RecoveryContext {
@@ -165,7 +179,7 @@ pub(crate) struct RecoveryContext {
 impl RecoveryPermit {
     pub(crate) async fn acquire(lock: Arc<Mutex<()>>) -> Self {
         Self {
-            _guard: lock.lock_owned().await,
+            guard: Arc::new(lock.lock_owned().await),
             #[cfg(test)]
             probe: None,
         }
@@ -179,38 +193,40 @@ pub(crate) async fn reconcile_peer(
     handle: SessionHandle,
     pending: PendingStatusQueries,
     context: RecoveryContext,
-    _permit: &RecoveryPermit,
+    permit: &RecoveryPermit,
 ) -> ReconcileResult {
     if let Some(owner) = context.owner.as_ref() {
         if !owner.matches_peer(&peer_fp) {
             tracing::error!(target: "recovery", "recovery owner peer does not match reconciliation target {peer_fp}");
             return ReconcileResult::Incomplete;
         }
-        for effect in owner.effects() {
-            match store.send_log_get(&effect) {
-                Ok(None) => owner.resolve_vacuous(&effect),
-                Ok(Some(row)) if row.state == "recorded" => {
-                    let Some(kind) = row.outcome_kind.as_deref().and_then(|kind| match kind {
-                        "response" => Some(CallFrameKind::Response),
-                        "error" => Some(CallFrameKind::Error),
-                        _ => None,
-                    }) else {
-                        return ReconcileResult::Incomplete;
-                    };
-                    let Some(body) = row.outcome_body else {
-                        return ReconcileResult::Incomplete;
-                    };
-                    owner
-                        .deliver(&effect, RecoverySettlement::Recorded { kind, body })
-                        .await;
+        // Every owned effect's row is read in one blocking unit, then the
+        // answers are delivered in the owner's effect order.
+        let effects = owner.effects();
+        let Some(lookups) = store_unit(&store, permit, move |store| {
+            let mut lookups = Vec::with_capacity(effects.len());
+            for effect in effects {
+                let row = store.send_log_get(&effect);
+                let failed = row.is_err();
+                lookups.push((effect, row));
+                if failed {
+                    break;
                 }
-                Ok(Some(row)) if row.state == "not_sent" => {
-                    owner.deliver(&effect, RecoverySettlement::NotSent).await;
-                }
-                Ok(Some(row)) if row.state == "ambiguous" => {
-                    owner.deliver(&effect, RecoverySettlement::Ambiguous).await;
-                }
-                Ok(Some(_)) => {}
+            }
+            lookups
+        })
+        .await
+        else {
+            return ReconcileResult::Incomplete;
+        };
+        for (effect, row) in lookups {
+            match row {
+                Ok(row) => match owned_row_action(&effect, row) {
+                    OwnedRowAction::Vacuous => owner.resolve_vacuous(&effect),
+                    OwnedRowAction::Deliver(settlement) => owner.deliver(&effect, settlement).await,
+                    OwnedRowAction::LeaveForWire => {}
+                    OwnedRowAction::Stop => return ReconcileResult::Incomplete,
+                },
                 Err(error) => {
                     tracing::error!(target: "recovery", "send-log recovery registry probe failed: {error}");
                     return ReconcileResult::Incomplete;
@@ -225,12 +241,20 @@ pub(crate) async fn reconcile_peer(
     // The highest recorded row is a same-epoch tripwire against false complete misses.
     // Its outcome is already durable locally, so an omitted response body still
     // proves that the peer has the row; recovery never consumes the answer body.
-    let sentinel = match store.send_log_recorded_sentinel_meta(&peer_fp, &peer_ledger_epoch) {
-        Ok(sentinel) => sentinel,
-        Err(error) => {
+    let sentinel = {
+        let (peer_fp, peer_ledger_epoch) = (peer_fp.clone(), peer_ledger_epoch.clone());
+        store_unit(&store, permit, move |store| {
+            store.send_log_recorded_sentinel_meta(&peer_fp, &peer_ledger_epoch)
+        })
+        .await
+    };
+    let sentinel = match sentinel {
+        Some(Ok(sentinel)) => sentinel,
+        Some(Err(error)) => {
             tracing::error!(target: "recovery", "send-log sentinel scan failed for peer {peer_fp}: {error}");
             return ReconcileResult::Incomplete;
         }
+        None => return ReconcileResult::Incomplete,
     };
     if let Some((incarnation, seq)) = sentinel {
         let effect = EffectRef { incarnation, seq };
@@ -261,11 +285,25 @@ pub(crate) async fn reconcile_peer(
                     "same-epoch complete miss for recorded sentinel {}:{}",
                     effect.incarnation, effect.seq
                 );
-                if let Err(error) = store.poison_peer_epoch(&peer_fp, &peer_ledger_epoch, &reason) {
-                    tracing::error!(target: "recovery", "failed to persist epoch poison for peer {peer_fp}: {error}");
-                    return ReconcileResult::Incomplete;
-                } else if let Some(owner) = context.owner.as_ref() {
-                    owner.poison_epoch(&peer_ledger_epoch);
+                let persisted = {
+                    let (peer_fp, peer_ledger_epoch, reason) =
+                        (peer_fp.clone(), peer_ledger_epoch.clone(), reason.clone());
+                    store_unit(&store, permit, move |store| {
+                        store.poison_peer_epoch(&peer_fp, &peer_ledger_epoch, &reason)
+                    })
+                    .await
+                };
+                match persisted {
+                    Some(Ok(())) => {
+                        if let Some(owner) = context.owner.as_ref() {
+                            owner.poison_epoch(&peer_ledger_epoch);
+                        }
+                    }
+                    Some(Err(error)) => {
+                        tracing::error!(target: "recovery", "failed to persist epoch poison for peer {peer_fp}: {error}");
+                        return ReconcileResult::Incomplete;
+                    }
+                    None => return ReconcileResult::Incomplete,
                 }
                 tracing::error!(target: "recovery",
                     "FED_LEDGER_EPOCH_POISON peer={peer_fp} epoch={peer_ledger_epoch}: {reason}"
@@ -275,12 +313,20 @@ pub(crate) async fn reconcile_peer(
         }
     }
 
-    let rows = match store.send_log_unsettled_for_peer(&peer_fp) {
-        Ok(rows) => rows,
-        Err(error) => {
+    let rows = {
+        let peer_fp = peer_fp.clone();
+        store_unit(&store, permit, move |store| {
+            store.send_log_unsettled_for_peer(&peer_fp)
+        })
+        .await
+    };
+    let rows = match rows {
+        Some(Ok(rows)) => rows,
+        Some(Err(error)) => {
             tracing::error!(target: "recovery", "send-log recovery scan failed for peer {peer_fp}: {error}");
             return ReconcileResult::Incomplete;
         }
+        None => return ReconcileResult::Incomplete,
     };
     let effects = rows
         .iter()
@@ -289,6 +335,10 @@ pub(crate) async fn reconcile_peer(
             seq: row.seq,
         })
         .collect::<Vec<_>>();
+    let mut unsettled = rows
+        .into_iter()
+        .zip(effects.iter().cloned())
+        .collect::<VecDeque<_>>();
     let query_concurrent_limit = EFFECT_STATUS_CONCURRENT_LIMIT;
     let mut queries = FuturesUnordered::new();
     let mut next_query = 0;
@@ -311,77 +361,105 @@ pub(crate) async fn reconcile_peer(
     // Active queries and buffered answers share one window. Replenish it only
     // after ordered settlement so a slow first row cannot retain every body.
     // Query completions may arrive in any order, but settlement and delivery cannot.
-    'settlements: for (row, effect) in rows.iter().zip(&effects) {
-        while !answers.contains_key(effect) {
+    while let Some((_, head)) = unsettled.front() {
+        let mut queries_exhausted = false;
+        while !answers.contains_key(head) {
             let Some((completed_effect, answer)) = queries.next().await else {
-                drop(queries);
-                cancel_pending_status_queries(&pending, &effects).await;
-                failure = Some(ReconcileResult::Incomplete);
-                break 'settlements;
+                queries_exhausted = true;
+                break;
             };
             answers.insert(completed_effect, answer);
             #[cfg(test)]
-            if let Some(probe) = _permit.probe.as_ref() {
+            if let Some(probe) = permit.probe.as_ref() {
                 completions += 1;
                 probe.progress.send_replace((completions, next_query));
             }
         }
+        if queries_exhausted {
+            drop(queries);
+            cancel_pending_status_queries(&pending, &effects).await;
+            failure = Some(ReconcileResult::Incomplete);
+            break;
+        }
 
-        let answer = answers
-            .remove(effect)
-            .expect("the ordered recovery answer must be retained by effect");
-        let settlement = match answer.and_then(|answer| {
-            apply_recovery_answer(
-                &store,
-                &context.admission,
-                &peer_fp,
-                &peer_ledger_epoch,
-                row,
-                effect,
-                answer,
-            )
-        }) {
-            Ok(settlement) => settlement,
-            Err(result) => {
-                drop(queries);
-                cancel_pending_status_queries(&pending, &effects).await;
-                failure = Some(result);
-                break 'settlements;
-            }
+        // The oldest unsettled row has its answer. It and every following row
+        // whose answer has also arrived settle together in one blocking unit,
+        // in row order.
+        let mut batch = Vec::new();
+        while let Some((_, effect)) = unsettled.front() {
+            let Some(answer) = answers.remove(effect) else {
+                break;
+            };
+            let (row, effect) = unsettled
+                .pop_front()
+                .expect("the front row was just observed");
+            batch.push((row, effect, answer));
+        }
+        let (settlements, stopped) = {
+            let admission = Arc::clone(&context.admission);
+            let (peer_fp, peer_ledger_epoch) = (peer_fp.clone(), peer_ledger_epoch.clone());
+            #[cfg(test)]
+            let probe = permit.probe.clone();
+            store_unit(&store, permit, move |store| {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe
+                        .settle_units
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                settle_in_row_order(store, &admission, &peer_fp, &peer_ledger_epoch, batch)
+            })
+            .await
+            .unwrap_or((Vec::new(), Some(ReconcileResult::Incomplete)))
         };
 
-        if next_query < effects.len() {
-            queries.push(query_recovery_effect(
-                &handle,
-                &pending,
-                &query_pacer,
-                effects[next_query].clone(),
-                &peer_ledger_epoch,
-            ));
-            next_query += 1;
+        for (effect, settlement) in settlements {
+            if next_query < effects.len() {
+                queries.push(query_recovery_effect(
+                    &handle,
+                    &pending,
+                    &query_pacer,
+                    effects[next_query].clone(),
+                    &peer_ledger_epoch,
+                ));
+                next_query += 1;
+            }
+            if let Some(owner) = context.owner.as_ref() {
+                owner.deliver(&effect, settlement).await;
+            }
+            settled_rows += 1;
         }
-        if let Some(owner) = context.owner.as_ref() {
-            owner.deliver(effect, settlement).await;
+        if let Some(result) = stopped {
+            drop(queries);
+            cancel_pending_status_queries(&pending, &effects).await;
+            failure = Some(result);
+            break;
         }
-        settled_rows += 1;
     }
 
     // The permit still serializes recovery. Publish the durable settled prefix
     // once, then use one existence probe instead of materializing the rows again.
     if !poisoned && settled_rows != 0 {
         #[cfg(test)]
-        if let Some(probe) = _permit.probe.as_ref() {
+        if let Some(probe) = permit.probe.as_ref() {
             probe
                 .watermarks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        advance_watermark(&store, &peer_fp, &handle).await;
+        advance_watermark(&store, &peer_fp, &handle, permit).await;
     }
     if let Some(result) = failure {
         return result;
     }
-    match store.send_log_has_unsettled_for_peer(&peer_fp) {
-        Ok(false)
+    let has_unsettled = {
+        let peer_fp = peer_fp.clone();
+        store_unit(&store, permit, move |store| {
+            store.send_log_has_unsettled_for_peer(&peer_fp)
+        })
+        .await
+    };
+    match has_unsettled {
+        Some(Ok(false))
             if !poisoned
                 && context
                     .owner
@@ -390,8 +468,124 @@ pub(crate) async fn reconcile_peer(
         {
             ReconcileResult::Complete
         }
-        Ok(_) | Err(_) => ReconcileResult::Incomplete,
+        Some(_) | None => ReconcileResult::Incomplete,
     }
+}
+
+/// Runs one piece of recovery's synchronous SQLite work on tokio's blocking
+/// pool and returns its result, or `None` if the work panicked.
+///
+/// Recovery runs on an async worker that also drives other sessions, and a
+/// store call can wait on SQLite's write lock (up to the store's busy timeout)
+/// or on an fsync. Run inline, that wait would stall every task on the worker.
+///
+/// The unit holds a share of the recovery permit until the work returns. The
+/// session's activation deadline can drop the recovery future while a unit is
+/// still settling rows; the unit then finishes on its own, and the peer's next
+/// recovery cannot take the lock and scan the send log until it has.
+async fn store_unit<T: Send + 'static>(
+    store: &Arc<FedStore>,
+    permit: &RecoveryPermit,
+    work: impl FnOnce(&FedStore) -> T + Send + 'static,
+) -> Option<T> {
+    let store = Arc::clone(store);
+    let held = Arc::clone(&permit.guard);
+    match tokio::task::spawn_blocking(move || {
+        let _held = held;
+        work(&store)
+    })
+    .await
+    {
+        Ok(result) => Some(result),
+        Err(error) => {
+            tracing::error!(target: "recovery", "send-log recovery store work did not finish: {error}");
+            None
+        }
+    }
+}
+
+/// What recovery does with an effect the runtime still owes a caller, given
+/// the effect's send-log row as it stands before any wire query.
+enum OwnedRowAction {
+    /// No row exists, so there is nothing to settle or deliver.
+    Vacuous,
+    /// The row is already terminal; its outcome goes straight to the caller.
+    Deliver(RecoverySettlement),
+    /// The row is still unsettled and is settled by the wire queries below.
+    LeaveForWire,
+    /// The row is terminal but cannot be delivered; recovery stays incomplete.
+    Stop,
+}
+
+fn owned_row_action(effect: &EffectRef, row: Option<SendLogRow>) -> OwnedRowAction {
+    let Some(row) = row else {
+        return OwnedRowAction::Vacuous;
+    };
+    match row.state.as_str() {
+        "recorded" => {
+            let kind = match row.outcome_kind.as_deref() {
+                Some("response") => CallFrameKind::Response,
+                Some("error") => CallFrameKind::Error,
+                other => {
+                    tracing::warn!(target: "recovery",
+                        "send-log recovery cannot deliver {}:{}: its recorded row has outcome kind {other:?}, not response or error",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                    return OwnedRowAction::Stop;
+                }
+            };
+            let Some(body) = row.outcome_body else {
+                tracing::warn!(target: "recovery",
+                    "send-log recovery cannot deliver {}:{}: its recorded row has no outcome body",
+                    effect.incarnation,
+                    effect.seq
+                );
+                return OwnedRowAction::Stop;
+            };
+            OwnedRowAction::Deliver(RecoverySettlement::Recorded { kind, body })
+        }
+        "not_sent" => OwnedRowAction::Deliver(RecoverySettlement::NotSent),
+        "ambiguous" => OwnedRowAction::Deliver(RecoverySettlement::Ambiguous),
+        _ => OwnedRowAction::LeaveForWire,
+    }
+}
+
+/// Settles answered rows strictly in row order, and stops at the first row
+/// that cannot settle, so no row ever settles past an earlier unsettled one.
+/// Returns the settlements made, plus the result that stopped the batch.
+fn settle_in_row_order(
+    store: &FedStore,
+    admission: &PeerAdmission,
+    peer_fp: &str,
+    peer_ledger_epoch: &str,
+    batch: Vec<(
+        SendLogRow,
+        EffectRef,
+        Result<StatusQueryAnswer, ReconcileResult>,
+    )>,
+) -> (
+    Vec<(EffectRef, RecoverySettlement)>,
+    Option<ReconcileResult>,
+) {
+    let mut settlements = Vec::with_capacity(batch.len());
+    for (row, effect, answer) in batch {
+        match answer.and_then(|answer| {
+            apply_recovery_answer(
+                store,
+                admission,
+                peer_fp,
+                peer_ledger_epoch,
+                &row,
+                &effect,
+                answer,
+            )
+        }) {
+            Ok(settlement) => settlements.push((effect, settlement)),
+            Err(result) => return (settlements, Some(result)),
+        }
+    }
+    (settlements, None)
 }
 
 async fn query_recovery_effect(
@@ -605,13 +799,30 @@ fn settle_state(
     }
 }
 
-async fn advance_watermark(store: &FedStore, peer_fp: &str, handle: &SessionHandle) {
-    match store.send_log_settled_watermark(peer_fp) {
-        Ok(Some(watermark)) => {
-            let _ = handle.set_watermark(watermark).await;
+async fn advance_watermark(
+    store: &Arc<FedStore>,
+    peer_fp: &str,
+    handle: &SessionHandle,
+    permit: &RecoveryPermit,
+) {
+    let watermark = {
+        let peer_fp = peer_fp.to_owned();
+        store_unit(store, permit, move |store| {
+            store.send_log_settled_watermark(&peer_fp)
+        })
+        .await
+    };
+    match watermark {
+        Some(Ok(Some(watermark))) => {
+            if let Err(error) = handle.set_watermark(watermark).await {
+                // The session closed before the watermark could ride a
+                // keepalive. Nothing is lost: the next session derives its
+                // watermark again from the durable send log.
+                tracing::debug!(target: "recovery", "send-log recovery watermark not published for {peer_fp}: {error:?}");
+            }
         }
-        Ok(None) => {}
-        Err(e) => {
+        Some(Ok(None)) | None => {}
+        Some(Err(e)) => {
             tracing::error!(target: "recovery", "send-log recovery watermark advance failed for {peer_fp}: {e}")
         }
     }
@@ -1334,6 +1545,7 @@ mod tests {
             Arc::new(TestRecoveryProbe {
                 progress,
                 watermarks: std::sync::atomic::AtomicUsize::new(0),
+                settle_units: std::sync::atomic::AtomicUsize::new(0),
             }),
             receiver,
         )
@@ -2008,5 +2220,9 @@ mod tests {
             "intent"
         );
         harness.cleanup();
+    }
+
+    mod blocking_pool {
+        include!("recovery_blocking_pool_tests.rs");
     }
 }

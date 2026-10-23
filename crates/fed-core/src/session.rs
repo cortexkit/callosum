@@ -419,7 +419,10 @@ impl Drop for HandleLifetime {
 }
 
 impl SessionHandle {
-    async fn enqueue(&self, command: SessionCommand) -> Result<(), SessionClosed> {
+    /// Wait for one command-queue slot. Every way of queueing a command goes
+    /// through here, so a slot reserved ahead of its frame gets exactly the
+    /// fence and closed checks a direct send gets.
+    async fn reserve_slot(&self) -> Result<mpsc::Permit<'_, SessionCommand>, SessionClosed> {
         if self.fence.is_fenced() {
             return Err(SessionClosed);
         }
@@ -427,7 +430,11 @@ impl SessionHandle {
         if self.fence.is_fenced() {
             return Err(SessionClosed);
         }
-        permit.send(command);
+        Ok(permit)
+    }
+
+    async fn enqueue(&self, command: SessionCommand) -> Result<(), SessionClosed> {
+        self.reserve_slot().await?.send(command);
         Ok(())
     }
 
@@ -440,7 +447,28 @@ impl SessionHandle {
             .map_err(|_| SessionSendError::Closed)
     }
 
-    fn check_frame(&self, frame: &OutboundFrame) -> Result<(), SessionSendError> {
+    /// Reserve one command-queue slot for a frame the caller keeps until the
+    /// slot is free.
+    ///
+    /// [`send`](Self::send) takes the frame by value, so a caller that may give
+    /// up the wait (to follow a replacement session, for example) loses the
+    /// frame with the dropped future and has to copy it before every attempt.
+    /// Waiting on this permit instead leaves the frame with the caller;
+    /// [`SessionSendPermit::send`] then queues it without waiting. Dropping the
+    /// permit frees the slot.
+    pub async fn reserve_send(&self) -> Result<SessionSendPermit<'_>, SessionClosed> {
+        Ok(SessionSendPermit {
+            handle: self,
+            slot: self.reserve_slot().await?,
+        })
+    }
+
+    /// The size checks [`send`](Self::send) applies before it waits for a
+    /// queue slot. A caller using [`reserve_send`](Self::reserve_send) calls
+    /// this before reserving, so an oversized frame is refused at once instead
+    /// of after a wait; [`SessionSendPermit::send`] checks the frame again
+    /// before queueing it.
+    pub fn check_frame(&self, frame: &OutboundFrame) -> Result<(), SessionSendError> {
         if frame.body.len() as u64 > self.peer_max_body_bytes {
             return Err(SessionSendError::BodyTooLarge {
                 actual: frame.body.len(),
@@ -490,6 +518,30 @@ impl SessionHandle {
     /// Synchronously revoke this handle and stop its driver before more bytes can be written.
     pub fn fence(&self) {
         self.fence.fence();
+    }
+}
+
+/// A command-queue slot reserved by [`SessionHandle::reserve_send`].
+pub struct SessionSendPermit<'a> {
+    handle: &'a SessionHandle,
+    slot: mpsc::Permit<'a, SessionCommand>,
+}
+
+impl SessionSendPermit<'_> {
+    /// Queue `frame` in the reserved slot, after the same size checks as
+    /// [`SessionHandle::send`].
+    ///
+    /// The permit may have been held across awaits after it was reserved, so
+    /// the session is checked again here: a fence raised since then must stop
+    /// this frame, and a frame queued after the driver stopped would be dropped
+    /// unsent while the caller was told it was queued.
+    pub fn send(self, frame: OutboundFrame) -> Result<(), SessionSendError> {
+        self.handle.check_frame(&frame)?;
+        if self.handle.fence.is_fenced() || self.handle.tx.is_closed() {
+            return Err(SessionSendError::Closed);
+        }
+        self.slot.send(SessionCommand::Send(frame));
+        Ok(())
     }
 }
 
@@ -2171,6 +2223,7 @@ pub fn debug_assert_header_valid(header_json: &[u8]) {
 mod tests {
     include!("session_subscription_tests.rs");
     include!("session_notice_tests.rs");
+    include!("session_send_permit_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};

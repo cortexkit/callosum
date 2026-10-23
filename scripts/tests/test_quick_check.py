@@ -163,7 +163,7 @@ if name in ("cargo", "rustc"):
         self.assertEqual(result.returncode, 0, result.stdout)
         calls = self.calls()
         self.assertLess(calls.index(["cargo", "test", "--locked", "--workspace"]),
-                        calls.index(["ckdev-mutate", "check"]))
+                        calls.index(["ckdev-mutate", "--catalogue", "mutations.d", "check", "--strict"]))
         self.assertIn("all gates passed", result.stdout)
 
     def test_e2e_retains_every_suite_and_propagates_failure(self):
@@ -173,8 +173,10 @@ if name in ("cargo", "rustc"):
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
         self.assertEqual(len(calls), 16)
         self.assertIn("qr_pairing::", [call[-1] for call in calls])
-        self.assertEqual([call[-1] for call in calls[-4:]], ["fed_wire_conformance_origin_" + suffix + "::"
-                                                          for suffix in ("smoke", "14", "14b", "14c")])
+        # The suites run concurrently, so their start order is not fixed.
+        self.assertTrue({"fed_wire_conformance_origin_" + suffix + "::"
+                         for suffix in ("smoke", "14", "14b", "14c")}
+                        <= {call[-1] for call in calls})
 
     def test_local_e2e_submits_remote_wrapper_and_fails_closed(self):
         self.env["CALLOSUM_LOCAL"] = "1"
@@ -330,9 +332,19 @@ if name in ("cargo", "rustc"):
     def test_quick_checks_the_mutation_catalogue_and_fails_on_it(self):
         self.init_git()
         (self.root / "notes.md").write_text("docs only\n")
-        result = self.run_gate("quick-check.sh", "HEAD", fail="ckdev-mutate check")
+        result = self.run_gate("quick-check.sh", "HEAD", fail="ckdev-mutate --catalogue mutations.d check --strict")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("gates FAILED: mutation-catalogue", result.stdout)
+
+    def test_quick_checks_new_catalogue_fragments_without_rust_changes(self):
+        self.init_git()
+        fragment = self.root / "mutations.d/new-guard.toml"
+        fragment.parent.mkdir()
+        fragment.write_text('[[control]]\nid = "new-guard"\n')
+        result = self.run_gate("quick-check.sh", "HEAD")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(["ckdev-mutate", "--catalogue", "mutations.d", "check", "--strict"], self.calls())
+        self.assertIn("SKIP  e2e", result.stdout)
 
     def test_bad_base_fails_before_checks(self):
         self.init_git()

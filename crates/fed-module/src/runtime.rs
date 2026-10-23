@@ -104,7 +104,7 @@ use crate::{
         OutboundCallFrame, PureDedupTracker, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
-    profile_health::{ProfileHealthGauge, ProfileHealthStatus},
+    profile_health::ProfileHealthGauge,
     rdv_relay::{
         connect_relay_noise_with_store, RelayControlHandle, RelayDialError, RelayGrantTicket,
         RelayNoiseRole,
@@ -822,17 +822,54 @@ pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct AuditRetentionStatus {
-    count: u64,
-    age_prefix_remains: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AuditRetentionWakeOutcome {
     continuation_target: Option<AuditPruneContinuation>,
     self_reschedule: bool,
     chain_broken_at: Option<i64>,
+    /// The row cap deleted rows still inside the age window during this wake.
+    /// The worker loop decides how often to say so (see `CapPruneLog`).
+    cap_pruned_within_window: bool,
+}
+
+/// Rate-limits the warning that the audit row cap is deleting rows younger
+/// than the configured age window. On a machine serving phones the cap prunes
+/// inside the window on nearly every wake, so a warning per wake would fill the
+/// log with one repeated line. Health already reports the effective retention;
+/// the log says when the condition starts, at most once an hour while it
+/// lasts, and once when it stops.
+#[derive(Debug, Default)]
+struct CapPruneLog {
+    active: bool,
+    last_warned_ms: Option<u64>,
+}
+
+const CAP_PRUNE_WARN_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CapPruneLogLine {
+    Warn,
+    Stopped,
+}
+
+impl CapPruneLog {
+    fn observe(&mut self, cap_pruned: bool, now_ms: u64) -> Option<CapPruneLogLine> {
+        if !cap_pruned {
+            let was_active = std::mem::replace(&mut self.active, false);
+            self.last_warned_ms = None;
+            return was_active.then_some(CapPruneLogLine::Stopped);
+        }
+        self.active = true;
+        let due = self
+            .last_warned_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= CAP_PRUNE_WARN_INTERVAL_MS);
+        if due {
+            self.last_warned_ms = Some(now_ms);
+            Some(CapPruneLogLine::Warn)
+        } else {
+            None
+        }
+    }
 }
 
 fn audit_low_water(max_rows: u64) -> u64 {
@@ -843,25 +880,6 @@ fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
     now_unix_ms
         .saturating_sub(retention_ms)
         .min(i64::MAX as u64) as i64
-}
-
-async fn read_audit_retention_status(
-    store: &Arc<FedStore>,
-    cutoff_unix_ms: i64,
-) -> Result<AuditRetentionStatus, String> {
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || {
-        let count = store.audit_len().map_err(|error| error.to_string())?;
-        let age_prefix_remains = store
-            .fed_audit_age_prefix_remains(cutoff_unix_ms)
-            .map_err(|error| error.to_string())?;
-        Ok(AuditRetentionStatus {
-            count,
-            age_prefix_remains,
-        })
-    })
-    .await
-    .map_err(|error| format!("audit retention status task failed: {error}"))?
 }
 
 async fn run_audit_retention_wake(
@@ -898,26 +916,6 @@ async fn run_audit_retention_wake_with_clock(
     let low_water = audit_low_water(max_rows);
     let cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
     let mut continuation_target = continuation_target;
-    if continuation_target.is_none() {
-        let status = match read_audit_retention_status(store, cutoff_unix_ms).await {
-            Ok(status) => status,
-            Err(error) => {
-                tracing::error!(target: "runtime", "audit retention status read failed: {error}");
-                return AuditRetentionWakeOutcome {
-                    continuation_target: None,
-                    self_reschedule: false,
-                    chain_broken_at: None,
-                };
-            }
-        };
-        if status.count <= max_rows && !status.age_prefix_remains {
-            return AuditRetentionWakeOutcome {
-                continuation_target: None,
-                self_reschedule: false,
-                chain_broken_at: None,
-            };
-        }
-    }
 
     // Totals for the one summary line this wake emits. A prune deletes tens of
     // thousands of rows and advances the tamper-evident seal; before this, it
@@ -934,12 +932,14 @@ async fn run_audit_retention_wake_with_clock(
     // returned counts; this code only aggregates those values for observability.
     let mut wake_deleted_rows: u64 = 0;
     let mut wake_sealed_row_id: Option<i64> = None;
+    let mut wake_cap_pruned = false;
     for _ in 0..max_batches_per_wake {
         if shutdown.is_cancelled() {
             return AuditRetentionWakeOutcome {
                 continuation_target,
                 self_reschedule: false,
                 chain_broken_at: None,
+                cap_pruned_within_window: wake_cap_pruned,
             };
         }
         let batch_store = Arc::clone(store);
@@ -961,7 +961,8 @@ async fn run_audit_retention_wake_with_clock(
                 return AuditRetentionWakeOutcome {
                     continuation_target,
                     self_reschedule: false,
-                    chain_broken_at: crate::store::audit_chain_broken_row(&error),
+                    chain_broken_at: None,
+                    cap_pruned_within_window: wake_cap_pruned,
                 };
             }
             Err(error) => {
@@ -970,9 +971,19 @@ async fn run_audit_retention_wake_with_clock(
                     continuation_target,
                     self_reschedule: false,
                     chain_broken_at: None,
+                    cap_pruned_within_window: wake_cap_pruned,
                 };
             }
         };
+        if let Some(row_id) = outcome.chain_broken_at {
+            return AuditRetentionWakeOutcome {
+                continuation_target: None,
+                self_reschedule: false,
+                chain_broken_at: Some(row_id),
+                cap_pruned_within_window: wake_cap_pruned,
+            };
+        }
+        wake_cap_pruned |= outcome.cap_pruned_within_window;
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
@@ -1002,6 +1013,7 @@ async fn run_audit_retention_wake_with_clock(
         continuation_target,
         self_reschedule: continuation_target.is_some() && !shutdown.is_cancelled(),
         chain_broken_at: None,
+        cap_pruned_within_window: wake_cap_pruned,
     }
 }
 
@@ -1062,6 +1074,8 @@ async fn run_audit_retention_task(
 ) {
     assert!(max_batches_per_wake > 0);
     let mut continuation_target: Option<AuditPruneContinuation> = None;
+    let mut audit_pruning_disabled = false;
+    let mut cap_prune_log = CapPruneLog::default();
 
     loop {
         let notified = wake.notified();
@@ -1071,15 +1085,24 @@ async fn run_audit_retention_task(
             () = notified => {},
         }
 
-        let outcome = run_audit_retention_wake(
-            &store,
-            retention_ms,
-            max_rows,
-            &shutdown,
-            max_batches_per_wake,
-            continuation_target,
-        )
-        .await;
+        let outcome = if audit_pruning_disabled {
+            AuditRetentionWakeOutcome {
+                continuation_target: None,
+                self_reschedule: false,
+                chain_broken_at: None,
+                cap_pruned_within_window: false,
+            }
+        } else {
+            run_audit_retention_wake(
+                &store,
+                retention_ms,
+                max_rows,
+                &shutdown,
+                max_batches_per_wake,
+                continuation_target,
+            )
+            .await
+        };
         if let Some(row_id) = outcome.chain_broken_at {
             // The audit hash chain failed verification at `row_id`. Stop pruning
             // for the rest of this process: pruning deletes old rows, and the
@@ -1090,10 +1113,48 @@ async fn run_audit_retention_task(
                 .audit_chain_broken
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(row_id);
-            shutdown.cancelled().await;
-            return;
+            audit_pruning_disabled = true;
+        }
+        match cap_prune_log.observe(outcome.cap_pruned_within_window, unix_now_ms()) {
+            Some(CapPruneLogLine::Warn) => {
+                tracing::warn!(target: "runtime", retention_ms, max_rows,
+                "audit row cap pruned rows inside the configured age window")
+            }
+            Some(CapPruneLogLine::Stopped) => {
+                tracing::info!(target: "runtime", retention_ms, max_rows,
+                "audit row cap no longer prunes rows inside the configured age window")
+            }
+            None => {}
         }
         continuation_target = outcome.continuation_target;
+        let maintenance_store = Arc::clone(&store);
+        let cutoff = audit_cutoff_unix_ms(unix_now_ms(), retention_ms);
+        let maintenance = tokio::task::spawn_blocking(move || {
+            for _ in 0..max_batches_per_wake {
+                if maintenance_store
+                    .prune_pairing_diagnostics_batch(cutoff, AUDIT_PRUNE_BATCH_ROWS)?
+                    == 0
+                {
+                    break;
+                }
+            }
+            maintenance_store.audit_retention_snapshot()
+        })
+        .await;
+        match maintenance {
+            Ok(Ok((_, oldest))) => {
+                *health
+                    .audit_oldest_retained_ms
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = oldest
+            }
+            Ok(Err(error)) => {
+                tracing::error!(target: "runtime", "operational retention failed: {error}")
+            }
+            Err(error) => {
+                tracing::error!(target: "runtime", "operational retention task failed: {error}")
+            }
+        }
         run_relay_attempt_retention_wake(
             &store,
             retention_ms,
@@ -1134,8 +1195,9 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
 /// Per-peer tunnel state for the health.check domain report (charter:
 /// health from day one — per-peer tunnel state, keepalive freshness proxy).
 pub struct HealthState {
-    peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
+    peers: std::sync::Mutex<HashMap<PublicKey, PeerHealthEntry>>,
     audit_chain_broken: std::sync::Mutex<Option<i64>>,
+    audit_oldest_retained_ms: std::sync::Mutex<Option<u64>>,
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     #[cfg(test)]
     before_profile_snapshot: StdMutex<Option<OneShotTestHook>>,
@@ -2356,6 +2418,7 @@ impl Default for HealthState {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
             audit_chain_broken: std::sync::Mutex::new(None),
+            audit_oldest_retained_ms: std::sync::Mutex::new(None),
             profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
@@ -2409,10 +2472,66 @@ pub struct LedgerCapacityHealth {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TunnelState {
+    Dialing,
+    AwaitingDial,
+    Established,
+    Dormant,
+    Unpaired,
+    FedSuspended,
+    Closed(String),
+    Other(String),
+}
+
+impl TunnelState {
+    fn from_label(label: String) -> Self {
+        match label.as_str() {
+            "dialing" => Self::Dialing,
+            "awaiting_dial" => Self::AwaitingDial,
+            "established" => Self::Established,
+            "dormant" => Self::Dormant,
+            "unpaired" => Self::Unpaired,
+            "fed_suspended" => Self::FedSuspended,
+            value if value.starts_with("closed:") => Self::Closed(label),
+            _ => Self::Other(label),
+        }
+    }
+
+    fn as_label(&self) -> &str {
+        match self {
+            Self::Dialing => "dialing",
+            Self::AwaitingDial => "awaiting_dial",
+            Self::Established => "established",
+            Self::Dormant => "dormant",
+            Self::Unpaired => "unpaired",
+            Self::FedSuspended => "fed_suspended",
+            Self::Closed(label) => label,
+            Self::Other(label) => label,
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        matches!(self, Self::Established | Self::Dormant)
+    }
+
+    fn is_neutral(&self) -> bool {
+        matches!(self, Self::AwaitingDial | Self::Unpaired)
+    }
+}
+
+impl serde::Serialize for TunnelState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_label())
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct PeerHealthEntry {
+    /// The peer's display name; identity is carried by the public-key map key.
+    pub name: String,
     /// `dialing` | `awaiting_dial` | `established` | `dormant` | `closed:<reason>`
-    pub tunnel: String,
+    pub tunnel: TunnelState,
     /// `direct` for TCP sessions, `relay` for relay WebSocket sessions. Omitted while no session is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub carrier: Option<&'static str>,
@@ -2459,19 +2578,38 @@ fn serialize_last_seen<S: serde::Serializer>(
 }
 
 impl HealthState {
-    fn last_seen_observer(&self, peer_name: &str) -> Arc<AtomicU64> {
+    fn last_seen_observer_for_peer(&self, peer_key: PublicKey, peer_name: &str) -> Arc<AtomicU64> {
         if let Some(entry) = self
             .peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(peer_name)
+            .get(&peer_key)
         {
             return Arc::clone(&entry.last_seen_unix_ms);
         }
-        self.set(peer_name, "awaiting_dial");
+        self.set_for_peer(peer_key, peer_name, "awaiting_dial");
         Arc::clone(
-            &self.peers.lock().unwrap_or_else(|p| p.into_inner())[peer_name].last_seen_unix_ms,
+            &self
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&peer_key)
+                .expect("health entry is seeded before observing last-seen")
+                .last_seen_unix_ms,
         )
+    }
+
+    #[cfg(test)]
+    fn test_peer_key_from_name(peer_name: &str) -> PublicKey {
+        use std::hash::{Hash, Hasher};
+
+        let mut bytes = [0; 32];
+        for chunk in 0..4 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (chunk, peer_name).hash(&mut hasher);
+            bytes[chunk * 8..(chunk + 1) * 8].copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+        PublicKey(bytes)
     }
 
     /// The process's serving drain state (see [`crate::forwarder::ServingDrain`]).
@@ -2484,20 +2622,42 @@ impl HealthState {
         &self.serving_subscriptions
     }
 
+    pub fn set_for_peer(&self, peer_key: PublicKey, peer_name: &str, tunnel: impl Into<String>) {
+        self.set_with_deadline_for_peer(peer_key, peer_name, tunnel, None, None);
+    }
+
+    #[cfg(test)]
     pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
-        self.set_with_deadline(peer_name, tunnel, None, None);
+        self.set_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, tunnel);
     }
 
+    fn set_established_for_peer(&self, peer_key: PublicKey, peer_name: &str, carrier: CarrierKind) {
+        self.set_with_deadline_for_peer(
+            peer_key,
+            peer_name,
+            "established",
+            None,
+            Some(carrier.health_label()),
+        );
+    }
+
+    #[cfg(test)]
     fn set_established(&self, peer_name: &str, carrier: CarrierKind) {
-        self.set_with_deadline(peer_name, "established", None, Some(carrier.health_label()));
+        self.set_established_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, carrier);
     }
 
-    pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
+    pub(crate) fn set_dormant_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        deadline: Instant,
+    ) {
         let remaining_ms = deadline
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
         let now_ms = unix_now_ms();
-        self.set_with_deadline(
+        self.set_with_deadline_for_peer(
+            peer_key,
             peer_name,
             "dormant",
             Some(now_ms.saturating_add(remaining_ms)),
@@ -2505,40 +2665,50 @@ impl HealthState {
         );
     }
 
-    fn set_with_deadline(
+    #[cfg(test)]
+    pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
+        self.set_dormant_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            deadline,
+        );
+    }
+
+    fn set_with_deadline_for_peer(
         &self,
+        peer_key: PublicKey,
         peer_name: &str,
         tunnel: impl Into<String>,
         deadline_unix_ms: Option<u64>,
         carrier: Option<&'static str>,
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let tunnel = tunnel.into();
+        let tunnel = TunnelState::from_label(tunnel.into());
         let last_seen_unix_ms = peers
-            .get(peer_name)
+            .get(&peer_key)
             .map(|entry| Arc::clone(&entry.last_seen_unix_ms))
             .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
         let poisoned_ledger_epoch = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.poisoned_ledger_epoch.clone());
         let catalog_refusal_reason = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.catalog_refusal_reason.clone());
         let ledger_capacity = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.ledger_capacity.clone());
         let catalog_sender_suppressed = peers
-            .get(peer_name)
+            .get(&peer_key)
             .map(|entry| entry.catalog_sender_suppressed)
             .unwrap_or(false);
         let authority_gate = peers
-            .get(peer_name)
+            .get(&peer_key)
             .and_then(|entry| entry.authority_gate.clone());
         // Subscriptions outlive tunnel transitions in health: the live count
-        // tracks subscriptions that still exist, and the end counters cover
-        // the whole process lifetime.
+        // tracks subscriptions that still exist, and the end counters cover the
+        // whole process lifetime.
         let (subscriptions_live, subscription_ends_lagged, subscription_ends_module_restarted) =
-            peers.get(peer_name).map_or((0, 0, 0), |entry| {
+            peers.get(&peer_key).map_or((0, 0, 0), |entry| {
                 (
                     entry.subscriptions_live,
                     entry.subscription_ends_lagged,
@@ -2549,13 +2719,14 @@ impl HealthState {
             Some(MutationGateState::Open) => (false, None),
             Some(MutationGateState::Closed(reason)) => (true, Some(reason.to_string())),
             None => (
-                tunnel != "established",
-                (tunnel != "established").then(|| tunnel.clone()),
+                tunnel != TunnelState::Established,
+                (tunnel != TunnelState::Established).then(|| tunnel.as_label().to_string()),
             ),
         };
         peers.insert(
-            peer_name.to_string(),
+            peer_key,
             PeerHealthEntry {
+                name: peer_name.to_string(),
                 gate_closed_reason,
                 gate_closed,
                 poisoned_ledger_epoch,
@@ -2575,28 +2746,41 @@ impl HealthState {
         );
     }
 
-    fn set_gate_closed(&self, peer_name: &str, reason: impl Into<GateCloseReason>) {
+    fn set_gate_closed_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        reason: impl Into<GateCloseReason>,
+    ) {
         let reason = reason.into();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
             entry.authority_gate = Some(MutationGateState::Closed(reason.clone()));
             entry.gate_closed = true;
             entry.gate_closed_reason = Some(reason.to_string());
         }
     }
 
-    fn set_gate_open(&self, peer_name: &str) {
+    fn set_gate_open_for_peer(&self, peer_key: PublicKey, peer_name: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
             entry.authority_gate = Some(MutationGateState::Open);
             entry.gate_closed = false;
             entry.gate_closed_reason = None;
         }
     }
 
-    fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
+    fn set_poisoned_epoch_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        epoch: Option<String>,
+    ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
             entry.poisoned_ledger_epoch = epoch;
             if entry.poisoned_ledger_epoch.is_some() {
                 entry.authority_gate =
@@ -2607,21 +2791,21 @@ impl HealthState {
         }
     }
 
-    /// Count a subscription of `peer_name` that just opened.
-    pub(crate) fn subscription_opened(&self, peer_name: &str) {
+    /// Count a subscription that just opened for `peer_key`.
+    pub(crate) fn subscription_opened_for_peer(&self, peer_key: PublicKey) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.subscriptions_live = entry.subscriptions_live.saturating_add(1);
         }
     }
 
-    /// Count the end of an open subscription of `peer_name`. `lagged` ends
+    /// Count the end of an open subscription of `peer_key`. `lagged` ends
     /// (the peer reads notices too slowly) and `module_restarted` ends (the
     /// local module lost the subscription) are also counted, so an operator
     /// can see which side struggles.
-    pub(crate) fn subscription_ended(&self, peer_name: &str, reason: &str) {
+    pub(crate) fn subscription_ended_for_peer(&self, peer_key: PublicKey, reason: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.subscriptions_live = entry.subscriptions_live.saturating_sub(1);
             match reason {
                 crate::subscription::END_LAGGED => {
@@ -2637,16 +2821,20 @@ impl HealthState {
         }
     }
 
-    fn set_catalog_refusal(&self, peer_name: &str, reason: Option<String>) {
+    fn set_catalog_refusal_for_peer(&self, peer_key: PublicKey, reason: Option<String>) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.catalog_refusal_reason = reason;
         }
     }
 
-    fn enter_catalog_sender_suppression(&self, peer_name: &str, reason: String) -> bool {
+    fn enter_catalog_sender_suppression_for_peer(
+        &self,
+        peer_key: PublicKey,
+        reason: String,
+    ) -> bool {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = peers.get_mut(peer_name) else {
+        let Some(entry) = peers.get_mut(&peer_key) else {
             return false;
         };
         let entering = !entry.catalog_sender_suppressed;
@@ -2655,9 +2843,9 @@ impl HealthState {
         entering
     }
 
-    fn leave_catalog_sender_suppression(&self, peer_name: &str) -> bool {
+    fn leave_catalog_sender_suppression_for_peer(&self, peer_key: PublicKey) -> bool {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = peers.get_mut(peer_name) else {
+        let Some(entry) = peers.get_mut(&peer_key) else {
             return false;
         };
         if !entry.catalog_sender_suppressed {
@@ -2686,8 +2874,9 @@ impl HealthState {
             .load(Ordering::Relaxed)
     }
 
-    fn set_ledger_capacity(
+    fn set_ledger_capacity_for_peer(
         &self,
+        peer_key: PublicKey,
         peer_name: &str,
         quota_bytes: u64,
         reservation_bytes: u64,
@@ -2707,7 +2896,7 @@ impl HealthState {
             );
         }
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = peers.get_mut(peer_name) {
+        if let Some(entry) = peers.get_mut(&peer_key) {
             entry.ledger_capacity = Some(LedgerCapacityHealth {
                 quota_bytes,
                 reservation_bytes,
@@ -2720,10 +2909,31 @@ impl HealthState {
         }
     }
 
-    fn observe_reservation_driven_ledger_full(&self, peer_name: &str) {
+    #[cfg(test)]
+    fn set_ledger_capacity(
+        &self,
+        peer_name: &str,
+        quota_bytes: u64,
+        reservation_bytes: u64,
+        local_execution_target: u64,
+    ) {
+        self.set_ledger_capacity_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            quota_bytes,
+            reservation_bytes,
+            local_execution_target,
+        );
+    }
+
+    fn observe_reservation_driven_ledger_full_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+    ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let Some(capacity) = peers
-            .get_mut(peer_name)
+            .get_mut(&peer_key)
             .and_then(|entry| entry.ledger_capacity.as_mut())
         else {
             return;
@@ -2746,9 +2956,22 @@ impl HealthState {
         }
     }
 
-    fn ledger_quota_observer(self: &Arc<Self>, peer_name: &str) -> Arc<dyn LedgerQuotaObserver> {
+    #[cfg(test)]
+    fn observe_reservation_driven_ledger_full(&self, peer_name: &str) {
+        self.observe_reservation_driven_ledger_full_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+        );
+    }
+
+    fn ledger_quota_observer(
+        self: &Arc<Self>,
+        peer_key: PublicKey,
+        peer_name: &str,
+    ) -> Arc<dyn LedgerQuotaObserver> {
         Arc::new(HealthLedgerQuotaObserver {
             health: Arc::clone(self),
+            peer_key,
             peer_name: peer_name.to_string(),
         })
     }
@@ -2852,8 +3075,8 @@ impl HealthState {
     }
 
     pub async fn report_async(self: &Arc<Self>) -> ((bool, bool), serde_json::Value) {
-        // The reconciliation thread holds the profile cache while applying an
-        // edit. Even a cached health read can wait for that filesystem/store work.
+        // Health reads no longer wait for a profile apply, but the snapshot
+        // still takes several std mutexes, so keep it off the async workers.
         let health = Arc::clone(self);
         tokio::task::spawn_blocking(move || (health.status(), health.snapshot()))
             .await
@@ -3006,6 +3229,23 @@ impl HealthState {
         );
     }
 
+    fn clear_record_fact_alerts(&self, fingerprint: &str) {
+        let mut alerts = self.identity_alerts();
+        alerts.machine_id_conflicts.remove(fingerprint);
+        alerts
+            .key_record_warnings
+            .retain(|(peer_fingerprint, _), _| peer_fingerprint != fingerprint);
+    }
+
+    fn remove_peer_identity_alerts(&self, fingerprint: &str) {
+        let mut alerts = self.identity_alerts();
+        alerts.key_record_echoes.remove(fingerprint);
+        alerts.machine_id_conflicts.remove(fingerprint);
+        alerts
+            .key_record_warnings
+            .retain(|(peer_fingerprint, _), _| peer_fingerprint != fingerprint);
+    }
+
     fn identity_alerts_snapshot(&self) -> serde_json::Value {
         let alerts = self.identity_alerts();
         // One entry per (peer, kind) with that peer's own echoed version, not
@@ -3056,15 +3296,63 @@ impl HealthState {
         })
     }
 
+    fn serialized_peers(&self) -> serde_json::Value {
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut name_counts = HashMap::<&str, usize>::new();
+        for entry in peers.values() {
+            *name_counts.entry(&entry.name).or_default() += 1;
+        }
+
+        let mut rows = peers
+            .iter()
+            .map(|(peer_key, entry)| {
+                (
+                    peer_key.fingerprint(),
+                    entry.name.clone(),
+                    serde_json::to_value(entry).expect("peer health entries serialize"),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut snapshot = serde_json::Map::new();
+        for (fingerprint, name, entry) in rows {
+            let report_key = if name_counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
+                format!("{name}#{fingerprint}")
+            } else {
+                name
+            };
+            snapshot.insert(report_key, entry);
+        }
+        serde_json::Value::Object(snapshot)
+    }
+
+    fn peer_snapshot(&self, peer_key: PublicKey) -> serde_json::Value {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_key)
+            .map(|entry| serde_json::to_value(entry).expect("peer health entries serialize"))
+            .unwrap_or(serde_json::Value::Null)
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let profile = self.profile_snapshot();
-        let audit = self
+        let mut audit = self
             .audit_chain_broken
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}));
-        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}))
+            .unwrap_or_else(|| serde_json::json!({}));
+        // Retention removes a positional prefix. Report the age of its first
+        // retained row, null for no retained row, and zero after clock rollback.
+        audit["effective_retention_ms"] = self
+            .audit_oldest_retained_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|stamp| unix_now_ms().saturating_sub(stamp))
+            .into();
+        let peers = self.serialized_peers();
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let candidate_publication = *self
             .candidate_publication
@@ -3084,7 +3372,7 @@ impl HealthState {
         serde_json::json!({
             "ledgered_in_flight": self.serving_drain.ledgered_in_flight(),
             "draining": self.serving_drain.is_draining(),
-            "peers": peers.clone(),
+            "peers": peers,
             "profile": profile,
             "audit": audit,
             "rendezvous": rendezvous,
@@ -3122,17 +3410,15 @@ impl HealthState {
     /// - Degraded (second bool): any DOWN peer, any `dormant` peer (dormant
     ///   is deliberately first-class degraded), a refused rendezvous, candidate
     ///   publication that cannot enumerate local interfaces, or a profile that
-    ///   drifted or became unreadable after boot.
+    ///   drifted, became unreadable, or holds an exposure edit the live
+    ///   applier has not accepted (`deferred`) after boot.
     ///   `awaiting_dial` and `unpaired` peers do not count toward degraded: an
     ///   idle listener or unpaired account device with no failed or dormant
     ///   tunnels reports Ok, with each tunnel state visible in the metrics.
     pub fn status(&self) -> (bool, bool) {
-        let profile_down = self.profile_snapshot().is_some_and(|profile| {
-            matches!(
-                profile.status,
-                ProfileHealthStatus::Drifted | ProfileHealthStatus::Unreadable
-            )
-        });
+        let profile_down = self
+            .profile_snapshot()
+            .is_some_and(|profile| profile.status.degrades_health());
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
         let candidate_publication = *self
@@ -3152,20 +3438,12 @@ impl HealthState {
         );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
-        let available = peers
-            .values()
-            .filter(|p| p.tunnel == "established" || p.tunnel == "dormant")
-            .count();
+        let available = peers.values().filter(|p| p.tunnel.is_available()).count();
         let down = peers
             .values()
-            .filter(|p| {
-                p.tunnel != "established"
-                    && p.tunnel != "dormant"
-                    && p.tunnel != "awaiting_dial"
-                    && p.tunnel != "unpaired"
-            })
+            .filter(|p| !p.tunnel.is_available() && !p.tunnel.is_neutral())
             .count();
-        let dormant = peers.values().any(|p| p.tunnel == "dormant");
+        let dormant = peers.values().any(|p| p.tunnel == TunnelState::Dormant);
         // The first echo above what this machine can open is enough: it is
         // how a machine restored from an old backup learns it.
         let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
@@ -3188,13 +3466,14 @@ impl HealthState {
 
 struct HealthLedgerQuotaObserver {
     health: Arc<HealthState>,
+    peer_key: PublicKey,
     peer_name: String,
 }
 
 impl LedgerQuotaObserver for HealthLedgerQuotaObserver {
     fn observe_reservation_driven_full(&self) {
         self.health
-            .observe_reservation_driven_ledger_full(&self.peer_name);
+            .observe_reservation_driven_ledger_full_for_peer(self.peer_key, &self.peer_name);
     }
 }
 
@@ -3391,6 +3670,22 @@ fn serve_peer_keys(
     peer: PublicKey,
     admission: &PeerAdmission,
 ) -> Option<PeerKeys> {
+    serve_peer_keys_with(store, peer, admission, || store.rdv_registry_platform(peer))
+}
+
+/// [`serve_peer_keys`] with the registry-platform read passed in, so tests
+/// can count and interleave it.
+///
+/// The platform hint is read only after the facts and the gate have already
+/// admitted the peer: a peer that will be refused anyway costs one store
+/// read, not two. The gate is evaluated again after the platform read, so
+/// every durable read still precedes the gate decision that is acted on.
+fn serve_peer_keys_with(
+    store: &FedStore,
+    peer: PublicKey,
+    admission: &PeerAdmission,
+    read_registry_platform: impl FnOnce() -> Result<Option<String>, StoreError>,
+) -> Option<PeerKeys> {
     let facts = match store.learned_facts_read(peer) {
         Ok(Some(facts)) => facts,
         Ok(None) => return None,
@@ -3402,18 +3697,27 @@ fn serve_peer_keys(
             return None;
         }
     };
-    let registry_platform = match store.rdv_registry_platform(peer) {
+    if !facts.row_verified || facts.row_tombstoned || !admission.serves_learned_facts() {
+        return None;
+    }
+    let registry_platform = match read_registry_platform() {
         Ok(platform) => platform.filter(|value| !value.is_empty()),
         Err(error) => {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(target: "runtime", "reading cloud-reported registry platform failed; omitting hint: {error}");
+            let now = std::time::Instant::now();
+            let should_log = REGISTRY_PLATFORM_WARNING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .decide(now);
+            if let Some(suppressed) = should_log {
+                tracing::warn!(target: "runtime",
+                    "reading cloud-reported registry platform failed; omitting hint \
+                     ({suppressed} more failures since the last warning): {error}"
+                );
             }
             None
         }
     };
-    if !facts.row_verified || facts.row_tombstoned || !admission.serves_learned_facts() {
+    if !admission.serves_learned_facts() {
         return None;
     }
     let machine_id = facts.bound_machine_id.filter(|_| !facts.name_withheld);
@@ -3426,6 +3730,41 @@ fn serve_peer_keys(
         key_record: facts.key_record,
         registry_platform,
     })
+}
+
+/// At most one warning in this interval about failed registry-platform reads.
+/// The hint is optional, so a failing read must not flood the log on every
+/// accessor call, but a failure that persists must keep showing up rather
+/// than being reported once per process.
+const REGISTRY_PLATFORM_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+static REGISTRY_PLATFORM_WARNING: StdMutex<WarningRateLimit> = StdMutex::new(WarningRateLimit {
+    last_logged_at: None,
+    suppressed: 0,
+});
+
+/// Rate limit for one recurring warning: the first occurrence is logged, then
+/// at most one per [`REGISTRY_PLATFORM_WARN_INTERVAL`], each carrying the
+/// number of occurrences it stood in for.
+struct WarningRateLimit {
+    last_logged_at: Option<std::time::Instant>,
+    suppressed: usize,
+}
+
+impl WarningRateLimit {
+    /// Returns the number of unlogged occurrences since the previous warning
+    /// when this one should be logged, or `None` when it is only counted. The
+    /// caller passes the time so tests can use exact instants.
+    fn decide(&mut self, now: std::time::Instant) -> Option<usize> {
+        if let Some(last) = self.last_logged_at {
+            if now.saturating_duration_since(last) < REGISTRY_PLATFORM_WARN_INTERVAL {
+                self.suppressed += 1;
+                return None;
+            }
+        }
+        self.last_logged_at = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
 }
 
 /// Per-peer state machine handle.
@@ -4016,7 +4355,29 @@ impl AcceptRouter {
                 true
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().push_back(request);
+                let queue = entry.get_mut();
+                // A request that observed the same durable predecessor as the
+                // one queued just before it replaces that one: both were
+                // computed against the same row, so only the later intent can
+                // matter once the store recovers, and applying the earlier one
+                // first would only add an intermediate row. Without this, a
+                // long write outage queues one request per transition, without
+                // bound. Only the newest queued request is compared, so the
+                // order of requests with different predecessors is unchanged.
+                match queue.back_mut() {
+                    Some(last) if last.expected_predecessor == request.expected_predecessor => {
+                        // A freshness mark the replaced request would have set
+                        // stays in effect after the later one applied, so keep
+                        // it when the later request carries none.
+                        let freshness_generation =
+                            request.freshness_generation.or(last.freshness_generation);
+                        *last = RosterRetryRequest {
+                            freshness_generation,
+                            ..request
+                        };
+                    }
+                    _ => queue.push_back(request),
+                }
                 false
             }
         }
@@ -4704,7 +5065,9 @@ impl RendezvousRuntime {
         // present is not everything expected. `awaiting_dial` is the honest
         // initial state and is classified NEUTRAL, so seeding it cannot fabricate
         // a Failing verdict for a peer that has simply not started yet.
-        self.shared.health.set(&peer.name, "awaiting_dial");
+        self.shared
+            .health
+            .set_for_peer(peer.public_key, &peer.name, "awaiting_dial");
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
         let admission = PeerAdmission::new_for_peer_with_reconnect_authority_and_local(
@@ -4927,10 +5290,63 @@ impl RendezvousRuntime {
     /// Read durable operator changes on every discovery request, not the poller's snapshot.
     pub fn push_targets_read(&self) -> Result<Vec<PushTarget>, StoreError> {
         let entries = self.shared.store.roster_entries()?;
+        // Only verified phones reach `select_push_targets`' tombstone check,
+        // so only they are looked up, all in one store checkout. A key left
+        // out here by mistake still fails closed below.
+        let candidates: Vec<PublicKey> = entries
+            .iter()
+            .filter(|(key, entry)| {
+                entry.device_class == Some(crate::roster::DeviceClass::Phone)
+                    && entry.effective_verified()
+                    && !self.router.transiently_tombstoned(*key)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        let durable = self.durable_tombstones_failing_closed(&candidates);
         Ok(select_push_targets(entries, &self.shared.profile, |key| {
-            self.router.transiently_tombstoned(key)
-                || self.shared.store.rdv_is_tombstoned(key).unwrap_or(true)
+            self.router.transiently_tombstoned(key) || durable.get(&key).copied().unwrap_or(true)
         }))
+    }
+
+    /// Durable tombstone state for `keys`, read in one store checkout. A key
+    /// whose state cannot be read counts as tombstoned, so a push or similar
+    /// best-effort read never reaches a device it could not clear; each such
+    /// failure is logged, because an excluded device is otherwise
+    /// indistinguishable from a retired one.
+    fn durable_tombstones_failing_closed(&self, keys: &[PublicKey]) -> HashMap<PublicKey, bool> {
+        match self.shared.store.rdv_tombstoned_many(keys) {
+            Ok(results) => results
+                .into_iter()
+                .map(|(key, result)| {
+                    let tombstoned = result.unwrap_or_else(|error| {
+                        tracing::warn!(target: "runtime",
+                            "reading the tombstone state of {} failed; treating it as \
+                             tombstoned: {error}",
+                            key.fingerprint()
+                        );
+                        true
+                    });
+                    (key, tombstoned)
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "reading the tombstone state of {} devices failed; treating them all as \
+                     tombstoned: {error}",
+                    keys.len()
+                );
+                keys.iter().map(|key| (*key, true)).collect()
+            }
+        }
+    }
+
+    /// Fresh durable eligibility and pairing identities for local interface approvals.
+    pub(crate) fn paired_devices_read(
+        &self,
+    ) -> Result<Vec<crate::paired_devices_read::PairedDevice>, StoreError> {
+        crate::paired_devices_read::read_devices(&self.shared.store, |key| {
+            self.router.transiently_tombstoned(key)
+        })
     }
 
     /// Build from the live roster so pending and unverified peers remain visible;
@@ -4946,11 +5362,25 @@ impl RendezvousRuntime {
                 peer.admission
                     .health
                     .as_ref()
-                    .map(|(_, name)| (*key, name.clone()))
+                    .map(|(_, _, name)| (*key, name.clone()))
             })
             .collect();
         let mut entries = self.shared.roster.entries();
         entries.sort_by_key(|(key, _)| key.fingerprint());
+        // Every listed device that is not already transiently tombstoned needs
+        // its durable tombstone state; read them all in one store checkout. A
+        // failed lookup still fails the whole read, as a single lookup did.
+        let durable_keys: Vec<PublicKey> = entries
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| {
+                *key != self.shared.keypair.public() && !self.router.transiently_tombstoned(*key)
+            })
+            .collect();
+        let mut durable_tombstones = HashMap::with_capacity(durable_keys.len());
+        for (key, result) in self.shared.store.rdv_tombstoned_many(&durable_keys)? {
+            durable_tombstones.insert(key, result?);
+        }
         let mut devices = Vec::new();
         for (key, entry) in entries {
             if key == self.shared.keypair.public() {
@@ -4968,7 +5398,7 @@ impl RendezvousRuntime {
                 })
                 .unwrap_or_else(|| fingerprint.clone());
             let tombstoned = self.router.transiently_tombstoned(key)
-                || self.shared.store.rdv_is_tombstoned(key)?
+                || durable_tombstones.get(&key).copied().unwrap_or(true)
                 || matches!(
                     entry.provenance,
                     Provenance::OrgGrant(OrgMembership::Tombstoned)
@@ -4980,7 +5410,7 @@ impl RendezvousRuntime {
             } else {
                 "suspended"
             };
-            let live = &health["peers"][&name];
+            let live = self.shared.health.peer_snapshot(key);
             let tunnel = live["tunnel"].as_str().unwrap_or("closed:not_running");
             // Health also uses membership refusal labels. The inventory's
             // tunnel vocabulary represents those as closed reasons.
@@ -5199,6 +5629,32 @@ impl RendezvousRuntime {
         committed
     }
 
+    /// Adds `add` to, then returns, this thread's count of blocking-pool
+    /// passes taken to evaluate re-enrollment reset requirements. Tests use it
+    /// to pin how many passes a registry snapshot costs. Tokio's default test
+    /// runtime runs every async step on the test's own thread, so the count
+    /// belongs to one test even when tests run in parallel.
+    #[cfg(test)]
+    fn reenrollment_preflight_passes(add: usize) -> usize {
+        thread_local!(static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        PASSES.with(|passes| {
+            passes.set(passes.get() + add);
+            passes.get()
+        })
+    }
+
+    /// Adds `add` to, then returns, this thread's count of blocking-pool
+    /// passes taken by the durable roster refresh paths. Same thread-local
+    /// scheme as `reenrollment_preflight_passes`.
+    #[cfg(test)]
+    fn roster_refresh_passes(add: usize) -> usize {
+        thread_local!(static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        PASSES.with(|passes| {
+            passes.set(passes.get() + add);
+            passes.get()
+        })
+    }
+
     async fn prepare_reenrollment_reset(
         &self,
         pubkey: PublicKey,
@@ -5206,6 +5662,74 @@ impl RendezvousRuntime {
         enrollment_id: &str,
         reenrolled_after_tombstone: bool,
     ) -> Result<bool, StoreError> {
+        let (_, _, requirement) = self
+            .reenrollment_reset_requirements(vec![(
+                pubkey,
+                supersession_generation,
+                enrollment_id.to_owned(),
+                reenrolled_after_tombstone,
+            )])
+            .await
+            .pop()
+            .expect("one re-enrollment requirement per row");
+        self.complete_reenrollment_reset(pubkey, enrollment_id, requirement)
+            .await
+    }
+
+    /// Decide for each `(pubkey, supersession generation, enrollment_id,
+    /// reenrolled_after_tombstone)` row whether the device's trust must be
+    /// reset before its supersession watermark may advance. Every store read
+    /// happens in one blocking pass, so a registry snapshot with many
+    /// re-enrolled devices costs one hop to the blocking pool, not one per
+    /// row. Results come back in row order, each with its key and enrollment.
+    async fn reenrollment_reset_requirements(
+        &self,
+        rows: Vec<(PublicKey, Option<u64>, String, bool)>,
+    ) -> Vec<(
+        PublicKey,
+        String,
+        Result<RdvReenrollmentResetRequirement, StoreError>,
+    )> {
+        let store = Arc::clone(&self.shared.store);
+        let evaluate = move |rows: Vec<(PublicKey, Option<u64>, String, bool)>| {
+            rows.into_iter()
+                .map(|(pubkey, generation, enrollment_id, sticky)| {
+                    let requirement = Self::reenrollment_reset_requirement_blocking(
+                        &store,
+                        pubkey,
+                        generation,
+                        &enrollment_id,
+                        sticky,
+                    );
+                    (pubkey, enrollment_id, requirement)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Rows without supersession data are decided without reading the
+        // store, so a snapshot made only of them never leaves this thread.
+        if rows
+            .iter()
+            .all(|(_, generation, _, _)| generation.is_none())
+        {
+            return evaluate(rows);
+        }
+        #[cfg(test)]
+        Self::reenrollment_preflight_passes(1);
+        tokio::task::spawn_blocking(move || evaluate(rows))
+            .await
+            .expect("re-enrollment preflight task panicked")
+    }
+
+    /// The store-reading half of the re-enrollment preflight for one row.
+    /// Reads the store when the row carries a supersession generation and
+    /// passes validation; otherwise it answers without a read.
+    fn reenrollment_reset_requirement_blocking(
+        store: &FedStore,
+        pubkey: PublicKey,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+        reenrolled_after_tombstone: bool,
+    ) -> Result<RdvReenrollmentResetRequirement, StoreError> {
         if reenrolled_after_tombstone
             && (supersession_generation.is_none() || enrollment_id.is_empty())
         {
@@ -5215,21 +5739,25 @@ impl RendezvousRuntime {
             ));
         }
         let Some(generation) = supersession_generation else {
-            return Ok(true);
+            return Ok(RdvReenrollmentResetRequirement::NotRequired);
         };
-        let store = Arc::clone(&self.shared.store);
-        let enrollment = enrollment_id.to_owned();
-        let requirement = tokio::task::spawn_blocking(move || {
-            store.rdv_reenrollment_reset_requirement(
-                pubkey,
-                generation,
-                &enrollment,
-                reenrolled_after_tombstone,
-            )
-        })
-        .await
-        .expect("re-enrollment preflight task panicked")?;
-        match requirement {
+        store.rdv_reenrollment_reset_requirement(
+            pubkey,
+            generation,
+            enrollment_id,
+            reenrolled_after_tombstone,
+        )
+    }
+
+    /// Act on one row's preflight result: reset the device's trust when the
+    /// row requires it. Returns whether the row may now be applied.
+    async fn complete_reenrollment_reset(
+        &self,
+        pubkey: PublicKey,
+        enrollment_id: &str,
+        requirement: Result<RdvReenrollmentResetRequirement, StoreError>,
+    ) -> Result<bool, StoreError> {
+        match requirement? {
             RdvReenrollmentResetRequirement::NotRequired => Ok(true),
             RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
                 // The authoritative transaction retains this peer's refusal and
@@ -5527,12 +6055,13 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&pubkey);
-        if let Some((health, name)) = owner.health.as_ref() {
+        if let Some((health, peer_key, _name)) = owner.health.as_ref() {
             health
                 .peers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(name);
+                .remove(peer_key);
+            health.remove_peer_identity_alerts(&peer_key.fingerprint());
         }
         entry.retired.cancel();
     }
@@ -5643,17 +6172,31 @@ impl RendezvousRuntime {
         let mut reset_ready = true;
         let authoritative_rows = match parsed_generations {
             Ok(parsed_generations) => {
-                for (pubkey, row, generation) in &parsed_generations {
-                    if *pubkey == self.shared.keypair.public() {
-                        continue;
-                    }
-                    match self
-                        .prepare_reenrollment_reset(
+                // Read every row's reset requirement first, in one blocking
+                // pass, then reset the rows that need it. Each requirement
+                // depends only on its own device's stored rows, and a reset
+                // writes only that device's roster row (the service never
+                // lists a device twice), so deciding them all before any reset
+                // gives the same answers as deciding each just before its own
+                // reset. The snapshot commit re-checks every reset-requiring
+                // row in its own transaction in any case.
+                let checks = parsed_generations
+                    .iter()
+                    .filter(|(pubkey, _, _)| *pubkey != self.shared.keypair.public())
+                    .map(|(pubkey, row, generation)| {
+                        (
                             *pubkey,
                             *generation,
-                            &row.enrollment_id,
+                            row.enrollment_id.clone(),
                             row.reenrolled_after_tombstone,
                         )
+                    })
+                    .collect::<Vec<_>>();
+                for (pubkey, enrollment_id, requirement) in
+                    self.reenrollment_reset_requirements(checks).await
+                {
+                    match self
+                        .complete_reenrollment_reset(pubkey, &enrollment_id, requirement)
                         .await
                     {
                         Ok(true) => {}
@@ -5816,6 +6359,19 @@ impl RendezvousRuntime {
     #[cfg(test)]
     pub(crate) fn live_candidate_application_count(&self) -> u64 {
         self.live_candidate_applications.load(Ordering::SeqCst)
+    }
+
+    /// Whether `apply_live_candidates` for this peer would finish without
+    /// waiting: the peer has no runtime (the call is a no-op), its control
+    /// channel is closed, or the channel has a free slot. Only a hint for
+    /// skipping work while a channel stays full; the slot can be taken again
+    /// before the send, and it never stands in for an authority check.
+    pub(crate) fn live_candidates_send_ready(&self, pubkey: PublicKey) -> bool {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .is_none_or(|entry| entry.control.tx.is_closed() || entry.control.tx.capacity() > 0)
     }
 
     pub async fn apply_relay_grant(&self, mut ticket: RelayGrantTicket) {
@@ -6945,19 +7501,6 @@ impl RendezvousRuntime {
         true
     }
 
-    async fn reconcile_refreshed_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
-        let runtime = self.clone();
-        let published = entry.clone();
-        let reconcile = tokio::task::spawn_blocking(move || {
-            runtime.reconcile_refreshed_roster_entry_blocking(pubkey, published)
-        })
-        .await
-        .expect("roster refresh publication task panicked");
-        if reconcile {
-            self.reconcile_exposure_for_roster(pubkey, &entry).await;
-        }
-    }
-
     fn reconcile_refreshed_roster_entry_blocking(
         &self,
         pubkey: PublicKey,
@@ -7029,16 +7572,32 @@ impl RendezvousRuntime {
     }
 
     /// Re-read one CLI-written roster row before deciding a sender's offer.
+    /// The read and the publication share one blocking pass.
     pub(crate) async fn refresh_roster_entry_from_store(&self, pubkey: PublicKey) {
-        let loaded = self.shared.roster.entry(pubkey);
-        let store = Arc::clone(&self.shared.store);
-        let durable = tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
-            .await
-            .expect("roster point refresh task panicked");
-        match durable {
-            Ok(Some(entry)) => self.reconcile_refreshed_roster_entry(pubkey, entry).await,
-            Ok(None) => {
-                if let Some(current) = loaded {
+        let runtime = self.clone();
+        #[cfg(test)]
+        Self::roster_refresh_passes(1);
+        // Yields the published row when its exposure must be reconciled, and
+        // the in-memory row when the durable one has gone and must be withdrawn.
+        let refreshed = tokio::task::spawn_blocking(move || {
+            let loaded = runtime.shared.roster.entry(pubkey);
+            Ok::<_, StoreError>(match runtime.shared.store.roster_entry(pubkey)? {
+                Some(entry) => {
+                    let reconcile =
+                        runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
+                    (reconcile.then_some(entry), None)
+                }
+                None => (None, loaded),
+            })
+        })
+        .await
+        .expect("roster point refresh task panicked");
+        match refreshed {
+            Ok((changed, missing)) => {
+                if let Some(entry) = changed {
+                    self.reconcile_exposure_for_roster(pubkey, &entry).await;
+                }
+                if let Some(current) = missing {
                     self.withdraw_missing_roster_entry(pubkey, current).await;
                 }
             }
@@ -7052,27 +7611,46 @@ impl RendezvousRuntime {
     }
 
     /// Re-read all CLI-written roster rows for the periodic quiet-WAN fallback.
+    ///
+    /// The read, the comparison with the installed rows and the publication of
+    /// every changed row share one blocking pass, so a quiet poll costs one
+    /// hop to the blocking pool however many peers there are. Exposure
+    /// reconciliation and withdrawals are async and follow it, for the changed
+    /// and the vanished rows only.
     pub async fn refresh_roster_from_store(&self) {
-        let loaded = self.shared.roster.entries();
-        let store = Arc::clone(&self.shared.store);
-        let durable = tokio::task::spawn_blocking(move || store.roster_entries())
-            .await
-            .expect("roster refresh task panicked");
-        let Ok(entries) = durable else {
+        let runtime = self.clone();
+        #[cfg(test)]
+        Self::roster_refresh_passes(1);
+        let refreshed = tokio::task::spawn_blocking(move || {
+            let loaded = runtime.shared.roster.entries();
+            let entries = runtime.shared.store.roster_entries()?;
+            let durable_pubkeys = entries
+                .iter()
+                .map(|(pubkey, _)| *pubkey)
+                .collect::<HashSet<_>>();
+            let changed = entries
+                .into_iter()
+                .filter(|(pubkey, entry)| {
+                    runtime.reconcile_refreshed_roster_entry_blocking(*pubkey, entry.clone())
+                })
+                .collect::<Vec<_>>();
+            let missing = loaded
+                .into_iter()
+                .filter(|(pubkey, _)| !durable_pubkeys.contains(pubkey))
+                .collect::<Vec<_>>();
+            Ok::<_, StoreError>((changed, missing))
+        })
+        .await
+        .expect("roster refresh task panicked");
+        let Ok((changed, missing)) = refreshed else {
             tracing::warn!(target: "runtime", "roster refresh failed; retaining current fail-closed authority");
             return;
         };
-        let durable_pubkeys = entries
-            .iter()
-            .map(|(pubkey, _)| *pubkey)
-            .collect::<HashSet<_>>();
-        for (pubkey, entry) in entries {
-            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+        for (pubkey, entry) in changed {
+            self.reconcile_exposure_for_roster(pubkey, &entry).await;
         }
-        for (pubkey, current) in loaded {
-            if !durable_pubkeys.contains(&pubkey) {
-                self.withdraw_missing_roster_entry(pubkey, current).await;
-            }
+        for (pubkey, current) in missing {
+            self.withdraw_missing_roster_entry(pubkey, current).await;
         }
     }
 
@@ -7891,16 +8469,27 @@ impl CandidateSet {
             });
         }
 
+        // Freshness is judged one candidate at a time, each against its own
+        // receipt anchor. Planning then sees every fresh candidate together, so
+        // an address known both from the store and from a live offer is dialled
+        // once. Stored candidates go first, keeping the order they had when
+        // each source was planned on its own.
+        //
+        // Age is measured on this machine's clock only. A stored candidate is
+        // aged from the wall-clock time it was received; a live offer from 0,
+        // with its monotonic elapsed time as "now". Either way the age is
+        // compared with the lifetime the server granted (`expires_at -
+        // observed_at`), so a constant offset between the server's clock and
+        // ours cannot make a candidate look fresh or stale.
+        let mut fresh = Vec::new();
+        let mut sources = Vec::new();
         match shared.store.rdv_candidates_with_timing(peer.public_key) {
             Ok(candidates) => {
                 for (candidate, received_at_ms) in candidates {
-                    set.direct.extend(rendezvous_direct_candidates(
-                        std::slice::from_ref(&candidate),
-                        shared.roster.effective_verified(peer.public_key),
-                        CandidateSource::PersistedDiscovery,
-                        received_at_ms,
-                        now_ms,
-                    ));
+                    if candidate_is_fresh(&candidate, received_at_ms, now_ms) {
+                        fresh.push(candidate);
+                        sources.push(CandidateSource::PersistedDiscovery);
+                    }
                 }
             }
             Err(e) => tracing::warn!(target: "runtime",
@@ -7909,17 +8498,22 @@ impl CandidateSet {
             ),
         }
 
-        set.direct.extend(live_offers.iter().flat_map(|offer| {
-            rendezvous_direct_candidates(
-                std::slice::from_ref(&offer.candidate),
-                shared.roster.effective_verified(peer.public_key),
-                CandidateSource::LiveOffer,
-                0,
-                now.saturating_duration_since(offer.received_at)
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64,
-            )
-        }));
+        for offer in live_offers {
+            let age_ms = now
+                .saturating_duration_since(offer.received_at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            if candidate_is_fresh(&offer.candidate, 0, age_ms) {
+                fresh.push(offer.candidate.clone());
+                sources.push(CandidateSource::LiveOffer);
+            }
+        }
+
+        set.direct.extend(plan_rendezvous_candidates(
+            &fresh,
+            &sources,
+            shared.roster.effective_verified(peer.public_key),
+        ));
         set
     }
 }
@@ -7988,6 +8582,87 @@ fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64, now_ms: u64) -
         .is_some_and(|age| age < lifetime_ms)
 }
 
+/// Plan dial attempts over every fresh rendezvous candidate at once.
+/// `sources[i]` says where `fresh[i]` came from.
+///
+/// `DialPlan` drops a candidate whose kind and address an earlier attempt
+/// already covers, so planning both sources together dials such an address
+/// once. The attempt it keeps is the first in input order among the
+/// candidates with its kind, provenance and address, and it takes that
+/// candidate's source.
+fn plan_rendezvous_candidates(
+    fresh: &[Candidate],
+    sources: &[CandidateSource],
+    peer_verified: bool,
+) -> Vec<DirectCandidate> {
+    debug_assert_eq!(fresh.len(), sources.len());
+    #[cfg(test)]
+    count_dial_plan_build();
+    let plan = DialPlan::new(
+        fresh,
+        peer_verified,
+        &crate::rdv_control::own_private_subnets().borrow(),
+        DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
+    );
+    plan.attempts()
+        .iter()
+        .map(|attempt| {
+            let source = planned_attempt_source(attempt, fresh, sources);
+            debug_assert!(
+                source.is_some(),
+                "every planned attempt comes from a fresh candidate"
+            );
+            DirectCandidate {
+                source: source.unwrap_or(CandidateSource::PersistedDiscovery),
+                kind: DirectCandidateKind::Rendezvous(attempt.kind),
+                provenance: Some(attempt.provenance),
+                addr: attempt.addr.map(|addr| addr.to_string()),
+            }
+        })
+        .collect()
+}
+
+/// The source of the first fresh candidate that matches a planned attempt.
+fn planned_attempt_source(
+    attempt: &fed_core::rdv::DialAttempt,
+    fresh: &[Candidate],
+    sources: &[CandidateSource],
+) -> Option<CandidateSource> {
+    fresh
+        .iter()
+        .zip(sources)
+        .find(|(candidate, _)| {
+            let addr = candidate
+                .addr
+                .as_deref()
+                .map(|addr| addr.parse::<std::net::SocketAddr>().ok());
+            candidate.kind == attempt.kind
+                && candidate.provenance == attempt.provenance
+                && addr == attempt.addr.map(Some)
+        })
+        .map(|(_, source)| *source)
+}
+
+// Dial plans built on this thread, so a test can pin one build per candidate
+// refresh rather than one per candidate.
+#[cfg(test)]
+thread_local! {
+    static DIAL_PLAN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_dial_plan_build() {
+    DIAL_PLAN_BUILDS.with(|builds| builds.set(builds.get() + 1));
+}
+
+#[cfg(test)]
+fn dial_plan_builds() -> usize {
+    DIAL_PLAN_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Plan the fresh members of one source's candidates, as a candidate refresh
+/// does. Tests use it to check freshness and planning without a store.
+#[cfg(test)]
 fn rendezvous_direct_candidates(
     candidates: &[Candidate],
     peer_verified: bool,
@@ -7995,31 +8670,13 @@ fn rendezvous_direct_candidates(
     received_at_ms: u64,
     now_ms: u64,
 ) -> Vec<DirectCandidate> {
-    // Age is measured on this machine's clock only. A stored candidate passes the
-    // wall-clock time it was received as `received_at_ms`; a live offer passes 0 and
-    // its monotonic elapsed time as `now_ms`. Either way the age is compared with the
-    // lifetime the server granted (`expires_at - observed_at`), so a constant offset
-    // between the server's clock and ours cannot make a candidate look fresh or stale.
     let fresh = candidates
         .iter()
         .filter(|candidate| candidate_is_fresh(candidate, received_at_ms, now_ms))
         .cloned()
         .collect::<Vec<_>>();
-    let plan = DialPlan::new(
-        &fresh,
-        peer_verified,
-        &crate::rdv_control::own_private_subnets().borrow(),
-        DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
-    );
-    plan.attempts()
-        .iter()
-        .map(|attempt| DirectCandidate {
-            source,
-            kind: DirectCandidateKind::Rendezvous(attempt.kind),
-            provenance: Some(attempt.provenance),
-            addr: attempt.addr.map(|addr| addr.to_string()),
-        })
-        .collect()
+    let sources = vec![source; fresh.len()];
+    plan_rendezvous_candidates(&fresh, &sources, peer_verified)
 }
 
 struct RawConnection {
@@ -8054,6 +8711,33 @@ enum DialAttempt {
     Retry,
     Backoff,
     Shutdown,
+}
+
+/// What the connection manager's `run` loop learns before each turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnGate {
+    Tombstoned,
+    Membership(PeerMembershipStatus),
+}
+
+// Connection-manager lookups that left the async worker for the blocking pool.
+// Each costs a thread handoff and usually a SQLite read, so tests pin how many
+// one manager step takes. The count is per thread: the lookup's async wrapper
+// runs on the test's own thread under a current-thread runtime, so parallel
+// tests never see each other's lookups.
+#[cfg(test)]
+thread_local! {
+    static MANAGER_BLOCKING_HOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_manager_blocking_hop() {
+    MANAGER_BLOCKING_HOPS.with(|hops| hops.set(hops.get() + 1));
+}
+
+#[cfg(test)]
+fn manager_blocking_hops() -> usize {
+    MANAGER_BLOCKING_HOPS.with(std::cell::Cell::get)
 }
 
 enum DialControlAction {
@@ -8485,6 +9169,11 @@ impl PeerLinkHandle {
         let origin_call = kind == LinkFrameKind::Call;
         let wait_deadline = Instant::now() + wait_budget;
         let mut parked_permit = None;
+        // The frame stays here until a session's queue has a slot for it. A
+        // wait that is abandoned (the session was replaced, or the deadline
+        // passed) drops only its slot reservation, so the next pass sends the
+        // same frame without copying it.
+        let mut unsent = Some(frame);
         loop {
             // Register before observing state: notify_waiters does not retain a
             // permit for a waiter created after the state transition.
@@ -8521,22 +9210,27 @@ impl PeerLinkHandle {
 
             match snapshot {
                 PeerLinkSnapshot::Active(handle, generation) => {
-                    let send = handle.send(OutboundFrame {
-                        header_json: frame.header_json.clone(),
-                        body: frame.body.clone(),
-                    });
-                    tokio::pin!(send);
+                    // Size refusals come before any wait for a queue slot.
+                    handle
+                        .check_frame(
+                            unsent
+                                .as_ref()
+                                .expect("the frame is held until it is queued"),
+                        )
+                        .map_err(PeerLinkSendError::from)?;
+                    let reserve = handle.reserve_send();
+                    tokio::pin!(reserve);
                     // The written_on stamp records the session generation whose
                     // command queue accepted this call, not a completed socket write.
-                    // Poll SessionHandle::send and set that stamp while holding
-                    // PeerLinkHandle::state, the mutex also used to enter Draining.
-                    // Draining retires the current session for rotation; new origin
-                    // calls wait for its successor rather than enter the old queue.
-                    // A pending send waits for a command-queue slot and releases the
-                    // mutex. Dropping that pending future on a link-state wake leaves
-                    // the call unqueued, so this send wrote nothing. If the link is
-                    // draining, the loop parks the call until a successor is ready
-                    // or the call's wait budget expires.
+                    // Poll for a queue slot, queue the frame and set that stamp
+                    // while holding PeerLinkHandle::state, the mutex also used to
+                    // enter Draining. Draining retires the current session for
+                    // rotation; new origin calls wait for its successor rather than
+                    // enter the old queue. A pending reservation waits for a
+                    // command-queue slot and releases the mutex. Dropping it on a
+                    // link-state wake leaves the call unqueued, so this pass wrote
+                    // nothing. If the link is draining, the loop parks the call
+                    // until a successor is ready or the call's wait budget expires.
                     let enqueue = std::future::poll_fn(|cx| {
                         let state = self.state.lock().expect("peer link session slot poisoned");
                         let current = match &*state {
@@ -8551,8 +9245,11 @@ impl PeerLinkHandle {
                         if !current {
                             return std::task::Poll::Ready(None);
                         }
-                        match std::future::Future::poll(send.as_mut(), cx) {
-                            std::task::Poll::Ready(result) => {
+                        match std::future::Future::poll(reserve.as_mut(), cx) {
+                            std::task::Poll::Ready(Ok(slot)) => {
+                                let frame =
+                                    unsent.take().expect("the frame is held until it is queued");
+                                let result = slot.send(frame);
                                 if result.is_ok() {
                                     if let Some(stamp) = written_on {
                                         let _ = stamp.set(generation);
@@ -8560,14 +9257,30 @@ impl PeerLinkHandle {
                                 }
                                 std::task::Poll::Ready(Some(result))
                             }
+                            std::task::Poll::Ready(Err(SessionClosed)) => {
+                                std::task::Poll::Ready(Some(Err(SessionSendError::Closed)))
+                            }
                             std::task::Poll::Pending => std::task::Poll::Pending,
                         }
                     });
+                    // An origin call carries a deadline its caller is waiting
+                    // on, so a session that is up but back-pressured must not
+                    // hold it past that deadline; it answers Busy, as the
+                    // parked arms below do. Other frames (cancels, catalogs,
+                    // control) are sent with a zero budget that means "do not
+                    // park on a missing session", not "give up on a full
+                    // queue": dropping them there would lose a cancel, so they
+                    // still wait for a slot. `biased` polls the enqueue first so
+                    // a reservation that is ready wins over an expired deadline.
                     tokio::select! {
+                        biased;
                         result = enqueue => {
                             if let Some(result) = result { return result.map_err(PeerLinkSendError::from); }
                         }
                         () = notified => {},
+                        () = sleep(wait_deadline.saturating_duration_since(Instant::now())), if origin_call => {
+                            return Err(PeerLinkSendError::Busy);
+                        }
                     }
                 }
                 PeerLinkSnapshot::ClosedHandle => {
@@ -8683,7 +9396,7 @@ struct OriginSendLogCapacity {
     /// Present bytes in recorded bodies, not SQLite file allocation.
     recorded_body_bytes: u64,
     /// Rows found during startup have no live guard, but still reserve a body.
-    restarted_reservations: HashMap<EffectRef, u64>,
+    restarted_reservations: RestartedReservations,
     /// Once high usage drains admission, a compaction pass must establish the
     /// lower recovery bound before new calls can enter again.
     drained: bool,
@@ -8700,13 +9413,57 @@ impl OriginSendLogCapacity {
     fn new(reservation_bytes: u64, ready: bool) -> Self {
         Self {
             recorded_body_bytes: 0,
-            restarted_reservations: HashMap::new(),
+            restarted_reservations: RestartedReservations::default(),
             drained: false,
             ready,
             reservation_bytes,
             hard_cap_bytes: ORIGIN_SEND_LOG_HARD_CAP_BYTES,
             recovery_bytes: ORIGIN_SEND_LOG_RECOVERY_BYTES,
         }
+    }
+}
+
+/// Reservations rebuilt from unsettled rows at startup, with their running
+/// total, so the capacity check does not sum the map on every admission.
+#[derive(Default)]
+struct RestartedReservations {
+    by_effect: HashMap<EffectRef, u64>,
+    /// Each term is a u64, so a u128 sum cannot overflow.
+    total_bytes: u128,
+}
+
+impl RestartedReservations {
+    fn new(by_effect: HashMap<EffectRef, u64>) -> Self {
+        let total_bytes = by_effect.values().copied().map(u128::from).sum();
+        Self {
+            by_effect,
+            total_bytes,
+        }
+    }
+
+    fn remove(&mut self, effect: &EffectRef) -> Option<u64> {
+        let bytes = self.by_effect.remove(effect)?;
+        self.total_bytes -= u128::from(bytes);
+        #[cfg(test)]
+        assert_eq!(
+            self.total_bytes,
+            self.by_effect
+                .values()
+                .copied()
+                .map(u128::from)
+                .sum::<u128>(),
+            "running restarted reservation total drifted from a full recount"
+        );
+        Some(bytes)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, effect: &EffectRef) -> bool {
+        self.by_effect.contains_key(effect)
+    }
+
+    fn total_bytes(&self) -> u128 {
+        self.total_bytes
     }
 }
 
@@ -8830,7 +9587,7 @@ struct PeerAdmissionState {
     next_provider_generation: u64,
     providers: BTreeMap<u64, ProviderGeneration>,
     next_guard_id: u64,
-    guards: BTreeMap<u64, GuardEntry>,
+    guards: GuardTable,
     /// A per-peer set is sufficient because each PeerAdmission owns one peer.
     /// A `None`-stamped mint matches every member and therefore fails closed.
     compaction_active: HashSet<String>,
@@ -8839,6 +9596,9 @@ struct PeerAdmissionState {
     /// Keep these keys conservatively: the durable discovery query includes only
     /// age-eligible bodies, so absence cannot prove that no younger durable work
     /// still refers to an epoch. Retirement needs a complete durable-reference view.
+    /// Only test mints leave a guard's epoch unstamped, so production builds
+    /// keep no set at all instead of growing one for the process lifetime.
+    #[cfg(test)]
     compaction_epochs: HashSet<String>,
     /// In-memory mirror used by the pre-admission check; never query SQLite
     /// while this authority lock is held.
@@ -8895,7 +9655,7 @@ pub(crate) struct PeerAdmission {
     after_compaction_store: StdMutex<Option<TestCompactionPause>>,
     #[cfg(test)]
     after_compaction_spawn: StdMutex<Option<OneShotTestHook>>,
-    health: Option<(Arc<HealthState>, String)>,
+    health: Option<(Arc<HealthState>, PublicKey, String)>,
 }
 
 #[cfg(test)]
@@ -9066,8 +9826,9 @@ impl PeerAdmission {
                 next_provider_generation: 1,
                 providers: BTreeMap::new(),
                 next_guard_id: 1,
-                guards: BTreeMap::new(),
+                guards: GuardTable::default(),
                 compaction_active: HashSet::new(),
+                #[cfg(test)]
                 compaction_epochs: HashSet::new(),
                 #[cfg(test)]
                 origin_usage_scans: AtomicU64::new(0),
@@ -9114,13 +9875,14 @@ impl PeerAdmission {
     }
 
     fn new_for_peer(
+        peer_key: PublicKey,
         health: Arc<HealthState>,
         peer_name: String,
         reservation_bytes: u64,
     ) -> Arc<Self> {
         let mut authority = Self::new();
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
-        authority_mut.health = Some((health, peer_name));
+        authority_mut.health = Some((health, peer_key, peer_name));
         authority_mut
             .state
             .get_mut()
@@ -9138,7 +9900,7 @@ impl PeerAdmission {
         peer_name: String,
         reservation_bytes: u64,
     ) -> Arc<Self> {
-        let mut authority = Self::new_for_peer(health, peer_name, reservation_bytes);
+        let mut authority = Self::new_for_peer(peer, health, peer_name, reservation_bytes);
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
         authority_mut.exposure_context = Some((peer, Arc::clone(&store)));
         authority_mut.peer_static = Some(peer.to_hex());
@@ -10065,12 +10827,14 @@ impl PeerAdmission {
     }
 
     fn mirror_gate(&self, gate: &MutationGateState) {
-        let Some((health, peer_name)) = self.health.as_ref() else {
+        let Some((health, peer_key, peer_name)) = self.health.as_ref() else {
             return;
         };
         match gate {
-            MutationGateState::Open => health.set_gate_open(peer_name),
-            MutationGateState::Closed(reason) => health.set_gate_closed(peer_name, reason.clone()),
+            MutationGateState::Open => health.set_gate_open_for_peer(*peer_key, peer_name),
+            MutationGateState::Closed(reason) => {
+                health.set_gate_closed_for_peer(*peer_key, peer_name, reason.clone())
+            }
         }
     }
 
@@ -10446,22 +11210,6 @@ impl PeerAdmission {
         self.lock_state().inbound_dispatches
     }
 
-    async fn membership_status_with_store_async(
-        store: &Arc<FedStore>,
-        peer: &Peer,
-        admission: &Arc<Self>,
-        origin: PeerOrigin,
-    ) -> PeerMembershipStatus {
-        let store = Arc::clone(store);
-        let peer = peer.clone();
-        let admission = Arc::clone(admission);
-        tokio::task::spawn_blocking(move || {
-            Self::membership_status_with_store(&store, &peer, &admission, origin)
-        })
-        .await
-        .expect("manager roster lookup task panicked")
-    }
-
     fn membership_status_with_store(
         store: &FedStore,
         peer: &Peer,
@@ -10588,8 +11336,8 @@ impl PeerAdmission {
         }
         let gate = state.gate.clone();
         drop(state);
-        if let Some((health, peer_name)) = self.health.as_ref() {
-            health.set_poisoned_epoch(peer_name, Some(epoch.to_string()));
+        if let Some((health, peer_key, peer_name)) = self.health.as_ref() {
+            health.set_poisoned_epoch_for_peer(*peer_key, peer_name, Some(epoch.to_string()));
         }
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
@@ -10836,29 +11584,16 @@ impl PeerAdmission {
         })
     }
 
+    /// Retained, restarted and live reservation bytes for one peer. Both
+    /// reservation totals are kept current as they change, so this is constant
+    /// time however many guards are open.
     fn origin_send_log_usage_locked(state: &PeerAdmissionState) -> u64 {
         #[cfg(test)]
         state.origin_usage_scans.fetch_add(1, Ordering::Relaxed);
-        let restarted = state
-            .origin_send_log
-            .restarted_reservations
-            .values()
-            .copied()
-            .try_fold(0_u64, u64::checked_add)
-            .unwrap_or(u64::MAX);
-        let live = state
-            .guards
-            .values()
-            .filter(|guard| guard.state != MutationGuardState::Disarmed)
-            .map(|guard| guard.origin_reservation_bytes)
-            .try_fold(0_u64, u64::checked_add)
-            .unwrap_or(u64::MAX);
-        state
-            .origin_send_log
-            .recorded_body_bytes
-            .checked_add(restarted)
-            .and_then(|total| total.checked_add(live))
-            .unwrap_or(u64::MAX)
+        let total = u128::from(state.origin_send_log.recorded_body_bytes)
+            + state.origin_send_log.restarted_reservations.total_bytes()
+            + state.guards.live_reservation_bytes();
+        u64::try_from(total).unwrap_or(u64::MAX)
     }
 
     fn origin_send_log_near_hard_cap_locked(state: &PeerAdmissionState, usage: u64) -> bool {
@@ -10871,10 +11606,7 @@ impl PeerAdmission {
     }
 
     fn release_origin_reservation_locked(state: &mut PeerAdmissionState, effect: &EffectRef) {
-        if let Some(id) = state.guards.iter().find_map(|(id, guard)| {
-            (guard.effect.as_ref() == Some(effect) && guard.origin_reservation_bytes != 0)
-                .then_some(*id)
-        }) {
+        if let Some(id) = state.guards.reserved_guard_for_effect(effect) {
             state.guards.get_mut(&id).unwrap().origin_reservation_bytes = 0;
         } else {
             state.origin_send_log.restarted_reservations.remove(effect);
@@ -10896,11 +11628,13 @@ impl PeerAdmission {
         };
         let mut state = self.lock_state();
         state.origin_send_log.recorded_body_bytes = snapshot.recorded_body_bytes;
-        state.origin_send_log.restarted_reservations = snapshot
-            .unsettled_effects
-            .into_iter()
-            .map(|effect| (effect, state.origin_send_log.reservation_bytes))
-            .collect();
+        state.origin_send_log.restarted_reservations = RestartedReservations::new(
+            snapshot
+                .unsettled_effects
+                .into_iter()
+                .map(|effect| (effect, state.origin_send_log.reservation_bytes))
+                .collect(),
+        );
         state.origin_send_log.ready = true;
         let usage = Self::origin_send_log_usage_locked(&state);
         state.origin_send_log.drained = usage >= state.origin_send_log.hard_cap_bytes;
@@ -10977,7 +11711,7 @@ impl PeerAdmission {
         let mut state = self.lock_state();
         state.origin_send_log = OriginSendLogCapacity {
             recorded_body_bytes: 0,
-            restarted_reservations: HashMap::new(),
+            restarted_reservations: RestartedReservations::default(),
             drained: false,
             ready: true,
             reservation_bytes,
@@ -11020,6 +11754,7 @@ impl PeerAdmission {
         if state.test_force_mint_busy {
             return Err(MutationAdmissionError::Busy);
         }
+        #[cfg(test)]
         if let Some(epoch) = peer_ledger_epoch.as_deref() {
             state.compaction_epochs.insert(epoch.to_string());
         }
@@ -11073,8 +11808,9 @@ impl PeerAdmission {
         })
     }
 
-    /// Record an epoch seen in durable work so NULL-stamped test/recovery guards
-    /// can trigger a recheck of every epoch they might have blocked.
+    /// Record an epoch seen in durable work so NULL-stamped test guards can
+    /// trigger a recheck of every epoch they might have blocked.
+    #[cfg(test)]
     fn observe_compaction_epoch(&self, epoch: &str) {
         let mut state = self.lock_state();
         state.compaction_epochs.insert(epoch.to_string());
@@ -11113,6 +11849,7 @@ impl PeerAdmission {
     /// being minted until the returned RAII fence is dropped.
     fn try_begin_compaction(self: &Arc<Self>, epoch: &str) -> Option<CompactionFence> {
         let mut state = self.lock_state();
+        #[cfg(test)]
         state.compaction_epochs.insert(epoch.to_string());
         if state.compaction_active.contains(epoch)
             || !Self::epoch_fully_quiescent_locked(&state, epoch)
@@ -11134,10 +11871,17 @@ impl PeerAdmission {
     ) -> bool {
         match guard_epoch {
             Some(epoch) => Self::epoch_fully_quiescent_locked(state, epoch),
+            #[cfg(test)]
             None => state
                 .compaction_epochs
                 .iter()
                 .any(|epoch| Self::epoch_fully_quiescent_locked(state, epoch)),
+            // Production mints always stamp the session's ledger epoch, so an
+            // unstamped completion means the guard's entry was already gone.
+            // Wake the compactor anyway: it proves quiescence again under this
+            // lock before compacting, so a spare wake costs one discovery pass.
+            #[cfg(not(test))]
+            None => true,
         }
     }
 
@@ -11415,7 +12159,7 @@ impl PeerAdmission {
         let generation = state.guards[&id].generation;
         let guard_epoch = state.guards[&id].peer_ledger_epoch.clone();
         let local_live = {
-            let entry = state.guards.get_mut(&id).unwrap();
+            let mut entry = state.guards.get_mut(&id).unwrap();
             entry.state = MutationGuardState::Disarmed;
             entry.origin_reservation_bytes = 0;
             entry.local_live
@@ -11733,6 +12477,224 @@ struct GuardEntry {
     peer_ledger_epoch: Option<String>,
 }
 
+/// Bytes an entry counts against origin send-log capacity: a disarmed guard
+/// no longer holds a reservation, whatever its stored byte count says.
+fn counted_reservation_bytes(entry: &GuardEntry) -> u64 {
+    if entry.state == MutationGuardState::Disarmed {
+        0
+    } else {
+        entry.origin_reservation_bytes
+    }
+}
+
+/// Mutation guards by id, plus two views derived from them that the admission
+/// path reads under the authority lock: the bytes reserved by guards that are
+/// not disarmed, and the guard ids carrying each effect. Both views are kept
+/// current on every change, so the capacity check and reservation release do
+/// not walk every open guard. Every change goes through `insert`, `remove` or
+/// the handle returned by `get_mut`, which updates the views when it drops.
+#[derive(Default)]
+struct GuardTable {
+    entries: BTreeMap<u64, GuardEntry>,
+    /// Sum of `counted_reservation_bytes` over all entries. Each term is a u64,
+    /// so a u128 sum cannot overflow and the capacity check clamps it once.
+    live_reservation_bytes: u128,
+    /// Guard ids by the effect they carry, whatever their reservation.
+    ids_by_effect: HashMap<EffectRef, BTreeSet<u64>>,
+    /// Walks over every entry, so tests can show which paths take none.
+    #[cfg(test)]
+    full_scans: AtomicU64,
+    /// Tests recount both views from the entries after every change; a timing
+    /// probe with thousands of guards turns that off.
+    #[cfg(test)]
+    skip_recount: bool,
+}
+
+impl GuardTable {
+    fn get(&self, id: &u64) -> Option<&GuardEntry> {
+        self.entries.get(id)
+    }
+
+    fn get_mut(&mut self, id: &u64) -> Option<GuardEntryMut<'_>> {
+        let entry = self.entries.get(id)?;
+        Some(GuardEntryMut {
+            id: *id,
+            before_reservation: counted_reservation_bytes(entry),
+            before_had_effect: entry.effect.is_some(),
+            table: self,
+        })
+    }
+
+    fn insert(&mut self, id: u64, entry: GuardEntry) {
+        self.remove(&id);
+        self.live_reservation_bytes += u128::from(counted_reservation_bytes(&entry));
+        if let Some(effect) = &entry.effect {
+            Self::index_effect(&mut self.ids_by_effect, effect, id);
+        }
+        self.entries.insert(id, entry);
+        self.check_derived_views();
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<GuardEntry> {
+        let entry = self.entries.remove(id)?;
+        self.live_reservation_bytes -= u128::from(counted_reservation_bytes(&entry));
+        if let Some(effect) = &entry.effect {
+            if let Some(ids) = self.ids_by_effect.get_mut(effect) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.ids_by_effect.remove(effect);
+                }
+            }
+        }
+        self.check_derived_views();
+        Some(entry)
+    }
+
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, u64, GuardEntry> {
+        #[cfg(test)]
+        self.full_scans.fetch_add(1, Ordering::Relaxed);
+        self.entries.iter()
+    }
+
+    fn values(&self) -> std::collections::btree_map::Values<'_, u64, GuardEntry> {
+        #[cfg(test)]
+        self.full_scans.fetch_add(1, Ordering::Relaxed);
+        self.entries.values()
+    }
+
+    fn live_reservation_bytes(&self) -> u128 {
+        self.live_reservation_bytes
+    }
+
+    /// The lowest-id guard carrying `effect` whose stored reservation bytes are
+    /// non-zero, whatever its state. Lowest id first matches the order of the
+    /// id-keyed map.
+    fn reserved_guard_for_effect(&self, effect: &EffectRef) -> Option<u64> {
+        self.ids_by_effect
+            .get(effect)?
+            .iter()
+            .copied()
+            .find(|id| self.entries[id].origin_reservation_bytes != 0)
+    }
+
+    fn index_effect(
+        ids_by_effect: &mut HashMap<EffectRef, BTreeSet<u64>>,
+        effect: &EffectRef,
+        id: u64,
+    ) {
+        match ids_by_effect.get_mut(effect) {
+            Some(ids) => {
+                ids.insert(id);
+            }
+            None => {
+                ids_by_effect.insert(effect.clone(), BTreeSet::from([id]));
+            }
+        }
+    }
+
+    /// Recount both derived views from the entries and fail the test if the
+    /// running values drifted. Production builds compile this to nothing.
+    fn check_derived_views(&self) {
+        #[cfg(test)]
+        if !self.skip_recount && !std::thread::panicking() {
+            let live: u128 = self
+                .entries
+                .values()
+                .map(|entry| u128::from(counted_reservation_bytes(entry)))
+                .sum();
+            assert_eq!(
+                self.live_reservation_bytes, live,
+                "running guard reservation total drifted from a full recount"
+            );
+            let mut ids_by_effect: HashMap<&EffectRef, BTreeSet<u64>> = HashMap::new();
+            for (id, entry) in &self.entries {
+                if let Some(effect) = &entry.effect {
+                    ids_by_effect.entry(effect).or_default().insert(*id);
+                }
+            }
+            assert!(
+                ids_by_effect.len() == self.ids_by_effect.len()
+                    && ids_by_effect
+                        .iter()
+                        .all(|(effect, ids)| self.ids_by_effect.get(*effect) == Some(ids)),
+                "guard effect index drifted from a full recount"
+            );
+        }
+    }
+}
+
+impl std::ops::Index<&u64> for GuardTable {
+    type Output = GuardEntry;
+
+    fn index(&self, id: &u64) -> &GuardEntry {
+        &self.entries[id]
+    }
+}
+
+/// Mutable access to one guard entry. Dropping it folds whatever changed into
+/// the table's reservation total and effect index.
+struct GuardEntryMut<'a> {
+    table: &'a mut GuardTable,
+    id: u64,
+    before_reservation: u64,
+    before_had_effect: bool,
+}
+
+impl std::ops::Deref for GuardEntryMut<'_> {
+    type Target = GuardEntry;
+
+    fn deref(&self) -> &GuardEntry {
+        &self.table.entries[&self.id]
+    }
+}
+
+impl std::ops::DerefMut for GuardEntryMut<'_> {
+    fn deref_mut(&mut self) -> &mut GuardEntry {
+        self.table
+            .entries
+            .get_mut(&self.id)
+            .expect("guard entry handle outlived its entry")
+    }
+}
+
+impl Drop for GuardEntryMut<'_> {
+    fn drop(&mut self) {
+        let id = self.id;
+        let GuardTable {
+            entries,
+            live_reservation_bytes,
+            ids_by_effect,
+            ..
+        } = &mut *self.table;
+        let Some(entry) = entries.get(&id) else {
+            return;
+        };
+        *live_reservation_bytes = *live_reservation_bytes
+            + u128::from(counted_reservation_bytes(entry))
+            - u128::from(self.before_reservation);
+        // Production code sets an effect once, on an entry that had none, and
+        // never replaces it. That path and the unchanged path need no scan.
+        let unchanged = match &entry.effect {
+            Some(effect) => ids_by_effect
+                .get(effect)
+                .is_some_and(|ids| ids.contains(&id)),
+            None => !self.before_had_effect,
+        };
+        if !unchanged {
+            if self.before_had_effect {
+                ids_by_effect.retain(|_, ids| {
+                    ids.remove(&id);
+                    !ids.is_empty()
+                });
+            }
+            if let Some(effect) = &entry.effect {
+                GuardTable::index_effect(ids_by_effect, effect, id);
+            }
+        }
+        self.table.check_derived_views();
+    }
+}
+
 /// Whether a guard's stamped epoch participates in a scan for `target_epoch`.
 ///
 /// An unstamped (`None`) guard matches every epoch so quiescence cannot
@@ -11984,7 +12946,7 @@ impl MutationGuard {
 
     fn set_effect(&mut self, effect: EffectRef) {
         let mut state = self.authority.lock_state();
-        let entry = state
+        let mut entry = state
             .guards
             .get_mut(&self.id)
             .expect("guard entry must remain authority-owned");
@@ -12058,9 +13020,11 @@ impl MutationGuard {
             MutationGuardState::Committing,
             MutationGuardState::Disarmed,
         );
-        let entry = state.guards.get_mut(&self.id).unwrap();
-        entry.state = MutationGuardState::Disarmed;
-        entry.origin_reservation_bytes = 0;
+        {
+            let mut entry = state.guards.get_mut(&self.id).unwrap();
+            entry.state = MutationGuardState::Disarmed;
+            entry.origin_reservation_bytes = 0;
+        }
         PeerAdmission::retire_generations(&mut state);
         let notify_compaction =
             PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
@@ -12092,9 +13056,11 @@ impl MutationGuard {
                     MutationGuardState::Committing,
                     MutationGuardState::Disarmed,
                 );
-                let entry = state.guards.get_mut(&self.id).unwrap();
-                entry.state = MutationGuardState::Disarmed;
-                entry.origin_reservation_bytes = 0;
+                {
+                    let mut entry = state.guards.get_mut(&self.id).unwrap();
+                    entry.state = MutationGuardState::Disarmed;
+                    entry.origin_reservation_bytes = 0;
+                }
                 PeerAdmission::retire_generations(&mut state);
                 let notify_compaction = PeerAdmission::notify_compaction_if_quiescent_locked(
                     &state,
@@ -12330,6 +13296,23 @@ enum ProviderReconcileWorkerStep {
 
 fn provider_reconcile_retry_delay(attempt: usize) -> Duration {
     PROVIDER_RECONCILE_RETRY_INITIAL.saturating_mul(1_u32 << attempt)
+}
+
+/// Translate a peer catalog body and apply the Class-A checks. CPU-bound on up
+/// to a 1 MiB body, so callers run it on the blocking pool.
+fn translate_and_validate_catalog(body: &[u8]) -> Result<Vec<RemoteModule>, String> {
+    #[cfg(test)]
+    CATALOG_TRANSLATIONS_ON_THREAD.with(|count| count.set(count.get() + 1));
+    let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
+    validate_class_a(&modules).map_err(|error| error.to_string())?;
+    Ok(modules)
+}
+
+// Counts catalog translations per thread, so a test can tell whether one ran
+// on the calling thread or on the blocking pool.
+#[cfg(test)]
+thread_local! {
+    static CATALOG_TRANSLATIONS_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 struct PeerLink {
@@ -12654,9 +13637,14 @@ impl PeerLink {
         generations
     }
 
+    // Test waits below are bounded by wall time, not a yield count: the
+    // reconcile worker's store work runs on the blocking pool, which a fixed
+    // number of yields does not cover on a loaded machine. 30 s is only a
+    // hang guard.
     #[cfg(test)]
     async fn wait_for_provider_reconcile_quiescence(&self) {
-        for _ in 0..4096 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             let quiescent = {
                 let state = self
                     .provider_reconcile_retry
@@ -12674,7 +13662,8 @@ impl PeerLink {
 
     #[cfg(test)]
     async fn wait_for_provider_reconcile_attempts(&self, expected: usize) {
-        for _ in 0..4096 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             if self.provider_reconcile_completed_attempts() >= expected {
                 return;
             }
@@ -12684,17 +13673,24 @@ impl PeerLink {
     }
 
     async fn translate_catalog(&self, body: &[u8]) -> Result<Vec<RemoteModule>, String> {
-        // The body credit is held by the caller throughout translation and
-        // Class-A validation. Parse concurrency remains a separate transient-DOM
-        // bound and provider drains stay outside the session loop.
-        let _parse_permit = self
-            .catalog_parse_permits
-            .acquire()
+        // The caller holds the body credit until this returns. Parse
+        // concurrency is a separate bound on transient DOMs, and provider
+        // drains stay outside the session loop.
+        let parse_permit = Arc::clone(&self.catalog_parse_permits)
+            .acquire_owned()
             .await
             .map_err(|_| "catalog parse limiter closed".to_string())?;
-        let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
-        validate_class_a(&modules).map_err(|error| error.to_string())?;
-        Ok(modules)
+        // A catalog body can be 1 MiB, and parsing it inline would stall every
+        // other task on this async worker. The parse permit moves into the
+        // blocking task, so a parse whose caller was dropped keeps counting
+        // against the parse bound until it finishes.
+        let body = body.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _parse_permit = parse_permit;
+            translate_and_validate_catalog(&body)
+        })
+        .await
+        .map_err(|error| format!("catalog translation task failed: {error}"))?
     }
 
     #[cfg(test)]
@@ -13529,36 +14525,30 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
-            if Self::is_tombstoned_async(&self.runtime.shared.store, peer, &self.runtime.admission)
-                .await
-            {
-                self.cancel_relay_dials().await;
-                self.close_active_for_tombstone(&mut active, &mut dormant)
-                    .await;
-                self.runtime
-                    .shared
-                    .health
-                    .set(&peer_name, "closed:tombstoned");
-                tokio::select! {
-                    () = sleep(TOMBSTONED_BACKOFF) => {},
-                    Some(command) = self.runtime.control_rx.recv() => {
-                        self.apply_control(command, &mut active, &mut dormant).await;
+            let membership_status = match self.turn_gate_async().await {
+                TurnGate::Tombstoned => {
+                    self.cancel_relay_dials().await;
+                    self.close_active_for_tombstone(&mut active, &mut dormant)
+                        .await;
+                    self.runtime.shared.health.set_for_peer(
+                        self.peer().public_key,
+                        &peer_name,
+                        "closed:tombstoned",
+                    );
+                    tokio::select! {
+                        () = sleep(TOMBSTONED_BACKOFF) => {},
+                        Some(command) = self.runtime.control_rx.recv() => {
+                            self.apply_control(command, &mut active, &mut dormant).await;
+                        }
+                        () = self.runtime.shared.shutdown.cancelled() => {
+                            self.close_active_for_shutdown(active, dormant).await;
+                            return;
+                        }
                     }
-                    () = self.runtime.shared.shutdown.cancelled() => {
-                        self.close_active_for_shutdown(active, dormant).await;
-                        return;
-                    }
+                    continue;
                 }
-                continue;
-            }
-
-            let membership_status = PeerAdmission::membership_status_with_store_async(
-                &self.runtime.shared.store,
-                peer,
-                &self.runtime.admission,
-                self.runtime.origin,
-            )
-            .await;
+                TurnGate::Membership(status) => status,
+            };
             if membership_status != PeerMembershipStatus::Allowed {
                 self.cancel_relay_dials().await;
                 self.close_active_for_roster(&mut active, &mut dormant)
@@ -13568,7 +14558,10 @@ impl ConnectionManager {
                     PeerMembershipStatus::Unpaired => "unpaired",
                     PeerMembershipStatus::Refused => FED_SUSPENDED_BYE,
                 };
-                self.runtime.shared.health.set(&peer_name, tunnel);
+                self.runtime
+                    .shared
+                    .health
+                    .set_for_peer(self.peer().public_key, &peer_name, tunnel);
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {}
                     Some(command) = self.runtime.control_rx.recv() => {
@@ -13777,9 +14770,34 @@ impl ConnectionManager {
         let store = Arc::clone(store);
         let peer = peer.clone();
         let admission = Arc::clone(admission);
+        #[cfg(test)]
+        count_manager_blocking_hop();
         tokio::task::spawn_blocking(move || Self::is_tombstoned(&store, &peer, &admission))
             .await
             .expect("manager tombstone lookup task panicked")
+    }
+
+    /// The tombstone and membership checks that open every `run` turn, read in
+    /// one blocking-pool hop instead of one hop each. A tombstoned peer skips
+    /// the membership read, as it did when the two were separate.
+    async fn turn_gate_async(&self) -> TurnGate {
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer = self.peer().clone();
+        let admission = Arc::clone(&self.runtime.admission);
+        let origin = self.runtime.origin;
+        #[cfg(test)]
+        count_manager_blocking_hop();
+        tokio::task::spawn_blocking(move || {
+            if Self::is_tombstoned(&store, &peer, &admission) {
+                TurnGate::Tombstoned
+            } else {
+                TurnGate::Membership(PeerAdmission::membership_status_with_store(
+                    &store, &peer, &admission, origin,
+                ))
+            }
+        })
+        .await
+        .expect("manager turn gate lookup task panicked")
     }
 
     async fn dial_admitted_async(
@@ -13789,6 +14807,8 @@ impl ConnectionManager {
     ) -> bool {
         let store = Arc::clone(store);
         let admission = Arc::clone(admission);
+        #[cfg(test)]
+        count_manager_blocking_hop();
         tokio::task::spawn_blocking(move || Self::dial_admitted(&store, peer, &admission))
             .await
             .expect("dial admission lookup task panicked")
@@ -13825,10 +14845,11 @@ impl ConnectionManager {
             .unwrap_or(usize::MAX)
             .max(1);
         let demand_gate = self.link.enter_dormant(deadline, queue_capacity);
-        self.runtime
-            .shared
-            .health
-            .set_dormant(&self.peer().name, deadline);
+        self.runtime.shared.health.set_dormant_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            deadline,
+        );
         DormantPeerState {
             since: now,
             deadline,
@@ -13861,10 +14882,11 @@ impl ConnectionManager {
             dormant.since.elapsed(),
             dormant.negotiated.peer_incarnation
         );
-        self.runtime
-            .shared
-            .health
-            .set_dormant(&self.peer().name, dormant.deadline);
+        self.runtime.shared.health.set_dormant_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            dormant.deadline,
+        );
         if Instant::now() >= dormant.deadline {
             self.partition_dormant("dormant reconnect grace elapsed")
                 .await;
@@ -14205,10 +15227,11 @@ impl ConnectionManager {
         self.cancel_relay_dials().await;
         tracing::warn!(target: "runtime", "peer {} left dormant: {detail}", self.peer().name);
         self.link.teardown_reachable_close().await;
-        self.runtime
-            .shared
-            .health
-            .set(&self.peer().name, "closed:dormant_grace_elapsed");
+        self.runtime.shared.health.set_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            "closed:dormant_grace_elapsed",
+        );
     }
 
     /// True when this device is the lower-pubkey (preferred) initiator, which is
@@ -14242,7 +15265,11 @@ impl ConnectionManager {
         let peer_name = peer.name.clone();
         let peer_key = peer.public_key;
         if candidates.is_empty() {
-            self.runtime.shared.health.set(&peer_name, "awaiting_dial");
+            self.runtime.shared.health.set_for_peer(
+                self.peer().public_key,
+                &peer_name,
+                "awaiting_dial",
+            );
             loop {
                 tokio::select! {
                     joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
@@ -14297,7 +15324,10 @@ impl ConnectionManager {
             }
         }
 
-        self.runtime.shared.health.set(&peer_name, "dialing");
+        self.runtime
+            .shared
+            .health
+            .set_for_peer(self.peer().public_key, &peer_name, "dialing");
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
         tokio::select! {
@@ -14364,6 +15394,12 @@ impl ConnectionManager {
         for candidate in candidates {
             // Re-read immediately before either relay-grant request or socket
             // creation; a wake from a parked select must not outrun a drain.
+            // Only synchronous work separates this check from the grant
+            // request or the connect below. A second read there could catch a
+            // revocation landing in those microseconds, but the race stays
+            // open just after it either way, so it is not worth another
+            // blocking-pool hop and SQLite read. The grant request does await,
+            // so a relay dial reads again once the grant arrives.
             if !Self::dial_admitted_async(&store, peer_key, &admission).await {
                 return None;
             }
@@ -14378,9 +15414,6 @@ impl ConnectionManager {
                     );
                     continue;
                 };
-                if !Self::dial_admitted_async(&store, peer_key, &admission).await {
-                    return None;
-                }
                 let grant =
                     tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
                 let ticket = match grant {
@@ -14418,9 +15451,6 @@ impl ConnectionManager {
             let Some(addr) = candidate.addr.as_deref() else {
                 continue;
             };
-            if !Self::dial_admitted_async(&store, peer_key, &admission).await {
-                return None;
-            }
             let connect =
                 tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(addr)).await;
             let Ok(Ok(mut stream)) = connect else {
@@ -14738,7 +15768,7 @@ impl SessionPreparation {
                 name_conflict,
                 keys,
             }) => {
-                if let Some(conflict) = name_conflict {
+                if let Some(conflict) = &name_conflict {
                     tracing::warn!(target: "runtime",
                         "peer {} ({fingerprint}) announced machine id {} but was paired as {}; \
                          its name is withheld until it is re-paired",
@@ -14766,6 +15796,9 @@ impl SessionPreparation {
                         kind,
                         detail,
                     );
+                }
+                if name_conflict.is_none() && keys.values().all(|outcome| !outcome.warns()) {
+                    shared.health.clear_record_fact_alerts(&fingerprint);
                 }
             }
             Ok(SessionFactsOutcome::Skipped(reason)) => {
@@ -15197,14 +16230,20 @@ impl ConnectionManager {
             prepared.ours,
             self.runtime.shared.catalog_credit_pool.clone(),
         );
-        driver.observe_last_seen(self.runtime.shared.health.last_seen_observer(&peer.name));
+        driver.observe_last_seen(
+            self.runtime
+                .shared
+                .health
+                .last_seen_observer_for_peer(peer.public_key, &peer.name),
+        );
         let driver_task = tokio::spawn(driver.run());
         let poisoned = self
             .runtime
             .shared
             .store
             .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
-        self.runtime.shared.health.set_poisoned_epoch(
+        self.runtime.shared.health.set_poisoned_epoch_for_peer(
+            peer.public_key,
             &peer.name,
             poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
         );
@@ -15344,7 +16383,8 @@ impl ConnectionManager {
                 .shared
                 .store
                 .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
-            self.runtime.shared.health.set_poisoned_epoch(
+            self.runtime.shared.health.set_poisoned_epoch_for_peer(
+                peer.public_key,
                 &peer.name,
                 poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
             );
@@ -15410,7 +16450,7 @@ impl ConnectionManager {
         self.runtime
             .shared
             .health
-            .set_established(&peer.name, carrier);
+            .set_established_for_peer(peer.public_key, &peer.name, carrier);
 
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.winning_transport = Some(source);
@@ -15625,7 +16665,11 @@ impl ConnectionManager {
                 self.cancel_relay_dials().await;
                 self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
-                self.runtime.shared.health.set(&name, "closed:tombstoned");
+                self.runtime.shared.health.set_for_peer(
+                    self.peer().public_key,
+                    &name,
+                    "closed:tombstoned",
+                );
             }
             PeerControl::TombstoneCleared => {
                 self.link.admission.clear_tombstone();
@@ -15887,7 +16931,6 @@ async fn run_origin_compaction_pass(
         let unit_admission = Arc::clone(admission);
         let unit_epoch = epoch.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            unit_admission.observe_compaction_epoch(&unit_epoch);
             let Some(fence) = unit_admission.try_begin_compaction(&unit_epoch) else {
                 return OriginCompactionEpochOutcome::Skipped;
             };
@@ -16511,7 +17554,7 @@ impl RecoveryOwner {
     }
 }
 
-fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
+pub(crate) fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
     device_class_harness(entry.and_then(|entry| entry.device_class), &peer.public_key)
 }
 
@@ -16520,8 +17563,19 @@ fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
 /// `fed-phone:` prefix, and their tests pin these bytes through
 /// `test-vectors/device-class-harness/`, so changing this format breaks them.
 fn device_class_harness(class: Option<DeviceClass>, key: &PublicKey) -> String {
-    let class = class.map_or("unknown", DeviceClass::as_str);
-    format!("fed-{class}:{}", key.fingerprint())
+    let (class, fingerprint) = device_class_identity(class, key);
+    format!("fed-{class}:{fingerprint}")
+}
+
+/// Keep local approval identities byte-identical to the peer route stamp.
+pub(crate) fn device_class_identity(
+    class: Option<DeviceClass>,
+    key: &PublicKey,
+) -> (&'static str, String) {
+    (
+        class.map_or("unknown", DeviceClass::as_str),
+        key.fingerprint(),
+    )
 }
 
 fn peer_bind_identity(
@@ -16707,7 +17761,8 @@ impl PeerSession {
     fn serving_admission(&self, reachability: Arc<LedgerReachability>) -> Arc<dyn EffectAdmission> {
         let peer = self.peer();
         if self.negotiated.peer_supports_effects() {
-            self.shared.health.set_ledger_capacity(
+            self.shared.health.set_ledger_capacity_for_peer(
+                peer.public_key,
                 &peer.name,
                 peer.max_ledger_bytes_per_peer,
                 self.negotiated.peer_max_body_bytes,
@@ -16721,7 +17776,11 @@ impl PeerSession {
                     reachability,
                     Arc::clone(&self.link.pure_dedup),
                 )
-                .with_quota_observer(self.shared.health.ledger_quota_observer(&peer.name)),
+                .with_quota_observer(
+                    self.shared
+                        .health
+                        .ledger_quota_observer(peer.public_key, &peer.name),
+                ),
             )
         } else {
             Arc::new(RingAdmission::with_tracker(Arc::clone(
@@ -17204,7 +18263,11 @@ impl PeerSession {
                         tracing::info!(target: "runtime", "session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
                         self.shared
                             .health
-                            .set(&self.peer().name, format!("closed:{reason:?}"));
+                            .set_for_peer(
+                                self.peer().public_key,
+                                &self.peer().name,
+                                format!("closed:{reason:?}"),
+                            );
                         return Some(reason);
                     }
                     None => {
@@ -17450,9 +18513,11 @@ impl PeerSession {
             }
             Some(SessionEvent::Closed(reason)) => {
                 tracing::info!(target: "runtime", "session with {} closed: {reason:?}", self.peer().name);
-                self.shared
-                    .health
-                    .set(&self.peer().name, format!("closed:{reason:?}"));
+                self.shared.health.set_for_peer(
+                    self.peer().public_key,
+                    &self.peer().name,
+                    format!("closed:{reason:?}"),
+                );
                 Some(reason)
             }
             None => Some(CloseReason::LocalBye {
@@ -17579,7 +18644,7 @@ impl PeerSession {
             if self
                 .shared
                 .health
-                .enter_catalog_sender_suppression(&self.peer().name, reason.clone())
+                .enter_catalog_sender_suppression_for_peer(self.peer().public_key, reason.clone())
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
@@ -17592,7 +18657,7 @@ impl PeerSession {
             if self
                 .shared
                 .health
-                .leave_catalog_sender_suppression(&self.peer().name)
+                .leave_catalog_sender_suppression_for_peer(self.peer().public_key)
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
@@ -18274,6 +19339,9 @@ struct ProviderSet {
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
+    /// Manifest sizes from the last catalog preflight, reused for modules a
+    /// later generation leaves unchanged.
+    manifest_cache: crate::reexport::ManifestCache,
     #[cfg(test)]
     after_provider_attached: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
@@ -18517,6 +19585,7 @@ impl ProviderSet {
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
+            manifest_cache: Default::default(),
             #[cfg(test)]
             after_provider_attached: StdMutex::new(None),
             #[cfg(test)]
@@ -18655,17 +19724,20 @@ impl ProviderSet {
             .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
-        let (manifest_bytes, mut manifests) =
-            match preflight_manifests(&self.fingerprint, incoming.values().copied()) {
-                Ok(preflight) => preflight,
-                Err(error) => {
-                    tracing::error!(target: "runtime",
-                        "translated manifest serialization failed for peer {}: {error}",
-                        self.fingerprint
-                    );
-                    (usize::MAX, HashMap::new())
-                }
-            };
+        let (manifest_bytes, mut manifests) = match preflight_manifests(
+            &mut self.manifest_cache,
+            &self.fingerprint,
+            incoming.values().copied(),
+        ) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                tracing::error!(target: "runtime",
+                    "translated manifest serialization failed for peer {}: {error}",
+                    self.fingerprint
+                );
+                (usize::MAX, HashMap::new())
+            }
+        };
         if manifest_bytes > CLASS_B_MANIFEST_BYTES_PER_PEER {
             let violation = CatalogCapViolation {
                 dimension: "translated_manifest_bytes",
@@ -18673,9 +19745,14 @@ impl ProviderSet {
                 limit: CLASS_B_MANIFEST_BYTES_PER_PEER,
             };
             let reason = format!("catalog_local_refusal:{violation}");
-            self.shared
-                .health
-                .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+            self.shared.health.set_catalog_refusal_for_peer(
+                self.admission
+                    .health
+                    .as_ref()
+                    .expect("peer admission carries its health identity")
+                    .1,
+                Some(reason.clone()),
+            );
             tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
             return ProviderReconcileStage::Ignored;
         }
@@ -18687,9 +19764,14 @@ impl ProviderSet {
             Ok(reservation) => reservation,
             Err(violation) => {
                 let reason = format!("catalog_local_refusal:{violation}");
-                self.shared
-                    .health
-                    .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+                self.shared.health.set_catalog_refusal_for_peer(
+                    self.admission
+                        .health
+                        .as_ref()
+                        .expect("peer admission carries peer identity")
+                        .1,
+                    Some(reason.clone()),
+                );
                 tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
                 return ProviderReconcileStage::Ignored;
             }
@@ -18921,9 +20003,14 @@ impl ProviderSet {
             spawned.registration.commit();
         }
         catalog_reservation.commit(self.providers.len());
-        self.shared
-            .health
-            .set_catalog_refusal(&self.peer_name, None);
+        self.shared.health.set_catalog_refusal_for_peer(
+            self.admission
+                .health
+                .as_ref()
+                .expect("peer admission carries peer identity")
+                .1,
+            None,
+        );
         if registration_failed {
             ProviderReconcileResult::RegistrationFailed
         } else {
@@ -20194,8 +21281,15 @@ impl ReexportHandler {
         mut mutation: MutationAdmission,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
         if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
-            self.health
-                .set_gate_closed(&self.peer_name, "peer returned a non-settling terminal");
+            self.health.set_gate_closed_for_peer(
+                self.admission
+                    .health
+                    .as_ref()
+                    .expect("peer admission carries its health identity")
+                    .1,
+                &self.peer_name,
+                "peer returned a non-settling terminal",
+            );
             self.admission.fence_generation(
                 mutation.guard.generation(),
                 "peer returned a non-settling terminal",
@@ -20698,6 +21792,12 @@ mod tests {
     mod poisoned_admission {
         include!("poisoned_admission_tests.rs");
     }
+    mod health_keyed {
+        include!("health_keyed_tests.rs");
+    }
+    mod call_authority_fences {
+        include!("call_authority_fence_tests.rs");
+    }
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
     }
@@ -20712,6 +21812,24 @@ mod tests {
     }
     mod tombstone_durability {
         include!("tombstone_durability_tests.rs");
+    }
+    mod profile_deferred_health {
+        include!("profile_deferred_health_tests.rs");
+    }
+    mod roster_retry_coalescing {
+        include!("roster_retry_coalescing_tests.rs");
+    }
+    mod registry_batching {
+        include!("registry_batching_tests.rs");
+    }
+    mod retention_worker {
+        include!("runtime_retention_tests.rs");
+    }
+    mod admission_accounting {
+        include!("admission_accounting_tests.rs");
+    }
+    mod dial_planning_churn {
+        include!("dial_planning_churn_tests.rs");
     }
     use std::{
         collections::VecDeque,
@@ -21240,10 +22358,10 @@ mod tests {
                 let entry = peers.get(&peer).unwrap();
                 (
                     entry.control.clone(),
-                    entry.admission.health.as_ref().unwrap().1.clone(),
+                    entry.admission.health.as_ref().unwrap().2.clone(),
                 )
             };
-            shared.health.set(&name, tunnel);
+            shared.health.set_for_peer(peer, &name, tunnel);
             let (entered, retired) = oneshot::channel();
             let (release, released) = oneshot::channel();
             *registry.before_peer_retire.lock().unwrap() = Some(TestStageWait {
@@ -21709,9 +22827,10 @@ mod tests {
     #[test]
     fn health_established_update_preserves_authority_closure() {
         let (health, authority) = open_health_authority();
+        let peer_key = authority.health.as_ref().unwrap().1;
         authority.close("peer ledger epoch is poisoned");
-        health.set_poisoned_epoch("probe", Some("poisoned".into()));
-        health.set_established("probe", CarrierKind::Tcp);
+        health.set_poisoned_epoch_for_peer(peer_key, "probe", Some("poisoned".into()));
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
         let snapshot = health.snapshot();
         assert_eq!(
             snapshot["peers"]["probe"]["gate_closed"], true,
@@ -21722,7 +22841,7 @@ mod tests {
             "peer ledger epoch is poisoned"
         );
         authority.mirror_gate(&MutationGateState::Open);
-        health.set_established("probe", CarrierKind::Tcp);
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
         assert_eq!(health.snapshot()["peers"]["probe"]["gate_closed"], false);
         let fresh = HealthState::default();
         fresh.set("fresh", "awaiting_dial");
@@ -21734,7 +22853,9 @@ mod tests {
     #[tokio::test]
     async fn poisoned_gate_reopen_is_independent_of_display_text() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&harness.store),
+            harness.peer_public,
             Arc::clone(&harness.health),
             "peer".into(),
             DEFAULT_MAX_BODY_BYTES,
@@ -21953,8 +23074,10 @@ mod tests {
 
     fn open_health_authority() -> (Arc<HealthState>, Arc<PeerAdmission>) {
         let health = Arc::new(HealthState::default());
-        health.set_established("probe", CarrierKind::Tcp);
-        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "probe".into(), 1024);
+        let peer_key = DeviceKeypair::generate().unwrap().public();
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
+        let authority =
+            PeerAdmission::new_for_peer(peer_key, Arc::clone(&health), "probe".into(), 1024);
         authority.state.lock().unwrap().gate = MutationGateState::Open;
         authority.mirror_gate(&MutationGateState::Open);
         (health, authority)
@@ -22019,8 +23142,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn exposure_cas_winner_overflow_publishes_gate_closure() {
         let (root, store, authority, peer) = exposure_test_authority();
-        let (health, peer_name) = authority.health.as_ref().unwrap();
-        health.set_established(peer_name, CarrierKind::Tcp);
+        let (health, peer_key, peer_name) = authority.health.as_ref().unwrap();
+        health.set_established_for_peer(*peer_key, peer_name, CarrierKind::Tcp);
         let request = ExposureRetryRequest {
             token: 1,
             cas_base: 0,
@@ -23599,7 +24722,7 @@ mod tests {
             let driver_task = tokio::spawn(driver.run());
             let link_handle = PeerLinkHandle::with_session(handle.clone());
             let health = Arc::new(HealthState::default());
-            health.set_established("peer", CarrierKind::Tcp);
+            health.set_established_for_peer(bob_pub, "peer", CarrierKind::Tcp);
             let admission = if with_exposure {
                 PeerAdmission::new_for_peer_with_exposure(
                     Arc::clone(&store),
@@ -23610,6 +24733,7 @@ mod tests {
                 )
             } else {
                 PeerAdmission::new_for_peer(
+                    bob_pub,
                     Arc::clone(&health),
                     "peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
@@ -24533,7 +25657,8 @@ mod tests {
             peer.ledger_retention_grace_ms,
             Arc::clone(&reachability),
         ));
-        session.shared.health.set_ledger_capacity(
+        session.shared.health.set_ledger_capacity_for_peer(
+            peer.public_key,
             &peer.name,
             peer.max_ledger_bytes_per_peer,
             session.negotiated.peer_max_body_bytes,
@@ -24547,7 +25672,12 @@ mod tests {
                 reachability,
                 Arc::clone(&session.link.pure_dedup),
             )
-            .with_quota_observer(session.shared.health.ledger_quota_observer(&peer.name)),
+            .with_quota_observer(
+                session
+                    .shared
+                    .health
+                    .ledger_quota_observer(peer.public_key, &peer.name),
+            ),
         );
         let (out, incoming) = mpsc::channel(8);
         let forwarder = Arc::new(Forwarder::with_execution_budget(
@@ -25108,7 +26238,7 @@ mod tests {
         .await
         .expect("retention never selected rows to prune");
         let _ = tokio::time::timeout(Duration::from_secs(30), async {
-            while health.snapshot()["audit"].is_null() {
+            while health.snapshot()["audit"]["reason"] != "audit_chain_broken" {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -26578,7 +27708,7 @@ mod tests {
         send_peer_effect_status_result(&mut second, first_response).await;
         send_peer_effect_status_result(&mut first, second_response).await;
 
-        let (first_result, second_result) = timeout(Duration::from_secs(2), async {
+        let (first_result, second_result) = timeout(Duration::from_secs(30), async {
             tokio::join!(first_recovery, second_recovery)
         })
         .await
@@ -26613,7 +27743,9 @@ mod tests {
 
         first.send_peer_bye("test_done").await;
         second.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), async {
+        // Hang guards only: closing now waits on store work that runs off the
+        // connection threads, which a loaded build server can delay.
+        timeout(Duration::from_secs(30), async {
             let (first_reason, second_reason) =
                 tokio::join!(first_session_task, second_session_task);
             first_reason.unwrap();
@@ -28921,6 +30053,7 @@ mod tests {
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -29319,6 +30452,7 @@ mod tests {
                 &candidates,
                 None,
                 PeerAdmission::new_for_peer(
+                    peer_key,
                     Arc::new(HealthState::default()),
                     "noise-fallback-peer".to_string(),
                     DEFAULT_MAX_BODY_BYTES,
@@ -30258,8 +31392,10 @@ mod tests {
     #[test]
     fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
         let health = Arc::new(HealthState::default());
-        health.set_established("peer-a", CarrierKind::Tcp);
+        let peer_key = DeviceKeypair::generate().unwrap().public();
+        health.set_established_for_peer(peer_key, "peer-a", CarrierKind::Tcp);
         let authority = PeerAdmission::new_for_peer(
+            peer_key,
             Arc::clone(&health),
             "peer-a".to_string(),
             DEFAULT_MAX_BODY_BYTES,
@@ -30330,7 +31466,7 @@ mod tests {
 
     #[tokio::test]
     async fn sentinel_poison_immediately_fences_live_authority_and_health() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
         let effect = EffectRef {
             incarnation: harness.store.incarnation().to_string(),
             seq: harness.store.next_seq().unwrap(),
@@ -30633,6 +31769,7 @@ mod tests {
         };
 
         let health = Arc::new(HealthState::default());
+        health.set_for_peer(peer_public, &peer.name, "awaiting_dial");
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
             keypair: local_key,
@@ -30659,6 +31796,7 @@ mod tests {
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -30730,8 +31868,8 @@ mod tests {
             entry.provenance = provenance;
             entry.device_class = Some(DeviceClass::Sim);
             shared.roster.publish(key, entry);
-            health.set_established("peer", CarrierKind::RelayWs);
-            health.subscription_opened("peer");
+            health.set_established_for_peer(key, "peer", CarrierKind::RelayWs);
+            health.subscription_opened_for_peer(key);
             let reply = inventory.devices_read().unwrap();
             let row = &reply["devices"][0];
             assert_eq!(reply["devices"].as_array().unwrap().len(), 1);
@@ -30751,7 +31889,7 @@ mod tests {
                     "{field} must use health"
                 );
             }
-            health.set_dormant("peer", Instant::now() + Duration::from_secs(30));
+            health.set_dormant_for_peer(key, "peer", Instant::now() + Duration::from_secs(30));
             let dormant = inventory.devices_read().unwrap();
             assert_eq!(dormant["devices"][0]["tunnel"], "dormant");
             assert!(dormant["devices"][0].get("carrier").is_none());
@@ -30781,7 +31919,7 @@ mod tests {
             ("unpaired", "closed:unpaired"),
             (FED_SUSPENDED_BYE, "closed:fed_suspended"),
         ] {
-            health.set("peer", state);
+            health.set_for_peer(key, "peer", state);
             let reply = inventory.devices_read().unwrap();
             assert_eq!(reply["devices"][0]["tunnel"], expected);
             assert!(reply["devices"][0].get("carrier").is_none());
@@ -31216,6 +32354,7 @@ mod tests {
         let peer_key = DeviceKeypair::generate().unwrap();
         let peer = Arc::new(peer_for_tombstone_test(peer_key.public()));
         let admission = PeerAdmission::new_for_peer(
+            peer_key.public(),
             Arc::clone(&shared.health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -31335,11 +32474,11 @@ mod tests {
     }
 
     fn dormant_relay_state(manager: &ConnectionManager, deadline: Instant) -> DormantPeerState {
-        manager
-            .runtime
-            .shared
-            .health
-            .set_dormant(&manager.peer().name, deadline);
+        manager.runtime.shared.health.set_dormant_for_peer(
+            manager.peer().public_key,
+            &manager.peer().name,
+            deadline,
+        );
         DormantPeerState {
             since: Instant::now(),
             deadline,
@@ -32087,6 +33226,7 @@ mod tests {
             peer,
             origin: PeerOrigin::StaticProfile,
             admission: PeerAdmission::new_for_peer(
+                peer_public,
                 Arc::clone(&health),
                 "peer".to_string(),
                 DEFAULT_MAX_BODY_BYTES,
@@ -32274,6 +33414,7 @@ mod tests {
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
         let admission = PeerAdmission::new_for_peer(
+            peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
@@ -35452,7 +36593,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn roster_retry_chains_every_transition_from_one_write_outage() {
+    async fn roster_retry_coalesces_the_transitions_of_one_write_outage() {
         let (root, shared) = catalog_test_shared("roster-retry-three-transition-chain", Vec::new());
         let router = AcceptRouter::new(Arc::clone(&shared.store));
         let runtime = RendezvousRuntime::new(Arc::clone(&shared), router.clone());
@@ -35493,21 +36634,24 @@ mod tests {
         }
 
         {
+            // The active retry owns epoch 2. Epochs 3 and 4 observed the same
+            // durable row, so epoch 4 replaces epoch 3 in the queue.
             let retries = router.inner.roster_retries.lock().unwrap();
             let queued = retries.get(&peer).expect("active retry queue");
-            assert_eq!(queued.len(), 2);
-            assert!(queued
-                .iter()
-                .all(|request| request.expected_predecessor.as_ref() == Some(&initial)));
+            assert_eq!(queued.len(), 1);
+            let only = queued.front().unwrap();
+            assert_eq!(only.expected_predecessor.as_ref(), Some(&initial));
+            assert_eq!(only.desired.membership_epoch, Some(4));
         }
 
-        advance_one_roster_retry(&runtime.router).await;
         advance_one_roster_retry(&runtime.router).await;
         advance_one_roster_retry(&runtime.router).await;
 
         let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(recovered.membership_epoch, Some(4));
-        assert_eq!(recovered.roster_version, initial.roster_version + 3);
+        // Epoch 2 was applied on the initial row, then epoch 4 chained onto it;
+        // the coalesced epoch 3 never became a durable row.
+        assert_eq!(recovered.roster_version, initial.roster_version + 2);
         assert!(matches!(
             recovered.provenance,
             Provenance::OrgGrant(OrgMembership::Dissolved)
@@ -37728,7 +38872,7 @@ mod tests {
 
     #[tokio::test]
     async fn class_b_refusal_preserves_incumbent_providers() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
         let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
         link.enable_fake_provider_spawn();
         let incumbent = provider_catalog_body(vec![provider_catalog_module(
@@ -38052,7 +39196,8 @@ mod tests {
             .expect("replacement session should bind without provider teardown");
         drain_release_tx.send(()).unwrap();
         link.wait_for_provider_reconcile_quiescence().await;
-        for _ in 0..4096 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             if harness.admission.provider_count() == 0 {
                 break;
             }
@@ -44431,7 +45576,9 @@ mod tests {
 
     #[test]
     fn durable_install_never_rolls_back_live_generation_and_bumps_changed_authority() {
+        let peer_key = DeviceKeypair::generate().unwrap().public();
         let admission = PeerAdmission::new_for_peer(
+            peer_key,
             Arc::new(HealthState::default()),
             "generation-test".into(),
             DEFAULT_MAX_BODY_BYTES,
@@ -47523,6 +48670,10 @@ mod n1_identity_tests {
         node_b.stop();
         std::fs::remove_dir_all(root_a).ok();
         std::fs::remove_dir_all(root_b).ok();
+    }
+
+    mod peer_key_reads {
+        include!("peer_key_reads_tests.rs");
     }
 }
 

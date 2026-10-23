@@ -12,7 +12,9 @@
 //! The limits are kept per peer fingerprint for the life of the process, so a
 //! peer's concurrent sessions share them and a reconnect does not reset them:
 //! at most `max_subscriptions` subscriptions (pending ones included), an
-//! open-rate token bucket, and a cap on each (peer, module) watch route.
+//! open-rate token bucket, and a cap on each (peer, module) watch route. A
+//! peer with nothing live and a refilled bucket is forgotten, which resets
+//! nothing: its next subscribe starts from the same full bucket.
 //!
 //! A subscription holds no call slot, no deadline and no ledger row: it is not
 //! a unary call, so none of the forwarder's call machinery is involved.
@@ -49,6 +51,7 @@ use std::{
 use fed_core::{
     catalog::WireConcurrency,
     frame::FedHeader,
+    identity::PublicKey,
     profile::Peer,
     session::{
         NoticeSendError, OutboundFrame, SessionHandle, SessionSendError, SubscriptionNoticeLane,
@@ -110,6 +113,14 @@ pub(crate) const MODULE_EVENT_BUFFER: usize = 128;
 /// no write of its own to wait for. Only a lane shared with another producer
 /// can be full that way, so this is a safety net, not a schedule.
 const LANE_RETRY: Duration = Duration::from_millis(10);
+/// How long a `completed` or `module_error` end waits without any of its
+/// subscription's queued notices being written before it gives up on them
+/// and ends the subscription `lagged` instead. A phone that stops reading
+/// loses its whole session to the stale-write deadline first, which is at
+/// most three keepalive intervals of 60 s, so this fires only on a session
+/// that stays up but never gets round to the notices. Each notice written
+/// starts the wait afresh, so a slow phone still receives them all.
+pub(crate) const DRAIN_STALL_LIMIT: Duration = Duration::from_secs(240);
 
 /// The open-rate bucket never holds fewer tokens than this, so a phone that
 /// reopens all of its screens' subscriptions at once (it holds at most nine
@@ -196,6 +207,8 @@ fn now_unix_ms() -> u64 {
 struct OpenRateBucket {
     tokens: f64,
     refilled_at: Instant,
+    /// The capacity the bucket was last used with.
+    burst: u64,
 }
 
 impl OpenRateBucket {
@@ -203,15 +216,27 @@ impl OpenRateBucket {
         Self {
             tokens: burst as f64,
             refilled_at: now,
+            burst,
         }
     }
 
-    fn take(&mut self, burst: u64, now: Instant) -> bool {
+    fn refilled(&self, burst: u64, now: Instant) -> f64 {
         let elapsed = now
             .saturating_duration_since(self.refilled_at)
             .as_secs_f64();
+        (self.tokens + elapsed * OPEN_RATE_PER_SECOND).min(burst as f64)
+    }
+
+    /// Whether the bucket has refilled to its capacity by `now`, so it holds
+    /// exactly what a new bucket would.
+    fn is_full(&self, now: Instant) -> bool {
+        self.refilled(self.burst, now) >= self.burst as f64
+    }
+
+    fn take(&mut self, burst: u64, now: Instant) -> bool {
+        self.tokens = self.refilled(burst, now);
         self.refilled_at = now;
-        self.tokens = (self.tokens + elapsed * OPEN_RATE_PER_SECOND).min(burst as f64);
+        self.burst = burst;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -223,13 +248,30 @@ impl OpenRateBucket {
 
 #[derive(Default)]
 struct PeerLimits {
-    /// Created on the peer's first subscribe and never removed.
+    /// Created on the peer's first subscribe. The whole entry is forgotten
+    /// once it holds nothing a new entry would not (see
+    /// [`PeerLimits::is_idle`]).
     bucket: Option<OpenRateBucket>,
     /// Pending and open subscriptions across all of the peer's sessions.
     live: u64,
     /// Open watch routes by module. An entry exists from the route's first
     /// admitted subscribe until the route is closed after its last one ended.
     routes: HashMap<String, WatchRouteState>,
+}
+
+impl PeerLimits {
+    /// No subscription, no route still open or closing, and a bucket refilled
+    /// to its capacity. Such an entry behaves exactly like a missing one,
+    /// which starts with a full bucket on the peer's next subscribe, so
+    /// forgetting it resets none of the peer's limits.
+    fn is_idle(&self, now: Instant) -> bool {
+        self.live == 0
+            && self.routes.is_empty()
+            && self
+                .bucket
+                .as_ref()
+                .is_none_or(|bucket| bucket.is_full(now))
+    }
 }
 
 struct WatchRouteState {
@@ -261,6 +303,13 @@ impl SubscriptionLimits {
     fn take_token(&self, peer_fp: &str, max_subscriptions: u64, now: Instant) -> bool {
         let burst = open_rate_burst(max_subscriptions);
         let mut peers = self.lock();
+        if !peers.contains_key(peer_fp) {
+            // A new entry is the only way the map grows, so forgetting idle
+            // peers here bounds it by the peers that still hold a
+            // subscription, a route or a partly spent bucket, rather than by
+            // every peer ever seen.
+            peers.retain(|_, peer| !peer.is_idle(now));
+        }
         peers
             .entry(peer_fp.to_string())
             .or_default()
@@ -347,6 +396,12 @@ impl SubscriptionLimits {
         }
     }
 
+    /// How many peers the limits currently keep an entry for.
+    #[cfg(test)]
+    pub(crate) fn tracked_peers(&self) -> usize {
+        self.lock().len()
+    }
+
     /// Pending and open subscriptions of this peer.
     #[cfg(test)]
     pub(crate) fn live(&self, peer_fp: &str) -> u64 {
@@ -430,13 +485,17 @@ pub(crate) trait ModuleWatch: Send + 'static {
 /// The peer's watch routes to local modules.
 #[async_trait::async_trait]
 pub(crate) trait WatchRoutes: Send + Sync + 'static {
+    /// Open using the requested class, returning the class actually bound.
+    /// Production routes derive it from their live bind identity instead of
+    /// assuming the caller's earlier authority read is still current.
     /// Send `request` to the module's management surface as a held
     /// subscription on the peer's watch route. `Ok` means the module accepted it.
     async fn subscribe(
         &self,
         module: &str,
         request: Vec<u8>,
-    ) -> Result<Box<dyn ModuleWatch>, String>;
+        device_class: Option<&'static str>,
+    ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String>;
     /// Close the peer's watch route to this module; its last subscription ended.
     async fn close_route(&self, module: &str);
 }
@@ -446,9 +505,9 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
 pub(crate) struct PeerWatchRoutes {
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
-    /// The identity each module's route was opened with, so a later close
-    /// names that route even if the peer's identity stamp changed meanwhile.
-    opened: StdMutex<HashMap<String, BindIdentity>>,
+    /// All identities used for each module, so an idle-route close releases
+    /// both the old and new routes when a device-class change overlapped opens.
+    opened: StdMutex<HashMap<String, Vec<BindIdentity>>>,
 }
 
 impl PeerWatchRoutes {
@@ -470,25 +529,42 @@ impl WatchRoutes for PeerWatchRoutes {
         &self,
         module: &str,
         request: Vec<u8>,
-    ) -> Result<Box<dyn ModuleWatch>, String> {
+        _device_class: Option<&'static str>,
+    ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
-        self.opened
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(module.to_string(), identity.clone());
-        self.dispatch
+        let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
+            Some("fed-phone") => Some("phone"),
+            Some("fed-sim") => Some("sim"),
+            Some("fed-mac") => Some("mac"),
+            _ => None,
+        };
+        {
+            let mut opened = self
+                .opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let identities = opened.entry(module.to_string()).or_default();
+            if !identities.contains(&identity) {
+                identities.push(identity.clone());
+            }
+        }
+        let watch = self
+            .dispatch
             .subscribe_management(module, identity, request)
-            .await
+            .await?;
+        Ok((watch, device_class))
     }
 
     async fn close_route(&self, module: &str) {
-        let identity = self
+        let identities = self
             .opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(module)
-            .unwrap_or_else(|| (self.identity)());
-        self.dispatch.close_management_route(module, identity).await;
+            .unwrap_or_default();
+        for identity in identities {
+            self.dispatch.close_management_route(module, identity).await;
+        }
     }
 }
 
@@ -591,6 +667,48 @@ pub(crate) struct ServedSubscription {
     /// The relayed module error body, set when the module ended with an Error
     /// frame and sent only if `module_error` is the reason that wins.
     module_error: StdMutex<Option<Vec<u8>>>,
+    /// This subscription's place in the peer's live count in health, given
+    /// back with the reason it ended.
+    live_count: StdMutex<Option<LiveCount>>,
+}
+
+/// One open subscription counted live in the peer's health. Every opened
+/// subscription normally ends through [`SubscriptionRelay::end`], which gives
+/// the count back with its reason. Should a subscription be dropped without
+/// that, for example with a relay that was dropped without
+/// [`SubscriptionRelay::close_session`], the count is given back here as
+/// `session_closed`, so health never keeps counting a subscription that is
+/// gone.
+struct LiveCount {
+    health: Arc<HealthState>,
+    peer_key: PublicKey,
+    counted: bool,
+}
+
+impl LiveCount {
+    fn open(health: Arc<HealthState>, peer_key: PublicKey) -> Self {
+        health.subscription_opened_for_peer(peer_key);
+        Self {
+            health,
+            peer_key,
+            counted: true,
+        }
+    }
+
+    fn ended(mut self, reason: &str) {
+        self.counted = false;
+        self.health
+            .subscription_ended_for_peer(self.peer_key, reason);
+    }
+}
+
+impl Drop for LiveCount {
+    fn drop(&mut self) {
+        if self.counted {
+            self.health
+                .subscription_ended_for_peer(self.peer_key, END_SESSION_CLOSED);
+        }
+    }
 }
 
 /// One subscription's notices that are not written yet.
@@ -625,6 +743,7 @@ impl ServedSubscription {
         device_class: Option<&'static str>,
         slot: SubscriptionSlot,
         lane: Arc<dyn NoticeLane>,
+        live_count: LiveCount,
     ) -> (Arc<Self>, StopRequest) {
         let (stop, stop_rx) = oneshot::channel();
         let served = Arc::new(Self {
@@ -638,8 +757,22 @@ impl ServedSubscription {
             queue: StdMutex::new(RelayQueue::default()),
             drained: Notify::new(),
             module_error: StdMutex::new(None),
+            live_count: StdMutex::new(Some(live_count)),
         });
         (served, stop_rx)
+    }
+
+    /// Take this subscription off the peer's live count in health, counting
+    /// `reason` as how it ended. Only the first call counts.
+    fn count_ended(&self, reason: &str) {
+        let live_count = self
+            .live_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(live_count) = live_count {
+            live_count.ended(reason);
+        }
     }
 
     fn queue(&self) -> MutexGuard<'_, RelayQueue> {
@@ -690,8 +823,10 @@ impl ServedSubscription {
     }
 
     /// Wait until every notice this subscription queued has been written, or
-    /// dropped because the session closed.
-    async fn wait_drained(&self) {
+    /// dropped because the session closed. False when notices are still
+    /// waiting but none of them was written or dropped for `stall`: a slow
+    /// phone that keeps taking notices never runs into it.
+    async fn wait_drained(&self, stall: Duration) -> bool {
         loop {
             let drained = self.drained.notified();
             tokio::pin!(drained);
@@ -699,10 +834,12 @@ impl ServedSubscription {
             {
                 let queue = self.queue();
                 if queue.notices.is_empty() && queue.in_lane == 0 {
-                    return;
+                    return true;
                 }
             }
-            drained.await;
+            if tokio::time::timeout(stall, drained).await.is_err() {
+                return false;
+            }
         }
     }
 }
@@ -955,6 +1092,10 @@ impl SubscriptionRelay {
         }
         // Taken now, so a subscribe refused by a later check still costs a
         // token; whether one was there is answered at the limits check.
+        // The session's own peer settings are the right source for the cap:
+        // its hello announced this value, and a profile reload that changes
+        // it is not applied to a running daemon (it reports the profile as
+        // needing a restart), so no newer value exists to read.
         let max_subscriptions = self.peer.max_subscriptions;
         let has_token = self
             .limits
@@ -1045,10 +1186,11 @@ impl SubscriptionRelay {
         } = admitted;
         let subscribed = {
             let _opening = slot.route_lock.read().await;
-            self.routes.subscribe(&module, request).await
+            let device_class = self.authority.device_class();
+            self.routes.subscribe(&module, request, device_class).await
         };
-        let mut watch = match subscribed {
-            Ok(watch) => watch,
+        let (mut watch, device_class) = match subscribed {
+            Ok(subscribed) => subscribed,
             Err(error) => {
                 tracing::info!(target: "subscription",
                     "module {module} did not accept subscription {id} from peer {}: {error}",
@@ -1080,7 +1222,6 @@ impl SubscriptionRelay {
             }
             return;
         }
-        let device_class = self.authority.device_class();
         if !self.begin_opening(id) {
             watch.unsubscribe();
             drop(watch);
@@ -1096,16 +1237,17 @@ impl SubscriptionRelay {
         self.audit(id, &module, &op, DECISION_OPENED, None, None)
             .await;
         // Counted before `open` is queued, so health never shows fewer live
-        // subscriptions than the peer has been told about. Every opened
-        // subscription reaches `finish`, which takes it off the count.
-        self.health.subscription_opened(&self.peer.name);
+        // subscriptions than the peer has been told about. The count is given
+        // back when the subscription ends, or when it is dropped unended.
+        let live_count = LiveCount::open(Arc::clone(&self.health), self.peer.public_key);
         tracing::info!(target: "subscription",
             "fed subscription open peer={} module={module} op={op} id={id}",
             self.fp8()
         );
         self.wire.send(FedHeader::Open { id }, Vec::new()).await;
         let lane = self.wire.notice_lane(id);
-        let (served, stop) = ServedSubscription::new(id, module, op, device_class, slot, lane);
+        let (served, stop) =
+            ServedSubscription::new(id, module, op, device_class, slot, lane, live_count);
         let ending = {
             let mut entries = self.entries();
             match entries.remove(&id) {
@@ -1134,6 +1276,11 @@ impl SubscriptionRelay {
                 watch,
                 stop,
             );
+            // Authority changes while the audit or Open send awaited could
+            // only see Opening. Recheck after publishing Open and starting its
+            // watcher, so a watch revoked during Opening ends without waiting
+            // for a later authority change.
+            self.reevaluate().await;
         }
     }
 
@@ -1187,8 +1334,10 @@ impl SubscriptionRelay {
     /// The module side is unsubscribed and the limits released first, then
     /// the `subscription_ended` row is written and `end` is queued. For
     /// `completed` and `module_error` the `end` waits until the notices the
-    /// module sent before ending are written; any other reason discards them
-    /// before `end`. With `session_closed` no frame is written at all.
+    /// module sent before ending are written; should none of them be written
+    /// for [`DRAIN_STALL_LIMIT`], they are discarded and the subscription ends
+    /// `lagged` instead. Any other reason discards them before `end`. With
+    /// `session_closed` no frame is written at all.
     pub(crate) async fn end(&self, id: u64, reason: &str) -> bool {
         let served = {
             let mut entries = self.entries();
@@ -1213,11 +1362,21 @@ impl SubscriptionRelay {
         if !served.release().await {
             return false;
         }
-        self.health.subscription_ended(&self.peer.name, reason);
-        if drains {
-            served.wait_drained().await;
-        }
-        let duration_ms = u64::try_from(served.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let reason = if drains && !served.wait_drained(DRAIN_STALL_LIMIT).await {
+            // The session is up but never wrote the backlog. Ending without
+            // it is a `lagged` end: the phone resubscribes from its cursor
+            // and reads what it missed, and no notice follows the `end`.
+            tracing::info!(target: "subscription",
+                "notices of subscription {id} from peer {} were not written for {}s; ending it {END_LAGGED} instead of {reason}",
+                self.peer.name,
+                DRAIN_STALL_LIMIT.as_secs()
+            );
+            served.discard();
+            END_LAGGED
+        } else {
+            reason
+        };
+        served.count_ended(reason);
         let body = if reason == END_MODULE_ERROR {
             served
                 .module_error
@@ -1228,22 +1387,71 @@ impl SubscriptionRelay {
         } else {
             Vec::new()
         };
-        // As for a call's module error: the row records the error's code and a
-        // bounded prefix of its message, never the body, so an operator can see
-        // why a watch ended without the phone's help.
-        let detail = (reason == END_MODULE_ERROR)
-            .then(|| crate::forwarder::module_error_audit_detail(&body))
-            .flatten();
+        self.append_audit(self.ended_event(served, reason, &body))
+            .await;
+        self.announce_end(served, reason, body).await;
+        true
+    }
+
+    /// End many open subscriptions with one reason that discards their
+    /// backlog, together: every module side is released at once, and their
+    /// `subscription_ended` rows are written in one transaction before any
+    /// `end` is queued. Each subscription keeps the order a single end has.
+    async fn finish_all(&self, ended: Vec<Arc<ServedSubscription>>, reason: &str) {
+        debug_assert!(
+            reason != END_COMPLETED && reason != END_MODULE_ERROR,
+            "only reasons that discard the backlog end subscriptions together"
+        );
+        for served in &ended {
+            served.discard();
+        }
+        let released =
+            futures_util::future::join_all(ended.iter().map(|served| served.release())).await;
+        let ended: Vec<Arc<ServedSubscription>> = ended
+            .into_iter()
+            .zip(released)
+            .filter_map(|(served, first)| first.then_some(served))
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        let events: Vec<AuditEvent> = ended
+            .iter()
+            .map(|served| {
+                served.count_ended(reason);
+                self.ended_event(served, reason, &[])
+            })
+            .collect();
+        self.append_audits(events).await;
+        for served in &ended {
+            self.announce_end(served, reason, Vec::new()).await;
+        }
+    }
+
+    /// The `subscription_ended` row for `served`. As for a call's module
+    /// error, a `module_error` row records the error's code and a bounded
+    /// prefix of its message, never the body, so an operator can see why a
+    /// watch ended without the phone's help.
+    fn ended_event(&self, served: &ServedSubscription, reason: &str, body: &[u8]) -> AuditEvent {
+        let duration_ms = u64::try_from(served.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut event = self.audit_event(
-            id,
+            served.id,
             &served.module,
             &served.op,
             DECISION_ENDED,
             Some(reason),
             Some(duration_ms),
         );
-        event.detail = detail;
-        self.append_audit(event).await;
+        event.detail = (reason == END_MODULE_ERROR)
+            .then(|| crate::forwarder::module_error_audit_detail(body))
+            .flatten();
+        event
+    }
+
+    /// Log the end of `served` and queue its `end` frame, after its row was
+    /// written. A session that is gone gets the log line but no frame.
+    async fn announce_end(&self, served: &ServedSubscription, reason: &str, body: Vec<u8>) {
+        let id = served.id;
         tracing::info!(target: "subscription",
             "fed subscription end peer={} module={} op={} id={id} reason={reason}",
             self.fp8(),
@@ -1251,7 +1459,7 @@ impl SubscriptionRelay {
             served.op
         );
         if reason == END_SESSION_CLOSED {
-            return true;
+            return;
         }
         self.wire
             .send(
@@ -1262,7 +1470,6 @@ impl SubscriptionRelay {
                 body,
             )
             .await;
-        true
     }
 
     async fn module_ended(&self, id: u64, end: ModuleWatchEnd) {
@@ -1299,25 +1506,26 @@ impl SubscriptionRelay {
     /// A subscription still being opened ends right after its `open`; one the
     /// module has not accepted yet is refused.
     pub(crate) async fn end_all(&self, reason: &'static str) {
-        let mut open: Vec<u64> = {
+        let mut open: Vec<Arc<ServedSubscription>> = {
             let mut entries = self.entries();
             self.closing.store(true, Ordering::Release);
-            entries
-                .iter_mut()
-                .filter_map(|(id, entry)| match entry {
-                    Entry::Open(_) => Some(*id),
-                    Entry::Opening { ending } => {
-                        ending.get_or_insert(reason);
-                        None
-                    }
-                    Entry::Pending { .. } => None,
-                })
-                .collect()
+            let mut open = Vec::new();
+            entries.retain(|_, entry| match entry {
+                // Taken out now, so this end is the first trigger for each.
+                Entry::Open(served) => {
+                    open.push(Arc::clone(served));
+                    false
+                }
+                Entry::Opening { ending } => {
+                    ending.get_or_insert(reason);
+                    true
+                }
+                Entry::Pending { .. } => true,
+            });
+            open
         };
-        open.sort_unstable();
-        for id in open {
-            self.end(id, reason).await;
-        }
+        open.sort_unstable_by_key(|served| served.id);
+        self.finish_all(open, reason).await;
     }
 
     /// The session is gone: release every subscription's module side and
@@ -1334,12 +1542,16 @@ impl SubscriptionRelay {
     /// exposure or stopped being a watch. A session that is gone is left to
     /// [`SubscriptionRelay::close_session`].
     pub(crate) async fn reevaluate(&self) {
-        // Nothing to recheck; skip reading the authority at all.
-        if !self
+        let open: Vec<Arc<ServedSubscription>> = self
             .entries()
             .values()
-            .any(|entry| matches!(entry, Entry::Open(_)))
-        {
+            .filter_map(|entry| match entry {
+                Entry::Open(served) => Some(Arc::clone(served)),
+                _ => None,
+            })
+            .collect();
+        // Nothing to recheck; skip reading the authority at all.
+        if open.is_empty() {
             return;
         }
         if self.authority.session_gone() {
@@ -1348,43 +1560,45 @@ impl SubscriptionRelay {
         let snapshot = self.authority.snapshot();
         let membership_refused = self.authority.membership_refused();
         let device_class = self.authority.device_class();
-        let catalog = self.catalog.borrow().clone();
-        let mut ends: Vec<(u64, &'static str)> = self
-            .entries()
-            .iter()
-            .filter_map(|(id, entry)| {
-                let Entry::Open(served) = entry else {
-                    return None;
-                };
-                if !snapshot.effective_verified
-                    || membership_refused
-                    || device_class != served.device_class
-                {
-                    return Some((*id, END_REVOKED));
-                }
-                let still_watch = match catalog.as_ref() {
-                    // A module missing from the catalog has gone away, and
-                    // its own end reports that; only a listed operation that
-                    // is no longer a watch ends the subscription here.
-                    Some(Ok(catalog)) => catalog
-                        .modules
-                        .iter()
-                        .find(|local| local.module_id == served.module)
-                        .is_none_or(|local| local.is_watch_operation(&served.op)),
-                    _ => true,
-                };
-                let exposed = !snapshot.exposure_indeterminate
-                    && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&served.op.as_str())
-                    && self.peer.exposes_operation(
-                        &served.module,
-                        &served.op,
-                        true,
-                        &snapshot.static_expose,
-                        snapshot.org_grant_exposure.as_deref(),
-                    );
-                (!exposed || !still_watch).then_some((*id, END_NOT_EXPOSED))
-            })
-            .collect();
+        // The catalog is borrowed only while deciding, with no other lock held
+        // and no await. A subscription that ended meanwhile is skipped by
+        // `end`, and one that opened after the list was taken rechecks for
+        // itself once it is open.
+        let mut ends: Vec<(u64, &'static str)> = {
+            let catalog = self.catalog.borrow();
+            open.iter()
+                .filter_map(|served| {
+                    let id = served.id;
+                    if !snapshot.effective_verified
+                        || membership_refused
+                        || device_class != served.device_class
+                    {
+                        return Some((id, END_REVOKED));
+                    }
+                    let still_watch = match catalog.as_ref() {
+                        // A module missing from the catalog has gone away, and
+                        // its own end reports that; only a listed operation
+                        // that is no longer a watch ends the subscription here.
+                        Some(Ok(catalog)) => catalog
+                            .modules
+                            .iter()
+                            .find(|local| local.module_id == served.module)
+                            .is_none_or(|local| local.is_watch_operation(&served.op)),
+                        _ => true,
+                    };
+                    let exposed = !snapshot.exposure_indeterminate
+                        && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&served.op.as_str())
+                        && self.peer.exposes_operation(
+                            &served.module,
+                            &served.op,
+                            true,
+                            &snapshot.static_expose,
+                            snapshot.org_grant_exposure.as_deref(),
+                        );
+                    (!exposed || !still_watch).then_some((id, END_NOT_EXPOSED))
+                })
+                .collect()
+        };
         ends.sort_unstable();
         for (id, reason) in ends {
             self.end(id, reason).await;
@@ -1594,8 +1808,18 @@ impl SubscriptionRelay {
     }
 
     async fn append_audit(&self, event: AuditEvent) {
+        self.append_audits(vec![event]).await;
+    }
+
+    /// Append rows in order. More than one goes in a single transaction.
+    async fn append_audits(&self, events: Vec<AuditEvent>) {
         let store = Arc::clone(&self.store);
-        match tokio::task::spawn_blocking(move || store.append_audit(&event)).await {
+        let appended = tokio::task::spawn_blocking(move || match events.as_slice() {
+            [event] => store.append_audit(event),
+            events => store.append_audit_batch(events),
+        })
+        .await;
+        match appended {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::error!(target: "subscription", "subscription audit append failed: {error}")
@@ -1848,7 +2072,8 @@ pub(crate) mod test_support {
             &self,
             module: &str,
             request: Vec<u8>,
-        ) -> Result<Box<dyn ModuleWatch>, String> {
+            device_class: Option<&'static str>,
+        ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
             self.requests
                 .lock()
                 .unwrap()
@@ -1872,12 +2097,15 @@ pub(crate) mod test_support {
                 end: StdMutex::new(Some(end)),
             });
             self.watches.lock().unwrap().push(Arc::clone(&probe));
-            Ok(Box::new(ScriptedWatch {
-                unsubscribed: Arc::clone(&probe.unsubscribed),
-                notices: notices_rx,
-                taken,
-                end: Some(ended),
-            }))
+            Ok((
+                Box::new(ScriptedWatch {
+                    unsubscribed: Arc::clone(&probe.unsubscribed),
+                    notices: notices_rx,
+                    taken,
+                    end: Some(ended),
+                }),
+                device_class,
+            ))
         }
 
         async fn close_route(&self, module: &str) {
@@ -1890,10 +2118,10 @@ pub(crate) mod test_support {
     /// path's final-start fence: any authority change fails it, as does an
     /// operation that is no longer exposed.
     pub(crate) struct ScriptedAuthority {
-        current: StdMutex<DispatchAuthoritySnapshot>,
+        pub(super) current: StdMutex<DispatchAuthoritySnapshot>,
         gate_open: AtomicBool,
         membership_refused: AtomicBool,
-        device_class: StdMutex<Option<&'static str>>,
+        pub(super) device_class: StdMutex<Option<&'static str>>,
         session_gone: AtomicBool,
         changed: Notify,
     }
@@ -2006,6 +2234,12 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    mod authority_fences {
+        include!("subscription_authority_tests.rs");
+    }
+    mod upkeep {
+        include!("subscription_upkeep_tests.rs");
+    }
     use super::test_support::{ScriptedAuthority, ScriptedRoutes};
     use super::*;
     use crate::subc::LocalCatalog;
@@ -2290,7 +2524,7 @@ mod tests {
             let drain = ServingDrain::new();
             let (catalog, catalog_rx) = watch::channel(local);
             let health = Arc::new(HealthState::default());
-            health.set(&peer.name, "established");
+            health.set_for_peer(peer.public_key, &peer.name, "established");
             let relay = SubscriptionRelay::new(RelayParts {
                 peer: Arc::clone(&peer),
                 incarnation: INCARNATION.to_string(),
@@ -4067,8 +4301,11 @@ mod tests {
             ]
         );
         assert_eq!(fixture.health_counts(), (1, 1, 0));
-        fixture.health.set(&fixture.peer.name, "dialing");
-        fixture.health.set_dormant(
+        fixture
+            .health
+            .set_for_peer(fixture.peer.public_key, &fixture.peer.name, "dialing");
+        fixture.health.set_dormant_for_peer(
+            fixture.peer.public_key,
             &fixture.peer.name,
             std::time::Instant::now() + Duration::from_secs(60),
         );
@@ -4107,7 +4344,11 @@ mod tests {
             ]
         );
         assert_eq!(fixture.health_counts(), (0, 0, 1));
-        fixture.health.set(&fixture.peer.name, "closed:transport");
+        fixture.health.set_for_peer(
+            fixture.peer.public_key,
+            &fixture.peer.name,
+            "closed:transport",
+        );
         assert_eq!(fixture.health_counts(), (0, 0, 1));
         assert_eq!(
             fixture.log_lines(mark),
@@ -4197,7 +4438,7 @@ mod tests {
                 Arc::new(|| {
                     BindIdentity::new(
                         PathBuf::from("/a"),
-                        "fed".to_string(),
+                        "fed-phone:peer".to_string(),
                         format!("s{WATCH_ROUTE_SESSION_SUFFIX}"),
                     )
                 }),
@@ -4206,7 +4447,7 @@ mod tests {
             let (catalog, catalog_rx) =
                 watch::channel(quota_catalog(WireConcurrency::ModuleManaged));
             let health = Arc::new(HealthState::default());
-            health.set(&peer.name, "established");
+            health.set_for_peer(peer.public_key, &peer.name, "established");
             let relay = SubscriptionRelay::new(RelayParts {
                 peer,
                 incarnation: INCARNATION.to_string(),

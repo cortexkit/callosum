@@ -27,7 +27,7 @@ run_gate clippy cargo clippy --locked --workspace --all-targets -- -D warnings |
 run_gate test cargo test --locked --workspace || :
 # Catalogue validation lists test names with cargo; run it after tests so those
 # executables are already built instead of making a separate cold build first.
-run_gate mutation-catalogue ckdev-mutate check || :
+run_gate mutation-catalogue ckdev-mutate --catalogue mutations.d check --strict || :
 wait "$scans_pid" || { touch "$log_dir/scans.failed"; }
 if [[ "${1:-}" == --e2e ]]; then
     if [[ "${CALLOSUM_IN_JOB:-}" == 1 ]]; then

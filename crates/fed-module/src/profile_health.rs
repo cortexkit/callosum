@@ -1,21 +1,45 @@
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use fed_core::{identity::PublicKey, profile::Profile};
+use fed_core::{
+    identity::PublicKey,
+    profile::{BindIdentityConfig, Peer, Profile, RendezvousConfig},
+};
 
 use crate::runtime::ExposureApplier;
 const PROFILE_DIGEST_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The `profile.status` value in the health.check metrics payload. The ck
+/// terminal app reads these strings, so a new value is a local API change
+/// that `docs/push-wire.md` (local device inventory) must describe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ProfileHealthStatus {
     Current,
     Drifted,
     Unreadable,
+    /// The file parsed and differs from the running profile only in parts
+    /// that reload live (exposure, peers added or removed), but the live
+    /// exposure applier has not accepted it yet. The running exposure is
+    /// still the last accepted profile; `error` says why the edit waits.
+    Deferred,
+}
+
+impl ProfileHealthStatus {
+    /// True when the running daemon is not serving what the profile file says.
+    /// Exhaustive on purpose: a new status must decide here whether it marks
+    /// callosum degraded.
+    pub(crate) fn degrades_health(self) -> bool {
+        match self {
+            Self::Current => false,
+            Self::Drifted | Self::Unreadable | Self::Deferred => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -55,15 +79,36 @@ impl ProfileHealthReport {
             error: Some(error),
         }
     }
+
+    fn deferred(error: String) -> Self {
+        Self {
+            status: ProfileHealthStatus::Deferred,
+            last_changed_unix_ms: None,
+            restart_required: false,
+            error: Some(error),
+        }
+    }
 }
 
-struct CachedProfileHealth {
-    checked_at: Option<Instant>,
+/// What health reads see. Its lock is held only to copy values in or out,
+/// never across a file read or an exposure apply, so a health read does not
+/// wait for a peer to acknowledge a profile withdrawal.
+struct PublishedProfileHealth {
     report: ProfileHealthReport,
+    /// Expose profile summaries of `ReconcileState::baseline`.
+    expose_profiles: Vec<(String, usize, usize)>,
+}
+
+/// State only reconciliation reads and writes. Its lock is held across the
+/// file read, the parse and the exposure apply, so two reconciliations never
+/// interleave, but health reads never take it.
+struct ReconcileState {
+    checked_at: Option<Instant>,
     baseline_bytes: Vec<u8>,
+    /// The last profile the live applier accepted (or the boot profile).
     baseline: Profile,
+    /// Latched when an apply reported that only a restart can recover.
     fatal: bool,
-    applier: Option<Arc<dyn ExposureApplier>>,
 }
 
 pub(crate) struct ProfileHealthGauge {
@@ -82,9 +127,35 @@ struct ReconcileControl {
 struct ProfileHealthState {
     path: PathBuf,
     own_public_key: PublicKey,
-    cached: Mutex<CachedProfileHealth>,
+    reconcile: Mutex<ReconcileState>,
+    published: Mutex<PublishedProfileHealth>,
+    applier: Mutex<Option<Arc<dyn ExposureApplier>>>,
 }
 
+/// Runs when the reconciliation thread exits for any reason. If it exits by
+/// unwinding, nothing would ever complete a pending `reconcile_now` request,
+/// so mark the loop stopped and wake every waiter, and make health say that
+/// profile edits are no longer being applied.
+struct ReconcileWorkerExit {
+    state: Arc<ProfileHealthState>,
+    control: Arc<(Mutex<ReconcileControl>, Condvar)>,
+}
+
+impl Drop for ReconcileWorkerExit {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut report = ProfileHealthReport::deferred(
+                "profile reconciliation stopped after a panic; profile edits are not applied"
+                    .into(),
+            );
+            report.restart_required = true;
+            self.state.lock_published().report = report;
+        }
+        let (control, wake) = &*self.control;
+        control.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        wake.notify_all();
+    }
+}
 fn log_unused(profile: &Profile) {
     static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let mut logged = LOGGED
@@ -106,31 +177,142 @@ fn log_unused(profile: &Profile) {
 // Peer additions and removals can be reconciled live. For identities present in
 // both profiles, only exposure may change: sessions capture the other settings.
 fn same_non_exposure(baseline: &Profile, candidate: &Profile) -> bool {
-    let mut left = baseline.clone();
-    let mut right = candidate.clone();
-    left.peers.retain(|peer| {
-        candidate
-            .peers
+    NonExposure::of(baseline, candidate) == NonExposure::of(candidate, baseline)
+}
+
+/// Every profile setting a running session captures, compared field by field.
+/// The constructors destructure each fed-core struct without `..`, so adding a
+/// field there fails to compile here until someone decides whether the new
+/// setting reloads live (leave it out) or needs a restart (add it).
+#[derive(PartialEq)]
+struct NonExposure<'a> {
+    device_key_path: &'a Path,
+    listen_addr: Option<&'a str>,
+    mdns_advertise: bool,
+    wan_port_mapping: bool,
+    rendezvous: Option<RendezvousSettings<'a>>,
+    audit_retention_ms: u64,
+    audit_max_rows: u64,
+    /// Only peers present in both profiles, ordered by key.
+    shared_peers: Vec<PeerSettings<'a>>,
+}
+
+#[derive(PartialEq)]
+struct RendezvousSettings<'a> {
+    account: bool,
+    control_url: &'a str,
+    relay_base_url: &'a str,
+    allow_insecure_relay: bool,
+    device_token_path: &'a Path,
+}
+
+#[derive(PartialEq)]
+struct PeerSettings<'a> {
+    public_key: PublicKey,
+    name: &'a str,
+    address: Option<&'a str>,
+    session: &'a str,
+    max_body_bytes: u64,
+    max_in_flight: u64,
+    max_subscriptions: u64,
+    keepalive_interval_ms: u64,
+    default_deadline_ms: u64,
+    ledger_retention_grace_ms: u64,
+    max_ledger_rows_per_peer: u64,
+    max_ledger_bytes_per_peer: u64,
+    ledger_dispatch_max_ms: u64,
+    reconnect_grace_ms: u64,
+}
+
+impl<'a> NonExposure<'a> {
+    /// `profile`'s settings, keeping only the peers `other` also names.
+    fn of(profile: &'a Profile, other: &Profile) -> Self {
+        let Profile {
+            device_key_path,
+            listen_addr,
+            mdns_advertise,
+            wan_port_mapping,
+            rendezvous,
+            audit_retention_ms,
+            audit_max_rows,
+            peers,
+            expose_profiles: _,
+        } = profile;
+        let mut shared_peers = peers
             .iter()
-            .any(|p| p.public_key == peer.public_key)
-    });
-    right.peers.retain(|peer| {
-        baseline
-            .peers
-            .iter()
-            .any(|p| p.public_key == peer.public_key)
-    });
-    for profile in [&mut left, &mut right] {
-        profile.expose_profiles.clear();
-        for peer in &mut profile.peers {
-            peer.expose.clear();
-            peer.expose_profile = None;
+            .filter(|peer| other.peers.iter().any(|p| p.public_key == peer.public_key))
+            .map(PeerSettings::of)
+            .collect::<Vec<_>>();
+        shared_peers.sort_by_key(|peer| peer.public_key);
+        Self {
+            device_key_path,
+            listen_addr: listen_addr.as_deref(),
+            mdns_advertise: *mdns_advertise,
+            wan_port_mapping: *wan_port_mapping,
+            rendezvous: rendezvous.as_ref().map(RendezvousSettings::of),
+            audit_retention_ms: *audit_retention_ms,
+            audit_max_rows: *audit_max_rows,
+            shared_peers,
         }
-        profile
-            .peers
-            .sort_by_key(|peer| peer.public_key.fingerprint());
     }
-    format!("{left:?}") == format!("{right:?}")
+}
+
+impl<'a> RendezvousSettings<'a> {
+    fn of(config: &'a RendezvousConfig) -> Self {
+        let RendezvousConfig {
+            account,
+            control_url,
+            relay_base_url,
+            allow_insecure_relay,
+            device_token_path,
+        } = config;
+        Self {
+            account: *account,
+            control_url,
+            relay_base_url,
+            allow_insecure_relay: *allow_insecure_relay,
+            device_token_path,
+        }
+    }
+}
+
+impl<'a> PeerSettings<'a> {
+    fn of(peer: &'a Peer) -> Self {
+        let Peer {
+            name,
+            public_key,
+            address,
+            expose_profile: _,
+            expose: _,
+            bind_identity: BindIdentityConfig { session },
+            max_body_bytes,
+            max_in_flight,
+            max_subscriptions,
+            keepalive_interval_ms,
+            default_deadline_ms,
+            ledger_retention_grace_ms,
+            max_ledger_rows_per_peer,
+            max_ledger_bytes_per_peer,
+            ledger_dispatch_max_ms,
+            reconnect_grace_ms,
+        } = peer;
+        Self {
+            public_key: *public_key,
+            name,
+            address: address.as_deref(),
+            session,
+            max_body_bytes: *max_body_bytes,
+            max_in_flight: *max_in_flight,
+            max_subscriptions: *max_subscriptions,
+            keepalive_interval_ms: *keepalive_interval_ms,
+            default_deadline_ms: *default_deadline_ms,
+            ledger_retention_grace_ms: *ledger_retention_grace_ms,
+            max_ledger_rows_per_peer: *max_ledger_rows_per_peer,
+            max_ledger_bytes_per_peer: *max_ledger_bytes_per_peer,
+            ledger_dispatch_max_ms: *ledger_dispatch_max_ms,
+            reconnect_grace_ms: *reconnect_grace_ms,
+        }
+    }
 }
 
 /// Each expose profile as (name, operation count, peers using it), sorted by name.
@@ -162,6 +344,10 @@ impl ProfileHealthGauge {
         let worker = std::thread::Builder::new()
             .name("profile-reconcile".into())
             .spawn(move || {
+                let _exit = ReconcileWorkerExit {
+                    state: Arc::clone(&worker_state),
+                    control: Arc::clone(&worker_stop),
+                };
                 let (stopped, wake) = &*worker_stop;
                 loop {
                     let guard = stopped.lock().unwrap_or_else(|p| p.into_inner());
@@ -177,11 +363,7 @@ impl ProfileHealthGauge {
                     let forced = ticket != guard.completed;
                     drop(guard);
                     if forced {
-                        worker_state
-                            .cached
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .checked_at = None;
+                        worker_state.lock_reconcile().checked_at = None;
                     }
                     worker_state.check_at(Instant::now());
                     let mut guard = stopped.lock().unwrap_or_else(|p| p.into_inner());
@@ -198,7 +380,7 @@ impl ProfileHealthGauge {
         gauge.reconcile_now();
         #[cfg(test)]
         {
-            gauge.state.cached.lock().unwrap().checked_at = None;
+            gauge.state.lock_reconcile().checked_at = None;
         }
         gauge
     }
@@ -209,17 +391,11 @@ impl ProfileHealthGauge {
 
     /// Project profiles from the last profile accepted by the live applier.
     pub(crate) fn expose_profiles(&self) -> Vec<(String, usize, usize)> {
-        let cached = self.state.cached.lock().unwrap_or_else(|p| p.into_inner());
-        expose_profile_summaries(&cached.baseline)
+        self.state.lock_published().expose_profiles.clone()
     }
 
     pub(crate) fn check(&self) -> ProfileHealthReport {
-        self.state
-            .cached
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .report
-            .clone()
+        self.state.lock_published().report.clone()
     }
 
     // Startup and deterministic tests use the same owned worker as periodic
@@ -248,7 +424,10 @@ impl Drop for ProfileHealthGauge {
     fn drop(&mut self) {
         let (stopped, wake) = &*self.stop;
         stopped.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
-        wake.notify_one();
+        // The worker and `reconcile_now` callers wait on the same condvar, so
+        // waking only one of them could leave the worker asleep for a whole
+        // check interval while this join waits.
+        wake.notify_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -266,94 +445,139 @@ impl ProfileHealthState {
         Self {
             path,
             own_public_key,
-            cached: Mutex::new(CachedProfileHealth {
-                checked_at: None,
+            published: Mutex::new(PublishedProfileHealth {
                 report: ProfileHealthReport::current(),
+                expose_profiles: expose_profile_summaries(&baseline),
+            }),
+            reconcile: Mutex::new(ReconcileState {
+                checked_at: None,
                 baseline_bytes: boot_bytes.to_vec(),
                 baseline,
                 fatal: false,
-                applier: None,
             }),
+            applier: Mutex::new(None),
         }
     }
 
     pub(crate) fn install_applier(&self, applier: Arc<dyn ExposureApplier>) {
-        self.cached
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .applier = Some(applier);
+        *self.applier.lock().unwrap_or_else(|p| p.into_inner()) = Some(applier);
+    }
+
+    fn lock_published(&self) -> std::sync::MutexGuard<'_, PublishedProfileHealth> {
+        self.published.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_reconcile(&self) -> std::sync::MutexGuard<'_, ReconcileState> {
+        self.reconcile.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn check_at(&self, now: Instant) -> ProfileHealthReport {
-        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
-        if cached.checked_at.is_some_and(|checked_at| {
+        let mut state = self.lock_reconcile();
+        if state.checked_at.is_some_and(|checked_at| {
             now.saturating_duration_since(checked_at) < PROFILE_DIGEST_CHECK_INTERVAL
         }) {
-            return cached.report.clone();
+            return self.lock_published().report.clone();
         }
-        let mut report = match std::fs::read(&self.path) {
-            Err(error) => ProfileHealthReport::unreadable(format!(
-                "could not read profile '{}': {error}",
-                self.path.display()
-            )),
-            Ok(bytes) if bytes == cached.baseline_bytes && !cached.fatal => {
-                ProfileHealthReport::current()
-            }
-            Ok(bytes) => match std::str::from_utf8(&bytes)
-                .map_err(|e| e.to_string())
-                .and_then(|text| {
-                    Profile::parse(text, self.own_public_key).map_err(|e| e.to_string())
-                }) {
-                Err(error) => ProfileHealthReport::unreadable(format!(
-                    "could not parse profile '{}': {error}",
-                    self.path.display()
-                )),
-                Ok(profile) if !same_non_exposure(&cached.baseline, &profile) => {
-                    ProfileHealthReport::drifted(
-                        std::fs::metadata(&self.path)
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(unix_time_ms),
-                    )
-                }
-                Ok(profile) => {
-                    log_unused(&profile);
-                    if cached.fatal {
-                        ProfileHealthReport::unreadable(
-                            "exposure apply deferred: authority generation exhausted".into(),
-                        )
-                    } else if let Some(applier) = &cached.applier {
-                        match applier.apply(&profile) {
-                            Ok(()) => {
-                                cached.baseline_bytes = bytes;
-                                cached.baseline = profile;
-                                ProfileHealthReport::current()
-                            }
-                            Err((blocked, fatal)) => {
-                                cached.fatal |= fatal;
-                                ProfileHealthReport::unreadable(format!(
-                                    "exposure apply deferred: {}",
-                                    blocked.join(", ")
-                                ))
-                            }
-                        }
-                    } else {
-                        ProfileHealthReport::unreadable(
-                            "exposure apply deferred: applier not installed".into(),
-                        )
-                    }
-                }
-            },
-        };
-        report.restart_required |= cached.fatal;
-        cached.checked_at = Some(now);
-        cached.report = report.clone();
+        let mut report = self.evaluate(&mut state);
+        report.restart_required |= state.fatal;
+        state.checked_at = Some(now);
+        let expose_profiles = expose_profile_summaries(&state.baseline);
+        let mut published = self.lock_published();
+        published.report = report.clone();
+        published.expose_profiles = expose_profiles;
         report
     }
+
+    /// Reads, parses and (when only live-reloadable parts changed) applies the
+    /// profile file. Runs under the reconcile lock only.
+    fn evaluate(&self, state: &mut ReconcileState) -> ProfileHealthReport {
+        let bytes = match std::fs::read(&self.path) {
+            Err(error) => {
+                return ProfileHealthReport::unreadable(format!(
+                    "could not read profile '{}': {error}",
+                    self.path.display()
+                ))
+            }
+            Ok(bytes) => bytes,
+        };
+        if bytes == state.baseline_bytes && !state.fatal {
+            return ProfileHealthReport::current();
+        }
+        let profile = match std::str::from_utf8(&bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|text| Profile::parse(text, self.own_public_key).map_err(|e| e.to_string()))
+        {
+            Err(error) => {
+                return ProfileHealthReport::unreadable(format!(
+                    "could not parse profile '{}': {error}",
+                    self.path.display()
+                ))
+            }
+            Ok(profile) => profile,
+        };
+        if !same_non_exposure(&state.baseline, &profile) {
+            return ProfileHealthReport::drifted(
+                std::fs::metadata(&self.path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(unix_time_ms),
+            );
+        }
+        log_unused(&profile);
+        if state.fatal {
+            return ProfileHealthReport::deferred(
+                "exposure apply deferred: authority generation exhausted".into(),
+            );
+        }
+        let applier = self
+            .applier
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(applier) = applier else {
+            return ProfileHealthReport::deferred(
+                "exposure apply deferred: applier not installed".into(),
+            );
+        };
+        // A panicking apply must not end reconciliation: the worker would
+        // die and every later `reconcile_now` caller would wait forever. The
+        // baseline is untouched until apply returns, so it stays consistent.
+        match catch_unwind(AssertUnwindSafe(|| applier.apply(&profile))) {
+            Ok(Ok(())) => {
+                state.baseline_bytes = bytes;
+                state.baseline = profile;
+                ProfileHealthReport::current()
+            }
+            Ok(Err((blocked, fatal))) => {
+                state.fatal |= fatal;
+                ProfileHealthReport::deferred(format!(
+                    "exposure apply deferred: {}",
+                    blocked.join(", ")
+                ))
+            }
+            Err(panic) => ProfileHealthReport::deferred(format!(
+                "exposure apply deferred: apply panicked: {}",
+                panic_message(panic.as_ref())
+            )),
+        }
+    }
 }
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
 fn unix_time_ms(time: SystemTime) -> Option<u64> {
     u64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
+
+#[cfg(test)]
+#[path = "profile_health_lock_tests.rs"]
+mod lock_tests;
 
 #[cfg(test)]
 mod tests {
@@ -434,7 +658,7 @@ mod tests {
         assert!(parse_error.error.unwrap().contains("claustrum"));
         std::fs::write(&path, edited).unwrap();
         let deferred = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 2);
-        assert_eq!(deferred.status, ProfileHealthStatus::Unreadable);
+        assert_eq!(deferred.status, ProfileHealthStatus::Deferred);
         assert!(!deferred.restart_required);
         assert!(deferred
             .error
@@ -496,11 +720,13 @@ mod tests {
         assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
         std::fs::write(&path, edited).unwrap();
         let fatal = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL);
-        assert_eq!(fatal.status, ProfileHealthStatus::Unreadable);
+        assert_eq!(fatal.status, ProfileHealthStatus::Deferred);
+        assert!(fatal.restart_required);
         assert!(fatal.error.unwrap().contains("exhausted-peer"));
         std::fs::write(&path, boot).unwrap();
         let restored = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 2);
-        assert_eq!(restored.status, ProfileHealthStatus::Unreadable);
+        assert_eq!(restored.status, ProfileHealthStatus::Deferred);
+        assert!(restored.restart_required);
         assert!(restored
             .error
             .unwrap()

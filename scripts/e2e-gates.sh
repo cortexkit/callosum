@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Linux job entrypoint; submit from the Mac with scripts/e2e-remote.sh.
-# Run one Cargo test command at a time: the rigs share a daemon build. Concurrent
-# origin conformance suites have timed out under load despite isolated ports;
-# run each suite separately rather than raising test concurrency.
+# Suites run concurrently (CALLOSUM_E2E_PARALLEL, default 4): each rig binds a
+# port-0 listener, keeps its directories on tmpfs, and shares only the
+# process-safe daemon build cache. Submit with enough vCPUs for that many rigs.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 source scripts/lib/gates.sh
@@ -34,13 +34,25 @@ if [[ -n "$rig_tmp" ]]; then
     export TMPDIR="$rig_tmp"
     echo "test gates TMPDIR: $rig_tmp (tmpfs)"
 fi
-run_gate two-daemon cargo test --locked -p fed-module --test it -- --ignored two_daemon_e2e:: || :
-run_gate identity-read cargo test --locked -p fed-module --test identity_read_e2e -- --ignored || :
+# Suites are independent (port-0 rigs, per-rig XDG dirs on tmpfs, a
+# process-safe daemon build cache), so run them concurrently. Build the test
+# binary first so the concurrent cargo invocations only take the lock briefly.
+parallel="${CALLOSUM_E2E_PARALLEL:-4}"
+run_gate it-build cargo test --locked -p fed-module --test it --test identity_read_e2e --no-run || :
+running=0
+spawn() {
+    if ((running >= parallel)); then wait -n; running=$((running - 1)); fi
+    ( run_gate "$@" ) &
+    running=$((running + 1))
+}
+spawn two-daemon cargo test --locked -p fed-module --test it -- --ignored two_daemon_e2e::
+spawn identity-read cargo test --locked -p fed-module --test identity_read_e2e -- --ignored
 for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
     fed_wire_conformance_surface fed_wire_conformance_dedup \
     fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class rig_ports qr_pairing \
     fed_wire_conformance_origin_smoke fed_wire_conformance_origin_14 \
     fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c; do
-    run_gate "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::" || :
+    spawn "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::"
 done
+wait
 finish_gates
