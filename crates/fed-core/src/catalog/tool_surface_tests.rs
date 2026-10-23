@@ -45,12 +45,13 @@ fn module_without_concurrency(management: bool) -> LocalModule {
             config_schema: json!({}),
         }),
         management_concurrency: WireConcurrency::Serial,
+        operation_payload: Default::default(),
         operation_delivery: Default::default(),
     }
 }
 
 fn snapshot(local: &[LocalModule], peer: &Peer) -> Value {
-    build_snapshot_with_exposure(local, peer, true, &peer.expose, None, true, false)
+    build_snapshot_with_exposure(local, peer, true, &peer.expose, None, true, false, false)
 }
 
 #[test]

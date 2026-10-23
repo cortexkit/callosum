@@ -148,6 +148,35 @@ pub struct LocalModule {
     /// Open delivery vocabulary keyed by management operation name. Missing
     /// entries are unary; unknown values are retained but are not subscribable.
     pub operation_delivery: BTreeMap<String, String>,
+    /// Raw-payload limits (`max_bytes`) keyed by management operation name,
+    /// from the module's `operation_payload` declaration. Only an entry that
+    /// [`LocalModule::payload_max_bytes`] accepts is ever used.
+    pub operation_payload: BTreeMap<String, u64>,
+}
+
+/// The largest `max_bytes` a module may declare for one operation (8 MiB),
+/// subc-protocol's `framed_body::MAX_DECLARED_PAYLOAD_BYTES`. fed-core has no
+/// subc dependency, so fed-module's tests pin the two values equal.
+pub const MAX_DECLARED_PAYLOAD_BYTES: u64 = 8_388_608;
+
+impl LocalModule {
+    /// The payload limit of `op`, when it accepts framed calls: a declared
+    /// management operation that is not a watch, with a limit from 1 byte to
+    /// [`MAX_DECLARED_PAYLOAD_BYTES`]. The daemon validates declarations at
+    /// HELLO; one that slips through anyway counts as no declaration.
+    pub fn payload_max_bytes(&self, op: &str) -> Option<u64> {
+        let max_bytes = *self.operation_payload.get(op)?;
+        let declared_operation = self.management.as_ref().is_some_and(|surface| {
+            surface
+                .operations
+                .iter()
+                .any(|operation| operation.name == op)
+        });
+        ((1..=MAX_DECLARED_PAYLOAD_BYTES).contains(&max_bytes)
+            && declared_operation
+            && !self.is_watch_operation(op))
+        .then_some(max_bytes)
+    }
 }
 
 impl LocalModule {
@@ -179,7 +208,12 @@ pub struct LocalTool {
 /// optional org-grant authority as inbound authorization. Modules with zero
 /// exposed tools AND zero exposed operations are absent entirely.
 /// `management` is omitted without `mgmt-v1`; watch queries are omitted
-/// without negotiated `subscribe-v1`.
+/// without negotiated `subscribe-v1`. An operation's `payload` declaration is
+/// shown only with negotiated `framed-calls-v1`, so every other session gets
+/// the same bytes as before payload declarations existed.
+// Each flag is one negotiated feature of the session; they stay separate
+// arguments so a call site names exactly which features it passes.
+#[allow(clippy::too_many_arguments)]
 pub fn build_snapshot_with_exposure(
     local: &[LocalModule],
     peer: &Peer,
@@ -188,6 +222,7 @@ pub fn build_snapshot_with_exposure(
     org_grant_exposure: Option<&[ExposeEntry]>,
     peer_mgmt_v1: bool,
     peer_subscribe_v1: bool,
+    peer_framed_calls_v1: bool,
 ) -> Value {
     let exposed_modules = peer.exposed_modules(verified, static_expose, org_grant_exposure);
     let mut modules = Vec::new();
@@ -253,6 +288,11 @@ pub fn build_snapshot_with_exposure(
                         });
                         if module.is_watch_operation(&op.name) {
                             operation["delivery"] = json!("watch");
+                        }
+                        if peer_framed_calls_v1 {
+                            if let Some(max_bytes) = module.payload_max_bytes(&op.name) {
+                                operation["payload"] = json!({ "max_bytes": max_bytes });
+                            }
                         }
                         operation
                     })
@@ -556,6 +596,7 @@ mod tests {
             None,
             peer_mgmt_v1,
             peer_subscribe_v1,
+            false,
         )
     }
 
@@ -564,6 +605,7 @@ mod tests {
             LocalModule {
                 module_id: "stub".into(),
                 management_concurrency: WireConcurrency::Serial,
+                operation_payload: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "1.0.0".into(),
                 concurrency: Some(WireConcurrency::StatelessParallel),
@@ -598,6 +640,7 @@ mod tests {
             LocalModule {
                 module_id: "aft".into(),
                 management_concurrency: WireConcurrency::Serial,
+                operation_payload: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "0.39.2".into(),
                 concurrency: Some(WireConcurrency::ModuleManaged),
@@ -612,6 +655,7 @@ mod tests {
             LocalModule {
                 module_id: "quota".into(),
                 management_concurrency: WireConcurrency::Serial,
+                operation_payload: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "2.0.0".into(),
                 concurrency: None,
@@ -673,6 +717,7 @@ mod tests {
             Some(&org_grant_exposure),
             true,
             false,
+            false,
         );
         let modules = snapshot["modules"].as_array().unwrap();
 
@@ -694,16 +739,32 @@ mod tests {
     #[test]
     fn explicit_static_exposure_overrides_boot_peer_for_catalog() {
         let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
-        let empty =
-            build_snapshot_with_exposure(&local_catalog(), &peer, true, &[], None, true, false);
+        let empty = build_snapshot_with_exposure(
+            &local_catalog(),
+            &peer,
+            true,
+            &[],
+            None,
+            true,
+            false,
+            false,
+        );
         assert!(empty["modules"].as_array().unwrap().is_empty());
         let peer = peer_with_expose(&[]);
         let live = [ExposeEntry::Tool {
             module: "stub".into(),
             tool: "stub_echo".into(),
         }];
-        let snapshot =
-            build_snapshot_with_exposure(&local_catalog(), &peer, true, &live, None, true, false);
+        let snapshot = build_snapshot_with_exposure(
+            &local_catalog(),
+            &peer,
+            true,
+            &live,
+            None,
+            true,
+            false,
+            false,
+        );
         assert_eq!(snapshot["modules"][0]["tools"][0]["name"], "stub_echo");
     }
 
@@ -886,6 +947,94 @@ mod tests {
                 "only a watch query may change the unary catalog bytes"
             );
         }
+    }
+
+    /// A payload declaration counts only for a declared, non-watch management
+    /// operation with a limit from 1 byte to 8 MiB; anything else reads as no
+    /// declaration, which refuses framed calls to that operation.
+    #[test]
+    fn payload_limits_need_a_declared_unary_operation_and_an_in_range_limit() {
+        let mut module = local_catalog().remove(0);
+        module.operation_payload = BTreeMap::from([
+            ("usage.get".into(), 1),
+            ("usage.reset".into(), MAX_DECLARED_PAYLOAD_BYTES),
+            ("stub_echo".into(), 10),
+            ("missing".into(), 10),
+        ]);
+        assert_eq!(module.payload_max_bytes("usage.get"), Some(1));
+        assert_eq!(
+            module.payload_max_bytes("usage.reset"),
+            Some(MAX_DECLARED_PAYLOAD_BYTES)
+        );
+        // A tool name and an undeclared name are not management operations.
+        assert_eq!(module.payload_max_bytes("stub_echo"), None);
+        assert_eq!(module.payload_max_bytes("missing"), None);
+        for out_of_range in [0, MAX_DECLARED_PAYLOAD_BYTES + 1] {
+            module
+                .operation_payload
+                .insert("usage.get".into(), out_of_range);
+            assert_eq!(
+                module.payload_max_bytes("usage.get"),
+                None,
+                "{out_of_range}"
+            );
+        }
+        module.operation_payload.insert("usage.get".into(), 4);
+        module
+            .operation_delivery
+            .insert("usage.get".into(), "watch".into());
+        assert_eq!(module.payload_max_bytes("usage.get"), None, "watch");
+    }
+
+    /// `payload` sits beside `delivery`, joined by operation name, and only a
+    /// framed-calls-v1 session sees it; every other session gets the bytes it
+    /// got before declarations existed.
+    #[test]
+    fn payload_declarations_reach_only_framed_sessions() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            r#"{ "module": "stub", "operation": "usage.reset" }"#,
+        ]);
+        let mut local = local_catalog();
+        let snapshot = |local: &[LocalModule], framed: bool| {
+            serde_json::to_vec(&build_snapshot_with_exposure(
+                local,
+                &peer,
+                true,
+                &peer.expose,
+                None,
+                true,
+                false,
+                framed,
+            ))
+            .unwrap()
+        };
+        let baseline = snapshot(&local, false);
+        assert_eq!(baseline, snapshot(&local, true), "no declarations");
+        local[0].operation_payload =
+            BTreeMap::from([("usage.reset".into(), 1_048_576), ("usage.get".into(), 0)]);
+        assert_eq!(snapshot(&local, false), baseline, "not negotiated");
+        let framed: Value = serde_json::from_slice(&snapshot(&local, true)).unwrap();
+        assert_eq!(
+            framed["modules"][0]["management"]["operations"],
+            json!([
+                {"name": "usage.get", "kind": "query"},
+                {"name": "usage.reset", "kind": "mutate", "payload": {"max_bytes": 1_048_576}}
+            ]),
+            "an invalid declaration is not shown"
+        );
+        // No management surface without mgmt-v1, whatever else is negotiated.
+        let without_mgmt = build_snapshot_with_exposure(
+            &local,
+            &peer,
+            true,
+            &peer.expose,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(without_mgmt, json!({"modules": []}));
     }
 
     #[test]

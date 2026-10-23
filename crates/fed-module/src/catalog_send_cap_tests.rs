@@ -27,6 +27,7 @@ fn snapshot_len(session: &PeerSession, catalog: &LocalCatalog) -> usize {
         authority.org_grant_exposure.as_deref(),
         session.negotiated.peer_supports_mgmt(),
         session.negotiated.peer_supports_subscriptions(),
+        session.negotiated.peer_supports_framed_calls(),
     );
     serde_json::to_vec(&body).unwrap().len()
 }

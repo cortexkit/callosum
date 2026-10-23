@@ -166,6 +166,7 @@ impl LocalDispatch for LiveCallDispatch {
         _module: &str,
         _surface: CallSurfaceKind,
         _body: Vec<u8>,
+        _framed: bool,
     ) -> DispatchOutcome {
         self.live
             .lock()

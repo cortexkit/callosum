@@ -47,6 +47,7 @@ async fn refreshed_call_authority_does_not_adopt_a_replacement_session() {
         peer_mgmt_v1: false,
         authority_snapshot,
         deadline_ms: 5_000,
+        framed: false,
         body: br#"{"name":"mutate","arguments":{}}"#.to_vec(),
     };
     let refused = forwarder

@@ -238,6 +238,7 @@ mod tests {
                     config_schema: serde_json::json!({}),
                 }),
                 management_concurrency: WireConcurrency::Serial,
+                operation_payload: Default::default(),
                 operation_delivery: [
                     ("watch".into(), "watch".into()),
                     ("mutate".into(), "watch".into()),

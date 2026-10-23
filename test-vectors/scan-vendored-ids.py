@@ -222,6 +222,121 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
         "source_path": "vectors/fed-pairing-v1/words.json",
     },
+    "test-vectors/framed-body-v1/README.md": {
+        "sha256": "1b07d1177b9393af34138f5633380a206e3801dad9f55c242531f5f198ebdedd",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/README.md",
+    },
+    "test-vectors/framed-body-v1/SHA256SUMS": {
+        "sha256": "25ee34f5bebaa9d52a954d287c079bc68130355a9f85f16e3ea9b6f7f3914d36",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/SHA256SUMS",
+    },
+    "test-vectors/framed-body-v1/array-head.bin": {
+        "sha256": "184b15364480067894b3c12af2f4d5932163ecda7d47d9e865b5ed5581976c36",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/array-head.bin",
+    },
+    "test-vectors/framed-body-v1/cases.json": {
+        "sha256": "33837329f20b2a328507b585d459df6d685a79c1d1eabf4d34e221855c2fb718",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/cases.json",
+    },
+    "test-vectors/framed-body-v1/empty-head.bin": {
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/empty-head.bin",
+    },
+    "test-vectors/framed-body-v1/empty-payload.bin": {
+        "sha256": "fc1212e550a498c567b71fa295f8b53100dc88996d7e38d9cdf86f4d198c4256",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/empty-payload.bin",
+    },
+    "test-vectors/framed-body-v1/fed-call-header.json": {
+        "sha256": "f834642ccd6267900e901826a0ebb9a0c5ff801fa66d78cf633f01b005fec6a2",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/fed-call-header.json",
+    },
+    "test-vectors/framed-body-v1/fed-call.bin": {
+        "sha256": "a224bbced2a989fa54e687e9df5946409a7931a8eb1f6921a36182bfa84bce7b",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/fed-call.bin",
+    },
+    "test-vectors/framed-body-v1/generate.py": {
+        "sha256": "7ab60e94bb42117c921aad726e1c28694b280b13cdec6d5142206fb257c27348",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/generate.py",
+    },
+    "test-vectors/framed-body-v1/manifest-declared.json": {
+        "sha256": "6de8cbbf031c36d1e86063100af7ab543e449165f648657353f30a8a898ee55f",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/manifest-declared.json",
+    },
+    "test-vectors/framed-body-v1/manifest-max-payload.json": {
+        "sha256": "70df5b807ae3981da116a3e7bb9bbbef61a48034b64842ed6a4d19cf94e79d9b",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/manifest-max-payload.json",
+    },
+    "test-vectors/framed-body-v1/manifest-over-max-payload.json": {
+        "sha256": "8f996114c823d2ec1a10621b5cacd31204041e27d9e77b48578211ab9711baa9",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/manifest-over-max-payload.json",
+    },
+    "test-vectors/framed-body-v1/manifest-unknown-operation.json": {
+        "sha256": "f65477422ed66fe6588a28c445210746d74aeb900df4ee82d834e003a90dd5d7",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/manifest-unknown-operation.json",
+    },
+    "test-vectors/framed-body-v1/manifest-watch-payload.json": {
+        "sha256": "c33b6837e6bfe32db2f6f7d74d6430af1071fba13b16987847b1e141afb8e6b9",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/manifest-watch-payload.json",
+    },
+    "test-vectors/framed-body-v1/manifest-zero-payload-limit.json": {
+        "sha256": "9a164a6788351a54d6c4dabbdb65104fd3f5e2d531fb079c6254f93b8f986b8a",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/manifest-zero-payload-limit.json",
+    },
+    "test-vectors/framed-body-v1/max-head.bin": {
+        "sha256": "dff1bddf1c7badee65d1af861db49c4bd0aab19c7cc9bde2f9014e94a37ff2c1",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/max-head.bin",
+    },
+    "test-vectors/framed-body-v1/non-json.bin": {
+        "sha256": "e742abc7c8651d42db9d6572cba14b1ce6b7d7f21229cdb399d1f8bdc09ebf65",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/non-json.bin",
+    },
+    "test-vectors/framed-body-v1/opaque-payload.bin": {
+        "sha256": "fe627c665a389b879a98e1699b94d353c649de2bd4a9c497255afcf7b33b7b38",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/opaque-payload.bin",
+    },
+    "test-vectors/framed-body-v1/oversized-head.bin": {
+        "sha256": "76cc5805dab9b4eacefdb477f498020fd82bccdbc9c6a2d9ce10586ac85512b4",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/oversized-head.bin",
+    },
+    "test-vectors/framed-body-v1/requirements.txt": {
+        "sha256": "bc7073baca217e4ae43d9584045fa397cb4613df8fd5162dc0f3a579e95601e9",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/requirements.txt",
+    },
+    "test-vectors/framed-body-v1/short-body.bin": {
+        "sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/short-body.bin",
+    },
+    "test-vectors/framed-body-v1/small.bin": {
+        "sha256": "45022451f7bb3a28de591f8865684af17fc32441c65324ffd31cb7354ef428b4",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/small.bin",
+    },
+    "test-vectors/framed-body-v1/truncated-head.bin": {
+        "sha256": "a0051ef98b827c0a900896ec177b2910eaed7d50616f9dc2aaadc623b8ee92db",
+        "source_repo": "subconscious@bcf6d22ca32d37c5859dca87ff3bfdb5f419239f (subc-protocol-v0.32.12)",
+        "source_path": "vectors/framed-body-v1/truncated-head.bin",
+    },
     "test-vectors/rendezvous-renewal/renewal.json": {
         "sha256": "db64c094b196eff84e75b1b411cf6b86b8e3c8c356baf0d1e877fe6773356edf",
         "source_repo": "cortexkit-cloud@35212bd0db6647fd805f26f4ef76e2269931452b (renewal-vectors-v1)",
@@ -262,6 +377,16 @@ SCOPED_SCENARIO_IDS = {
     # decoder. Their malformed-module cases must carry an invalid id, so these
     # three grammar probes are excused in that one file only.
     "test-vectors/share-v1/frames.json": {"share bad", "share.bad", "share:bad"},
+    # SUBC's framed-body-v1 corpus names its example module "upload", a
+    # placeholder for a module that accepts raw payloads; no fleet module has
+    # that id. It is excused only in the digest-pinned files that carry it.
+    "test-vectors/framed-body-v1/fed-call-header.json": {"upload"},
+    "test-vectors/framed-body-v1/manifest-declared.json": {"upload"},
+    "test-vectors/framed-body-v1/manifest-max-payload.json": {"upload"},
+    "test-vectors/framed-body-v1/manifest-over-max-payload.json": {"upload"},
+    "test-vectors/framed-body-v1/manifest-unknown-operation.json": {"upload"},
+    "test-vectors/framed-body-v1/manifest-watch-payload.json": {"upload"},
+    "test-vectors/framed-body-v1/manifest-zero-payload-limit.json": {"upload"},
 }
 
 
@@ -389,7 +514,10 @@ def run_self_test() -> list[str]:
         for probe in probes:
             if unrecognized_module_ids(corpus, [probe]):
                 failures.append(f"self-test: grammar probe {probe!r} rejected in {corpus}")
-            for other in VENDORED_FILES.keys() - {corpus}:
+            # A probe may be excused in several files of one corpus; it must
+            # still be refused in every vendored file that does not list it.
+            excused_in = {path for path, ids in SCOPED_SCENARIO_IDS.items() if probe in ids}
+            for other in VENDORED_FILES.keys() - excused_in:
                 if unrecognized_module_ids(other, [probe]) != [probe]:
                     failures.append(f"self-test: grammar probe {probe!r} escaped its path into {other}")
     signed, unsigned = build_self_test_tokens()

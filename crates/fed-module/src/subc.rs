@@ -507,6 +507,15 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         .iter()
         .map(|(op, delivery)| (op.clone(), delivery.wire_name().to_string()))
         .collect();
+    // Payload limits are copied as declared. `LocalModule::payload_max_bytes`
+    // decides which ones count, so the checks live in one place for both the
+    // peer catalog and call admission. A daemon too old to project the field
+    // sends none, so no operation accepts framed calls.
+    let operation_payload = entry
+        .operation_payload
+        .iter()
+        .map(|(op, payload)| (op.clone(), payload.max_bytes() as u64))
+        .collect();
     // subc accepts a manifest that declares more than one role of the same
     // kind, and `catalog.list` reports every one of them. All of them are
     // merged here: keeping only the last would hide the tools or operations
@@ -608,6 +617,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         tools,
         management,
         management_concurrency,
+        operation_payload,
         operation_delivery,
     })
 }
@@ -1615,6 +1625,7 @@ impl LocalDispatch for PeerDispatch {
         module: &str,
         surface: CallSurfaceKind,
         body: Vec<u8>,
+        framed: bool,
     ) -> DispatchOutcome {
         let identity = (self.identity)();
         let target = match surface {
@@ -1641,7 +1652,27 @@ impl LocalDispatch for PeerDispatch {
             // Nothing was sent, so the module cannot have run the call.
             return DispatchOutcome::Unavailable(CONSUMER_NOT_CONNECTED.to_string(), None);
         };
-        let (cancel, reply) = consumer.call_cancellable_with_reply(target, identity, body, opts);
+        let (cancel, reply) = if framed {
+            // The forwarder built `body` with the same codec, so it decodes;
+            // failing here is a local bug, caught before anything is sent.
+            let (head, payload) = match subc_protocol::framed_body::decode(&body) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    return DispatchOutcome::Internal(format!("framed body: {error}"));
+                }
+            };
+            // The SDK re-encodes the head with the same serializer, so the
+            // module receives exactly `body`, with FLAG_BINARY on the request.
+            consumer.call_framed_cancellable_with_reply(
+                target,
+                identity,
+                head,
+                payload.to_vec(),
+                opts,
+            )
+        } else {
+            consumer.call_cancellable_with_reply(target, identity, body, opts)
+        };
         // The handle stays findable for exactly as long as this call can
         // still be cancelled: the SDK sends nothing for a call whose reply
         // future is gone.
@@ -2825,6 +2856,76 @@ mod tests {
         .unwrap();
         assert!(plain.operation_delivery.is_empty());
         assert!(!plain.is_watch_operation("usage.get"));
+    }
+
+    /// The framed-body-v1 manifest cases, projected as a `catalog.list` entry
+    /// the way the daemon copies `operation_payload`. The daemon refuses the
+    /// invalid manifests at HELLO; callosum still reads each invalid case as
+    /// no declaration, so an operation never accepts payloads on a daemon
+    /// that relayed one anyway.
+    #[test]
+    fn catalog_entry_payload_declarations_follow_the_manifest_vectors() {
+        macro_rules! vector {
+            ($name:literal) => {
+                (
+                    $name,
+                    include_bytes!(concat!("../../../test-vectors/framed-body-v1/", $name))
+                        .as_slice(),
+                )
+            };
+        }
+        let cases: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../test-vectors/framed-body-v1/cases.json"
+        ))
+        .unwrap();
+        let files = [
+            vector!("manifest-declared.json"),
+            vector!("manifest-max-payload.json"),
+            vector!("manifest-over-max-payload.json"),
+            vector!("manifest-zero-payload-limit.json"),
+            vector!("manifest-unknown-operation.json"),
+            vector!("manifest-watch-payload.json"),
+        ];
+        let manifests = cases["manifests"].as_array().unwrap();
+        assert_eq!(manifests.len(), files.len());
+        for case in manifests {
+            let name = case["file"].as_str().unwrap();
+            let (_, bytes) = files
+                .iter()
+                .find(|(file, _)| *file == name)
+                .unwrap_or_else(|| panic!("{name} is not loaded"));
+            let manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let entry = json!({
+                "module_id": manifest["module_id"],
+                "module_version": manifest["module_version"],
+                "roles": manifest["provides"],
+                "control_ops": [],
+                "operation_payload": manifest["operation_payload"],
+                "operation_delivery": manifest.get("operation_delivery").cloned().unwrap_or(json!({})),
+            });
+            let body = serde_json::to_vec(
+                &json!({"op": "catalog.list", "generation": 1, "modules": [entry], "subc_ops": []}),
+            )
+            .unwrap();
+            let ClientControlResponse::CatalogList { mut modules, .. } =
+                decode_catalog_response(&body).unwrap()
+            else {
+                panic!("catalog.list response expected");
+            };
+            let module = local_module_from_catalog_entry(modules.remove(0)).unwrap();
+            let (op, declared) = manifest["operation_payload"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap();
+            let accepted = module.payload_max_bytes(op);
+            if case["error"].is_null() {
+                assert_eq!(accepted, declared["max_bytes"].as_u64(), "{name}");
+            } else {
+                assert_eq!(accepted, None, "{name} ({})", case["error"]);
+            }
+        }
     }
 
     #[test]
