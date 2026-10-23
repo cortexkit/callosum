@@ -17459,10 +17459,10 @@ impl EffectStatusLimiter {
 
     fn admit_at(&mut self, n: usize, now: Instant) -> EffectStatusAdmission {
         self.refill_at(now);
-        // Only a refill that pays for this query re-arms the busy reply. A
-        // list is charged one token per effect, so clearing on any refill
-        // would answer an underfunded list `busy` on every attempt and never
-        // reach the drop that follows the first over-rate reply.
+        // Only a query the bucket can pay for re-arms the busy reply. A list
+        // is charged one token per effect, so re-arming on any refill would
+        // answer an underfunded list `busy` on every attempt and never reach
+        // the drop that follows the first over-rate reply.
         let affordable = self.tokens >= n as f64;
         if affordable {
             self.rate_limited_once = false;
