@@ -293,11 +293,14 @@ async fn transient_candidate_update_refusal_resends_and_keeps_the_session() {
     assert_eq!(wait_for_wire_candidate_updates(&sent, 1).await.len(), 1);
     // Move time in small steps so the frames are read whenever the store work
     // behind them finishes. The resend is due 2 s after the refusal; the
-    // keepalive alone would wait six hours.
-    let mut waited = Duration::ZERO;
+    // keepalive alone would wait six hours. The store work runs on the
+    // blocking pool in real time, so the hang guard is real time too: a
+    // bound on paused time would expire after a few milliseconds on a
+    // loaded machine, before the store work had finished.
+    let started = std::time::Instant::now();
     while snapshot_candidate_updates(&sent).len() < 2 {
         assert!(
-            waited < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "no candidate_update resend after the rate_limited refusal (session ended: {})",
             session.is_finished()
         );
@@ -305,7 +308,7 @@ async fn transient_candidate_update_refusal_resends_and_keeps_the_session() {
             tokio::task::yield_now().await;
         }
         advance_authenticated_session(Duration::from_millis(100)).await;
-        waited += Duration::from_millis(100);
+        std::thread::sleep(Duration::from_millis(1));
     }
     let updates = snapshot_candidate_updates(&sent);
     assert_eq!(lan_addrs(&updates[1]), vec!["192.168.4.2:7841"]);
