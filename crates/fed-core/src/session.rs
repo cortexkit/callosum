@@ -5503,8 +5503,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
 
-        const INTERVAL: Duration = Duration::from_millis(1_000);
-        const OBSERVATION: Duration = Duration::from_secs(12);
+        const INTERVAL: Duration = Duration::from_millis(500);
+        // Four staleness windows (3 × INTERVAL each).
+        const OBSERVATION: Duration = Duration::from_secs(6);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (connected, accepted) = tokio::join!(
             tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
@@ -5524,14 +5525,19 @@ mod tests {
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
         let mut pa = params("alice", INC_A);
-        let mut pb = params("bob", INC_B);
-        pa.keepalive_interval_ms = INTERVAL.as_millis() as u64;
-        pb.keepalive_interval_ms = pa.keepalive_interval_ms;
+        let pb = params("bob", INC_B);
         let (ra, rb) = tokio::join!(
             exchange_hello(&mut local, &mut na, &pa),
             exchange_hello(&mut peer, &mut nb, &pb),
         );
         rb.unwrap();
+        // The hello refuses cadences under one second, but the driver's
+        // staleness arithmetic is the same at any cadence. Shrinking the
+        // negotiated cadence after the hello halves how long this real-clock
+        // test runs while still observing four staleness windows.
+        let mut ra = ra.unwrap();
+        ra.peer_keepalive_interval_ms = INTERVAL.as_millis() as u64;
+        pa.keepalive_interval_ms = ra.peer_keepalive_interval_ms;
         let local = local.into_std().unwrap();
         // peek on a duplicate observes kernel-buffered bytes without consuming
         // them or relying on Tokio's cached readiness from before the stall.
@@ -5566,7 +5572,7 @@ mod tests {
             });
         });
         ready_rx.await.unwrap();
-        let (mut driver, _handle, _events) = SessionDriver::new(local, na, ra.unwrap(), pa);
+        let (mut driver, _handle, _events) = SessionDriver::new(local, na, ra, pa);
         // Poll once before the stall to arm the actual driver's deadline and
         // record reader, rather than delaying construction of its stale window.
         let mut pump = Box::pin(driver.pump());
@@ -5715,7 +5721,10 @@ mod tests {
         driver_task.await.unwrap();
     }
 
-    #[tokio::test]
+    // Every session in these two tests runs over in-memory pipes, so paused
+    // time auto-advances to each timer and the elapsed bounds are exact
+    // instead of depending on how busy the machine is.
+    #[tokio::test(start_paused = true)]
     async fn silent_peer_goes_stale_within_the_window() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((sa, na, ra), (sb, _nb, _rb)) = establish_pair(carrier).await;
@@ -5725,7 +5734,7 @@ mod tests {
             tokio::spawn(da.run());
             drop(sb); // keep the pipe open? no — dropping closes it; hold instead
 
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             match ea.recv().await.unwrap() {
                 SessionEvent::Closed(reason) => {
                     // Dropping sb closes the duplex: alice sees transport EOF, not
@@ -5741,7 +5750,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stale_close_fires_when_peer_holds_pipe_open_silently() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
@@ -5751,7 +5760,7 @@ mod tests {
             // on staleness (3 × bob's advertised 1000ms) rather than hang.
             let _held = (sb, nb, rb);
 
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             match ea.recv().await.unwrap() {
                 SessionEvent::Closed(CloseReason::Stale) => {}
                 other => panic!("expected stale close, got {other:?}"),

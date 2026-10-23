@@ -4656,6 +4656,19 @@ mod tests {
         .expect("the dispatch task must settle and release its in-flight slot");
     }
 
+    /// Wait until `dispatch` has entered its first call, so a following
+    /// cancel or shutdown is known to meet an in-flight dispatch rather than
+    /// one that has not started yet.
+    async fn wait_for_dispatch_entry(dispatch: &FakeDispatch) {
+        tokio::time::timeout(TEST_EVENT_DEADLINE, async {
+            while dispatch.calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for the dispatch to start");
+    }
+
     async fn wait_for_live_reservation(store: &FedStore, effect: &EffectRef) {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -6773,7 +6786,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_dispatch_entry(&dispatch).await;
         fwd.on_cancel(&effect(1)).await;
 
         let frame = rx.recv().await.unwrap();
@@ -8049,7 +8062,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_dispatch_entry(&dispatch).await;
         fwd.shutdown();
 
         let frame = rx.recv().await.unwrap();
@@ -8376,13 +8389,21 @@ mod tests {
             u64::MAX,
             Duration::from_secs(30),
         );
-        store
-            .fault_hooks()
-            .arm(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
+        // The hook panics just as an armed fault point would, but first says
+        // it was reached. Waiting for that proves the call got as far as the
+        // cut before the absence of a terminal is checked.
+        let (cut_tx, cut_rx) = std::sync::mpsc::channel();
+        store.fault_hooks().arm_callback(
+            FaultPoint::AfterOutcomeFsyncBeforeTerminalSend,
+            move || {
+                let _ = cut_tx.send(());
+                panic!("fed-module fault hook fired at AfterOutcomeFsyncBeforeTerminalSend");
+            },
+        );
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for_test_signal(cut_rx, "the call never reached the outcome cut").await;
         if let Ok(frame) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
             panic!("the panic cut must happen before the terminal is queued; got {frame:?}");
         }
