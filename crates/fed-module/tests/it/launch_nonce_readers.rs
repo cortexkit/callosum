@@ -7,13 +7,16 @@
 //! Callosum's one read is `subc_client_rs::launch_nonce()` at the top of serve
 //! mode; the SDK caches it and reuses it for HELLO and every route it opens.
 //!
-//! This scans the shipped source of every crate in the workspace (the test
-//! module at the end of each file is skipped, since tests may name the
-//! variables to check the strip). A non-comment line that names either
-//! variable, or the `subc_os` constants for them, is allowed only if it
-//! removes the variable from a child's environment (`env_remove`).
+//! This scans the shipped source of every crate in the workspace. Comments and
+//! `#[cfg(test)]` items are skipped wherever in the file they sit (see
+//! `source_scan`), since tests may name the variables to check the strip;
+//! everything else is scanned. A line that names either variable, or the `subc_os` constants for
+//! them, is allowed only if it removes the variable from a child's environment
+//! (`env_remove`).
 
 use std::path::{Path, PathBuf};
+
+use crate::source_scan::{comment_free_text, literal_free_text, production_text};
 
 const NONCE_NAMES: [&str; 4] = [
     "SUBC_LAUNCH_NONCE",
@@ -40,10 +43,24 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every shipped `src/` file in the workspace, as (path, production lines).
-/// Production lines stop at the file's trailing test module: the first
-/// `mod ... {` item directly under a `#[cfg(test)]` attribute.
-fn production_sources() -> Vec<(PathBuf, Vec<(usize, String)>)> {
+/// One shipped source file: its path, its production lines (comments and
+/// `#[cfg(test)]` items blanked, original line numbers), and the raw text.
+struct Source {
+    path: PathBuf,
+    lines: Vec<(usize, String)>,
+    raw: String,
+}
+
+fn production_lines(raw: &str) -> Vec<(usize, String)> {
+    production_text(raw)
+        .lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line.to_string()))
+        .collect()
+}
+
+/// Every shipped `.rs` file under a workspace crate's `src/`.
+fn production_sources() -> Vec<Source> {
     let mut files = Vec::new();
     for crate_dir in std::fs::read_dir(workspace_crates_dir()).expect("readable crates/") {
         let src = crate_dir.expect("readable crate entry").path().join("src");
@@ -55,21 +72,79 @@ fn production_sources() -> Vec<(PathBuf, Vec<(usize, String)>)> {
     files
         .into_iter()
         .map(|path| {
-            let text = std::fs::read_to_string(&path).expect("readable source file");
-            let mut lines = Vec::new();
-            let mut previous = "";
-            for (index, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("mod ") && previous == "#[cfg(test)]" {
+            let raw = std::fs::read_to_string(&path).expect("readable source file");
+            Source {
+                lines: production_lines(&raw),
+                path,
+                raw,
+            }
+        })
+        .collect()
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Which lines belong to a `#[cfg(test)]` item, judged from rustfmt's layout
+/// alone: the attribute on its own line, then the item's lines up to the first
+/// line at the attribute's indentation that ends the item (`}`, `;` or `,`),
+/// or up to a closing bracket further left (a last field with no trailing
+/// comma). This deliberately shares only the comment and literal lexing with
+/// the bracket-matching skipper, so it can check where that skipper stops.
+/// Literal contents are blanked first, so a multi-line string whose text
+/// starts at column zero does not read as the item's end.
+fn layout_test_item_lines(raw: &str) -> Vec<bool> {
+    let layout = literal_free_text(raw);
+    let lines: Vec<&str> = layout.lines().collect();
+    let mut inside = vec![false; lines.len()];
+    for (index, attribute) in lines.iter().enumerate() {
+        if attribute.trim() != "#[cfg(test)]" {
+            continue;
+        }
+        let indent = indent_of(attribute);
+        let mut end = index;
+        let mut next = index + 1;
+        // Further attributes belong to the same item.
+        while lines
+            .get(next)
+            .is_some_and(|line| line.trim().starts_with("#["))
+        {
+            end = next;
+            next += 1;
+        }
+        while let Some(line) = lines.get(next) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if indent_of(line) < indent && trimmed.starts_with(['}', ')', ']']) {
                     break;
                 }
-                if !trimmed.is_empty() {
-                    previous = trimmed;
+                end = next;
+                if indent_of(line) == indent && trimmed.ends_with(['}', ';', ',']) {
+                    break;
                 }
-                lines.push((index + 1, line.to_string()));
             }
-            (path, lines)
+            next += 1;
+        }
+        inside[index..=end].fill(true);
+    }
+    inside
+}
+
+/// Code lines the scan skips that rustfmt's layout does not place inside a
+/// `#[cfg(test)]` item, as `line: text`. A skipper that ran on past a test
+/// item into the production code after it shows up here.
+fn unexplained_skips(raw: &str, lines: &[(usize, String)]) -> Vec<String> {
+    let code = comment_free_text(raw);
+    let test_items = layout_test_item_lines(raw);
+    raw.lines()
+        .zip(code.lines())
+        .zip(lines)
+        .zip(test_items)
+        .filter(|(((_, code), (_, production)), in_test_item)| {
+            !in_test_item && !code.trim().is_empty() && production.trim().is_empty()
         })
+        .map(|(((raw_line, _), (number, _)), _)| format!("{number}: {}", raw_line.trim()))
         .collect()
 }
 
@@ -124,6 +199,43 @@ fn the_classifier_catches_planted_direct_reads() {
     assert_eq!(classify(&format!("// mentions {var}")), Line::Other);
 }
 
+/// Planted controls for the scan window: a direct read after a mid-file test
+/// module, or after a struct literal with test-only fields, is production code
+/// and must be reported; the same read inside a test item must not be.
+#[test]
+fn the_scan_window_reaches_production_code_after_mid_file_test_items() {
+    let var = ["SUBC_LAUNCH", "_NONCE"].concat();
+    let source = format!(
+        "fn early() {{}}\n\
+         #[cfg(test)]\n\
+         mod early_tests {{\n\
+             fn t() {{ let _ = std::env::var(\"{var}\"); }}\n\
+         }}\n\
+         fn after_tests() {{ let _ = std::env::var(\"{var}\"); }}\n\
+         fn new() -> S {{\n\
+             S {{\n\
+                 #[cfg(test)]\n\
+                 probe: std::env::var(\"{var}\"),\n\
+             }}\n\
+         }}\n\
+         fn after_literal() {{ let _ = std::env::var(\"{var}\"); }}\n\
+         #[cfg(test)]\n\
+         mod tests {{\n\
+             fn t() {{ let _ = std::env::var(\"{var}\"); }}\n\
+         }}\n"
+    );
+    let reads: Vec<usize> = production_lines(&source)
+        .into_iter()
+        .filter(|(_, line)| classify(line) == Line::DirectRead)
+        .map(|(number, _)| number)
+        .collect();
+    assert_eq!(
+        reads,
+        vec![6, 13],
+        "the scan must report exactly the two production reads"
+    );
+}
+
 #[test]
 fn no_shipped_source_reads_the_launch_nonce_directly() {
     let sources = production_sources();
@@ -134,8 +246,10 @@ fn no_shipped_source_reads_the_launch_nonce_directly() {
     // the population and source-location assertions describe the same paths.
     let names: Vec<String> = sources
         .iter()
-        .map(|(path, _)| {
-            path.display()
+        .map(|source| {
+            source
+                .path
+                .display()
                 .to_string()
                 .replace(std::path::MAIN_SEPARATOR, "/")
         })
@@ -151,10 +265,32 @@ fn no_shipped_source_reads_the_launch_nonce_directly() {
         );
     }
 
+    // The scan must also read the code it is about. Every code line it skips
+    // has to sit inside a `#[cfg(test)]` item by rustfmt's layout, so a
+    // skipper that ran on past a test item into the production code after it
+    // fails here instead of passing over unread code.
+    let mut unexplained = Vec::new();
+    for source in &sources {
+        for skip in unexplained_skips(&source.raw, &source.lines) {
+            unexplained.push(format!("{}:{skip}", source.path.display()));
+        }
+    }
+    assert!(
+        unexplained.is_empty(),
+        "the scan skips {} code lines outside any #[cfg(test)] item:\n{}",
+        unexplained.len(),
+        unexplained
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
     let mut direct_reads = Vec::new();
     let mut strips = 0;
     let mut accessor_calls = Vec::new();
-    for (path, lines) in &sources {
+    for Source { path, lines, .. } in &sources {
         for (number, line) in lines {
             if !is_comment(line) && line.contains("launch_nonce()") {
                 accessor_calls.push(format!("{}:{number}", path.display()));
