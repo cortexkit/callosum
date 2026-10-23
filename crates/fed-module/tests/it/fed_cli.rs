@@ -280,7 +280,8 @@ fn failed_repair_does_not_unretire_an_old_trust_document() {
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("injected pairing fault before commit")
     );
-    let source_store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    let source_store = FedStore::open(&trust_store_descriptor(&path))
+        .expect("store must be immediately openable after the failed pairing CLI exits");
     assert!(source_store.roster_entry(peer).unwrap().is_none());
     drop(source_store);
     for (name, bytes) in [("old", old), ("post", post_retirement)] {

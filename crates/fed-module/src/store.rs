@@ -1504,10 +1504,23 @@ fn open_read_only_store(path: &Path) -> Result<rusqlite::Connection, StoreError>
     })
 }
 
+struct SharedLeaseFile {
+    file: File,
+}
+
+impl Drop for SharedLeaseFile {
+    fn drop(&mut self) {
+        // Closing only this descriptor can leave the flock held by a sibling
+        // process that inherited it at fork and has not reached exec yet.
+        // Unlock the shared open file description before closing our copy.
+        let _ = self.file.unlock();
+    }
+}
+
 fn shared_lease_files(
     directory: &Path,
     skip_filename: Option<&OsStr>,
-) -> Result<Vec<File>, StoreError> {
+) -> Result<Vec<SharedLeaseFile>, StoreError> {
     let entries = fs::read_dir(directory).map_err(|error| {
         trust_error(format!(
             "enumerate co-located leases in '{}': {error}",
@@ -1549,7 +1562,7 @@ fn shared_lease_files(
             ))
         })?;
         match file.try_lock_shared() {
-            Ok(()) => handles.push(file),
+            Ok(()) => handles.push(SharedLeaseFile { file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 let name = path
                     .file_name()
