@@ -1017,7 +1017,7 @@ never by an ad-hoc vendor denylist:
 - **Tailnet CGNAT (`lan` only).** The rendezvous accepts a `lan`
   candidate in `100.64.0.0/10` and refuses one in `public_candidates`.
   Callosum publishes such an address only from an interface that also
-  carries the Tailscale ULA prefix `fd7a:115c:a1e0::/48`, so it names a
+  carries the Tailscale unique local address (ULA) prefix `fd7a:115c:a1e0::/48`, so it names a
   tailnet address rather than a carrier's NAT pool. It is not RFC1918,
   so a dialer that applies only the own-subnet rule above, callosum's
   included, never dials it; it serves dialers that know they share the

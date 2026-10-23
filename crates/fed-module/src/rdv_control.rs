@@ -1758,7 +1758,8 @@ where
                     // The rendezvous refuses a candidate_update only with
                     // `bad_request` (rdv-wire.md section 8.1): the same
                     // advertisement would be refused again, so the session
-                    // restarts and repeated refusals reach health.
+                    // restarts, and repeated refusals mark the rendezvous
+                    // health state `refused`.
                     return Err(ControlError::CandidateUpdateRefused(format!(
                         "{}: {}",
                         refusal.code, refusal.message
