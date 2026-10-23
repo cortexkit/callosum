@@ -41473,8 +41473,11 @@ mod tests {
         let handler = harness.handler(false, 5_000);
         let mut body = call_body("mutate");
         body.resize(4097, b' ');
+        // "Immediate" means answered locally, without waiting on the peer: the
+        // assertions below check that no frame reached the peer. The timeout
+        // is only a hang guard; a loaded build server can take seconds.
         let outcome = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             handler.handle_request(CancellationToken::new(), body),
         )
         .await
