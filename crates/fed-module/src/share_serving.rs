@@ -262,7 +262,21 @@ async fn call(
 ) -> Result<ShareReply, ()> {
     let canonical = match crate::forwarder::ManagementSurface.canonicalize(&body) {
         Ok(canonical) => canonical,
-        Err(_) => return Ok(ShareReply::error(ERR_BAD_CALL, false)),
+        Err(_) => {
+            let reply = ShareReply::error(ERR_BAD_CALL, false);
+            let event = audit(
+                &peer.public_key.fingerprint(),
+                &id,
+                0,
+                &module,
+                "",
+                "refused",
+                Some(&reply),
+                0,
+            );
+            append_refusal_audit(Arc::clone(&shared.store), event).await;
+            return Ok(reply);
+        }
     };
     let method = canonical.name;
     let digest = request_digest(&module, &canonical.bytes);
@@ -314,7 +328,16 @@ async fn call(
     };
     let (owner, attempt, _permit, _gauge, authority, committed_at) = match admitted {
         ShareAdmit::Reply(reply) => {
-            if reply.kind == ShareResultKind::Error {
+            if reply.kind == ShareResultKind::Error
+                && serde_json::from_slice::<serde_json::Value>(&reply.body)
+                    .ok()
+                    .and_then(|body| {
+                        body["code"].as_str().map(|code| {
+                            code.starts_with("fed_") && code != ERR_SHARE_OUTCOME_WITHHELD
+                        })
+                    })
+                    .unwrap_or(false)
+            {
                 let event = audit(
                     &peer_fp,
                     &id,
@@ -325,7 +348,7 @@ async fn call(
                     Some(&reply),
                     0,
                 );
-                let _ = tokio::task::spawn_blocking(move || store.append_audit(&event)).await;
+                append_refusal_audit(store, event).await;
             }
             return Ok(reply);
         }
@@ -444,6 +467,14 @@ fn cap_outcome(kind: ShareResultKind, body: Vec<u8>) -> ShareReply {
             never_ran: false,
         }
     }
+}
+
+async fn append_refusal_audit(store: Arc<FedStore>, event: AuditEvent) {
+    let _ = tokio::time::timeout(
+        SHARE_STORE_BOUND,
+        tokio::task::spawn_blocking(move || store.append_audit(&event)),
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)] // Mirror the audit identity, operation and outcome fields.

@@ -679,6 +679,71 @@ async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_prove
         "share attempts use the ordinary peer's stamped harness"
     );
     assert_eq!(identities[0].harness, format!("fed-unknown:{}", h.peer_fp));
+    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    let rows=conn.prepare("SELECT incarnation,seq,decision FROM fed_audit WHERE decision IN ('allowed','settled') ORDER BY row_id").unwrap()
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,String>(2)?))).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (id.clone(), 1, "allowed".into()),
+            (id.clone(), 1, "settled".into()),
+            (id.clone(), 2, "allowed".into()),
+            (id, 2, "settled".into())
+        ]
+    );
+    let refused: usize = conn
+        .query_row(
+            "SELECT count(*) FROM fed_audit WHERE decision='refused'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        refused, 2,
+        "bad management bodies are audited as refusals without claiming never_ran"
+    );
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test(start_paused = true)]
+async fn share_failed_boot_sweep_retries_after_sixty_seconds_before_advertising() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _) = context(&mut h);
+    h.store.set_share_ready_for_test(false);
+    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    conn.execute_batch("INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,created_ms) VALUES ('phone','dummy',0,x'00','epoch','running',1,'dead',0); CREATE TRIGGER fail_boot_sweep BEFORE UPDATE ON share_calls BEGIN SELECT RAISE(ABORT,'sweep unavailable'); END;").unwrap();
+    let initial = h.store.share_sweeps_completed_for_test();
+    let task = tokio::spawn(share_serving::maintenance(Arc::clone(&context.shared)));
+    async fn wait_sweeps(store: &FedStore, expected: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while store.share_sweeps_completed_for_test() < expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "boot sweep retry did not run"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    wait_sweeps(&h.store, initial + 1).await;
+    assert!(!h.store.share_ready());
+    conn.execute_batch("DROP TRIGGER fail_boot_sweep").unwrap();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        h.store.share_sweeps_completed_for_test(),
+        initial + 1,
+        "do not spin on a failed sweep"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    wait_sweeps(&h.store, initial + 2).await;
+    assert!(
+        h.store.share_ready(),
+        "successful retry enables later hello advertisement"
+    );
+    context.shared.shutdown.cancel();
+    task.await.unwrap();
     drop(session);
     h.cleanup();
 }

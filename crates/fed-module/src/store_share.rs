@@ -13,6 +13,8 @@ pub(crate) struct ShareStoreState {
     live: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(test)]
     before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    sweeps_completed: AtomicU64,
 }
 
 impl Default for ShareStoreState {
@@ -24,6 +26,8 @@ impl Default for ShareStoreState {
             live: Arc::new(Mutex::new(BTreeSet::new())),
             #[cfg(test)]
             before_commit: Mutex::new(None),
+            #[cfg(test)]
+            sweeps_completed: AtomicU64::new(0),
         }
     }
 }
@@ -100,6 +104,11 @@ impl FedStore {
     pub(crate) fn set_share_ready_for_test(&self, ready: bool) {
         self.share.ready.store(ready, Ordering::Release);
     }
+
+    #[cfg(test)]
+    pub(crate) fn share_sweeps_completed_for_test(&self) -> u64 {
+        self.share.sweeps_completed.load(Ordering::SeqCst)
+    }
     pub(crate) fn share_epoch_matches(&self, expected: &str) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
@@ -116,15 +125,19 @@ impl FedStore {
     }
 
     pub(crate) fn share_boot_sweep(&self) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
+        let result = with_write_transaction(self, |tx| {
             tx.execute(
                 "UPDATE share_calls SET state = 'ambiguous' WHERE state = 'running'",
                 [],
             )?;
             Ok(())
-        })?;
-        self.share.ready.store(true, Ordering::Release);
-        Ok(())
+        });
+        if result.is_ok() {
+            self.share.ready.store(true, Ordering::Release);
+        }
+        #[cfg(test)]
+        self.share.sweeps_completed.fetch_add(1, Ordering::SeqCst);
+        result
     }
 
     /// `authorize_and_reserve` runs only for new work, with the write lock held.
