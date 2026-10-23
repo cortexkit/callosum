@@ -27708,7 +27708,7 @@ mod tests {
         send_peer_effect_status_result(&mut second, first_response).await;
         send_peer_effect_status_result(&mut first, second_response).await;
 
-        let (first_result, second_result) = timeout(Duration::from_secs(2), async {
+        let (first_result, second_result) = timeout(Duration::from_secs(30), async {
             tokio::join!(first_recovery, second_recovery)
         })
         .await
@@ -27743,7 +27743,9 @@ mod tests {
 
         first.send_peer_bye("test_done").await;
         second.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), async {
+        // Hang guards only: closing now waits on store work that runs off the
+        // connection threads, which a loaded build server can delay.
+        timeout(Duration::from_secs(30), async {
             let (first_reason, second_reason) =
                 tokio::join!(first_session_task, second_session_task);
             first_reason.unwrap();
