@@ -677,6 +677,7 @@ mod tests {
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
+            _framed: bool,
         ) -> DispatchOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             DispatchOutcome::Response(b"dispatched".to_vec())
@@ -733,6 +734,7 @@ mod tests {
                 exposure_generation: 0,
             },
             deadline_ms: 5_000,
+            framed: false,
             body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
         }
     }

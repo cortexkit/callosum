@@ -2432,6 +2432,7 @@ mod tests {
                 config_schema: serde_json::json!({"type": "object"}),
             }),
             management_concurrency: concurrency,
+            operation_payload: Default::default(),
             operation_delivery: ops
                 .iter()
                 .filter_map(|(name, delivery)| {

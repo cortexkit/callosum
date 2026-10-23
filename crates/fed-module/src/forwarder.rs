@@ -45,6 +45,12 @@ use crate::store::FaultPoint;
 const SETTLED_RING: usize = 4096;
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
+/// A framed call (fed-wire §8.1) to an operation that declares no payload
+/// limit, or to a surface other than management. Refused before admission.
+pub(crate) const FED_PAYLOAD_NOT_ACCEPTED: &str = "fed_payload_not_accepted";
+/// A framed call whose payload exceeds its operation's declared `max_bytes`.
+/// Refused before admission.
+pub(crate) const FED_PAYLOAD_TOO_LARGE: &str = "fed_payload_too_large";
 const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 
 /// Local management operation that returns every peer the one accessor for
@@ -352,12 +358,17 @@ pub trait LocalDispatch: Send + Sync + 'static {
     ///
     /// `effect` identifies the call for [`LocalDispatch::cancel`]. The
     /// forwarder runs at most one dispatch per effect at a time.
+    ///
+    /// `framed` marks a body that is a framed management call (a big-endian
+    /// head length, the canonical JSON head, then the raw payload). It must
+    /// reach the module as a request with `FLAG_BINARY` set.
     async fn call(
         &self,
         effect: &EffectRef,
         module: &str,
         surface: CallSurfaceKind,
         body: Vec<u8>,
+        framed: bool,
     ) -> DispatchOutcome;
 
     /// Best-effort loopback CANCEL for the abandoned dispatch of `effect`
@@ -1129,11 +1140,13 @@ struct PendingAdmission {
 }
 
 /// A call refused before any admission state exists: the name to audit
-/// (empty when the body never yielded one), the refusal code and its message.
+/// (empty when the body never yielded one), the refusal code and its message,
+/// and a framed call's payload length once it is known.
 struct PreAdmissionRefusal {
     name: String,
     code: &'static str,
     message: String,
+    payload_len: Option<usize>,
 }
 
 impl PreAdmissionRefusal {
@@ -1142,7 +1155,13 @@ impl PreAdmissionRefusal {
             name: name.to_string(),
             code,
             message: message.to_string(),
+            payload_len: None,
         }
+    }
+
+    fn with_payload_len(mut self, payload_len: usize) -> Self {
+        self.payload_len = Some(payload_len);
+        self
     }
 }
 
@@ -1165,6 +1184,9 @@ struct DispatchTask<D> {
     surface_kind: CallSurfaceKind,
     /// The canonical body, exactly as it was checked.
     body: Vec<u8>,
+    /// The raw payload length of a framed call, `None` for a JSON call. Audit
+    /// rows record this length and never the payload itself.
+    payload_len: Option<usize>,
     cancel: CancellationToken,
     /// What is left of the call's deadline budget when the task starts.
     deadline: Duration,
@@ -1187,6 +1209,9 @@ pub struct InboundCall {
     pub peer_mgmt_v1: bool,
     pub(crate) authority_snapshot: DispatchAuthoritySnapshot,
     pub deadline_ms: u64,
+    /// The header's `framed: true`. The session refuses a framed call it did
+    /// not negotiate before the forwarder sees it.
+    pub framed: bool,
     pub body: Vec<u8>,
 }
 
@@ -1459,12 +1484,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             Ok(checked) => checked,
             Err(refusal) => {
                 return Some(
-                    self.refuse(
+                    self.refuse_with_payload_len(
                         &effect,
                         &call,
                         &refusal.name,
                         refusal.code,
                         &refusal.message,
+                        refusal.payload_len,
                     )
                     .await,
                 );
@@ -1532,7 +1558,22 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         // Exposure and body validation are zero-dispatch decisions and therefore
         // precede execution-slot acquisition (§8.3, §8.7).
-        let canonical = match surface.canonicalize(&call.body) {
+        let canonical = if call.framed {
+            // Only management operations declare payloads. Subscriptions and
+            // share calls have closed headers, so a `call` is the only frame
+            // that can arrive framed.
+            if surface_kind != CallSurfaceKind::Management {
+                return Err(PreAdmissionRefusal::new(
+                    "",
+                    FED_PAYLOAD_NOT_ACCEPTED,
+                    "framed calls are accepted only on the management surface",
+                ));
+            }
+            canonicalize_framed_management_body(&call.body)
+        } else {
+            surface.canonicalize(&call.body)
+        };
+        let canonical = match canonical {
             Ok(canonical) => canonical,
             Err(message) => {
                 return Err(PreAdmissionRefusal::new("", "fed_bad_call", &message));
@@ -1603,6 +1644,41 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "fed_not_exposed",
                 "watch operations are not callable; open them with subscribe",
             ));
+        }
+
+        if let Some(payload_len) = canonical.payload_len {
+            // Checked after exposure, so a peer learns whether an operation
+            // takes payloads only for operations it may call. Without a local
+            // catalog (during startup) no declaration is known, and the call
+            // is refused rather than forwarded unchecked.
+            let max_bytes = self
+                .local_catalog_rx
+                .borrow()
+                .as_ref()
+                .and_then(|retained| {
+                    let catalog = retained.as_ref().ok()?;
+                    catalog
+                        .modules
+                        .iter()
+                        .find(|module| module.module_id == call.module)?
+                        .payload_max_bytes(&canonical.name)
+                });
+            let Some(max_bytes) = max_bytes else {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_PAYLOAD_NOT_ACCEPTED,
+                    "operation does not accept a payload",
+                )
+                .with_payload_len(payload_len));
+            };
+            if u64::try_from(payload_len).unwrap_or(u64::MAX) > max_bytes {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_PAYLOAD_TOO_LARGE,
+                    &format!("payload exceeds the operation's {max_bytes}-byte limit"),
+                )
+                .with_payload_len(payload_len));
+            }
         }
 
         let declared_pure =
@@ -2169,6 +2245,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             call_name: canonical.name,
             call_meta: CallMeta::from(call),
             surface_kind,
+            payload_len: canonical.payload_len,
             body: canonical.bytes,
             cancel,
             deadline: Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms)),
@@ -2199,6 +2276,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             call_name,
             surface_kind,
             body,
+            payload_len,
             cancel,
             deadline,
             started,
@@ -2216,7 +2294,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             let module = module.clone();
             async move {
                 dispatch
-                    .call(&effect, &module, surface_kind, dispatch_body)
+                    .call(
+                        &effect,
+                        &module,
+                        surface_kind,
+                        dispatch_body,
+                        payload_len.is_some(),
+                    )
                     .await
             }
         });
@@ -2322,9 +2406,29 @@ impl<D: LocalDispatch> Forwarder<D> {
             decision: "allowed".to_string(),
             outcome: Some(outcome_code.to_string()),
             duration_ms: Some(started.elapsed().as_millis() as u64),
-            detail,
+            detail: payload_audit_detail(payload_len, detail),
         };
-        store.audit_pure(audit_event).await;
+        if payload_len.is_some() {
+            // A framed call keeps its own row, with its payload length, even
+            // when it succeeds: the per-minute read summary has no place for
+            // a length, and an upload is not a read.
+            let individual_store = Arc::clone(&store);
+            match tokio::task::spawn_blocking(move || {
+                individual_store.append_audit_batch(&[audit_event])
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(target: "forwarder", "audit append failed: {error}")
+                }
+                Err(error) => {
+                    tracing::error!(target: "forwarder", "audit append task failed: {error}")
+                }
+            }
+        } else {
+            store.audit_pure(audit_event).await;
+        }
         // A read admitted before drain may finish after the drain barrier.
         // Flush its partial bucket too rather than waiting for another minute.
         if drain.is_draining() || shutdown.is_cancelled() {
@@ -2362,6 +2466,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             call_meta,
             surface_kind,
             body,
+            payload_len,
             cancel,
             deadline,
             started,
@@ -2381,7 +2486,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             let module = module.clone();
             async move {
                 dispatch
-                    .call(&effect, &module, surface_kind, dispatch_body)
+                    .call(
+                        &effect,
+                        &module,
+                        surface_kind,
+                        dispatch_body,
+                        payload_len.is_some(),
+                    )
                     .await
             }
         });
@@ -2422,6 +2533,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         effect: &settlement_effect,
                         module: &settlement_module,
                         tool: &settlement_call_name,
+                        payload_len,
                     };
                     let dispatch_frame = dispatch_outcome_to_frame(
                         &settlement_effect,
@@ -2569,6 +2681,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 effect: &effect,
                                 module: &module,
                                 tool: &call_name,
+                                payload_len,
                             };
                             match late_joined_dispatch_frame(&effect, &module, outcome, true) {
                                 Some(DispatchFrame::Terminal {
@@ -2623,6 +2736,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 &effect,
                                 &module,
                                 &call_name,
+                                payload_len,
                             );
                             admission.abandon_admitted(&peer_fingerprint, &effect);
                         })
@@ -2653,7 +2767,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .0
                 .with_wire_handoff(wire_handoff.take());
                 if let Err(error) = ledger_completion_unit(move || {
-                    append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
+                    append_allowed_audit(
+                        &store,
+                        &peer_fingerprint,
+                        &effect,
+                        &module,
+                        &call_name,
+                        payload_len,
+                    );
                     state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -2744,8 +2865,30 @@ impl<D: LocalDispatch> Forwarder<D> {
         code: &str,
         message: &str,
     ) -> OutboundCallFrame {
-        self.audit(effect, &call.module, canonical_name, code, Some(code), None)
-            .await;
+        self.refuse_with_payload_len(effect, call, canonical_name, code, message, None)
+            .await
+    }
+
+    /// [`Self::refuse`] for a framed call whose payload length is known; the
+    /// audit row records that length.
+    async fn refuse_with_payload_len(
+        &self,
+        effect: &EffectRef,
+        call: &InboundCall,
+        canonical_name: &str,
+        code: &str,
+        message: &str,
+        payload_len: Option<usize>,
+    ) -> OutboundCallFrame {
+        self.audit(
+            effect,
+            &call.module,
+            canonical_name,
+            (code, Some(code)),
+            None,
+            payload_audit_detail(payload_len, None),
+        )
+        .await;
         cap_compliant_terminal(
             OutboundCallFrame::error(effect, code, message),
             "fed_internal",
@@ -2761,8 +2904,15 @@ impl<D: LocalDispatch> Forwarder<D> {
         kind: &'static str,
         body: Vec<u8>,
     ) -> OutboundCallFrame {
-        self.audit(effect, &call.module, "", "replayed", Some(kind), None)
-            .await;
+        self.audit(
+            effect,
+            &call.module,
+            "",
+            ("replayed", Some(kind)),
+            None,
+            None,
+        )
+        .await;
         let body_omitted = body.len() as u64 > self.peer_max_body_bytes;
         OutboundCallFrame {
             effect: effect.clone(),
@@ -2785,9 +2935,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         effect: &EffectRef,
         module: &str,
         tool: &str,
-        decision: &str,
-        outcome: Option<&str>,
+        (decision, outcome): (&str, Option<&str>),
         duration_ms: Option<u64>,
+        detail: Option<String>,
     ) {
         let event = AuditEvent {
             ts_unix_ms: now_unix_ms(),
@@ -2799,7 +2949,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             decision: decision.to_string(),
             outcome: outcome.map(str::to_string),
             duration_ms,
-            detail: None,
+            detail,
         };
         let store = Arc::clone(&self.store);
         // Audit failure must not take down the data plane, but it must scream:
@@ -3315,6 +3465,7 @@ fn allowed_audit_event(
     effect: &EffectRef,
     module: &str,
     tool: &str,
+    payload_len: Option<usize>,
 ) -> AuditEvent {
     AuditEvent {
         ts_unix_ms: now_unix_ms(),
@@ -3326,8 +3477,23 @@ fn allowed_audit_event(
         decision: "allowed".to_string(),
         outcome: None,
         duration_ms: None,
-        detail: None,
+        detail: payload_audit_detail(payload_len, None),
     }
+}
+
+/// The audit `detail` of a framed call: its payload length, then any other
+/// detail (a module error's code and message). The payload bytes are never
+/// recorded. A JSON call (`payload_len` of `None`) keeps `detail` unchanged.
+/// The result stays within [`AUDIT_DETAIL_MAX_BYTES`] plus the length prefix.
+fn payload_audit_detail(payload_len: Option<usize>, detail: Option<String>) -> Option<String> {
+    let Some(payload_len) = payload_len else {
+        return detail;
+    };
+    let prefix = format!("payload_bytes={payload_len}");
+    Some(match detail {
+        None => prefix,
+        Some(detail) => format!("{prefix}; {detail}"),
+    })
 }
 
 fn append_allowed_audit(
@@ -3336,8 +3502,9 @@ fn append_allowed_audit(
     effect: &EffectRef,
     module: &str,
     tool: &str,
+    payload_len: Option<usize>,
 ) {
-    let event = allowed_audit_event(peer_fingerprint, effect, module, tool);
+    let event = allowed_audit_event(peer_fingerprint, effect, module, tool, payload_len);
     if let Err(error) = store.append_audit(&event) {
         tracing::error!(target: "forwarder", "audit append failed: {error}");
     }
@@ -3386,6 +3553,8 @@ struct LedgeredAudit<'a> {
     effect: &'a EffectRef,
     module: &'a str,
     tool: &'a str,
+    /// A framed call's payload length, recorded on the `allowed` row.
+    payload_len: Option<usize>,
 }
 
 impl LedgeredAudit<'_> {
@@ -3396,6 +3565,7 @@ impl LedgeredAudit<'_> {
             self.effect,
             self.module,
             self.tool,
+            self.payload_len,
         );
     }
 
@@ -3411,7 +3581,13 @@ impl LedgeredAudit<'_> {
         duration_ms: u64,
     ) -> Result<(), String> {
         let rows = [
-            allowed_audit_event(self.peer_fingerprint, self.effect, self.module, self.tool),
+            allowed_audit_event(
+                self.peer_fingerprint,
+                self.effect,
+                self.module,
+                self.tool,
+                self.payload_len,
+            ),
             settled_audit_event(
                 self.peer_fingerprint,
                 self.effect,
@@ -3452,6 +3628,9 @@ fn now_unix_ms() -> u64 {
 pub struct CanonicalCall {
     pub name: String,
     pub bytes: Vec<u8>,
+    /// For a framed call, the raw payload's length; `bytes` is then the framed
+    /// body (re-serialized head plus the payload unchanged). `None` for JSON.
+    pub payload_len: Option<usize>,
 }
 
 /// Top-level body fields a peer may never set, on either call surface.
@@ -3664,10 +3843,25 @@ pub fn canonicalize_call_body(body: &[u8]) -> Result<CanonicalCall, String> {
     Ok(CanonicalCall {
         name: name.to_string(),
         bytes,
+        payload_len: None,
     })
 }
 
 fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
+    let (method, _, bytes) = checked_management_document(body)?;
+    Ok(CanonicalCall {
+        name: method,
+        bytes,
+        payload_len: None,
+    })
+}
+
+/// The management-contract checks shared by JSON and framed calls: strict
+/// parse, `method` and `params`, the reserved fields and exact numbers.
+/// Returns the method, the parsed document and its re-serialization.
+fn checked_management_document(
+    body: &[u8],
+) -> Result<(String, serde_json::Value, Vec<u8>), String> {
     let doc = fed_core::strict_json::parse(body).map_err(|e| format!("body: {e}"))?;
     let obj = doc.as_object().expect("strict parse guarantees an object");
 
@@ -3685,9 +3879,29 @@ fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
     refuse_peer_reserved_fields(obj)?;
 
     let bytes = reserialize_exactly(body, &doc)?;
+    let method = method.to_string();
+    Ok((method, doc, bytes))
+}
+
+/// The framed form of the management canonicalization (fed-wire §8.3): split
+/// the body with subc-protocol's `framed_body` codec, give the JSON head every
+/// check a JSON management body gets, and rebuild the body from the
+/// re-serialized head and the payload, byte for byte as received.
+///
+/// The codec's own JSON parse accepts duplicate keys, so the head's raw bytes
+/// are parsed again under the strict rules rather than trusting its value.
+fn canonicalize_framed_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
+    use subc_protocol::framed_body;
+
+    let (_, payload) = framed_body::decode(body).map_err(|e| format!("framed body: {e}"))?;
+    // A decoded body is exactly the 4-byte length, the head and the payload.
+    let head = &body[4..body.len() - payload.len()];
+    let (method, doc, _) = checked_management_document(head)?;
+    let bytes = framed_body::encode(&doc, payload).map_err(|e| format!("framed head: {e}"))?;
     Ok(CanonicalCall {
-        name: method.to_string(),
+        name: method,
         bytes,
+        payload_len: Some(payload.len()),
     })
 }
 
@@ -3845,6 +4059,8 @@ mod tests {
         calls: AtomicUsize,
         cancels: AtomicUsize,
         observed: StdMutex<Vec<(String, CallSurfaceKind, Vec<u8>)>>,
+        /// The `framed` flag of each dispatch, in call order.
+        framed: StdMutex<Vec<bool>>,
         delay: Duration,
         plan: DispatchPlan,
     }
@@ -3855,6 +4071,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
                 observed: StdMutex::new(Vec::new()),
+                framed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 plan: DispatchPlan::Finish(outcome),
             }
@@ -3865,6 +4082,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
                 observed: StdMutex::new(Vec::new()),
+                framed: StdMutex::new(Vec::new()),
                 delay,
                 plan: DispatchPlan::Finish(outcome),
             }
@@ -3875,6 +4093,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
                 observed: StdMutex::new(Vec::new()),
+                framed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 plan: DispatchPlan::Never,
             }
@@ -3885,6 +4104,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
                 observed: StdMutex::new(Vec::new()),
+                framed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 plan: DispatchPlan::Panic,
             }
@@ -3906,12 +4126,17 @@ mod tests {
             module: &str,
             surface: CallSurfaceKind,
             body: Vec<u8>,
+            framed: bool,
         ) -> DispatchOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.observed
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push((module.to_string(), surface, body));
+            self.framed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(framed);
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
@@ -3970,6 +4195,7 @@ mod tests {
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
+            _framed: bool,
         ) -> DispatchOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.call_entered.add_permits(1);
@@ -4032,6 +4258,7 @@ mod tests {
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
+            _framed: bool,
         ) -> DispatchOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.call_entered.add_permits(1);
@@ -4661,6 +4888,7 @@ mod tests {
             modules: vec![LocalModule {
                 module_id: "stub".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+                operation_payload: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "1.0.0".to_string(),
                 concurrency: None,
@@ -4681,6 +4909,7 @@ mod tests {
             modules: vec![LocalModule {
                 module_id: "quota".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+                operation_payload: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "1.0.0".to_string(),
                 concurrency: None,
@@ -4739,6 +4968,7 @@ mod tests {
             peer_mgmt_v1: false,
             authority_snapshot: test_authority_snapshot(),
             deadline_ms: 5_000,
+            framed: false,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
         }
     }
@@ -4753,6 +4983,7 @@ mod tests {
             peer_mgmt_v1: true,
             authority_snapshot: test_authority_snapshot(),
             deadline_ms: 5_000,
+            framed: false,
             body: format!(r#"{{"method":"{method}","params":{{}}}}"#).into_bytes(),
         }
     }
@@ -4767,6 +4998,7 @@ mod tests {
             peer_mgmt_v1: false,
             authority_snapshot: test_authority_snapshot(),
             deadline_ms: 5_000,
+            framed: false,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
         }
     }

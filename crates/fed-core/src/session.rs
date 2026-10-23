@@ -62,6 +62,19 @@ pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
 /// it only while it can serve share sessions, and this build has no share
 /// serving yet.
 pub const FEATURE_SHARE_V1: &str = "share-v1";
+/// Framed management calls (fed-wire §8.1): a `call` may carry `framed: true`
+/// and a body of a JSON head followed by raw payload bytes. Negotiated only
+/// when both hellos list it together with `mgmt-v1`, because only management
+/// operations accept payloads.
+pub const FEATURE_FRAMED_CALLS_V1: &str = "framed-calls-v1";
+/// Both participants must offer management and framed-call semantics.
+pub fn framed_calls_negotiated(ours: &[String], theirs: &[String]) -> bool {
+    [ours, theirs].iter().all(|features| {
+        [FEATURE_MGMT_V1, FEATURE_FRAMED_CALLS_V1]
+            .iter()
+            .all(|required| features.iter().any(|feature| feature == required))
+    })
+}
 /// Both participants must offer management and subscription semantics.
 pub fn subscriptions_negotiated(ours: &[String], theirs: &[String]) -> bool {
     [ours, theirs].iter().all(|features| {
@@ -75,6 +88,7 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_EFFECTS_V1,
     FEATURE_EFFECTS_V2,
     FEATURE_SUBSCRIBE_V1,
+    FEATURE_FRAMED_CALLS_V1,
 ];
 
 /// The recipient peer was tombstoned; the sender remains healthy.
@@ -116,6 +130,15 @@ impl NegotiatedSession {
                 .peer_features
                 .iter()
                 .any(|feature| feature == FEATURE_SUBSCRIBE_V1)
+    }
+    /// Whether framed calls were negotiated on this session. The feature is
+    /// kept in `peer_features` only when both hellos listed it and `mgmt-v1`.
+    pub fn peer_supports_framed_calls(&self) -> bool {
+        self.peer_supports_mgmt()
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == FEATURE_FRAMED_CALLS_V1)
     }
     pub fn peer_supports_mgmt(&self) -> bool {
         self.peer_features
@@ -814,6 +837,8 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
                 .filter(|feature| {
                     (*feature != FEATURE_SUBSCRIBE_V1
                         || subscriptions_negotiated(&ours.features, &theirs.features))
+                        && (*feature != FEATURE_FRAMED_CALLS_V1
+                            || framed_calls_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_EFFECTS_V2
                             || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
                                 && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
@@ -4633,6 +4658,54 @@ mod tests {
         }
     }
 
+    /// framed-calls-v1 counts only when both hellos list it beside mgmt-v1; a
+    /// one-sided advertisement, or one without mgmt-v1, is dropped from the
+    /// negotiated features, so a framed call on that session is a violation.
+    #[tokio::test]
+    async fn framed_calls_v1_requires_the_feature_and_mgmt_in_both_hellos() {
+        let both = [FEATURE_MGMT_V1, FEATURE_FRAMED_CALLS_V1];
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            for (peer_features, negotiated) in [
+                (vec![FEATURE_MGMT_V1, FEATURE_FRAMED_CALLS_V1], true),
+                (vec![FEATURE_FRAMED_CALLS_V1], false),
+                (vec![FEATURE_MGMT_V1], false),
+            ] {
+                let ((_, _, ours), (_, _, theirs)) = establish_pair_with_params(
+                    carrier,
+                    params_with_features("alice", INC_A, &both),
+                    params_with_features("bob", INC_B, &peer_features),
+                )
+                .await;
+                assert_eq!(
+                    ours.peer_supports_framed_calls(),
+                    negotiated,
+                    "{peer_features:?}"
+                );
+                assert_eq!(
+                    theirs.peer_supports_framed_calls(),
+                    negotiated,
+                    "{peer_features:?}"
+                );
+                assert_eq!(
+                    ours.peer_features
+                        .iter()
+                        .any(|feature| feature == FEATURE_FRAMED_CALLS_V1),
+                    negotiated,
+                    "{peer_features:?}"
+                );
+            }
+            // Our hello without the feature: the peer's advertisement is dropped.
+            let ((_, _, ours), (_, _, theirs)) = establish_pair_with_params(
+                carrier,
+                params_with_features("alice", INC_A, &[FEATURE_MGMT_V1]),
+                params_with_features("bob", INC_B, &both),
+            )
+            .await;
+            assert!(!ours.peer_supports_framed_calls());
+            assert!(!theirs.peer_supports_framed_calls());
+        }
+    }
+
     /// New feature advertisements leave an older peer's negotiated features
     /// unchanged. The subscription serving cap is the only new hello field.
     #[tokio::test]
@@ -4652,7 +4725,8 @@ mod tests {
                 FEATURE_MGMT_V1,
                 FEATURE_EFFECTS_V1,
                 FEATURE_EFFECTS_V2,
-                FEATURE_SUBSCRIBE_V1
+                FEATURE_SUBSCRIBE_V1,
+                FEATURE_FRAMED_CALLS_V1
             ])
         );
         assert_eq!(ours_json["max_subscriptions"], 16);

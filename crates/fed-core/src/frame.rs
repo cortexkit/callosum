@@ -219,6 +219,9 @@ pub enum FedHeader {
         confirmed_watermark: Option<EffectRef>,
         confirmed_effects: Option<Vec<ConfirmedRange>>,
         deadline_ms: u64,
+        /// `framed: true` (fed-wire §8.1, requires `framed-calls-v1`): the
+        /// body is a JSON head plus raw payload bytes. Absent means false.
+        framed: bool,
     },
     CallFrame {
         effect: EffectRef,
@@ -1008,6 +1011,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
                 }
                 v
             },
+            framed: optional_bool(obj, "framed")?.unwrap_or(false),
         },
         "call_frame" => FedHeader::CallFrame {
             effect: require_effect(obj, "effect")?,
@@ -2115,6 +2119,7 @@ mod tests {
                 confirmed_watermark,
                 confirmed_effects,
                 deadline_ms,
+                framed,
             } => {
                 assert_eq!(effect.incarnation, "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42");
                 assert_eq!(effect.seq, 1);
@@ -2124,6 +2129,7 @@ mod tests {
                 assert_eq!(confirmed_watermark, &None);
                 assert_eq!(confirmed_effects, &None);
                 assert_eq!(*deadline_ms, 300_000);
+                assert!(!framed, "an absent `framed` is false");
             }
             other => panic!("expected call header, got {other:?}"),
         }

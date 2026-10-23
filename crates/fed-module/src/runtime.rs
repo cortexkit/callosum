@@ -18603,6 +18603,7 @@ impl PeerSession {
             authority.org_grant_exposure.as_deref(),
             self.negotiated.peer_supports_mgmt(),
             self.negotiated.peer_supports_subscriptions(),
+            self.negotiated.peer_supports_framed_calls(),
         );
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
@@ -18813,11 +18814,22 @@ impl PeerSession {
                 confirmed_watermark,
                 confirmed_effects,
                 deadline_ms,
+                framed,
             } => {
                 // The call's deadline runs from here, before the confirmation
                 // and watermark work below, not from when the forwarder starts.
                 let received_at = tokio::time::Instant::now();
                 if confirmed_effects.is_some() && !self.negotiated.peer_supports_effects_v2() {
+                    return self.begin_protocol_close().await;
+                }
+                // A framed call is legal only where both hellos negotiated
+                // framed-calls-v1 (fed-wire §6); elsewhere it is a §12 violation,
+                // closed before any admission state or dispatch exists.
+                if framed && !self.negotiated.peer_supports_framed_calls() {
+                    tracing::warn!(target: "runtime",
+                        "peer {} sent a framed call without framed-calls-v1",
+                        self.peer().name
+                    );
                     return self.begin_protocol_close().await;
                 }
                 debug_assert!(catalog_credit.is_none());
@@ -18909,6 +18921,7 @@ impl PeerSession {
                             peer_mgmt_v1: self.negotiated.peer_supports_mgmt(),
                             authority_snapshot,
                             deadline_ms,
+                            framed,
                             body: frame.body,
                         },
                         received_at,
@@ -25635,6 +25648,7 @@ mod tests {
             _module: &str,
             _surface: CallSurfaceKind,
             _body: Vec<u8>,
+            _framed: bool,
         ) -> DispatchOutcome {
             self.calls.fetch_add(1, AtomicOrdering::SeqCst);
             DispatchOutcome::Response(b"ok".to_vec())
@@ -25664,6 +25678,7 @@ mod tests {
                 exposure_generation: 0,
             },
             deadline_ms: 5_000,
+            framed: false,
             body: br#"{"name":"mutate","arguments":{}}"#.to_vec(),
         }
     }
@@ -25850,6 +25865,7 @@ mod tests {
                 confirmed_watermark: Some(confirmed_watermark),
                 confirmed_effects: None,
                 deadline_ms: 30_000,
+                framed: false,
             },
             body: call_body("mutate"),
         }
@@ -27037,6 +27053,7 @@ mod tests {
                 confirmed_watermark: None,
                 confirmed_effects: None,
                 deadline_ms: 30_000,
+                framed: false,
             },
             body: vec![b'x'; body_len],
         })
@@ -34861,6 +34878,7 @@ mod tests {
         fed_core::catalog::LocalModule {
             module_id,
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+            operation_payload: Default::default(),
             operation_delivery: Default::default(),
             module_version: "1".to_string(),
             concurrency: (!tool_names.is_empty())
@@ -37531,6 +37549,7 @@ mod tests {
             modules: vec![fed_core::catalog::LocalModule {
                 module_id: "remote".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+                operation_payload: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "1".to_string(),
                 concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
@@ -38575,6 +38594,7 @@ mod tests {
                     peer_mgmt_v1: false,
                     authority_snapshot: permit.snapshot.clone(),
                     deadline_ms: 30_000,
+                    framed: false,
                     body: call_body("mutate"),
                 },
             )
@@ -38661,6 +38681,7 @@ mod tests {
                     peer_mgmt_v1: false,
                     authority_snapshot: permit.snapshot.clone(),
                     deadline_ms: 30_000,
+                    framed: false,
                     body: call_body("mutate"),
                 },
             )
@@ -43867,6 +43888,7 @@ mod tests {
     fn exposure_catalog_module() -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
+            operation_payload: Default::default(),
             operation_delivery: Default::default(),
             module_id: "remote".to_string(),
             module_version: "1".to_string(),
@@ -47116,6 +47138,7 @@ mod tests {
                     peer_mgmt_v1: false,
                     authority_snapshot: harness.admission.authority_snapshot(),
                     deadline_ms: 5_000,
+                    framed: false,
                     body: br#"{"name":"read","arguments":{}}"#.to_vec(),
                 },
             )

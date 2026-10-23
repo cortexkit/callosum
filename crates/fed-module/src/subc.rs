@@ -507,6 +507,15 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         .iter()
         .map(|(op, delivery)| (op.clone(), delivery.wire_name().to_string()))
         .collect();
+    // Payload limits are copied as declared. `LocalModule::payload_max_bytes`
+    // decides which ones count, so the checks live in one place for both the
+    // peer catalog and call admission. A daemon too old to project the field
+    // sends none, so no operation accepts framed calls.
+    let operation_payload = entry
+        .operation_payload
+        .iter()
+        .map(|(op, payload)| (op.clone(), payload.max_bytes() as u64))
+        .collect();
     // subc accepts a manifest that declares more than one role of the same
     // kind, and `catalog.list` reports every one of them. All of them are
     // merged here: keeping only the last would hide the tools or operations
@@ -608,6 +617,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         tools,
         management,
         management_concurrency,
+        operation_payload,
         operation_delivery,
     })
 }
@@ -1615,6 +1625,7 @@ impl LocalDispatch for PeerDispatch {
         module: &str,
         surface: CallSurfaceKind,
         body: Vec<u8>,
+        framed: bool,
     ) -> DispatchOutcome {
         let identity = (self.identity)();
         let target = match surface {
@@ -1641,6 +1652,30 @@ impl LocalDispatch for PeerDispatch {
             // Nothing was sent, so the module cannot have run the call.
             return DispatchOutcome::Unavailable(CONSUMER_NOT_CONNECTED.to_string(), None);
         };
+        if framed {
+            // The forwarder built `body` with the same codec, so it decodes;
+            // failing here is a local bug, caught before anything is sent.
+            let (head, payload) = match subc_protocol::framed_body::decode(&body) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    return DispatchOutcome::Internal(format!("framed body: {error}"));
+                }
+            };
+            // The SDK re-encodes the head with the same serializer, so the
+            // module receives exactly `body`, with FLAG_BINARY on the request.
+            let (cancel, reply) = consumer.call_framed_cancellable_with_reply(
+                target,
+                identity,
+                head,
+                payload.to_vec(),
+                opts,
+            );
+            let _pending = self.pending_cancels.register(effect, cancel);
+            return match reply.await {
+                Ok(reply) => DispatchOutcome::Response(reply.into_body()),
+                Err(error) => classify_call_error(error),
+            };
+        }
         let (cancel, reply) = consumer.call_cancellable(target, identity, body, opts);
         // The handle stays findable for exactly as long as this call can
         // still be cancelled: the SDK sends nothing for a call whose reply
