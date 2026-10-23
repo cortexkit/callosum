@@ -1017,9 +1017,28 @@ mod share {
     #[tokio::test]
     #[ignore = "prints the share-v1 vectors for regeneration"]
     async fn print_share_v1_vectors() {
-        for (name, content) in generated_vector_files().await {
+        let files = generated_vector_files().await;
+        for (name, content) in &files {
             println!("@@@ file {name}");
             print!("{content}");
+        }
+        let mut checksums = std::collections::BTreeMap::new();
+        for (name, content) in files {
+            checksums.insert(
+                name.to_string(),
+                hex::encode(Sha256::digest(content.as_bytes())),
+            );
+        }
+        // Admission bytes come from the serving crate's production-store generator.
+        for name in ["README.md", "admission.json"] {
+            checksums.insert(
+                name.to_string(),
+                hex::encode(Sha256::digest(std::fs::read(vector_path(name)).unwrap())),
+            );
+        }
+        println!("@@@ file SHA256SUMS");
+        for (name, digest) in checksums {
+            println!("{digest}  {name}");
         }
         println!("@@@ end");
     }
@@ -1079,5 +1098,114 @@ mod share {
             panic!("share hello parses as a hello");
         };
         assert_eq!(hello.session_kind(), Ok(SessionKind::Share));
+    }
+
+    #[tokio::test]
+    async fn serving_share_driver_requires_ready_and_one_outstanding_and_closed_vocabulary() {
+        let ((stream, noise, negotiated), _peer) = establish_pair(CarrierKind::Tcp).await;
+        let (driver, _handle, _events) =
+            SessionDriver::new(stream, noise, negotiated, params("server", INC_A));
+        let mut driver = driver.serving_shares();
+        let frame = || FedFrame {
+            header: parse_header(&share_call_header(SHARE_ID, MODULE).unwrap()).unwrap(),
+            body: CALL_BODY.to_vec(),
+        };
+        assert!(
+            matches!(
+                driver.dispatch(frame(), None),
+                Dispatch::Close(CloseReason::Violation { .. })
+            ),
+            "share call before ready must close"
+        );
+        driver.share_ready_sent = true;
+        assert!(matches!(driver.dispatch(frame(), None), Dispatch::Event(_)));
+        assert!(
+            matches!(
+                driver.dispatch(frame(), None),
+                Dispatch::Close(CloseReason::Violation { .. })
+            ),
+            "overlapping share calls must close at the driver"
+        );
+        driver.share_outstanding = false;
+        let unknown = FedFrame {
+            header: FedHeader::Unknown {
+                type_name: "future_share_frame".into(),
+            },
+            body: Vec::new(),
+        };
+        assert!(
+            matches!(
+                driver.dispatch(unknown, None),
+                Dispatch::Close(CloseReason::Violation { .. })
+            ),
+            "share vocabulary is closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn share_hello_ignores_key_record_and_key_record_seen_in_both_noise_directions() {
+        let mut hello = share_hello_doc();
+        hello["key_record"] = json!({"not":"an identity record"});
+        hello["key_record_seen"] = json!(false);
+        let header = serde_json::to_vec(&hello).unwrap();
+        let received = receive_hello_as(header.clone(), true).await.unwrap();
+        assert_eq!(
+            received.peer_announcement,
+            HelloAnnouncement::default(),
+            "share hello must not interpret recovery identity facts"
+        );
+        assert!(
+            matches!(
+                receive_hello_as(header, false).await,
+                Err(HelloError::Protocol { .. })
+            ),
+            "responder share hello must be refused before ordinary processing"
+        );
+    }
+
+    #[tokio::test]
+    async fn serving_share_driver_does_not_emit_rotation_notice() {
+        let ((stream, noise, negotiated), (mut peer_stream, mut peer_noise, _)) =
+            establish_pair(CarrierKind::Tcp).await;
+        let after = noise.messages_sent() + 1;
+        let (driver, handle, mut events) = SessionDriver::new(
+            stream,
+            noise.with_rekey_after(after),
+            negotiated,
+            params("server", INC_A),
+        );
+        let task = tokio::spawn(driver.serving_shares().run());
+        handle
+            .send(OutboundFrame {
+                header_json: share_ready_header(),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        noise_recv(&mut peer_stream, &mut peer_noise, &mut Vec::new())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), events.recv())
+                .await
+                .is_err(),
+            "share sessions must never request rotation"
+        );
+        handle.bye(BYE_SHARE_DONE).await.unwrap();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn old_server_equal_initiator_key_keeps_incumbent_without_attempt_ids() {
+        use crate::rdv::policy::{choose_session_winner, SessionCandidate, SessionWinner};
+        let phone = DeviceKeypair::generate().unwrap().public();
+        let candidate = SessionCandidate {
+            connection_attempt_id_hex: None,
+            initiator_pubkey: phone,
+        };
+        assert_eq!(
+            choose_session_winner(&candidate, &candidate).unwrap(),
+            SessionWinner::First
+        );
     }
 }

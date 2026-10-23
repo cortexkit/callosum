@@ -1,0 +1,164 @@
+{
+  "cases": [
+    {
+      "attempt": 1,
+      "case": "new_id",
+      "kind": "admitted",
+      "state": "running"
+    },
+    {
+      "body": "",
+      "case": "resend_running",
+      "kind": "in_progress",
+      "never_ran": false,
+      "state": "running"
+    },
+    {
+      "body": "{\"code\":\"fed_share_id_conflict\",\"message\":\"fed_share_id_conflict\"}",
+      "case": "conflict_running",
+      "kind": "error",
+      "never_ran": false,
+      "state": "running"
+    },
+    {
+      "body": "{\"code\":\"fed_share_id_conflict\",\"message\":\"fed_share_id_conflict\"}",
+      "case": "conflict_not_run",
+      "kind": "error",
+      "never_ran": false,
+      "state": "not_run"
+    },
+    {
+      "body": "{\"code\":\"fed_busy\",\"message\":\"fed_busy\"}",
+      "case": "not_run_fed_busy",
+      "kind": "error",
+      "never_ran": true,
+      "state": "not_run"
+    },
+    {
+      "body": "{\"code\":\"fed_not_exposed\",\"message\":\"fed_not_exposed\"}",
+      "case": "not_run_fed_not_exposed",
+      "kind": "error",
+      "never_ran": true,
+      "state": "not_run"
+    },
+    {
+      "body": "{\"code\":\"fed_unknown_module\",\"message\":\"fed_unknown_module\"}",
+      "case": "not_run_fed_unknown_module",
+      "kind": "error",
+      "never_ran": true,
+      "state": "not_run"
+    },
+    {
+      "attempt": 2,
+      "case": "readmit_not_run",
+      "kind": "admitted",
+      "state": "running"
+    },
+    {
+      "body": "recorded answer",
+      "case": "replay_recorded_despite_exposure_change",
+      "kind": "response",
+      "never_ran": false,
+      "state": "recorded"
+    },
+    {
+      "body": "{\"code\":\"fed_share_id_conflict\",\"message\":\"fed_share_id_conflict\"}",
+      "case": "conflict_recorded",
+      "kind": "error",
+      "never_ran": false,
+      "state": "recorded"
+    },
+    {
+      "body": "{\"code\":\"fed_share_outcome_withheld\",\"message\":\"fed_share_outcome_withheld\"}",
+      "case": "recorded_body_withheld",
+      "kind": "error",
+      "never_ran": false,
+      "state": "recorded"
+    },
+    {
+      "attempt": 1,
+      "case": "orphan_admitted",
+      "kind": "admitted",
+      "state": "running"
+    },
+    {
+      "body": "{\"code\":\"fed_dispatch_ambiguous\",\"message\":\"fed_dispatch_ambiguous\"}",
+      "case": "orphan_resend_ambiguous",
+      "kind": "error",
+      "never_ran": false,
+      "state": "ambiguous"
+    },
+    {
+      "body": "{\"code\":\"fed_dispatch_ambiguous\",\"message\":\"fed_dispatch_ambiguous\"}",
+      "case": "resend_ambiguous",
+      "kind": "error",
+      "never_ran": false,
+      "state": "ambiguous"
+    },
+    {
+      "body": "{\"code\":\"fed_share_id_conflict\",\"message\":\"fed_share_id_conflict\"}",
+      "case": "conflict_ambiguous",
+      "kind": "error",
+      "never_ran": false,
+      "state": "ambiguous"
+    },
+    {
+      "body": "{\"code\":\"fed_busy\",\"message\":\"fed_busy\"}",
+      "case": "new_fed_busy",
+      "kind": "error",
+      "never_ran": true,
+      "state": null
+    },
+    {
+      "body": "{\"code\":\"fed_not_exposed\",\"message\":\"fed_not_exposed\"}",
+      "case": "new_fed_not_exposed",
+      "kind": "error",
+      "never_ran": true,
+      "state": null
+    },
+    {
+      "body": "{\"code\":\"fed_unknown_module\",\"message\":\"fed_unknown_module\"}",
+      "case": "new_fed_unknown_module",
+      "kind": "error",
+      "never_ran": true,
+      "state": null
+    },
+    {
+      "body": "{\"code\":\"fed_share_clock\",\"message\":\"fed_share_clock\"}",
+      "case": "clock_past",
+      "kind": "error",
+      "never_ran": true,
+      "state": null
+    },
+    {
+      "body": "{\"code\":\"fed_share_clock\",\"message\":\"fed_share_clock\"}",
+      "case": "clock_future",
+      "kind": "error",
+      "never_ran": true,
+      "state": null
+    },
+    {
+      "body": "{\"code\":\"fed_share_expired_id\",\"message\":\"fed_share_expired_id\"}",
+      "case": "pruned_even_after_clock_rollback",
+      "kind": "error",
+      "never_ran": false,
+      "state": null
+    },
+    {
+      "body": "{\"code\":\"fed_share_expired_id\",\"message\":\"fed_share_expired_id\"}",
+      "case": "boundary_inclusive_same_millisecond",
+      "kind": "error",
+      "never_ran": false,
+      "state": null
+    },
+    {
+      "attempt": 1,
+      "case": "one_millisecond_above_boundary",
+      "kind": "admitted",
+      "state": "running"
+    }
+  ],
+  "clock_ms": 1750000000000,
+  "description": "Production store admission transitions. Each scenario uses the same peer and digest unless its name says conflict. Refused new and not_run calls prove never_ran; replay precedes exposure and clock checks. Pruning advances the inclusive per-peer UUID time boundary in the deletion transaction.",
+  "version": "share-v1-vectors-v1.1"
+}

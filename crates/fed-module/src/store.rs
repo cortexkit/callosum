@@ -85,6 +85,10 @@ const SEND_LOG_COMPACTION_BATCH_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 /// to `computer`. A trust document exported below it may still carry `mac`.
 const DEVICE_CLASS_COMPUTER_SCHEMA: u32 = 49;
 
+/// The schema that adds the share-session once-only record (`share_calls`)
+/// and its per-device prune floor (`share_prune_boundary`).
+const SHARE_SESSIONS_SCHEMA: u32 = 50;
+
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
 const AUTHORITY_RETENTION_SKEW_MS: u64 = 120_000;
@@ -1401,7 +1405,41 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE roster RENAME COLUMN device_class_new TO device_class;
         ",
     },
+    Migration {
+        version: SHARE_SESSIONS_SCHEMA,
+        statements: "
+            CREATE TABLE share_calls (
+                peer_fp TEXT NOT NULL,
+                share_id TEXT NOT NULL,
+                uuid_ms INTEGER NOT NULL,
+                digest BLOB NOT NULL,
+                epoch TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('running','recorded','not_run','ambiguous')),
+                attempt INTEGER NOT NULL,
+                owner TEXT NOT NULL,
+                outcome_kind TEXT,
+                outcome_body BLOB,
+                created_ms INTEGER NOT NULL,
+                settled_ms INTEGER,
+                PRIMARY KEY (peer_fp, share_id)
+            );
+            CREATE INDEX share_calls_retention ON share_calls (created_ms)
+                WHERE state != 'running';
+            CREATE INDEX share_calls_running ON share_calls (state)
+                WHERE state = 'running';
+            CREATE INDEX share_calls_bodies ON share_calls (settled_ms)
+                WHERE state = 'recorded' AND outcome_body IS NOT NULL;
+            CREATE TABLE share_prune_boundary (
+                peer_fp TEXT PRIMARY KEY,
+                through_uuid_ms INTEGER NOT NULL
+            );
+        ",
+    },
 ];
+
+#[path = "store_share.rs"]
+mod share;
+pub(crate) use share::*;
 
 /// Store the cloud-reported platform hint for a registry peer.
 ///
@@ -5111,6 +5149,7 @@ mod read_summary;
 pub struct FedStore {
     store: SqliteStore,
     read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,
+    share: ShareStoreState,
     data_dir: std::path::PathBuf,
     incarnation: String,
     ledger_epoch: String,
@@ -5275,9 +5314,10 @@ impl FedStore {
             Ok(rows)
         })?;
 
-        Ok(Self {
+        let result = Self {
             store,
             read_summaries: std::sync::OnceLock::new(),
+            share: ShareStoreState::default(),
             data_dir,
             incarnation,
             ledger_epoch,
@@ -5314,7 +5354,10 @@ impl FedStore {
             audit_prune_target_selections: AtomicUsize::new(0),
             #[cfg(test)]
             authority_byte_limit: std::sync::atomic::AtomicU64::new(MAX_AUTHORITY_BYTES),
-        })
+        };
+        // Share admission stays disabled during store initialization until this sweep succeeds.
+        let _ = result.share_boot_sweep();
+        Ok(result)
     }
 
     /// Absolute directory of the opened store, independent of profile scope.
@@ -15228,7 +15271,7 @@ mod tests {
                     [],
                 )?;
                 assert_eq!(name("new-missing")?, None);
-                assert_eq!(current_schema_version(conn)?, 49);
+                assert_eq!(current_schema_version(conn)?, SHARE_SESSIONS_SCHEMA);
                 assert!(conn
                     .execute(
                         "INSERT INTO qr_account_devices VALUES ('missing', NULL)",
@@ -22248,6 +22291,7 @@ mod tests {
     fn typed_admission_makes_reserved_bytes_a_real_quota() {
         let dir = temp_dir("typed-byte-quota");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let boot_commits = store.durable_transaction_commit_count();
         let peer = "peer-byte-quota";
         let incarnation = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         let mut acquired = 0_u64;
@@ -22301,7 +22345,7 @@ mod tests {
             },
             "quota refusal must not create a dedup row"
         );
-        assert_eq!(store.durable_transaction_commit_count(), 2);
+        assert_eq!(store.durable_transaction_commit_count(), boot_commits + 2);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -19,6 +19,8 @@ E2E_PATHS = (
     "crates/fed-core/src/pairing/*",
     "crates/fed-module/src/runtime.rs", "crates/fed-module/src/forwarder.rs",
     "crates/fed-module/src/store.rs", "crates/fed-module/src/subc.rs",
+    "crates/fed-module/src/share_serving.rs", "crates/fed-module/src/store_share.rs",
+    "crates/fed-module/examples/share_fixture.rs",
     "crates/fed-module/src/store_pairing.rs", "crates/fed-module/src/qr_pairing*.rs",
     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-module/src/rdv_control.rs",
     "crates/fed-module/src/main.rs",

@@ -107,6 +107,8 @@ pub struct ServingDrain {
     drain_started: tokio::sync::Notify,
     #[cfg(test)]
     completion_changed: tokio::sync::Notify,
+    #[cfg(test)]
+    latch_probe: StdMutex<Option<Arc<AtomicU64>>>,
 }
 
 impl ServingDrain {
@@ -125,7 +127,19 @@ impl ServingDrain {
     }
 
     pub fn is_draining(&self) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = self.latch_probe.lock().unwrap().take() {
+            probe.store(self.ledgered_in_flight(), AtomicOrdering::SeqCst);
+            self.begin_draining();
+        }
         self.draining.load(AtomicOrdering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_drain_at_next_latch_read(&self) -> Arc<AtomicU64> {
+        let probe = Arc::new(AtomicU64::new(u64::MAX));
+        *self.latch_probe.lock().unwrap() = Some(Arc::clone(&probe));
+        probe
     }
 
     /// Resolves once the drain latch is set, at once if it already is.
@@ -151,7 +165,7 @@ impl ServingDrain {
         self.ledgered_in_flight.load(AtomicOrdering::SeqCst)
     }
 
-    fn hold_ledgered(self: &Arc<Self>) -> LedgeredInFlight {
+    pub(crate) fn hold_ledgered(self: &Arc<Self>) -> LedgeredInFlight {
         self.ledgered_in_flight.fetch_add(1, AtomicOrdering::SeqCst);
         #[cfg(test)]
         self.completion_changed.notify_waiters();
@@ -850,6 +864,7 @@ pub(crate) struct ExecutionBudget {
 struct ExecutionResize {
     target_capacity: usize,
     semaphore_capacity: usize,
+    share_permits: usize,
 }
 
 impl ExecutionBudget {
@@ -859,6 +874,7 @@ impl ExecutionBudget {
             resize: StdMutex::new(ExecutionResize {
                 target_capacity: capacity,
                 semaphore_capacity: capacity,
+                share_permits: 0,
             }),
         })
     }
@@ -871,7 +887,24 @@ impl ExecutionBudget {
             .map(|permit| ExecutionPermit {
                 budget: Arc::clone(self),
                 permit: Some(permit),
+                share: false,
             })
+    }
+
+    pub(crate) fn try_acquire_share(self: &Arc<Self>) -> Option<ExecutionPermit> {
+        let mut resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
+        if self.slots.available_permits() < 2
+            || resize.share_permits >= fed_core::share::SHARE_PERMITS_MAX
+        {
+            return None;
+        }
+        let permit = Arc::clone(&self.slots).try_acquire_owned().ok()?;
+        resize.share_permits += 1;
+        Some(ExecutionPermit {
+            budget: Arc::clone(self),
+            permit: Some(permit),
+            share: true,
+        })
     }
 
     pub(crate) fn resize(&self, capacity: usize) {
@@ -897,11 +930,15 @@ impl ExecutionBudget {
 pub(crate) struct ExecutionPermit {
     budget: Arc<ExecutionBudget>,
     permit: Option<OwnedSemaphorePermit>,
+    share: bool,
 }
 
 impl Drop for ExecutionPermit {
     fn drop(&mut self) {
         let mut resize = self.budget.resize.lock().unwrap_or_else(|p| p.into_inner());
+        if self.share {
+            resize.share_permits -= 1;
+        }
         if let Some(permit) = self.permit.take() {
             if resize.semaphore_capacity > resize.target_capacity {
                 permit.forget();

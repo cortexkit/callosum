@@ -666,6 +666,10 @@ impl OrgTransportGate {
         }
     }
 
+    pub fn required(&self) -> bool {
+        self.required
+    }
+
     pub fn start_generation(&mut self, generation: u64) {
         if self.generation != Some(generation) {
             self.clear();

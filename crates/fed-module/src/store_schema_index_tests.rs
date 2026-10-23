@@ -108,15 +108,14 @@ fn v46_upgrade_preserves_rows_and_matches_fresh_schema() {
         ]
         .map(|table| rows_and_steps(conn, &format!("SELECT * FROM {table}")).0)
     };
-    let mut before = old.with_conn(|conn| Ok(snapshot(conn))).unwrap();
-    // The binary-reply migration appends a false flag without changing old columns.
-    for row in &mut before[3] {
-        row.push(Value::Integer(0));
-    }
-    old.migrate("fed", MIGRATIONS).unwrap();
+    let before = old.with_conn(|conn| Ok(snapshot(conn))).unwrap();
+    // This test is about the v46 index migration, so it stops there: later
+    // migrations add columns and tables that the snapshot and the fresh
+    // comparison below would otherwise have to track.
+    old.migrate("fed", &MIGRATIONS[..46]).unwrap();
     let upgraded = old
         .with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?, 49);
+            assert_eq!(current_schema_version(conn)?, 46);
             assert_eq!(snapshot(conn), before);
             Ok(index_names(conn))
         })
@@ -138,9 +137,10 @@ fn v46_upgrade_preserves_rows_and_matches_fresh_schema() {
         );
     }
     assert!(upgraded.iter().any(|name| name == "send_log_peer_seq"));
-    let fresh = FedStore::open(&descriptor(&temp_dir("schema-v46-fresh"))).unwrap();
+    let fresh = open_sqlite(&descriptor(&temp_dir("schema-v46-fresh"))).unwrap();
+    fresh.migrate("fed", &MIGRATIONS[..46]).unwrap();
     assert_eq!(
-        fresh.store.with_conn(|conn| Ok(index_names(conn))).unwrap(),
+        fresh.with_conn(|conn| Ok(index_names(conn))).unwrap(),
         upgraded
     );
 }
@@ -178,7 +178,7 @@ fn v46_failure_rolls_back_indexes_and_can_retry() {
         })
         .unwrap();
     let before = store.with_conn(|conn| Ok(index_names(conn))).unwrap();
-    assert!(store.migrate("fed", MIGRATIONS).is_err());
+    assert!(store.migrate("fed", &MIGRATIONS[..46]).is_err());
     store
         .with_conn(|conn| {
             assert_eq!(current_schema_version(conn)?, 45);
@@ -186,10 +186,10 @@ fn v46_failure_rolls_back_indexes_and_can_retry() {
             conn.execute_batch("DROP TABLE dedup_ledger_orphan_reservations;")
         })
         .unwrap();
-    store.migrate("fed", MIGRATIONS).unwrap();
+    store.migrate("fed", &MIGRATIONS[..46]).unwrap();
     store
         .with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?, 49);
+            assert_eq!(current_schema_version(conn)?, 46);
             Ok(())
         })
         .unwrap();

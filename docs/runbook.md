@@ -64,6 +64,8 @@ public key, so a new key means re-exchanging profiles.
 `ck callosum` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
 
+Share-v1 currently refuses peers with `OrgGrant` roster provenance or a required org transport gate (`bye fed_share_unavailable` at the share hello, `fed_not_exposed` at call authorization); org transport admission for share sessions is not wired up yet.
+
 ### Pair an account device (recommended)
 
 On the phone, open **Add a computer** and select the computer running the pairing

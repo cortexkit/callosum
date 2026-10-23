@@ -186,7 +186,8 @@ if name in ("cargo", "rustc"):
         result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
-        self.assertEqual(len(calls), 16)
+        self.assertEqual(len(calls), 17)
+        self.assertIn("share_coexistence::", [call[-1] for call in calls])
         self.assertIn("qr_pairing::", [call[-1] for call in calls])
         # The suites run concurrently, so their start order is not fixed.
         self.assertTrue({"fed_wire_conformance_origin_" + suffix + "::"
