@@ -6765,9 +6765,9 @@ impl FedStore {
     /// This follows the same rule as a snapshot that no longer lists the peer
     /// (`purge_candidates_absent_from` plus the name reset): candidates and
     /// account membership go, and so does the registry name, so the device
-    /// stops being offered for pairing. The platform hint of a peer still in
-    /// the roster is kept, because it describes a device this daemon has
-    /// paired with and still serves; an unrostered peer's hint row is deleted.
+    /// stops being offered for pairing. The platform hint of any peer that
+    /// still has a roster row is kept, whatever its trust state, because the
+    /// snapshot purge keeps it too; an unrostered peer's hint row is deleted.
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             let peer_hex = peer.to_hex();

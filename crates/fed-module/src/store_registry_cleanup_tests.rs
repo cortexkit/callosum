@@ -277,7 +277,7 @@ fn provenance_spellings_and_sql_lists_follow_the_enum() {
     let expected = |keep: fn(&Provenance) -> bool| {
         PROVENANCES
             .into_iter()
-            .filter(|provenance| keep(provenance))
+            .filter(keep)
             .collect::<Vec<_>>()
     };
     let mut org = listed(ORG_PROVENANCES_SQL);
@@ -287,7 +287,8 @@ fn provenance_spellings_and_sql_lists_follow_the_enum() {
     unavailable.sort_by_key(order);
     assert_eq!(
         org,
-        expected(|provenance| matches!(provenance, Provenance::OrgGrant(_)))
+        expected(|provenance| matches!(provenance, Provenance::OrgGrant(_))),
+        "the org provenance SQL list must name every org-grant provenance"
     );
     assert_eq!(
         unavailable,
@@ -296,7 +297,8 @@ fn provenance_spellings_and_sql_lists_follow_the_enum() {
             Provenance::Local(LocalTrust::Revoked)
                 | Provenance::OrgGrant(OrgMembership::Tombstoned)
                 | Provenance::OrgGrant(OrgMembership::Dissolved)
-        ))
+        )),
+        "the unavailable provenance SQL list must name exactly the revoked, tombstoned and dissolved provenances"
     );
 }
 
