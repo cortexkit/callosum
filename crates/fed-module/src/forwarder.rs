@@ -135,7 +135,9 @@ impl ServingDrain {
     }
 
     /// Serving-side ledgered dispatches admitted to the ledger whose outcome
-    /// has not been recorded (or abandoned) yet.
+    /// has not been recorded (or abandoned) yet. An admission transaction
+    /// counts here from the moment it takes its execution slot, before its
+    /// admitted row commits, so no admitted row is ever uncounted.
     pub fn ledgered_in_flight(&self) -> u64 {
         self.ledgered_in_flight.load(AtomicOrdering::SeqCst)
     }
@@ -151,8 +153,9 @@ impl ServingDrain {
 }
 
 /// One unit of the `ledgered_in_flight` gauge. It is taken when the ledger
-/// admits a call and released by Drop, so every exit -- recorded, abandoned,
-/// refused after admission, aborted, or a panicking task -- gives it back.
+/// admission transaction takes its execution slot and released by Drop, so
+/// every exit -- recorded, abandoned, refused or rolled back after taking the
+/// slot, aborted, or a panicking task -- gives it back.
 #[derive(Debug)]
 pub(crate) struct LedgeredInFlight {
     drain: Arc<ServingDrain>,
@@ -439,6 +442,22 @@ pub trait EffectAdmission: Send + Sync + 'static {
         outcome_kind: &str,
         body: &[u8],
     ) -> Result<(), String>;
+
+    /// [`EffectAdmission::settle`] with the call's audit rows. A policy that can
+    /// write them in the settlement's own commit does so and returns `true`.
+    /// `false` means none of them were written and the caller appends them.
+    /// On an error nothing in `audit` was written either.
+    fn settle_audited(
+        &self,
+        peer_fp: &str,
+        call: &CallMeta,
+        outcome_kind: &str,
+        body: &[u8],
+        _audit: &[AuditEvent],
+    ) -> Result<bool, String> {
+        self.settle(peer_fp, call, outcome_kind, body)
+            .map(|()| false)
+    }
 }
 
 /// A capability identifying one pure-effect reservation.
@@ -839,11 +858,22 @@ impl Drop for ExecutionPermit {
 
 enum PrecommitPhase {
     Classifying,
-    Acquired(ExecutionPermit),
-    Committed(ExecutionPermit),
+    Acquired(AdmissionSlot),
+    Committed(AdmissionSlot),
     Transferred,
     Released,
     Failed,
+}
+
+/// What a ledgered admission holds from the moment its transaction takes an
+/// execution slot: the slot, and one unit of the drain gauge. Both are taken
+/// together inside the admission transaction, before it commits, so the gauge
+/// already counts the call when its admitted row becomes durable. Taking the
+/// unit later, on the async side after the commit, left a window in which a
+/// drain could read the gauge as zero while an admitted row existed.
+struct AdmissionSlot {
+    permit: ExecutionPermit,
+    ledgered: LedgeredInFlight,
 }
 
 struct PrecommitState {
@@ -857,13 +887,13 @@ impl PrecommitState {
         })
     }
 
-    fn acquire(&self, permit: ExecutionPermit) -> bool {
+    fn acquire(&self, slot: AdmissionSlot) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(*phase, PrecommitPhase::Classifying) {
-            *phase = PrecommitPhase::Acquired(permit);
+            *phase = PrecommitPhase::Acquired(slot);
             true
         } else {
-            drop(permit);
+            drop(slot);
             false
         }
     }
@@ -872,8 +902,8 @@ impl PrecommitState {
     fn commit(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
-            PrecommitPhase::Acquired(permit) => {
-                *phase = PrecommitPhase::Committed(permit);
+            PrecommitPhase::Acquired(slot) => {
+                *phase = PrecommitPhase::Committed(slot);
                 true
             }
             PrecommitPhase::Released => {
@@ -890,7 +920,7 @@ impl PrecommitState {
     fn fail(&self) {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
-            PrecommitPhase::Acquired(permit) | PrecommitPhase::Committed(permit) => drop(permit),
+            PrecommitPhase::Acquired(slot) | PrecommitPhase::Committed(slot) => drop(slot),
             PrecommitPhase::Transferred => *phase = PrecommitPhase::Transferred,
             PrecommitPhase::Released => *phase = PrecommitPhase::Released,
             PrecommitPhase::Classifying | PrecommitPhase::Failed => {}
@@ -901,12 +931,12 @@ impl PrecommitState {
     fn release(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         match std::mem::replace(&mut *phase, PrecommitPhase::Released) {
-            PrecommitPhase::Committed(permit) => {
-                drop(permit);
+            PrecommitPhase::Committed(slot) => {
+                drop(slot);
                 true
             }
-            PrecommitPhase::Acquired(permit) => {
-                drop(permit);
+            PrecommitPhase::Acquired(slot) => {
+                drop(slot);
                 false
             }
             PrecommitPhase::Transferred => {
@@ -918,12 +948,12 @@ impl PrecommitState {
         }
     }
 
-    fn transfer(&self) -> Option<ExecutionPermit> {
+    fn transfer(&self) -> Option<AdmissionSlot> {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
-            PrecommitPhase::Committed(permit) => {
+            PrecommitPhase::Committed(slot) => {
                 *phase = PrecommitPhase::Transferred;
-                Some(permit)
+                Some(slot)
             }
             other => {
                 *phase = other;
@@ -1300,6 +1330,20 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// spawns its dispatch task and returns. Immediate terminals are returned to
     /// the session so it can place them on the bounded output queue itself.
     ///
+    /// The session's frame loop awaits this call before it reads its next
+    /// frame, so admission always finishes first: a ledgered call's durable
+    /// admission (one commit, about 1.5 ms on a Linux disk) holds only this
+    /// session's loop, never an async worker, because the transaction runs on
+    /// a blocking thread. One consequence is that a peer's CANCEL for this
+    /// call is read only after admission, and then reaches the in-flight
+    /// call, never the pending admission. The cancel and session-close arms
+    /// of the admission wait are kept for a caller that drives this method
+    /// concurrently with [`Forwarder::on_cancel`] or [`Forwarder::shutdown`].
+    /// Admission is not moved off the frame loop on purpose: the ledger
+    /// refuses a sequence at or below its high-water mark, so admissions
+    /// that complete out of arrival order would fence a valid call, and the
+    /// session's watermark fallback relies on admission having finished.
+    ///
     /// `peer` is the live profile entry for the session's authenticated key —
     /// looked up per call, never cached across profile reloads (§8.3).
     pub(crate) async fn on_session_call(
@@ -1494,8 +1538,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
 
         let mut final_start_guard = None;
-        // One unit of the drain gauge, taken once the ledger admits a
-        // ledgered call (see below); pure calls never take one.
+        // One unit of the drain gauge, taken by the ledger admission
+        // transaction (see below); pure calls never take one.
         let mut ledgered_hold = None;
         let (cancel, mut execution_permit, admitted_at, pure_reservation) = if ledgered {
             let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1611,11 +1655,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                 // §3.5, §8.7 step 5). The calling machine's classifier
                 // (`ledgered_terminal_disposition` in runtime.rs) settles
                 // `fed_busy` as `not_sent`, proof that the call never ran.
+                //
+                // The gauge unit is taken before the latch is read. Both are
+                // sequentially consistent, so a drain that sets the latch
+                // after this read is certain to see the unit when it reads
+                // the gauge, and a drain that set it before is refused here.
                 let mut acquire = || {
-                    !drain.is_draining()
-                        && execution_budget
-                            .try_acquire()
-                            .is_some_and(|permit| blocking_precommit.acquire(permit))
+                    let ledgered = drain.hold_ledgered();
+                    if drain.is_draining() {
+                        return false;
+                    }
+                    execution_budget.try_acquire().is_some_and(|permit| {
+                        blocking_precommit.acquire(AdmissionSlot { permit, ledgered })
+                    })
                 };
                 let result = admission.admit_ledgered(
                     &peer_fingerprint,
@@ -1739,10 +1791,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
                 AdmissionDecision::Admit => {}
             }
-            // The admitted row now exists; the gauge counts it until its
-            // outcome is recorded or the row is abandoned. Every early return
-            // below drops this unit, and the dispatch task owns it after that.
-            ledgered_hold = Some(self.drain.hold_ledgered());
+            // The admitted row now exists. The drain gauge has counted it since
+            // the transaction took its slot; the unit sits in `precommit` until
+            // the promotion below hands it to the dispatch task, and every
+            // early return before that releases it with the slot.
 
             #[cfg(any(test, feature = "fault-hooks"))]
             self.store
@@ -1766,7 +1818,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 );
             }
 
-            let (permit, occupied) = {
+            let (slot, occupied) = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let active = remove_pending(&mut state, &effect, pending_id);
                 if !active {
@@ -1776,12 +1828,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             if self.pure_dedup.contains(&effect) {
                                 (None, true)
-                            } else if let Some(permit) = precommit.transfer() {
+                            } else if let Some(slot) = precommit.transfer() {
                                 entry.insert(InFlightEntry {
                                     cancel: cancel.clone(),
                                     class: EffectClass::Ledgered,
                                 });
-                                (Some(permit), false)
+                                (Some(slot), false)
                             } else {
                                 (None, false)
                             }
@@ -1790,7 +1842,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                 }
             };
-            let Some(permit) = permit else {
+            let Some(AdmissionSlot { permit, ledgered }) = slot else {
                 if occupied {
                     tracing::error!(target: "forwarder",
                         "committed ledger admission collided with an existing in-flight owner for {}:{}",
@@ -1816,6 +1868,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 );
             };
             owner_guard.transferred();
+            // The gauge unit now belongs to the dispatch task, which releases
+            // it once the outcome is recorded or the row abandoned.
+            ledgered_hold = Some(ledgered);
             (
                 cancel,
                 Some(permit),
@@ -1823,7 +1878,26 @@ impl<D: LocalDispatch> Forwarder<D> {
                 None,
             )
         } else {
-            let policy_decision = self.admission.admit(&self.peer_fingerprint, &call_meta);
+            // Pure admission can read the serving ledger (effects sessions use
+            // `LedgerAdmission`), which is store I/O, so it runs on a blocking
+            // thread rather than on this async worker. Nothing is held across
+            // the await: the session-local state lock is taken only below.
+            let policy_decision = {
+                let admission = Arc::clone(&self.admission);
+                let peer_fingerprint = self.peer_fingerprint.clone();
+                let admission_call = call_meta.clone();
+                match ledger_completion_unit(move || {
+                    admission.admit(&peer_fingerprint, &admission_call)
+                })
+                .await
+                {
+                    Ok(decision) => decision,
+                    Err(error) => AdmissionDecision::Refuse {
+                        code: "fed_internal",
+                        message: format!("pure admission task failed: {error}"),
+                    },
+                }
+            };
             let pure_admission = 'admission: {
                 match policy_decision {
                     AdmissionDecision::Admit => {}
@@ -1840,7 +1914,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 // Repeat the session-local ledgered checks before reserving in
                 // the peer-wide tracker. Both cross-class paths take locks in
-                // this ForwarderState-then-tracker order.
+                // this ForwarderState-then-tracker order. These checks must
+                // stay after the admission await above: a ledgered call for
+                // the same effect can publish its pending admission while the
+                // pure classification runs, and only a check made now sees it.
                 if state.in_flight.contains_key(&effect)
                     || state.pending_admissions.contains_key(&effect)
                 {
@@ -2191,13 +2268,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                     let settlement_call_name = call_name.clone();
                     let settlement_call_meta = call_meta.clone();
                     let settlement = ledger_completion_unit(move || {
-                        append_allowed_audit(
-                            &settlement_store,
-                            &settlement_peer_fingerprint,
-                            &settlement_effect,
-                            &settlement_module,
-                            &settlement_call_name,
-                        );
+                        let audit = LedgeredAudit {
+                            store: &settlement_store,
+                            peer_fingerprint: &settlement_peer_fingerprint,
+                            effect: &settlement_effect,
+                            module: &settlement_module,
+                            tool: &settlement_call_name,
+                        };
                         let dispatch_frame = dispatch_outcome_to_frame(
                             &settlement_effect,
                             &settlement_module,
@@ -2233,11 +2310,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                             .remove_owner(&settlement_effect, EffectClass::Ledgered)
                             && should_settle;
                         if settled {
-                            if let Err(error) = settlement_admission.settle(
-                                &settlement_peer_fingerprint,
+                            if let Err(error) = audit.settle(
+                                settlement_admission.as_ref(),
                                 &settlement_call_meta,
-                                frame.kind,
-                                &frame.body,
+                                &frame,
+                                (outcome_code, detail.as_deref()),
+                                started.elapsed().as_millis() as u64,
                             ) {
                                 settlement_admission.abandon_admitted(
                                     &settlement_peer_fingerprint,
@@ -2261,20 +2339,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 ));
                             }
                         } else {
+                            audit.append_allowed();
                             settlement_admission
                                 .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect);
-                        }
-
-                        if settled {
-                            append_settled_audit(
-                                &settlement_store,
-                                &settlement_peer_fingerprint,
-                                &settlement_effect,
-                                &settlement_module,
-                                &settlement_call_name,
-                                (outcome_code, detail.as_deref()),
-                                started.elapsed().as_millis() as u64,
-                            );
                         }
                         Some((frame, settled))
                     })
@@ -2351,50 +2418,49 @@ impl<D: LocalDispatch> Forwarder<D> {
                             // longer tracked as in flight. Its local dispatch
                             // still runs: record the eventual result and its audit
                             // together, even if the async waiter is dropped.
-                            if let Err(error) = ledger_completion_unit(move || { append_allowed_audit(&store,
-                            &peer_fingerprint,
-                            &effect,
-                            &module,
-                            &call_name,); match late_joined_dispatch_frame(&effect, &module, outcome, true) {
-                                Some(DispatchFrame::Terminal {
-                                    frame,
-                                    outcome_code,
-                                    detail,
-                                }) => {
-                                    let (frame, outcome_code) = cap_compliant_terminal(
+                            if let Err(error) = ledger_completion_unit(move || {
+                                let audit = LedgeredAudit {
+                                    store: &store,
+                                    peer_fingerprint: &peer_fingerprint,
+                                    effect: &effect,
+                                    module: &module,
+                                    tool: &call_name,
+                                };
+                                match late_joined_dispatch_frame(&effect, &module, outcome, true) {
+                                    Some(DispatchFrame::Terminal {
                                         frame,
                                         outcome_code,
-                                        peer_max_body_bytes,
-                                    );
-                                    let detail = audit_module_error_detail(outcome_code, detail);
-                                    if let Err(error) = admission.settle(
-                                        &peer_fingerprint,
-                                        &call_meta,
-                                        frame.kind,
-                                        &frame.body,
-                                    ) {
-                                        admission.abandon_admitted(&peer_fingerprint, &effect);
-                                        tracing::error!(target: "forwarder",
-                                            "late serving ledger settle failed for {}:{}: {error}",
-                                            effect.incarnation,
-                                            effect.seq
+                                        detail,
+                                    }) => {
+                                        let (frame, outcome_code) = cap_compliant_terminal(
+                                            frame,
+                                            outcome_code,
+                                            peer_max_body_bytes,
                                         );
-                                    } else {
-                                        append_settled_audit(
-                                            &store,
-                                            &peer_fingerprint,
-                                            &effect,
-                                            &module,
-                                            &call_name,
+                                        let detail = audit_module_error_detail(outcome_code, detail);
+                                        if let Err(error) = audit.settle(
+                                            admission.as_ref(),
+                                            &call_meta,
+                                            &frame,
                                             (outcome_code, detail.as_deref()),
                                             started.elapsed().as_millis() as u64,
-                                        );
+                                        ) {
+                                            admission.abandon_admitted(&peer_fingerprint, &effect);
+                                            tracing::error!(target: "forwarder",
+                                                "late serving ledger settle failed for {}:{}: {error}",
+                                                effect.incarnation,
+                                                effect.seq
+                                            );
+                                        }
+                                    }
+                                    Some(DispatchFrame::Ambiguous) | None => {
+                                        audit.append_allowed();
+                                        admission.abandon_admitted(&peer_fingerprint, &effect);
                                     }
                                 }
-                                Some(DispatchFrame::Ambiguous) | None => {
-                                    admission.abandon_admitted(&peer_fingerprint, &effect);
-                                }
-                            } }).await {
+                            })
+                            .await
+                            {
                                 tracing::error!(target: "forwarder", "late completion task failed: {error}");
                             }
                         }
@@ -2469,6 +2535,12 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// Best-effort cancel (§8.6): flip the in-flight token; unknown/settled
     /// effects are a no-op, never an error.
+    ///
+    /// The session calls this from the same frame loop that awaits
+    /// [`Forwarder::on_session_call`], so in production it never runs while
+    /// that call's admission is pending; see that method for why. Pending
+    /// admissions are still cancelled here for a caller that runs both
+    /// concurrently.
     pub async fn on_cancel(&self, effect: &EffectRef) {
         let tokens = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -3101,14 +3173,13 @@ fn control_terminal(
     (OutboundCallFrame::error(effect, code, message), code)
 }
 
-fn append_allowed_audit(
-    store: &FedStore,
+fn allowed_audit_event(
     peer_fingerprint: &str,
     effect: &EffectRef,
     module: &str,
     tool: &str,
-) {
-    let event = AuditEvent {
+) -> AuditEvent {
+    AuditEvent {
         ts_unix_ms: now_unix_ms(),
         peer_fingerprint: peer_fingerprint.to_string(),
         incarnation: effect.incarnation.clone(),
@@ -3119,23 +3190,32 @@ fn append_allowed_audit(
         outcome: None,
         duration_ms: None,
         detail: None,
-    };
+    }
+}
+
+fn append_allowed_audit(
+    store: &FedStore,
+    peer_fingerprint: &str,
+    effect: &EffectRef,
+    module: &str,
+    tool: &str,
+) {
+    let event = allowed_audit_event(peer_fingerprint, effect, module, tool);
     if let Err(error) = store.append_audit(&event) {
         tracing::error!(target: "forwarder", "audit append failed: {error}");
     }
 }
 
-fn append_settled_audit(
-    store: &FedStore,
+fn settled_audit_event(
     peer_fingerprint: &str,
     effect: &EffectRef,
     module: &str,
     tool: &str,
     outcome: (&str, Option<&str>),
     duration_ms: u64,
-) {
+) -> AuditEvent {
     let (outcome, detail) = outcome;
-    let event = AuditEvent {
+    AuditEvent {
         ts_unix_ms: now_unix_ms(),
         peer_fingerprint: peer_fingerprint.to_string(),
         incarnation: effect.incarnation.clone(),
@@ -3146,9 +3226,78 @@ fn append_settled_audit(
         outcome: Some(outcome.to_string()),
         duration_ms: Some(duration_ms),
         detail: audit_module_error_detail(outcome, detail.map(str::to_string)),
-    };
-    if let Err(e) = store.append_audit(&event) {
-        tracing::error!(target: "forwarder", "audit append failed: {e}");
+    }
+}
+
+/// The audit rows of one ledgered call that has been dispatched.
+///
+/// Where the `allowed` row belongs: it is written after dispatch, never
+/// before. Before dispatch it would cost every ledgered call one more commit
+/// (one WAL fsync) on the path to the module. The admitted ledger row, already
+/// durable when dispatch starts, is the record that the call may have run, so
+/// a crash between dispatch and settlement leaves that row for reconciliation
+/// but no audit row for the call.
+///
+/// When the outcome is recorded, `allowed` and `settled` are written in the
+/// outcome's own commit ([`EffectAdmission::settle_audited`]), so a recorded
+/// outcome and its audit rows are durable together. When there is no outcome
+/// to record (an ambiguous or abandoned dispatch, or a failed record), the
+/// `allowed` row is written on its own.
+struct LedgeredAudit<'a> {
+    store: &'a FedStore,
+    peer_fingerprint: &'a str,
+    effect: &'a EffectRef,
+    module: &'a str,
+    tool: &'a str,
+}
+
+impl LedgeredAudit<'_> {
+    fn append_allowed(&self) {
+        append_allowed_audit(
+            self.store,
+            self.peer_fingerprint,
+            self.effect,
+            self.module,
+            self.tool,
+        );
+    }
+
+    /// Record `frame` as the call's outcome together with its `allowed` and
+    /// `settled` audit rows. On an error the outcome is not durable, and the
+    /// `allowed` row has been written on its own.
+    fn settle(
+        &self,
+        admission: &dyn EffectAdmission,
+        call: &CallMeta,
+        frame: &OutboundCallFrame,
+        outcome: (&str, Option<&str>),
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        let rows = [
+            allowed_audit_event(self.peer_fingerprint, self.effect, self.module, self.tool),
+            settled_audit_event(
+                self.peer_fingerprint,
+                self.effect,
+                self.module,
+                self.tool,
+                outcome,
+                duration_ms,
+            ),
+        ];
+        match admission.settle_audited(self.peer_fingerprint, call, frame.kind, &frame.body, &rows)
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if let Err(error) = self.store.append_audit_batch(&rows) {
+                    tracing::error!(target: "forwarder", "audit append failed: {error}");
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.append_allowed();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -3258,6 +3407,10 @@ mod tests {
 
     mod local_management_policy {
         include!("forwarder_local_management_policy_tests.rs");
+    }
+
+    mod admission_offload {
+        include!("forwarder_admission_offload_tests.rs");
     }
 
     fn inline_forwarder_send_sites(source: &str) -> Vec<String> {
@@ -7009,15 +7162,16 @@ mod tests {
     #[test]
     fn settled_audit_ignores_detail_for_non_module_outcome() {
         let (store, dir) = temp_store("settled-audit-detail-class");
-        append_settled_audit(
-            &store,
-            "fp",
-            &effect(1),
-            "stub",
-            "stub_echo",
-            ("response", Some("must-not-be-recorded")),
-            1,
-        );
+        store
+            .append_audit(&settled_audit_event(
+                "fp",
+                &effect(1),
+                "stub",
+                "stub_echo",
+                ("response", Some("must-not-be-recorded")),
+                1,
+            ))
+            .unwrap();
         assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
         assert_eq!(
             store.verify_audit_chain().unwrap(),

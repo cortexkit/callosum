@@ -8251,29 +8251,7 @@ impl FedStore {
     /// Append an audit row, chaining its hash to the previous row's.
     pub fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
         let result = with_audit_write_transaction(self, |transaction| {
-            let prev_hash = audit_predecessor_hash(transaction)?;
-            let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
-            transaction.execute(
-                "INSERT INTO fed_audit
-                 (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                  decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                rusqlite::params![
-                    event.ts_unix_ms as i64,
-                    event.peer_fingerprint,
-                    event.incarnation,
-                    event.seq as i64,
-                    event.module,
-                    event.tool,
-                    event.decision,
-                    event.outcome,
-                    event.duration_ms.map(|d| d as i64),
-                    event.detail,
-                    prev_hash,
-                    row_hash,
-                    AUDIT_HASH_VERSION,
-                ],
-            )?;
+            append_audit_rows_tx(transaction, std::slice::from_ref(event))?;
             Ok(())
         });
         if result.is_ok() {
@@ -8288,32 +8266,7 @@ impl FedStore {
             return Ok(());
         }
         let result = with_write_transaction(self, |transaction| {
-            let mut prev_hash = audit_predecessor_hash(transaction)?;
-            let mut insert = transaction.prepare(
-                "INSERT INTO fed_audit
-                 (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                  decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?;
-            for event in events {
-                let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
-                insert.execute(rusqlite::params![
-                    event.ts_unix_ms as i64,
-                    event.peer_fingerprint,
-                    event.incarnation,
-                    event.seq as i64,
-                    event.module,
-                    event.tool,
-                    event.decision,
-                    event.outcome,
-                    event.duration_ms.map(|duration| duration as i64),
-                    event.detail,
-                    prev_hash,
-                    row_hash,
-                    AUDIT_HASH_VERSION,
-                ])?;
-                prev_hash = row_hash;
-            }
+            append_audit_rows_tx(transaction, events)?;
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeAuditBatchCommit) {
                 return Err(fault_error(FaultPoint::BeforeAuditBatchCommit));
@@ -9529,6 +9482,26 @@ impl FedStore {
             .count()
     }
 
+    /// Count every write transaction the writer connection commits from now
+    /// on, whichever store method runs it. Each such commit is one WAL fsync.
+    /// Installing a second counter replaces the first.
+    #[cfg(test)]
+    pub(crate) fn count_writer_commits(&self) -> Arc<AtomicUsize> {
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&commits);
+        self.store
+            .with_conn(|conn| {
+                // SQLite invokes the hook only for transactions that wrote.
+                conn.commit_hook(Some(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    false
+                }));
+                Ok(())
+            })
+            .expect("install the writer commit counter");
+        commits
+    }
+
     /// Classify, reserve an execution slot, and durably admit in one immediate
     /// transaction. Every non-Admit decision rolls back, including any orphan
     /// releases tentatively drained at the start of the transaction.
@@ -9762,6 +9735,27 @@ impl FedStore {
         body: &[u8],
         reachable_delta_ms: u64,
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
+        self.ledger_record_audited(peer_fp, effect, kind, body, reachable_delta_ms, &[])
+    }
+
+    /// [`Self::ledger_record`] that also appends `audit` to the audit chain in
+    /// the same write transaction, in order.
+    ///
+    /// A serving ledgered call otherwise pays one commit (one WAL fsync) for
+    /// its outcome and one more for each audit row. Writing them together
+    /// halves the commits a ledgered call makes after admission, and makes the
+    /// outcome and its audit rows atomic: either both are durable or neither
+    /// is. When the record fails, nothing in `audit` is written, so a caller
+    /// that must keep some of those rows appends them on its own.
+    pub fn ledger_record_audited(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        kind: &str,
+        body: &[u8],
+        reachable_delta_ms: u64,
+        audit: &[AuditEvent],
+    ) -> Result<LedgerApplyResult, LedgerRecordError> {
         let recorded_ms = now_unix_ms();
         let release_keys = self.pending_release_keys(peer_fp);
         let mut state_error = None;
@@ -9793,6 +9787,7 @@ impl FedStore {
                     .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
                 if stored_kind == kind && stored_body == body {
                     accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+                    append_audit_rows_tx(conn, audit)?;
                     #[cfg(any(test, feature = "fault-hooks"))]
                     if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                         return Err(fault_error(FaultPoint::BeforeLedgerCommit));
@@ -9883,6 +9878,7 @@ impl FedStore {
             if let Some(next_usage) = next_usage {
                 update_usage_row(conn, peer_fp, next_usage)?;
             }
+            append_audit_rows_tx(conn, audit)?;
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
@@ -9895,16 +9891,27 @@ impl FedStore {
         }
         let result = result.map_err(LedgerRecordError::Store)?;
         self.acknowledge_releases(&release_keys);
+        if !audit.is_empty() {
+            self.notify_audit_append(audit.len() as u64);
+        }
         Ok(result)
     }
 
     /// Query one serving-side ledger effect answer.
+    ///
+    /// Runs on the read pool, not the writer connection. Pure-call admission
+    /// calls this for every inbound pure call, and the writer connection is
+    /// held across every other ledger and audit commit, fsync included, so a
+    /// lookup there waited out whatever commit was in flight. A WAL reader
+    /// never waits for a writer and still sees every commit that returned
+    /// before the read began. One read transaction also keeps the row and the
+    /// ledger metadata it consults on a single snapshot.
     pub fn ledger_lookup(
         &self,
         peer_fp: &str,
         effect: &EffectRef,
     ) -> Result<LedgerAnswer, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             let row: Option<(String, Option<String>, Option<Vec<u8>>)> = conn
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body
@@ -9973,15 +9980,7 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let row: Option<CappedLedgerSqlRow> = conn
                 .query_row(
-                    "SELECT state, outcome_kind, TYPEOF(outcome_body),
-                            LENGTH(CAST(outcome_body AS BLOB)),
-                            CASE
-                                WHEN LENGTH(CAST(outcome_body AS BLOB)) <= ?4
-                                THEN outcome_body
-                                ELSE NULL
-                            END
-                     FROM dedup_ledger
-                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    LEDGER_LOOKUP_CAPPED_SQL,
                     rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64, sql_max_body],
                     |row| {
                         let body_type = row.get::<_, String>(2)?;
@@ -12864,6 +12863,50 @@ fn audit_predecessor_hash(transaction: &rusqlite::Transaction<'_>) -> rusqlite::
     Ok(checkpoint_hash.unwrap_or_else(|| GENESIS_HASH.to_string()))
 }
 
+/// Append `events` to the audit chain, in order, inside the caller's write
+/// transaction, and return how many rows were appended.
+///
+/// The audit append APIs and the audited ledger record insert through here,
+/// so each of their chained rows is hashed against the predecessor read
+/// inside the same transaction that inserts it. QR pairing's audit rows
+/// (`store_pairing.rs`) still insert on their own. The caller commits, and
+/// fires the audit prune wake only after that commit succeeds.
+fn append_audit_rows_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    events: &[AuditEvent],
+) -> rusqlite::Result<usize> {
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let mut prev_hash = audit_predecessor_hash(transaction)?;
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO fed_audit
+         (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+          decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    for event in events {
+        let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
+        insert.execute(rusqlite::params![
+            event.ts_unix_ms as i64,
+            event.peer_fingerprint,
+            event.incarnation,
+            event.seq as i64,
+            event.module,
+            event.tool,
+            event.decision,
+            event.outcome,
+            event.duration_ms.map(|duration| duration as i64),
+            event.detail,
+            prev_hash,
+            row_hash,
+            AUDIT_HASH_VERSION,
+        ])?;
+        prev_hash = row_hash;
+    }
+    Ok(events.len())
+}
+
 /// NULL-tolerant logical max for the prune targets: a mixed NULL/non-NULL
 /// pair selects the non-NULL value (never becomes NULL); both NULL -> None.
 /// This is `max(K_age, K_cap)` where either target may be absent.
@@ -14225,6 +14268,25 @@ fn accrue_ledger_reachable_time(
 /// Classify an answer after both lookup paths have ruled out a recorded row.
 /// Keeping floor, orphan and range precedence here prevents a capped query from
 /// turning a confirmed outcome into a complete miss.
+/// The capped ledger lookup's query. `?4` is the peer's body cap.
+///
+/// The outcome body is measured with a bare `LENGTH(outcome_body)`. SQLite
+/// reads a bare BLOB column's length from the record header without loading
+/// the value, so an over-cap body is never read off disk; wrapping the column
+/// in `CAST(... AS BLOB)` loses that and loads the whole body just to measure
+/// it. The bare form is exact here: a BLOB's length is its byte count, and any
+/// other storage class is rejected by the `TYPEOF` check before the length or
+/// the body is used.
+const LEDGER_LOOKUP_CAPPED_SQL: &str = "SELECT state, outcome_kind, TYPEOF(outcome_body),
+        LENGTH(outcome_body),
+        CASE
+            WHEN LENGTH(outcome_body) <= ?4
+            THEN outcome_body
+            ELSE NULL
+        END
+     FROM dedup_ledger
+     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3";
+
 fn lookup_unrecorded_ledger_answer(
     conn: &rusqlite::Connection,
     peer_fp: &str,
@@ -16610,6 +16672,9 @@ mod tests {
     }
     mod retention_worker {
         include!("store_retention_tests.rs");
+    }
+    mod ledger_read_and_audit {
+        include!("store_ledger_read_tests.rs");
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
@@ -22808,9 +22873,10 @@ mod tests {
             }
         }
 
-        // Full serving mutating call: the exact four-commit sequence the forwarder
-        // runs per ledgered call (admit-with-accrual + audit_allowed before dispatch,
-        // then record-with-accrual + audit_settled before the terminal reply).
+        // Full serving mutating call: the exact two-commit sequence the forwarder
+        // runs per ledgered call (admit-with-accrual before dispatch, then
+        // record-with-accrual with the `allowed` and `settled` audit rows in the
+        // same transaction before the terminal reply).
         let mut full_us = Vec::new();
         for seq in (n + warmup + 1)..=(2 * (n + warmup)) {
             let effect = EffectRef {
@@ -22855,11 +22921,9 @@ mod tests {
                 )
                 .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
                 .unwrap();
-            store.append_audit(&allowed).unwrap();
             store
-                .ledger_record(peer, &effect, "response", b"ok", 1)
+                .ledger_record_audited(peer, &effect, "response", b"ok", 1, &[allowed, settled])
                 .unwrap();
-            store.append_audit(&settled).unwrap();
             if seq > n + 2 * warmup {
                 full_us.push(t.elapsed().as_micros());
             }
@@ -22871,8 +22935,8 @@ mod tests {
         report("ledger_admit (1 commit)", admit_us);
         report("ledger_record (1 commit)", record_us);
         report("append_audit (1 commit)", audit_us);
-        report("FULL mutating call (4 commits)", full_us);
-        println!("=== if 1-commit ~= premium/4 and FULL ~= premium, fsync is the cost; else it is not ===\n");
+        report("FULL mutating call (2 commits)", full_us);
+        println!("=== if 1-commit ~= premium/2 and FULL ~= premium, fsync is the cost; else it is not ===\n");
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
