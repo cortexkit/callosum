@@ -7,8 +7,9 @@
 //! awaiting task, which can be a peer manager or a management handler; it also
 //! skips the fail-closed path the caller already has for an ordinary store
 //! error. [`run_blocking`] instead returns [`BlockingTaskFailed`], logs it once
-//! at ERROR with the panic message, and leaves the caller to answer with its
-//! usual refusal, ambiguous outcome or retry.
+//! at ERROR (with the panic message when there is one), and leaves the caller
+//! to answer with its usual refusal or ambiguous outcome, or to skip a
+//! best-effort step.
 //!
 //! The closure still runs as a whole on one blocking thread, so a fenced store
 //! write and the in-memory update that must accompany it stay together.
