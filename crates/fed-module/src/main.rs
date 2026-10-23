@@ -853,6 +853,7 @@ async fn run_module() -> Result<Stop, String> {
             rendezvous_runtime.await_peer_shutdown(SERVE_SHUTDOWN_TIMEOUT),
             await_advertiser_shutdown(advertiser_task),
         );
+        shared.store.flush_read_summaries().await;
     })
     .await;
     tracing::info!(
@@ -1312,6 +1313,15 @@ impl ModuleHandler for FedModuleHandler {
                  refusing new peer calls; {} admitted mutating call(s) still to record",
                 drain.ledgered_in_flight()
             );
+        }
+        let store = self
+            .state
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(store) = store {
+            store.flush_read_summaries().await;
         }
     }
 }

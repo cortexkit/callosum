@@ -1155,6 +1155,7 @@ struct DispatchTask<D> {
     #[cfg(test)]
     output_attempt_order: Arc<StdMutex<Vec<u64>>>,
     shutdown: CancellationToken,
+    drain: Arc<ServingDrain>,
     store: Arc<FedStore>,
     peer_fingerprint: String,
     effect: EffectRef,
@@ -2160,6 +2161,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             #[cfg(test)]
             output_attempt_order: Arc::clone(&self.output_attempt_order),
             shutdown: self.shutdown.clone(),
+            drain: Arc::clone(&self.drain),
             store: Arc::clone(&self.store),
             peer_fingerprint: self.peer_fingerprint.clone(),
             effect: call.effect.clone(),
@@ -2189,6 +2191,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             #[cfg(test)]
             output_attempt_order,
             shutdown,
+            drain,
             store,
             peer_fingerprint,
             effect,
@@ -2307,15 +2310,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             reservation.release();
         }
 
-        // Pure calls now append their terminal-complete audit in one row. Historical
-        // pure calls have an `allowed` row plus a `settled` row, so counts of
-        // `decision = 'settled'` change at this deployment boundary. Counting
-        // `decision = 'allowed'` counts each EXECUTED call exactly once across
-        // both eras -- but not each handled call: refused calls write a single
-        // row whose decision is the refusal code itself (never `allowed`), and
-        // dedup replays write a `replayed` row for a call whose original
-        // execution already produced the one `allowed` row.
-        let audit_events = [AuditEvent {
+        // Successful pure responses only touch the bounded in-memory summary
+        // queue. Errors and ambiguous outcomes keep their individual audit row.
+        let audit_event = AuditEvent {
             ts_unix_ms: now_unix_ms(),
             peer_fingerprint,
             incarnation: effect.incarnation.clone(),
@@ -2326,19 +2323,12 @@ impl<D: LocalDispatch> Forwarder<D> {
             outcome: Some(outcome_code.to_string()),
             duration_ms: Some(started.elapsed().as_millis() as u64),
             detail,
-        }];
-        let audit_store = Arc::clone(&store);
-        // Audit is best-effort: failures are logged but do not block the
-        // operation. Keep the membership guard alive while this append
-        // completes so closure cannot overtake the terminal handoff.
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            if let Err(error) = audit_store.append_audit_batch(&audit_events) {
-                tracing::error!(target: "forwarder", "audit append failed: {error}");
-            }
-        })
-        .await
-        {
-            tracing::error!(target: "forwarder", "audit append task failed: {error}");
+        };
+        store.audit_pure(audit_event).await;
+        // A read admitted before drain may finish after the drain barrier.
+        // Flush its partial bucket too rather than waiting for another minute.
+        if drain.is_draining() || shutdown.is_cancelled() {
+            store.flush_read_summaries().await;
         }
         #[cfg(test)]
         output_attempt_order
@@ -5390,7 +5380,18 @@ mod tests {
             "response"
         );
 
-        assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
+        store.flush_read_summaries().await;
+        assert!(audit_decisions(&dir, &effect(1)).is_empty());
+        assert_eq!(
+            audit_decisions(
+                &dir,
+                &EffectRef {
+                    incarnation: String::new(),
+                    seq: 0
+                }
+            ),
+            vec!["read_summary"]
+        );
         assert_eq!(
             audit_decisions(&dir, &effect(2)),
             vec!["allowed", "settled"]
@@ -5462,7 +5463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pure_call_writes_one_terminal_complete_allowed_audit() {
+    async fn pure_success_writes_a_summary_only_when_flushed() {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
@@ -5478,13 +5479,20 @@ mod tests {
         assert_eq!(frame.body, b"result");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
 
-        // Audit remains before terminal delivery in one batch commit.
+        assert!(audit_records(&dir, &effect(1)).is_empty());
+        store.flush_read_summaries().await;
         assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
-        let records = audit_records(&dir, &effect(1));
+        let records = audit_records(
+            &dir,
+            &EffectRef {
+                incarnation: String::new(),
+                seq: 0,
+            },
+        );
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].0, "allowed");
+        assert_eq!(records[0].0, "read_summary");
         assert_eq!(records[0].1.as_deref(), Some("response"));
-        assert!(records[0].2.is_some());
+        assert!(records[0].2.is_none());
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             crate::store::AuditChainState::Intact
@@ -5552,6 +5560,43 @@ mod tests {
             ));
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_finishing_after_drain_flushes_its_partial_bucket() {
+        let profile = test_peer();
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
+            b"read".to_vec(),
+        )));
+        let (store, dir) = temp_store("drain-pure-summary");
+        let (fwd, mut rx, drain) = drained_ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            Duration::from_secs(30),
+        );
+        let mut inbound = effects_call(1, "stub", "stub_echo", false);
+        inbound.deadline_ms = 30_000;
+        fwd.on_call(&profile.peers[0], inbound).await;
+        dispatch.wait_call_entered().await;
+        drain.begin_draining();
+        store.flush_read_summaries().await;
+        dispatch.release_call();
+        assert_eq!(
+            recv_frame(&mut rx, "the late pure response").await.kind,
+            "response"
+        );
+        assert_eq!(
+            audit_decisions(
+                &dir,
+                &EffectRef {
+                    incarnation: String::new(),
+                    seq: 0
+                }
+            ),
+            vec!["read_summary"]
+        );
+        assert!(audit_decisions(&dir, &effect(1)).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
