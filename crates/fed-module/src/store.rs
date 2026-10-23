@@ -1352,6 +1352,14 @@ const MIGRATIONS: &[Migration] = &[
     },
 ];
 
+/// Store the cloud-reported platform hint for a registry peer.
+///
+/// An empty, over-long or non-printable-ASCII hint is ignored: a hint
+/// already stored for the peer stays. The row also carries the peer's
+/// registry name, which the pairing device list reads, so a peer with no row
+/// yet still gets one, with `''` (unknown) as its platform. Without that row
+/// the name would have nowhere to land and the device would vanish from
+/// pairing selection.
 fn upsert_registry_platform_tx(
     conn: &rusqlite::Connection,
     peer: PublicKey,
@@ -1361,7 +1369,13 @@ fn upsert_registry_platform_tx(
         || platform.len() > 64
         || !platform.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
     {
-        tracing::debug!(target: "store", "skipping invalid cloud-reported registry platform for {}", peer.fingerprint());
+        tracing::debug!(target: "store", "ignoring invalid cloud-reported registry platform for {}", peer.fingerprint());
+        conn.execute(
+            "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms)
+             VALUES (?1, '', ?2)
+             ON CONFLICT(peer_pubkey_hex) DO NOTHING",
+            rusqlite::params![peer.to_hex(), now_unix_ms() as i64],
+        )?;
         return Ok(());
     }
     conn.execute(
@@ -5934,10 +5948,11 @@ impl FedStore {
         )
     }
 
-    /// [`Self::record_session_facts`] with `before_transaction` run after the
-    /// session has decided to write and before the transaction begins. Tests
-    /// use it to change the row at exactly that point; production passes a
-    /// no-op.
+    /// [`Self::record_session_facts`] with `before_transaction` run first,
+    /// before the write transaction begins. Every check that decides whether
+    /// to write runs inside that transaction, after the closure returns, so
+    /// tests use it to change the row between the session's capture and those
+    /// checks; production passes a no-op.
     #[doc(hidden)]
     pub fn record_session_facts_with_barrier<F: FnOnce()>(
         &self,
@@ -6235,6 +6250,8 @@ impl FedStore {
         let peer_hex = peer.to_hex();
         let encoded = encode_provenance(entry.provenance);
         let result = with_write_transaction(self, |tx| {
+            // The class is never written here (see `write_roster_entry_conn`);
+            // return the stored one so the caller sees what the row holds.
             entry.device_class = roster_entry_conn(tx, &peer_hex)?.and_then(|row| row.device_class);
             let current: Option<i64> = tx
                 .query_row(
@@ -6561,14 +6578,14 @@ impl FedStore {
         &self,
     ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
         with_maybe_write_transaction(self, |tx| {
-            let mut statement = tx.prepare(
-                counted_sql("SELECT provenance, roster_version, device_epoch, org, account,
+            let mut statement = tx.prepare(counted_sql(&format!(
+                "SELECT provenance, roster_version, device_epoch, org, account,
                         membership_epoch, grant_ref, session_assertion_anchor_ms,
                         reenrollment_enrollment_id, resync_required, device_class, peer_pubkey_hex
                  FROM roster
-                 WHERE provenance IN ('org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned')
-                 ORDER BY peer_pubkey_hex ASC"),
-            )?;
+                 WHERE provenance IN {ORG_PROVENANCES_SQL}
+                 ORDER BY peer_pubkey_hex ASC"
+            )))?;
             let projections = statement
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
@@ -6606,15 +6623,15 @@ impl FedStore {
         required: bool,
     ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
         let changed = with_conditional_write_transaction(self, |tx| {
-            let mut statement = tx.prepare(
-                counted_sql("SELECT provenance, roster_version, device_epoch, org, account,
+            let mut statement = tx.prepare(counted_sql(&format!(
+                "SELECT provenance, roster_version, device_epoch, org, account,
                         membership_epoch, grant_ref, session_assertion_anchor_ms,
                         reenrollment_enrollment_id, resync_required, device_class, peer_pubkey_hex
                  FROM roster
-                 WHERE provenance IN ('org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned')
+                 WHERE provenance IN {ORG_PROVENANCES_SQL}
                    AND resync_required != ?1
-                 ORDER BY peer_pubkey_hex ASC"),
-            )?;
+                 ORDER BY peer_pubkey_hex ASC"
+            )))?;
             let projections = statement
                 .query_map(rusqlite::params![i64::from(required)], |row| {
                     Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
@@ -6729,11 +6746,13 @@ impl FedStore {
     }
 
     /// Read the rendezvous registry's cloud-reported peer device platform hint;
-    /// absence means unknown.
+    /// absence means unknown. A row kept only for the peer's registry name
+    /// stores `''`, which reads as absent too.
     pub fn rdv_registry_platform(&self, peer: PublicKey) -> Result<Option<String>, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
-                "SELECT platform FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1",
+                "SELECT platform FROM rdv_registry_platform
+                 WHERE peer_pubkey_hex = ?1 AND platform <> ''",
                 rusqlite::params![peer.to_hex()],
                 |row| row.get::<_, String>(0),
             )
@@ -6741,18 +6760,32 @@ impl FedStore {
         })
     }
 
+    /// Withdraw a peer that a registry delta reports as removed.
+    ///
+    /// This follows the same rule as a snapshot that no longer lists the peer
+    /// (`purge_candidates_absent_from` plus the name reset): candidates and
+    /// account membership go, and so does the registry name, so the device
+    /// stops being offered for pairing. The platform hint of a peer still in
+    /// the roster is kept, because it describes a device this daemon has
+    /// paired with and still serves; an unrostered peer's hint row is deleted.
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
-            for table in [
-                "rdv_candidates",
-                "rdv_registry_platform",
-                "qr_account_devices",
-            ] {
+            let peer_hex = peer.to_hex();
+            for table in ["rdv_candidates", "qr_account_devices"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
-                    [peer.to_hex()],
+                    [&peer_hex],
                 )?;
             }
+            tx.execute(
+                "DELETE FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1
+                 AND peer_pubkey_hex NOT IN (SELECT peer_pubkey_hex FROM roster)",
+                [&peer_hex],
+            )?;
+            tx.execute(
+                "UPDATE rdv_registry_platform SET registry_name = NULL WHERE peer_pubkey_hex = ?1",
+                [&peer_hex],
+            )?;
             Ok(())
         })
     }
@@ -6794,38 +6827,26 @@ impl FedStore {
         })
     }
 
-    /// Apply a verified snapshot and classify each generated row against its
-    /// tombstone history in the same durable transaction.
+    /// [`Self::rdv_apply_authoritative_registry_snapshot_bound`] with no
+    /// platform hints, names or account binding; only tests need this shape.
+    #[cfg(test)]
     pub fn rdv_apply_authoritative_registry_snapshot(
         &self,
         rows: &[RdvAuthoritativeRegistryRow<'_>],
         authoritative_server_seq: u64,
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
-        self.rdv_apply_authoritative_registry_snapshot_with_platforms(
+        self.rdv_apply_authoritative_registry_snapshot_bound(
             rows,
             authoritative_server_seq,
             &[],
-        )
-    }
-
-    /// Commit cloud-reported peer device platform hints from the rendezvous registry
-    /// with its snapshot, without using them for trust.
-    pub fn rdv_apply_authoritative_registry_snapshot_with_platforms(
-        &self,
-        rows: &[RdvAuthoritativeRegistryRow<'_>],
-        authoritative_server_seq: u64,
-        platforms: &[(PublicKey, &str)],
-    ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
-        self.rdv_apply_authoritative_registry_snapshot_with_names(
-            rows,
-            authoritative_server_seq,
-            platforms,
             &[],
+            None,
         )
     }
 
-    /// Persist display labels with the authoritative membership update so an
-    /// absent device cannot remain selectable from an older label.
+    /// [`Self::rdv_apply_authoritative_registry_snapshot_bound`] with no
+    /// account binding; only tests need this shape.
+    #[cfg(test)]
     pub fn rdv_apply_authoritative_registry_snapshot_with_names(
         &self,
         rows: &[RdvAuthoritativeRegistryRow<'_>],
@@ -6842,6 +6863,14 @@ impl FedStore {
         )
     }
 
+    /// Apply a verified snapshot and classify each generated row against its
+    /// tombstone history in the same durable transaction.
+    ///
+    /// The cloud-reported platform hints and display names commit with the
+    /// membership update, so an absent device cannot remain selectable from
+    /// an older label; neither is ever used for trust. `binding` names the
+    /// account the snapshot was verified for, which QR pairing membership
+    /// follows.
     pub fn rdv_apply_authoritative_registry_snapshot_bound(
         &self,
         rows: &[RdvAuthoritativeRegistryRow<'_>],
@@ -6919,8 +6948,10 @@ impl FedStore {
         })
     }
 
-    /// Apply one verified delta row without changing peers absent from the
-    /// delta, and classify its supersession in the same durable transaction.
+    /// [`Self::rdv_apply_authoritative_registry_row_bound`] with no platform
+    /// hint, name or account binding. Production calls the bound form; this
+    /// shape stays public only because integration tests call it.
+    #[doc(hidden)]
     pub fn rdv_apply_authoritative_registry_row(
         &self,
         peer: PublicKey,
@@ -6930,7 +6961,7 @@ impl FedStore {
         authoritative_server_seq: u64,
         reenrolled_after_tombstone: bool,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
-        self.rdv_apply_authoritative_registry_row_with_platform(
+        self.rdv_apply_authoritative_registry_row_bound(
             (
                 peer,
                 candidates,
@@ -6940,27 +6971,15 @@ impl FedStore {
             ),
             authoritative_server_seq,
             None,
-        )
-    }
-
-    /// Commit an optional cloud-reported peer device platform hint from the rendezvous
-    /// registry with its delta, never as a trust input.
-    pub fn rdv_apply_authoritative_registry_row_with_platform(
-        &self,
-        row: RdvAuthoritativeRegistryRow<'_>,
-        authoritative_server_seq: u64,
-        platform: Option<&str>,
-    ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
-        self.rdv_apply_authoritative_registry_row_with_name(
-            row,
-            authoritative_server_seq,
-            platform,
+            None,
             None,
         )
     }
 
-    /// The name remains a display hint even when committed beside a verified
-    /// registry row; pairing still requires an out-of-band code comparison.
+    /// [`Self::rdv_apply_authoritative_registry_row_bound`] with no account
+    /// binding. Production calls the bound form; this shape stays public only
+    /// because integration tests call it.
+    #[doc(hidden)]
     pub fn rdv_apply_authoritative_registry_row_with_name(
         &self,
         row: RdvAuthoritativeRegistryRow<'_>,
@@ -6977,6 +6996,11 @@ impl FedStore {
         )
     }
 
+    /// Apply one verified delta row without changing peers absent from the
+    /// delta, and classify its supersession in the same durable transaction.
+    ///
+    /// The optional platform hint and name commit with the row and remain
+    /// display hints: pairing still requires an out-of-band code comparison.
     pub fn rdv_apply_authoritative_registry_row_bound(
         &self,
         row: RdvAuthoritativeRegistryRow<'_>,
@@ -7181,11 +7205,8 @@ impl FedStore {
         })
     }
 
-    /// Start one relay attempt when the control socket receives its grant.
-    ///
-    /// Each call appends rather than upserts by pipe or session: a new grant is
-    /// evidence of a new redemption attempt, even when a retry happens to reuse
-    /// a pipe id. A caller treats errors as diagnostic loss and continues dialing.
+    /// Read the stored reachability verdict for one network, identified by its
+    /// composite fingerprint; `None` means none has been recorded for it.
     pub fn wan_reachability_verdict(
         &self,
         fingerprint: &[u8; 32],
@@ -7252,6 +7273,11 @@ impl FedStore {
         })
     }
 
+    /// Start one relay attempt when the control socket receives its grant.
+    ///
+    /// Each call appends rather than upserts by pipe or session: a new grant is
+    /// evidence of a new redemption attempt, even when a retry happens to reuse
+    /// a pipe id. A caller treats errors as diagnostic loss and continues dialing.
     pub fn rdv_begin_relay_attempt(
         &self,
         pipe_id: &str,
@@ -8282,6 +8308,14 @@ impl FedStore {
     /// Verify the retained audit chain from one consistent checkpoint snapshot.
     /// Retention prunes an old prefix; the checkpoint seals that prefix so the
     /// first retained row can still be verified against its predecessor.
+    ///
+    /// Tests and test harnesses only: nothing in the daemon calls this. It
+    /// walks every retained row in one transaction while holding the store's
+    /// writer connection, which on a full log (hundreds of thousands of rows)
+    /// would stall every other store write. Pruning verifies incrementally
+    /// through `verify_audit_rows_through` instead. Exposing this to
+    /// operators would first need a batched walk.
+    #[doc(hidden)]
     pub fn verify_audit_chain(&self) -> Result<AuditChainState, StoreError> {
         self.store.with_conn(|conn| {
             // The store mutex serializes this connection today; the explicit
@@ -8314,13 +8348,14 @@ impl FedStore {
             let mut broken_at = orphan_row_id;
             let mut saw_retained_row = false;
             if broken_at.is_none() {
-                let (saw_rows, first_broken) = verify_audit_rows(
+                let (saw_rows, first_broken) = verify_audit_rows_through(
                     &transaction,
                     checkpoint.as_ref().map(|(sealed_row_id, _)| *sealed_row_id),
                     checkpoint
                         .as_ref()
                         .map(|(_, sealed_row_hash)| sealed_row_hash.clone())
                         .unwrap_or_else(|| GENESIS_HASH.to_string()),
+                    None,
                 )?;
                 saw_retained_row = saw_rows;
                 broken_at = first_broken;
@@ -9927,20 +9962,8 @@ impl FedStore {
                 })?;
             let state = if let Some((state, kind, body)) = row {
                 if state == "recorded" {
-                    let kind = kind.ok_or_else(|| {
-                        rusqlite::Error::InvalidColumnType(
-                            1,
-                            "outcome_kind".to_string(),
-                            rusqlite::types::Type::Null,
-                        )
-                    })?;
-                    let body = body.ok_or_else(|| {
-                        rusqlite::Error::InvalidColumnType(
-                            2,
-                            "outcome_body".to_string(),
-                            rusqlite::types::Type::Null,
-                        )
-                    })?;
+                    let kind = recorded_ledger_column(kind, 1, "outcome_kind")?;
+                    let body = recorded_ledger_column(body, 2, "outcome_body")?;
                     return Ok(LedgerAnswer::Recorded { kind, body });
                 }
                 Some(state)
@@ -10035,20 +10058,8 @@ impl FedStore {
             }) = row
             {
                 if state == "recorded" {
-                    let kind = kind.ok_or_else(|| {
-                        rusqlite::Error::InvalidColumnType(
-                            1,
-                            "outcome_kind".to_string(),
-                            rusqlite::types::Type::Null,
-                        )
-                    })?;
-                    let body_len = body_len.ok_or_else(|| {
-                        rusqlite::Error::InvalidColumnType(
-                            2,
-                            "outcome_body".to_string(),
-                            rusqlite::types::Type::Null,
-                        )
-                    })?;
+                    let kind = recorded_ledger_column(kind, 1, "outcome_kind")?;
+                    let body_len = recorded_ledger_column(body_len, 2, "outcome_body")?;
                     let body_len = nonnegative_i64(body_len, "outcome_body length")?;
                     let body = if body_len > peer_max_body {
                         if body.is_some() {
@@ -10058,14 +10069,7 @@ impl FedStore {
                         }
                         CappedLedgerBody::Omitted { body_len }
                     } else {
-                        let body = body.ok_or_else(|| {
-                            rusqlite::Error::InvalidColumnType(
-                                2,
-                                "outcome_body".to_string(),
-                                rusqlite::types::Type::Null,
-                            )
-                        })?;
-                        CappedLedgerBody::Present(body)
+                        CappedLedgerBody::Present(recorded_ledger_column(body, 2, "outcome_body")?)
                     };
                     return Ok(CappedLedgerAnswer::Recorded { kind, body });
                 }
@@ -10473,33 +10477,7 @@ impl FedStore {
             {
                 return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
             }
-            if totals.charged_row_count > 0 {
-                let usage = usage.ok_or_else(|| {
-                    counter_error("pruned charged rows lack ledger_peer_usage row")
-                })?;
-                update_usage_row(
-                    &transaction,
-                    peer_fp,
-                    LedgerUsageRow {
-                        row_count: checked_counter_sub(
-                            usage.row_count,
-                            totals.charged_row_count,
-                            "row_count",
-                        )?,
-                        reserved_bytes: checked_counter_sub(
-                            usage.reserved_bytes,
-                            totals.charged_reserved_bytes,
-                            "reserved_bytes",
-                        )?,
-                        settled_bytes: checked_counter_sub(
-                            usage.settled_bytes,
-                            totals.charged_settled_bytes,
-                            "settled_bytes",
-                        )?,
-                        superseded_through_generation: usage.superseded_through_generation,
-                    },
-                )?;
-            }
+            release_pruned_usage(&transaction, peer_fp, usage, &totals)?;
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
@@ -10525,6 +10503,12 @@ impl FedStore {
 
     /// Prune rows the watermark and reachable-time grace have both released,
     /// advancing the expired floor to the highest pruned sequence.
+    ///
+    /// `up_to_seq` only narrows the prune: it is clamped to the incarnation's
+    /// confirmed watermark, and nothing is pruned without one, because
+    /// pruning must never remove a row the watermark has not passed
+    /// (fed-wire §8.8, retention rule). Rows released only by a confirmed
+    /// range are left to [`Self::ledger_prune_due`].
     pub fn ledger_prune(
         &self,
         peer_fp: &str,
@@ -10539,6 +10523,10 @@ impl FedStore {
             if meta.reachable_time_ms < retention_grace_ms {
                 return Ok(None);
             }
+            let Some(watermark) = meta.confirmed_watermark_seq else {
+                return Ok(None);
+            };
+            let up_to_seq = up_to_seq.min(watermark);
             let cutoff_reachable_ms = meta.reachable_time_ms - retention_grace_ms;
             let usage = query_usage_row(conn, peer_fp)?;
             let quota_exempt = match usage {
@@ -10567,33 +10555,7 @@ impl FedStore {
             {
                 return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
             }
-            if pruned.charged_row_count > 0 {
-                let usage = usage.ok_or_else(|| {
-                    counter_error("pruned charged rows lack ledger_peer_usage row")
-                })?;
-                update_usage_row(
-                    conn,
-                    peer_fp,
-                    LedgerUsageRow {
-                        row_count: checked_counter_sub(
-                            usage.row_count,
-                            pruned.charged_row_count,
-                            "row_count",
-                        )?,
-                        reserved_bytes: checked_counter_sub(
-                            usage.reserved_bytes,
-                            pruned.charged_reserved_bytes,
-                            "reserved_bytes",
-                        )?,
-                        settled_bytes: checked_counter_sub(
-                            usage.settled_bytes,
-                            pruned.charged_settled_bytes,
-                            "settled_bytes",
-                        )?,
-                        superseded_through_generation: usage.superseded_through_generation,
-                    },
-                )?;
-            }
+            release_pruned_usage(conn, peer_fp, usage, &pruned)?;
 
             if let Some(pruned_high) = pruned.high_seq {
                 meta.expired_floor_seq = Some(
@@ -12460,41 +12422,15 @@ fn roster_entries_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<(PublicKey, RosterEntry)>> {
     let mut statement = conn.prepare(
-        "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
-                org, account, membership_epoch, grant_ref,
-                session_assertion_anchor_ms, reenrollment_enrollment_id,
-                resync_required, device_class
+        "SELECT provenance, roster_version, device_epoch, org, account,
+                membership_epoch, grant_ref, session_assertion_anchor_ms,
+                reenrollment_enrollment_id, resync_required, device_class,
+                peer_pubkey_hex
          FROM roster ORDER BY peer_pubkey_hex ASC",
     )?;
     let rows = statement
         .query_map([], |row| {
-            let peer_hex: String = row.get(0)?;
-            let provenance: String = row.get(1)?;
-            let roster_version = nonnegative_i64(row.get(2)?, "roster_version")?;
-            let device_epoch = nonnegative_i64(row.get(3)?, "device_epoch")?;
-            let membership_epoch = row
-                .get::<_, Option<i64>>(6)?
-                .map(|value| nonnegative_i64(value, "membership_epoch"))
-                .transpose()?;
-            let session_assertion_anchor_ms = row
-                .get::<_, Option<i64>>(8)?
-                .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
-                .transpose()?;
-            let entry = decode_roster_entry(
-                &provenance,
-                roster_version,
-                device_epoch,
-                row.get(4)?,
-                row.get(5)?,
-                membership_epoch,
-                row.get(7)?,
-                session_assertion_anchor_ms,
-                row.get(9)?,
-                row.get::<_, i64>(10)? != 0,
-                row.get(11)?,
-            )
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            Ok((peer_hex, entry))
+            Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
@@ -12567,11 +12503,32 @@ fn row_to_roster_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RosterEntry>
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
+/// Write every roster column a trust transition owns.
+///
+/// `device_class` is deliberately not written: the operator declares it at
+/// pairing, and only the class setters (the CLI's set-once update and the
+/// pairing writers) may change it, each under its own guard. The roster
+/// commit paths copy the stored class into the entry they return, so the
+/// returned value and the row agree. The destructuring below lists every
+/// field so that a new `RosterEntry` field cannot be silently left out.
 fn write_roster_entry_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
     entry: &RosterEntry,
 ) -> rusqlite::Result<()> {
+    let RosterEntry {
+        provenance,
+        roster_version,
+        device_epoch,
+        org,
+        account,
+        membership_epoch,
+        grant_ref,
+        session_assertion_anchor_ms,
+        reenrollment_enrollment_id,
+        resync_required,
+        device_class: _,
+    } = entry;
     conn.prepare_cached(
         "INSERT INTO roster
             (peer_pubkey_hex, provenance, roster_version, device_epoch,
@@ -12593,26 +12550,24 @@ fn write_roster_entry_conn(
     )?
     .execute(rusqlite::params![
         peer_hex,
-        encode_provenance(entry.provenance),
-        i64::try_from(entry.roster_version)
+        encode_provenance(*provenance),
+        i64::try_from(*roster_version)
             .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
-        i64::try_from(entry.device_epoch)
+        i64::try_from(*device_epoch)
             .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
-        entry.org,
-        entry.account,
-        entry
-            .membership_epoch
+        org,
+        account,
+        membership_epoch
             .map(i64::try_from)
             .transpose()
             .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
-        entry.grant_ref,
-        entry
-            .session_assertion_anchor_ms
+        grant_ref,
+        session_assertion_anchor_ms
             .map(i64::try_from)
             .transpose()
             .map_err(|_| { counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER") })?,
-        entry.reenrollment_enrollment_id,
-        i64::from(entry.resync_required),
+        reenrollment_enrollment_id,
+        i64::from(*resync_required),
     ])?;
     Ok(())
 }
@@ -12682,6 +12637,36 @@ fn carry_forward_exposure_conn(
     exposure_record_conn(conn, peer_hex)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
+/// Every roster provenance. Decoding and the SQL provenance lists are
+/// derived from this list and `encode_provenance`, so the stored spellings
+/// are written down once.
+const PROVENANCES: [Provenance; 7] = [
+    Provenance::Local(LocalTrust::Pending),
+    Provenance::Local(LocalTrust::Verified),
+    Provenance::Local(LocalTrust::Revoked),
+    Provenance::OrgGrant(OrgMembership::Member),
+    Provenance::OrgGrant(OrgMembership::Suspended),
+    Provenance::OrgGrant(OrgMembership::Dissolved),
+    Provenance::OrgGrant(OrgMembership::Tombstoned),
+];
+
+fn decode_provenance(stored: &str) -> Result<Provenance, StoreError> {
+    PROVENANCES
+        .into_iter()
+        .find(|provenance| encode_provenance(*provenance) == stored)
+        .ok_or_else(|| StoreError::Backend(format!("unknown roster provenance '{stored}'")))
+}
+
+/// SQL list of every org-grant provenance, for `provenance IN` filters.
+/// A test checks its spellings and completeness against `PROVENANCES`.
+const ORG_PROVENANCES_SQL: &str =
+    "('org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned')";
+
+/// SQL list of the provenances that make a device unavailable for pairing:
+/// locally revoked, or an org grant that was tombstoned or dissolved. A test
+/// checks its spellings and completeness against `PROVENANCES`.
+const UNAVAILABLE_PROVENANCES_SQL: &str = "('local_revoked', 'org_tombstoned', 'org_dissolved')";
+
 fn encode_provenance(provenance: Provenance) -> &'static str {
     match provenance {
         Provenance::Local(LocalTrust::Pending) => "local_pending",
@@ -12708,20 +12693,7 @@ fn decode_roster_entry(
     resync_required: bool,
     device_class: Option<DeviceClass>,
 ) -> Result<RosterEntry, StoreError> {
-    let provenance = match provenance {
-        "local_pending" => Provenance::Local(LocalTrust::Pending),
-        "local_verified" => Provenance::Local(LocalTrust::Verified),
-        "local_revoked" => Provenance::Local(LocalTrust::Revoked),
-        "org_member" => Provenance::OrgGrant(OrgMembership::Member),
-        "org_suspended" => Provenance::OrgGrant(OrgMembership::Suspended),
-        "org_dissolved" => Provenance::OrgGrant(OrgMembership::Dissolved),
-        "org_tombstoned" => Provenance::OrgGrant(OrgMembership::Tombstoned),
-        other => {
-            return Err(StoreError::Backend(format!(
-                "unknown roster provenance '{other}'"
-            )))
-        }
-    };
+    let provenance = decode_provenance(provenance)?;
     Ok(RosterEntry {
         provenance,
         roster_version,
@@ -12751,21 +12723,15 @@ pub fn roster_cli_effective_verified(
         )
         .optional()
         .map_err(|error| StoreError::Backend(format!("read roster authority: {error}")))?;
-    let verified = match provenance.as_deref() {
-        None => false,
-        Some("local_verified") | Some("org_member") => true,
-        Some("local_pending")
-        | Some("local_revoked")
-        | Some("org_suspended")
-        | Some("org_dissolved")
-        | Some("org_tombstoned") => false,
-        Some(other) => {
-            return Err(StoreError::Backend(format!(
-                "unknown roster provenance '{other}'"
-            )))
-        }
+    let Some(provenance) = provenance else {
+        return Ok(false);
     };
-    Ok(verified)
+    let provenance = decode_provenance(&provenance)?;
+    Ok(RosterEntry {
+        provenance,
+        ..RosterEntry::local(LocalTrust::Pending, 0)
+    }
+    .effective_verified())
 }
 
 fn checked_nonnegative(value: i64, name: &str) -> rusqlite::Result<i64> {
@@ -12866,11 +12832,11 @@ fn audit_predecessor_hash(transaction: &rusqlite::Transaction<'_>) -> rusqlite::
 /// Append `events` to the audit chain, in order, inside the caller's write
 /// transaction, and return how many rows were appended.
 ///
-/// The audit append APIs and the audited ledger record insert through here,
-/// so each of their chained rows is hashed against the predecessor read
-/// inside the same transaction that inserts it. QR pairing's audit rows
-/// (`store_pairing.rs`) still insert on their own. The caller commits, and
-/// fires the audit prune wake only after that commit succeeds.
+/// The audit append APIs, the audited ledger record and QR pairing's
+/// ceremony rows (`store_pairing.rs`) insert through here, so each chained
+/// row is hashed against the predecessor read inside the same transaction
+/// that inserts it. The caller commits, and fires the audit prune wake (if
+/// it fires one) only after that commit succeeds.
 fn append_audit_rows_tx(
     transaction: &rusqlite::Transaction<'_>,
     events: &[AuditEvent],
@@ -12916,14 +12882,6 @@ fn null_tolerant_max(a: Option<i64>, b: Option<i64>) -> Option<i64> {
         (Some(a), None) | (None, Some(a)) => Some(a),
         (None, None) => None,
     }
-}
-
-fn verify_audit_rows(
-    transaction: &rusqlite::Transaction<'_>,
-    sealed_row_id: Option<i64>,
-    expected_prev: String,
-) -> rusqlite::Result<(bool, Option<i64>)> {
-    verify_audit_rows_through(transaction, sealed_row_id, expected_prev, None)
 }
 
 fn verify_audit_rows_through(
@@ -12984,6 +12942,12 @@ fn verify_audit_rows_through(
     Ok((saw_row, broken_at))
 }
 
+/// [`with_write_transaction`] for audit-only writes (a single appended row,
+/// a retention prune), left out of the test-only durable-commit counter.
+/// Tests use that counter to pin how many state commits a serving path
+/// makes, for example one watermark commit for a refused call; the audit row
+/// the same call appends is a separate write those counts deliberately
+/// exclude.
 fn with_audit_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
@@ -13431,7 +13395,17 @@ fn rdv_is_tombstoned_conn(conn: &rusqlite::Connection, pubkey_hex: &str) -> rusq
     if row.permanent != Some(0) {
         return Ok(true);
     }
-    let Some(maximum) = row.maximum.and_then(|value| value.parse::<u64>().ok()) else {
+    let Some(maximum) = row.maximum else {
+        return Ok(true);
+    };
+    let Ok(maximum) = maximum.parse::<u64>() else {
+        // Still tombstoned (fail closed), but say so: a summary maximum that
+        // is not a u64 is store corruption, and an unparsable supersession
+        // generation below is already reported as an error.
+        tracing::warn!(target: "store",
+            "tombstone summary for {} has an invalid maximum generation {maximum:?}; treating the key as tombstoned",
+            pubkey_hex
+        );
         return Ok(true);
     };
     let Some(superseded_through) = row.superseded_through else {
@@ -14335,6 +14309,47 @@ fn query_ledger_meta(
     })
 }
 
+/// A column a `recorded` ledger row must carry. NULL there is a corrupt row,
+/// reported as the column's type error so both ledger lookups fail alike.
+fn recorded_ledger_column<T>(value: Option<T>, index: usize, name: &str) -> rusqlite::Result<T> {
+    value.ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(index, name.to_string(), rusqlite::types::Type::Null)
+    })
+}
+
+/// Return the quota that pruned rows were charged against to the peer's usage
+/// counters. Both prune paths settle their deleted rows through here.
+fn release_pruned_usage(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    usage: Option<LedgerUsageRow>,
+    pruned: &PrunedLedgerRows,
+) -> rusqlite::Result<()> {
+    if pruned.charged_row_count == 0 {
+        return Ok(());
+    }
+    let usage =
+        usage.ok_or_else(|| counter_error("pruned charged rows lack ledger_peer_usage row"))?;
+    update_usage_row(
+        conn,
+        peer_fp,
+        LedgerUsageRow {
+            row_count: checked_counter_sub(usage.row_count, pruned.charged_row_count, "row_count")?,
+            reserved_bytes: checked_counter_sub(
+                usage.reserved_bytes,
+                pruned.charged_reserved_bytes,
+                "reserved_bytes",
+            )?,
+            settled_bytes: checked_counter_sub(
+                usage.settled_bytes,
+                pruned.charged_settled_bytes,
+                "settled_bytes",
+            )?,
+            superseded_through_generation: usage.superseded_through_generation,
+        },
+    )
+}
+
 fn upsert_ledger_meta(
     conn: &rusqlite::Connection,
     peer_fp: &str,
@@ -14386,12 +14401,18 @@ fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
     })
 }
 
+/// The `rdv_candidates` key of one candidate: its kind's wire spelling and
+/// its address. The kind is spelled out here rather than taken from `Debug`,
+/// so renaming a Rust variant cannot change stored keys; the spellings match
+/// the lowercase wire names that migration v10 also used.
 fn candidate_key(candidate: &Candidate) -> String {
-    format!(
-        "{:?}|{}",
-        candidate.kind,
-        candidate.addr.as_deref().unwrap_or("")
-    )
+    use fed_core::rdv::CandidateKind;
+    let kind = match candidate.kind {
+        CandidateKind::Lan => "lan",
+        CandidateKind::Public => "public",
+        CandidateKind::Relay => "relay",
+    };
+    format!("{kind}|{}", candidate.addr.as_deref().unwrap_or(""))
 }
 
 struct PreparedCandidateRow {
@@ -14405,23 +14426,15 @@ fn prepare_candidate_row(
     peer: PublicKey,
     candidates: &[Candidate],
 ) -> Result<PreparedCandidateRow, StoreError> {
-    let generation = candidates
-        .iter()
-        .map(|candidate| {
-            candidate
-                .generation
-                .parse_u64()
-                .map_err(|error| StoreError::Backend(format!("candidate generation: {error}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .max();
+    let mut generation = None;
     let candidates = candidates
         .iter()
         .map(|candidate| {
-            candidate.generation.as_str().parse::<u64>().map_err(|e| {
-                StoreError::Backend(format!("candidate generation is not decimal: {e}"))
-            })?;
+            let candidate_generation = candidate
+                .generation
+                .parse_u64()
+                .map_err(|error| StoreError::Backend(format!("candidate generation: {error}")))?;
+            generation = generation.max(Some(candidate_generation));
             let candidate_json = serde_json::to_string(candidate)
                 .map_err(|e| StoreError::Backend(format!("candidate serialization: {e}")))?;
             Ok((candidate_key(candidate), candidate_json))
@@ -14465,6 +14478,11 @@ fn replace_candidate_row(
     drop(stmt);
     conn.prepare_cached("DELETE FROM rdv_candidates WHERE peer_pubkey_hex = ?1")?
         .execute(rusqlite::params![row.peer_hex])?;
+    // The stored rows were deleted above, so this conflict clause never
+    // compares against an older set: it only settles two candidates in this
+    // one incoming set that share a key, keeping the higher generation.
+    // Protection against an older set replacing a newer one is the
+    // generation check before the delete.
     let mut insert = conn.prepare_cached(
         "INSERT INTO rdv_candidates
              (peer_pubkey_hex, candidate_key, candidate_json, updated_ms, received_at_ms)
@@ -16675,6 +16693,9 @@ mod tests {
     }
     mod ledger_read_and_audit {
         include!("store_ledger_read_tests.rs");
+    }
+    mod registry_and_pairing_cleanup {
+        include!("store_registry_cleanup_tests.rs");
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
