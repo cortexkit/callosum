@@ -1157,7 +1157,7 @@ impl ModuleHandler for FedModuleHandler {
                         self.state
                             .candidate_updates
                             .get()
-                            .map(|updates| updates.borrow().lan_addrs()),
+                            .map(devices_read::lan_addrs_from_candidates),
                     )
                     .await
                 } else if request.method == PUSH_TARGETS_READ_OPERATION {

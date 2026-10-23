@@ -56,6 +56,9 @@ use crate::{
     },
 };
 
+#[path = "rdv_control/default_route.rs"]
+mod default_route;
+
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const FED_SERVE_CAPABILITY: &str = "fed-serve";
@@ -2589,6 +2592,7 @@ pub struct CandidateSet {
     listen_port: u16,
     lan_candidates: Vec<LanCandidate>,
     public_candidates: Vec<PublicCandidate>,
+    inventory_lan_addrs: Vec<String>,
 }
 
 impl CandidateSet {
@@ -2600,11 +2604,17 @@ impl CandidateSet {
             .collect()
     }
 
+    /// LAN addresses for the local inventory, preferring the OS default-route interface.
+    pub fn devices_read_lan_addrs(&self) -> Vec<String> {
+        self.inventory_lan_addrs.clone()
+    }
+
     fn empty() -> Self {
         Self {
             listen_port: 0,
             lan_candidates: Vec::new(),
             public_candidates: Vec::new(),
+            inventory_lan_addrs: Vec::new(),
         }
     }
 }
@@ -2822,6 +2832,8 @@ where
     let current = enumerate()?;
     let had_previous_candidates = state.last_published.is_some();
     if state.last_published.as_ref() == Some(&current) {
+        // Route-only changes update the local inventory, not cloud or mDNS data.
+        state.last_published = Some(current);
         state.pending = None;
         return Ok(None);
     }
@@ -3195,6 +3207,13 @@ fn refresh_local_candidates_with<M, F>(
             let _ = updates.send(candidates);
         }
         Ok(None) => {
+            if let Some(published) = &candidate_publication.last_published {
+                updates.send_if_modified(|snapshot| {
+                    snapshot.inventory_lan_addrs = published.inventory_lan_addrs.clone();
+                    // The advertised endpoints are unchanged; do not wake cloud publication.
+                    false
+                });
+            }
             if let Some(candidates) = candidate_publication
                 .pending
                 .as_ref()
@@ -3288,9 +3307,40 @@ fn local_candidate_advertisement(
         }
     };
     publish_private_subnets(own_private_subnets(), &table);
-    let mut candidates = candidate_advertisement_from_listen_addr(listen_addr, || Ok(table))?;
+    // Keep the route-table preference separate from the existing advertisement
+    // ranking hint so this display change cannot reorder cloud or mDNS data.
+    let default_interface = default_route::interface_name(&table.interfaces);
+    local_candidate_advertisement_from_table(
+        listen_addr,
+        listener_families,
+        table,
+        default_interface.as_deref(),
+    )
+}
+
+fn local_candidate_advertisement_from_table(
+    listen_addr: Option<&str>,
+    listener_families: ListenerFamilies,
+    table: InterfaceTable,
+    default_interface: Option<&str>,
+) -> Result<CandidateSet, CandidateEnumerationError> {
+    let mut candidates =
+        candidate_advertisement_from_listen_addr(listen_addr, || Ok(table.clone()))?;
     retain_listener_families(&mut candidates, listener_families);
+    cache_inventory_lan_addrs(&mut candidates, default_interface, &table.interfaces);
     Ok(candidates)
+}
+
+fn cache_inventory_lan_addrs(
+    candidates: &mut CandidateSet,
+    default_interface: Option<&str>,
+    interfaces: &[InterfaceRecord],
+) {
+    candidates.inventory_lan_addrs = prioritize_default_route_addresses(
+        candidates.lan_addrs(),
+        default_interface.unwrap_or_default(),
+        interfaces,
+    );
 }
 
 /// QR hints use the same interface and endpoint filters as rendezvous LAN
@@ -3441,6 +3491,7 @@ where
             listen_port: socket.port(),
             lan_candidates: lan,
             public_candidates: public,
+            inventory_lan_addrs: Vec::new(),
         });
     }
 
@@ -3451,6 +3502,7 @@ where
                 listen_port: port,
                 lan_candidates: lan,
                 public_candidates: public,
+                inventory_lan_addrs: Vec::new(),
             };
             // An IPv4 wildcard is never dual-stack. IPv6 wildcards request
             // dual-stack at bind time; the live option is checked separately.
@@ -3475,11 +3527,56 @@ where
 }
 
 fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationError> {
+    #[cfg(test)]
+    assert!(
+        !INTERFACE_ENUMERATION_FORBIDDEN.get(),
+        "device inventory must not enumerate interfaces on the request thread"
+    );
     let interfaces = default_net::get_interfaces();
     interface_table_with_optional_default(
         interfaces,
         default_net::get_default_interface().map(|i| i.name),
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERFACE_ENUMERATION_FORBIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn prioritize_default_route_addresses(
+    addresses: Vec<String>,
+    default_interface: &str,
+    interfaces: &[InterfaceRecord],
+) -> Vec<String> {
+    if default_interface.is_empty() {
+        return addresses;
+    }
+    let Some(default_addresses) = interfaces
+        .iter()
+        .find(|interface| interface.name == default_interface)
+        .map(|interface| interface.addresses.iter().copied().collect::<HashSet<_>>())
+    else {
+        return addresses;
+    };
+    if default_addresses.is_empty() {
+        return addresses;
+    }
+
+    let mut preferred = Vec::new();
+    let mut remaining = Vec::new();
+    for address in addresses {
+        if address
+            .parse::<SocketAddr>()
+            .is_ok_and(|socket_addr| default_addresses.contains(&socket_addr.ip()))
+        {
+            preferred.push(address);
+        } else {
+            remaining.push(address);
+        }
+    }
+    preferred.extend(remaining);
+    preferred
 }
 
 fn interface_table_with_optional_default(
@@ -4492,6 +4589,10 @@ pub(crate) use tests::{install_test_logger, test_records_since};
 
 #[cfg(test)]
 mod tests {
+    mod devices_read_lan_order {
+        include!("rdv_control_devices_read_tests.rs");
+    }
+
     mod snapshot_retention {
         include!("rdv_snapshot_retention_tests.rs");
     }
@@ -11002,6 +11103,7 @@ mod tests {
             public_candidates: vec![PublicCandidate {
                 addr: "203.0.113.219:7841".to_string(),
             }],
+            inventory_lan_addrs: Vec::new(),
         };
         let advert =
             MdnsAdvertisement::from_candidates(&set, DeviceKeypair::generate().unwrap().public())
@@ -11479,6 +11581,7 @@ mod tests {
             listen_port: 7841,
             lan_candidates: Vec::new(),
             public_candidates: Vec::new(),
+            inventory_lan_addrs: Vec::new(),
         };
 
         let mut no_port_candidate_publication = CandidatePublicationState::default();
@@ -12267,6 +12370,7 @@ mod tests {
                 addr: addr.to_string(),
             }],
             public_candidates: Vec::new(),
+            inventory_lan_addrs: vec![addr.to_string()],
         }
     }
 

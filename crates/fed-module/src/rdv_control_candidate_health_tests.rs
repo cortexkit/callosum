@@ -13,10 +13,7 @@ struct CandidateRefreshFixture {
 fn fixture(tag: &str) -> CandidateRefreshFixture {
     let (root, shared, _) = test_runtime(tag);
     let keypair = DeviceKeypair::generate().unwrap();
-    let published = set_for_table(fake_interface_table(
-        "en0",
-        &[("en0", &["192.168.1.44"])],
-    ));
+    let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
     let candidate_publication = CandidatePublicationState {
         last_published: Some(published),
         pending: None,
@@ -39,6 +36,7 @@ fn configured_listener_without_candidates() -> CandidateSet {
         listen_port: 7841,
         lan_candidates: Vec::new(),
         public_candidates: Vec::new(),
+        inventory_lan_addrs: Vec::new(),
     }
 }
 
@@ -91,10 +89,7 @@ fn candidate_publication_health_clears_when_candidates_return() {
         Some("no_candidates")
     );
 
-    let recovered = set_for_table(fake_interface_table(
-        "en0",
-        &[("en0", &["192.168.1.45"])],
-    ));
+    let recovered = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
     refresh(&mut fixture, recovered.clone());
 
     assert_eq!(
