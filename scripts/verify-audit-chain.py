@@ -22,8 +22,11 @@ detect breaks at all. A link-only control cannot prove payload verification: a
 control that mutates `prev_hash` is shaped exactly like the link check and cannot
 reveal that digest recomputation is missing. That structural blind spot is why
 this script separately mutates v2 and v3 payloads, a legacy v2 detail, the final
-stored digest, and a link in in-memory copies of real rows. It refuses to print a
-verdict unless each control produces the exact new finding expected from that mutation.
+stored digest, and a link in in-memory copies of real rows. A hash version with
+no live row (current writers emit only v3) has its controls run on a fixed,
+independently encoded vector instead, and the output says so. It refuses to
+print a verdict unless each control produces the exact new finding expected
+from that mutation.
 
 USAGE
     python3 scripts/verify-audit-chain.py [path-to-store.db]
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import pathlib
 import sqlite3
 import sys
 from typing import Callable, Mapping, NamedTuple, TypeVar, Union
@@ -247,8 +251,19 @@ def normalize_hash(value: str | bytes) -> str:
     raise TypeError(f"unexpected hash storage type: {type(value).__name__}")
 
 
+def read_only_uri(path: str) -> str:
+    """Build a read-only SQLite URI that keeps every character of the path.
+
+    Pasting the raw path into `file:...` lets a `?` or `#` in a directory name
+    end the path early, and SQLite then opens (or creates) a different file.
+    `as_uri()` percent-encodes those characters and yields `file:///C:/...` on
+    Windows, which SQLite also accepts.
+    """
+    return pathlib.Path(path).resolve().as_uri() + "?mode=ro"
+
+
 def read_store(path: str) -> tuple[list[tuple], tuple[int, str | bytes] | None]:
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    db = sqlite3.connect(read_only_uri(path), uri=True)
     try:
         # Keep the checkpoint and row walk on one read snapshot while the daemon
         # may be appending or pruning in another connection.
@@ -289,12 +304,23 @@ def checkpoint_seam_ok(
             and normalize_hash(sealed_row_hash) == normalize_hash(first_retained_prev_hash))
 
 
-def boundary_self_test() -> None:
-    """Exercise starting boundaries with independently encoded fixed vectors."""
+def fixed_vectors() -> list[tuple]:
+    """Return a two-row chain, one hash_version 2 row then one version 3 row.
+
+    The digests were encoded independently of `compute_row_hash`, so these rows
+    check the hasher instead of agreeing with it. The v2 row has NULL detail,
+    as every genuine v2 row must.
+    """
     a = (1, 1000, "fp", "inc", 1, "stub", "read", "allowed", "response", 42,
          GENESIS, "761e61277d663c90865a5252b4248e0b1e64c3cc5acb176dab3a9550df9c383b", 2, None)
     b = (2, 1000, "fp", "inc", 2, "stub", "read", "allowed", "response", 42,
          a[11], "6ef78b883629ecd4a97135144f6f6d88e726c15dc0ec424cc128f2896c76246f", 3, None)
+    return [a, b]
+
+
+def boundary_self_test() -> None:
+    """Exercise starting boundaries with independently encoded fixed vectors."""
+    a, b = fixed_vectors()
     bad_genesis = tuple(list(a[:10]) + ["not-genesis"] + list(a[11:]))
     blob_a = tuple(list(a[:11]) + [a[11].encode()] + list(a[12:]))
     controls = {
@@ -420,6 +446,8 @@ def self_test(
 ) -> None:
     """Prove every required finding path using in-memory copies of real rows.
 
+    A hash version with no live row is proven on the fixed vectors instead.
+
     Findings are compared with the baseline by their full assertion, not merely
     row ID. A genuine pre-existing finding therefore remains reportable and
     cannot cause a control at the same row to suppress the final verdict.
@@ -432,36 +460,50 @@ def self_test(
         print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
         raise SystemExit(2)
 
-    version_indices = {
-        2: next(
-            (
-                i
-                for i, row in enumerate(rows)
-                if row[12] == 2 and row[13] is None
-            ),
-            None,
-        ),
-        3: next((i for i, row in enumerate(rows) if row[12] == 3), None),
-    }
-    missing_versions = [
-        version for version, index in version_indices.items() if index is None
-    ]
-    if missing_versions:
-        for version in missing_versions:
-            row_requirement = " with NULL detail" if version == 2 else ""
-            print(
-                f"SELF-TEST SKIPPED (v{version} payload): "
-                f"no hash_version {version} row{row_requirement} is present",
-                file=sys.stderr,
-            )
+    # The writers emit only hash_version 3 now, so a fresh store, or one whose
+    # older rows were pruned, has no v2 row to mutate. The v2 hashing path still
+    # has to be proven, because a store copied from before that switch carries
+    # v2 rows. When a version has no live row, its controls run on the fixed
+    # vectors instead of refusing: refusing there made the verifier unusable on
+    # every current store, and a version with no live rows has nothing to verify.
+    vectors = fixed_vectors()
+    _, _, _, vector_links, vector_payloads = walk(vectors)
+    if vector_links or vector_payloads:
+        print(
+            "SELF-TEST FAILED: the fixed v2/v3 vectors no longer verify: "
+            f"{vector_links + vector_payloads!r}",
+            file=sys.stderr,
+        )
         print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
         raise SystemExit(2)
 
+    def is_version_row(row: tuple, version: int) -> bool:
+        # A v2 control needs NULL detail: mutating detail is the legacy control.
+        return row[12] == version and (version != 2 or row[13] is None)
+
+    # For each version: the rows to mutate, the index of the target row, the
+    # findings those rows already produce, and where the rows came from.
+    sources: dict[int, tuple[list[tuple], int, list[PayloadFinding], str]] = {}
+    for version in (2, 3):
+        live_index = next(
+            (i for i, row in enumerate(rows) if is_version_row(row, version)), None
+        )
+        if live_index is not None:
+            sources[version] = (rows, live_index, baseline_payload_mismatches, "live row")
+            continue
+        vector_index = next(
+            i for i, row in enumerate(vectors) if is_version_row(row, version)
+        )
+        sources[version] = (vectors, vector_index, vector_payloads, "fixed vector")
+        print(
+            f"self-test v{version}: no hash_version {version} row in this store; "
+            f"its controls run on a fixed vector"
+        )
+
     proven: set[str] = set()
     for version in (2, 3):
-        target_index = version_indices[version]
-        assert target_index is not None
-        mutated = list(rows)
+        source_rows, target_index, baseline, origin = sources[version]
+        mutated = list(source_rows)
         changed = list(mutated[target_index])
         changed[7] = f"{changed[7]}:SELF_TEST_MUTATION"
         changed_row = tuple(changed)
@@ -474,17 +516,16 @@ def self_test(
             normalize_hash(changed[11]),
         )
         require_exact_new_finding(
-            f"v{version} payload",
+            f"v{version} payload, {origin}",
             payload_mismatches,
-            baseline_payload_mismatches,
+            baseline,
             expected,
             describe_payload_mismatch,
         )
         proven.add(f"v{version} payload")
 
-    v2_detail_index = version_indices[2]
-    assert v2_detail_index is not None
-    mutated = list(rows)
+    source_rows, v2_detail_index, baseline, origin = sources[2]
+    mutated = list(source_rows)
     changed = list(mutated[v2_detail_index])
     changed[13] = "SELF_TEST_LEGACY_DETAIL"
     mutated[v2_detail_index] = tuple(changed)
@@ -492,9 +533,9 @@ def self_test(
     _, _, _, _, payload_mismatches = walk(mutated)
     expected_legacy_detail = LegacyDetailCorruption(changed[0], 2)
     require_exact_new_finding(
-        "v2 legacy detail",
+        f"v2 legacy detail, {origin}",
         payload_mismatches,
-        baseline_payload_mismatches,
+        baseline,
         expected_legacy_detail,
         describe_payload_mismatch,
     )

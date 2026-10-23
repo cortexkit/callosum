@@ -22,15 +22,17 @@ WHAT IT REFUSES, and why each refusal exists:
   * a scan that found NOTHING to inspect. A decoder that silently matches
     nothing reports exactly what a clean corpus reports.
 
-  * two counts that DISAGREE. The counts come from deliberately different
-    discovery mechanisms:
+  * a sweep that MISSES an id the walk found. The two sets come from
+    deliberately different discovery mechanisms:
         walk  -- tokens matched by a three-segment JWS shape, payload decoded
         sweep -- every base64-looking segment, no token shape at all
     Both derived from one pattern would be a duplicate wearing the costume of
     a cross-check: whatever that pattern missed would be missing from both, so
-    the numbers would agree while both were wrong. Measured, the pair diverges
-    where it matters -- an unsigned token (`alg: none`) has an empty signature
-    segment, so the walk reports 0 for one and the sweep reports 1.
+    the numbers would agree while both were wrong. The sweep assumes strictly
+    less, so it must find every id the walk finds; it may find more. Measured,
+    the pair diverges where it matters -- an unsigned token (`alg: none`) has
+    an empty signature segment, so the walk reports 0 for one and the sweep
+    reports 1.
 
   * a SELF-TEST failure. Before reading any verdict the script plants a
     synthetic carrier of a retired id in both shapes and requires each
@@ -302,9 +304,9 @@ def walk_ids(raw: str) -> list[str]:
         try:
             found.extend(module_ids_in(json.loads(decoded)))
         except Exception:
-            # A segment that does not parse is not silently skipped: it is
-            # reported by the caller as an unreadable payload rather than
-            # counted as clean.
+            # A token-shaped string whose middle segment is not JSON carries
+            # no module id this scan can read, so it is skipped, not reported.
+            # The sweep and the plaintext pass still read the rest of the file.
             continue
     return found
 

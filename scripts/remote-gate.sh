@@ -14,8 +14,12 @@ commit=$(git rev-parse --verify --end-of-options "$1^{commit}") || die "could no
 tree=$(git rev-parse "$commit^{tree}")
 
 # A clean detached checkout of exactly this commit, so the build server's
-# snapshot cannot pick up edits from the working checkout.
-gate=${CALLOSUM_GATE_DIR:-$HOME/Work/Projects/CortexKit-scratch/callosum-remote-gate}
+# snapshot cannot pick up edits from the working checkout. By default it lives
+# inside this repository's common Git directory, which exists on every machine
+# that has the repository and is shared by all of its linked worktrees.
+common=$(git rev-parse --git-common-dir) || die "could not find the Git directory"
+common=$(cd "$common" && pwd) || die "could not resolve the Git directory $common"
+gate=${CALLOSUM_GATE_DIR:-$common/callosum-remote-gate}
 if [[ ! -e "$gate" ]]; then
     git worktree add --detach "$gate" "$commit" >/dev/null || die "could not create $gate"
 else
@@ -27,17 +31,34 @@ tmp=$(mktemp -d)
 chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
+source scripts/lib/motor_submit.sh
+
+# One submission attempt. Only the job's stderr is captured, because that is
+# where ck prints the job id; the job's own output could contain the same text.
+# Running tee inside the pipeline means the capture is complete when the
+# pipeline returns, so the file can be read at once.
+gate_run_once() {
+    local status
+    rm -f "$tmp/secret"
+    {
+        ck motor run --vcpus 8 --timeout 3600 --secret-file "$tmp/secret" --cwd "$gate" \
+            -- 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 scripts/local-gates.sh' \
+            2>&1 1>&3 3>&- | tee "$tmp/stderr" >&2 3>&-
+        status=${PIPESTATUS[0]}
+    } 3>&1
+    return "$status"
+}
+
 code=0
-ck motor run --vcpus 8 --timeout 3600 --secret-file "$tmp/secret" --cwd "$gate" \
-    -- 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 scripts/local-gates.sh' 2> >(tee "$tmp/stderr" >&2) || code=$?
-# Let tee flush before reading what it captured.
-sleep 1
-job_id=$(grep -oE 'job_id=[0-9a-f-]{36}' "$tmp/stderr" | sort -u | sed 's/job_id=//')
-[[ $(printf '%s\n' "$job_id" | grep -c .) -eq 1 ]] || die "missing or ambiguous build-server job id (run exit $code)"
+motor_retry_refused gate_run_once || code=$?
+[[ $code -ne 200 ]] || die "the build server refused the job before it started, and kept refusing (exit 200)"
+# No match must reach the check below, not end the script silently under pipefail.
+job_id=$(grep -oE 'job_id=[0-9a-f-]{36}' "$tmp/stderr" | sort -u | sed 's/job_id=//' || true)
+[[ -n "$job_id" && $(printf '%s\n' "$job_id" | grep -c .) -eq 1 ]] || die "missing or ambiguous build-server job id (run exit $code)"
 if [[ $code -eq 201 ]]; then
     echo "remote-gate: outcome unknown; attaching to $job_id" >&2
     code=0
-    ck motor attach "$job_id" --secret-file "$tmp/secret" || code=$?
+    motor_reattach "$job_id" "$tmp/secret" "$tmp/attach.log" || code=$?
 fi
 [[ $code -eq 0 ]] || die "build-server gate failed with exit $code (job $job_id)"
 

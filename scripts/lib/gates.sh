@@ -27,10 +27,14 @@ run_gate() {
 run_scans() {
     run_gate path-deps python3 scripts/check-path-deps.py || :
     run_gate cortexkit-layout bash scripts/check-cortexkit-layout.sh || :
+    run_gate cortexkit-layout-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_cortexkit_layout.py || :
     run_gate audit-verifier env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_verify_audit_chain.py || :
     run_gate local-gates-script bash scripts/tests/local-gates.test.sh || :
     run_gate quick-check-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_quick_check.py || :
     run_gate e2e-remote-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_e2e_remote.py || :
+    run_gate motor-submit-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_motor_submit.py || :
+    run_gate workflow-gates-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_workflow_gates.py || :
+    run_gate train-preconditions bash scripts/check-train-preconditions.sh || :
     run_gate deploy-local-script bash scripts/tests/deploy-local.test.sh || :
     run_gate vendored-ids python3 test-vectors/scan-vendored-ids.py || :
 }

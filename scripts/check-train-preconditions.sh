@@ -7,12 +7,15 @@
 #
 # Each check prevents a specific workflow failure:
 #
-#   1. push triggers include master and train/* -- otherwise a proposed change
-#      can receive no CI result before it is fast-forwarded;
-#   2. no job or step `if` depends on the branch or event -- otherwise the
-#      workflow may report success while skipping its actual checks;
-#   3. concurrency groups include the branch -- otherwise one branch's run can
-#      cancel the other branch's in-flight check;
+#   1. push triggers include master and train/*, with no `paths`,
+#      `paths-ignore` or `branches-ignore` filter -- otherwise a proposed
+#      change can receive no CI result before it is fast-forwarded;
+#   2. no job or step `if` depends on the branch or event (github.ref,
+#      head_ref, base_ref, event_name, the event payload, or their GITHUB_*
+#      variables) -- otherwise the workflow may report success while skipping
+#      its actual checks;
+#   3. workflow and job concurrency groups include the branch -- otherwise one
+#      branch's run can cancel the other branch's in-flight check;
 #   4. every job has a bounded timeout -- otherwise a stuck runner can occupy
 #      its slot indefinitely;
 #   5. the CI test jobs cache Rust artifacts by lockfile, compiler, and OS --
@@ -20,20 +23,46 @@
 #
 # Conditions are READ from parsed YAML, not grepped: a folded `if: >-` puts
 # the condition on the lines below the key, and a line scan returns clean on
-# a workflow that has two path-dependent jobs.
+# a workflow that has two path-dependent jobs. The parser is the one in
+# scripts/lib/workflow-gates.py, which train-push.sh also uses, so both read a
+# workflow the same way and neither needs PyYAML installed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python3 - <<'EOF'
-import glob, re, sys, yaml
+import glob, importlib.util, re, sys
+
+spec = importlib.util.spec_from_file_location("workflow_gates", "scripts/lib/workflow-gates.py")
+workflow_gates = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(workflow_gates)
+parse = workflow_gates.parse_workflow_text
 
 DEFAULT_BRANCH = "master"
+# Anything that differs between a train push and a master push, or between
+# events. `github.ref` also covers `github.ref_name` and `github.ref_type`.
+PATH_DEPENDENT = re.compile(
+    r"\bgithub\.(?:ref|head_ref|base_ref|event_name|event)\b"
+    r"|\bGITHUB_(?:REF|REF_NAME|HEAD_REF|BASE_REF|EVENT_NAME)\b"
+)
+
+
+def bounded_minutes(value):
+    """The parser yields scalars as text, so accept only plain decimal digits."""
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return 1 <= int(value) <= 360
+    return False
+
+
+def concurrency_group(value):
+    if isinstance(value, dict):
+        return str(value.get("group") or "")
+    return "" if value is None else str(value)
 
 
 def check(path, doc):
     """Return (failures, examined-line) for one parsed workflow."""
     failures = []
-    on = doc.get(True, doc.get("on")) or {}
+    on = workflow_gates.on_section(doc) or {}
     push = on.get("push") if isinstance(on, dict) else None
     branches = (push or {}).get("branches") if isinstance(push, dict) else None
     if branches is not None:
@@ -41,10 +70,15 @@ def check(path, doc):
             failures.append(f"{path}: push trigger {branches} lacks 'train/**' -- a train push would produce no check")
         if DEFAULT_BRANCH not in branches:
             failures.append(f"{path}: push trigger {branches} lacks '{DEFAULT_BRANCH}' -- the only observer of an off-train push")
+    for key in ("paths", "paths-ignore", "branches-ignore"):
+        if isinstance(push, dict) and push.get(key) is not None:
+            failures.append(f"{path}: push trigger filters on {key} -- a train push it excludes would produce no check")
 
     for job_name, job in (doc.get("jobs") or {}).items():
-        timeout = job.get("timeout-minutes")
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 360:
+        if not isinstance(job, dict):
+            failures.append(f"{path}: job {job_name} is not a mapping")
+            continue
+        if not bounded_minutes(job.get("timeout-minutes")):
             failures.append(
                 f"{path}: job {job_name} lacks bounded timeout-minutes (must be an integer from 1 to 360)"
             )
@@ -66,23 +100,29 @@ def check(path, doc):
                     f"{path}: job {job_name} lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS"
                 )
 
+        steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
         sites = [("job", job.get("if"))]
-        sites += [(f"step '{s.get('name', s.get('uses', '?'))}'", s.get("if")) for s in job.get("steps") or []]
+        sites += [(f"step '{s.get('name', s.get('uses', '?'))}'", s.get("if")) for s in steps]
         for where, cond in sites:
             if cond is None:
                 continue
             text = str(cond)
-            if "github.ref" in text or "github.event_name" in text:
+            if PATH_DEPENDENT.search(text):
                 failures.append(f"{path}: job {job_name} {where} is path-dependent: {text.strip()!r}")
 
+        job_conc = job.get("concurrency")
+        if job_conc is not None and "github.ref" not in concurrency_group(job_conc):
+            failures.append(
+                f"{path}: job {job_name} concurrency group {concurrency_group(job_conc)!r} does not key on "
+                f"github.ref -- a train push would cancel the in-flight {DEFAULT_BRANCH} job"
+            )
+
     conc = doc.get("concurrency")
-    group = ""
-    if isinstance(conc, dict):
-        group = str(conc.get("group", ""))
-        if "github.ref" not in group:
-            failures.append(f"{path}: concurrency group {group!r} does not key on github.ref -- a train push would cancel the in-flight {DEFAULT_BRANCH} run")
+    group = concurrency_group(conc)
+    if conc is not None and "github.ref" not in group:
+        failures.append(f"{path}: concurrency group {group!r} does not key on github.ref -- a train push would cancel the in-flight {DEFAULT_BRANCH} run")
     conditions_read = sum(
-        1 + len(job.get("steps") or []) for job in (doc.get("jobs") or {}).values()
+        1 + len(job.get("steps") or []) for job in (doc.get("jobs") or {}).values() if isinstance(job, dict)
     )
     return failures, (
         f"{path}: branches={branches} jobs={list((doc.get('jobs') or {}).keys())} "
@@ -142,6 +182,24 @@ PLANTED = {
     "job windows-test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS": CLEAN_WINDOWS.replace(
         CARGO_CACHE_STEP, ""
     ),
+    "push trigger filters on paths --": CLEAN.replace(
+        '    branches: [master, "train/**"]\n', '    branches: [master, "train/**"]\n    paths: ["crates/**"]\n'
+    ),
+    "push trigger filters on paths-ignore": CLEAN.replace(
+        '    branches: [master, "train/**"]\n', '    branches: [master, "train/**"]\n    paths-ignore:\n      - "docs/**"\n'
+    ),
+    "push trigger filters on branches-ignore": CLEAN.replace(
+        '    branches: [master, "train/**"]\n', '    branches: [master, "train/**"]\n    branches-ignore: ["train/wip/**"]\n'
+    ),
+    "is path-dependent: \"startsWith(github.head_ref": CLEAN.replace(
+        "      - run: true\n", "      - run: true\n        if: startsWith(github.head_ref, 'train/')\n"
+    ),
+    "is path-dependent: \"env.GITHUB_REF": CLEAN.replace(
+        "      - run: true\n", "      - run: true\n        if: env.GITHUB_REF != ''\n"
+    ),
+    "job test concurrency group 'test' does not key on github.ref": CLEAN.replace(
+        "    timeout-minutes: 45\n", "    timeout-minutes: 45\n    concurrency: test\n"
+    ),
 }
 # `mutations.yml` runs full and broad Rust mutation replays on a nightly
 # schedule or manual request, not on pushes. Keep those jobs unconditional so
@@ -164,11 +222,11 @@ PLANTED["job full job is path-dependent"] = SCHEDULE_ONLY.replace(
 )
 blind = []
 for name, clean in (("planted:clean", CLEAN), ("planted:windows", CLEAN_WINDOWS), ("planted:schedule-only", SCHEDULE_ONLY)):
-    clean_failures, _ = check(name, yaml.safe_load(clean))
+    clean_failures, _ = check(name, parse(clean))
     if clean_failures:
         blind.append(f"clean control refused: {clean_failures}")
 for reason, text in PLANTED.items():
-    found, _ = check("planted", yaml.safe_load(text))
+    found, _ = check("planted", parse(text))
     if not any(reason in f for f in found):
         blind.append(f"planted violation not caught ({reason!r}); checker reported {found}")
 if blind:
@@ -185,7 +243,8 @@ failures = []
 # is what distinguishes the two.
 examined = []
 for path in sorted(glob.glob(".github/workflows/*.yml")):
-    found, line = check(path, yaml.safe_load(open(path)))
+    with open(path, encoding="utf-8") as handle:
+        found, line = check(path, parse(handle.read()))
     failures += found
     examined.append(line)
 

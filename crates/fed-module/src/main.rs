@@ -1660,6 +1660,8 @@ fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod push_device_live_states_tests;
 fn handle_local_effect_status_value(store: &FedStore, value: &Value) -> HandlerOutcome {
     let effect = match parse_local_effect_status_value(value) {
         Ok(effect) => effect,
