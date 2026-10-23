@@ -35,6 +35,7 @@ use crate::{
         checked_frame_lengths, encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef,
         EffectStatusKind, EffectStatusListItem, FedFrame, FedHeader, FrameAssembler,
         FrameEncodeError, FrameError, HelloAnnouncement, MAX_CATALOG_BODY_BYTES,
+        MAX_CONFIRMED_RANGES, MAX_LIST_EFFECTS,
     },
     share::{SessionKind, SESSION_KIND_SHARE},
     transport::{
@@ -190,7 +191,7 @@ impl HelloParams {
             "keepalive_interval_ms": self.keepalive_interval_ms,
             "incarnation": self.incarnation,
             "ledger_epoch": self.ledger_epoch,
-            "device_name": self.device_name,
+            "device_name": truncated_device_name(&self.device_name),
         });
         if let Some(attempt_id) = &self.connection_attempt_id {
             hello["connection_attempt_id"] = serde_json::Value::String(attempt_id.clone());
@@ -201,8 +202,9 @@ impl HelloParams {
             .any(|feature| feature == FEATURE_SUBSCRIBE_V1)
         {
             assert!(
-                (1..=64).contains(&self.max_subscriptions),
-                "max_subscriptions must be in 1..=64"
+                (crate::profile::MIN_MAX_SUBSCRIPTIONS..=crate::profile::MAX_MAX_SUBSCRIPTIONS)
+                    .contains(&self.max_subscriptions),
+                "max_subscriptions out of the hello range"
             );
             hello["max_subscriptions"] = self.max_subscriptions.into();
         }
@@ -219,6 +221,18 @@ impl HelloParams {
     }
 }
 
+/// The device name as the hello carries it: cut to the 256 bytes a receiver
+/// accepts (fed-wire §6), on a character boundary. The name is the host name,
+/// which the OS may report longer than that, and a longer one would get every
+/// hello refused with `fed_limits_unsupported`.
+fn truncated_device_name(name: &str) -> &str {
+    let mut end = name.len().min(crate::frame::MAX_HELLO_DEVICE_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// A typed frame the composition layer sends through [`SessionHandle`].
 #[derive(Debug)]
 pub struct OutboundFrame {
@@ -229,8 +243,11 @@ pub struct OutboundFrame {
 
 /// Process-wide byte credits for catalog bodies retained by session drivers.
 ///
-/// Each driver also enforces a per-peer limit of one in-flight catalog. Cloning
-/// this pool across drivers applies the byte limit without sharing per-peer state.
+/// Each driver also allows one in-flight catalog per session. That is the
+/// per-peer limit of fed-wire §10 because the runtime runs at most one
+/// session per peer at a time; a design that ran two sessions with the same
+/// peer at once would have to share that slot between them. Cloning this pool
+/// across drivers applies the byte limit without sharing per-session state.
 #[derive(Clone, Debug)]
 pub struct CatalogCreditPool {
     available_bytes: Arc<Semaphore>,
@@ -363,14 +380,22 @@ pub enum CloseReason {
     Stale,
     /// Our full event queue prevented reads; peer silence was not adjudicated.
     LocalOverload { queue: &'static str },
-    /// Peer committed a protocol violation; we sent bye and closed.
+    /// Peer committed a protocol violation and we closed. The `bye` with
+    /// `fed_protocol_violation` is best-effort (fed-wire §12): it is not sent
+    /// when one of our frames is already part-way onto the wire.
     Violation { what: String },
     /// Transport reported an orderly WebSocket close.
     TransportClosed { code: Option<u16> },
     /// Transport failed (TCP loss, decrypt failure, nonce exhaustion).
     Transport { what: String },
-    /// The composition layer asked us to close (we sent `bye` with the code).
+    /// We closed for a local reason and wrote `bye` with this code: the
+    /// composition layer asked for it, the last handle was dropped, or the
+    /// driver itself had to stop.
     LocalBye { code: String },
+    /// We closed for a local reason but no `bye` reached the peer: the session
+    /// was fenced, which stops every write at once, or writing the `bye` (or
+    /// the frame ahead of it) failed. `code` is the bye we meant to send.
+    LocalClose { code: String },
 }
 
 /// Commands the composition layer sends into the driver.
@@ -725,9 +750,11 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     announce: &HelloAnnouncement,
 ) -> Result<NegotiatedSession, HelloError> {
     // One deadline bounds the whole exchange: sending our hello as well as
-    // reading theirs, so a peer that never reads cannot stall the send.
+    // reading theirs, so a peer that never reads cannot stall the send. A
+    // refusal carries it, so its bye is held to the same budget.
     let deadline = Instant::now() + HELLO_DEADLINE;
-    noise.hello_deadline = Some(deadline);
+    let protocol = |what: String| HelloError::Protocol { what, deadline };
+    let limits = |what: String| HelloError::LimitsUnsupported { what, deadline };
 
     // Send our hello as one fed-frame.
     let hello_frame =
@@ -749,44 +776,35 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         if n == 0 {
             continue;
         }
-        let mut frames = assembler
-            .feed(&plaintext)
-            .map_err(|e| HelloError::Protocol(e.to_string()))?;
-        if frames.is_empty() {
+        let (consumed, frame) = assembler
+            .feed_hello(&plaintext)
+            .map_err(|e| protocol(e.to_string()))?;
+        let Some(frame) = frame else {
             continue;
-        }
-        if frames.len() > 1 || assembler.in_progress() {
-            // Both complete frames and partial suffixes violate "only hello
-            // until negotiation completes". A partial suffix would otherwise
-            // be discarded with this assembler when the driver takes over.
-            return Err(HelloError::Protocol(
-                "trailing bytes before hello negotiation completed".to_string(),
-            ));
-        }
-        let frame = frames.remove(0);
-        let FedHeader::Hello(theirs) = frame.header else {
-            return Err(HelloError::Protocol(
-                "first frame was not hello".to_string(),
-            ));
         };
-        theirs
-            .validate_ranges()
-            .map_err(|e| HelloError::LimitsUnsupported(e.to_string()))?;
+        let FedHeader::Hello(theirs) = frame.header else {
+            unreachable!("the hello-only assembler refuses every other first frame");
+        };
         let peer_announcement = theirs
-            .announcement()
-            .map_err(|e| HelloError::LimitsUnsupported(e.to_string()))?;
+            .validated_announcement()
+            .map_err(|e| limits(e.to_string()))?;
         let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
-            return Err(HelloError::VersionUnsupported);
+            return Err(HelloError::VersionUnsupported { deadline });
         };
         let peer_session_kind = theirs
             .session_kind()
-            .map_err(|e| HelloError::LimitsUnsupported(e.to_string()))?;
+            .map_err(|e| limits(e.to_string()))?;
         if peer_session_kind == SessionKind::Share && noise.is_initiator() {
             // Only the phone, which dials, opens a share session.
-            return Err(HelloError::Protocol(
+            return Err(protocol(
                 "share hello from the Noise responder".to_string(),
             ));
         }
+        // A peer may send frames in the same Noise message as its hello, once
+        // it has our hello (fed-wire §5, §6). Keep those bytes for the session
+        // driver, which assembles them under the negotiated limits.
+        plaintext.drain(..consumed);
+        noise.unread_plaintext = plaintext;
         return Ok(NegotiatedSession {
             version,
             peer_max_body_bytes: theirs.max_body_bytes,
@@ -813,25 +831,39 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Hello-phase failure. The caller closes the session; `LimitsUnsupported`
-/// and `VersionUnsupported` warrant a typed bye first (post-auth, no oracle).
+/// Hello-phase failure. The caller closes the session; `Protocol`,
+/// `LimitsUnsupported` and `VersionUnsupported` warrant a typed bye first; the
+/// Noise handshake has already authenticated the peer, so the reason reveals
+/// nothing to a stranger. Each of those carries `deadline`, the end of the
+/// hello exchange's time budget, which also bounds that bye.
 #[derive(Debug)]
 pub enum HelloError {
     Encode(FrameEncodeError),
     Transport(TransportError),
     Timeout,
-    Protocol(String),
-    LimitsUnsupported(String),
-    VersionUnsupported,
+    Protocol { what: String, deadline: Instant },
+    LimitsUnsupported { what: String, deadline: Instant },
+    VersionUnsupported { deadline: Instant },
 }
 
 impl HelloError {
     /// The typed `bye` code this failure warrants (fed-wire §6), if any.
     pub fn bye_code(&self) -> Option<&'static str> {
         match self {
-            Self::LimitsUnsupported(_) => Some("fed_limits_unsupported"),
-            Self::VersionUnsupported => Some("fed_version_unsupported"),
-            Self::Protocol(_) => Some("fed_protocol_violation"),
+            Self::LimitsUnsupported { .. } => Some("fed_limits_unsupported"),
+            Self::VersionUnsupported { .. } => Some("fed_version_unsupported"),
+            Self::Protocol { .. } => Some("fed_protocol_violation"),
+            Self::Encode(_) | Self::Transport(_) | Self::Timeout => None,
+        }
+    }
+
+    /// When the refusal bye must have been written by: the end of the hello
+    /// exchange's budget. `None` for failures that get no bye.
+    pub fn bye_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Protocol { deadline, .. }
+            | Self::LimitsUnsupported { deadline, .. }
+            | Self::VersionUnsupported { deadline } => Some(*deadline),
             Self::Encode(_) | Self::Transport(_) | Self::Timeout => None,
         }
     }
@@ -849,9 +881,9 @@ impl std::fmt::Display for HelloError {
             Self::Encode(e) => write!(f, "outbound hello: {e}"),
             Self::Transport(e) => write!(f, "transport during hello: {e}"),
             Self::Timeout => f.write_str("hello negotiation timed out"),
-            Self::Protocol(what) => write!(f, "hello protocol violation: {what}"),
-            Self::LimitsUnsupported(what) => write!(f, "peer limits unsupported: {what}"),
-            Self::VersionUnsupported => f.write_str("no common inner protocol version"),
+            Self::Protocol { what, .. } => write!(f, "hello protocol violation: {what}"),
+            Self::LimitsUnsupported { what, .. } => write!(f, "peer limits unsupported: {what}"),
+            Self::VersionUnsupported { .. } => f.write_str("no common inner protocol version"),
         }
     }
 }
@@ -950,18 +982,16 @@ pub async fn send_pairing_result_bounded<S: AsyncRead + AsyncWrite + Unpin>(
 /// and returns whether it did; transport errors and timeouts get no bye. The
 /// Noise handshake has completed by the time a hello fails, so the reason goes
 /// only to an authenticated peer. The write is bounded as in
-/// [`send_bye_bounded`].
+/// [`send_bye_bounded`], and must also finish by the error's
+/// [`bye_deadline`](HelloError::bye_deadline), the end of the hello budget.
 pub async fn send_hello_refusal_bye<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     noise: &mut NoiseSession,
     error: &HelloError,
 ) -> Result<bool, ByeSendError> {
-    let Some(code) = error.bye_code() else {
+    let (Some(code), Some(deadline)) = (error.bye_code(), error.bye_deadline()) else {
         return Ok(false);
     };
-    let deadline = noise
-        .hello_deadline
-        .unwrap_or_else(|| Instant::now() + HELLO_DEADLINE);
     if Instant::now() >= deadline {
         return Err(ByeSendError::Timeout);
     }
@@ -1217,6 +1247,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut flushing = false;
         let mut write_deadline: Option<Instant> = None;
         let mut closing: Option<CloseReason> = None;
+        // Bytes the peer sent in the same Noise message as its hello are
+        // assembled before anything is read from the stream.
+        self.plaintext_scratch = std::mem::take(&mut self.noise.unread_plaintext);
+        if !self.plaintext_scratch.is_empty() {
+            input_offset = Some(0);
+        }
         let fence = Arc::clone(&self.fence);
         let shutdown = Arc::clone(&self.shutdown);
         let events = self.events.clone();
@@ -1226,43 +1262,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             if let Some(observer) = &self.liveness_observer {
                 *observer.lock().unwrap() = (stale_at, episode.is_some());
             }
-            // A local shutdown or protocol violation can send a bye only between
-            // outbound frames. Once closing, inbound traffic cannot extend the
-            // finite deadline that bounds this final write.
+            // A local close sends its bye only between outbound frames: a frame
+            // already being written is finished first, under the write deadline,
+            // and frames queued behind it are dropped. A protocol violation's
+            // bye is best-effort (fed-wire §12) and is skipped while a frame is
+            // being written. Once closing, inbound traffic cannot extend the
+            // finite deadlines that bound these final writes, and a later close
+            // does not replace the reason or the bye of the first.
             macro_rules! close {
                 ($reason:expr) => {{
                     let reason = $reason;
                     self.commands.close();
-                    if outbound.is_some() {
-                        break 'pump reason;
-                    }
-                    if let Some(wait) = acquisition.take() {
-                        stale_at = Instant::now() + wait.stale_remaining;
-                    }
-                    assembly_at = None;
-                    episode = None;
-                    input_offset = None;
-                    credit_needed = None;
-                    credit = None;
-                    let (code, message) = match &reason {
-                        CloseReason::LocalBye { code } => (code.as_str(), ""),
-                        CloseReason::Violation { what } => {
-                            ("fed_protocol_violation", what.as_str())
+                    if closing.is_none() {
+                        let bye = match &reason {
+                            CloseReason::LocalBye { code } => bye_header(code, ""),
+                            CloseReason::Violation { what } if outbound.is_none() => {
+                                bye_header("fed_protocol_violation", what)
+                            }
+                            _ => break 'pump reason,
+                        };
+                        if let Some(wait) = acquisition.take() {
+                            stale_at = Instant::now() + wait.stale_remaining;
                         }
-                        _ => break 'pump reason,
-                    };
-                    outbound = Some(PendingOutboundFrame::new(
-                        bye_header(code, message),
-                        Vec::new(),
-                    ));
-                    closing = Some(reason);
+                        assembly_at = None;
+                        episode = None;
+                        input_offset = None;
+                        credit_needed = None;
+                        credit = None;
+                        let bye = PendingOutboundFrame::new(bye, Vec::new());
+                        if outbound.is_none() {
+                            outbound = Some(bye);
+                            queued_frame = None;
+                        } else {
+                            queued_frame = Some(bye);
+                        }
+                        closing = Some(reason);
+                    }
                 }};
             }
 
             // Fence and deadlines are checked before any synchronous assembly,
             // encryption or credit acquisition work as well as before I/O polls.
             if fence.is_fenced() {
-                break 'pump CloseReason::LocalBye {
+                break 'pump CloseReason::LocalClose {
                     code: "fed_admission_fenced".into(),
                 };
             }
@@ -1296,6 +1338,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     episode = Some(Adjudication::new(now));
                 }
                 if assembly_at.is_some_and(|deadline| now >= deadline) && closing.is_none() {
+                    if pending_event.is_some() {
+                        // We stopped reading to wait for room in our own event
+                        // queue, so the rest of the frame may be sitting unread.
+                        // A local limit must not be blamed on the peer as a
+                        // violation (fed-wire §10), as with the stale deadline.
+                        break 'pump CloseReason::LocalOverload {
+                            queue: "session_events",
+                        };
+                    }
                     close!(CloseReason::Violation {
                         what: "frame assembly exceeded 60s budget".into()
                     });
@@ -1394,8 +1445,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         match checked_frame_lengths(frame.header.len(), frame.body.len()) {
                             Ok(lengths) => lengths,
                             Err(error) => {
-                                close!(CloseReason::Violation {
-                                    what: error.to_string()
+                                // Every frame is size-checked before it becomes
+                                // `outbound`, so this is a local bug, not the
+                                // peer's doing: drop the frame and close with our
+                                // own shutdown bye instead of blaming the peer.
+                                log::error!("outbound frame failed its wire-length check: {error}");
+                                outbound = queued_frame.take();
+                                if outbound.is_none() {
+                                    if let Some(reason) = closing.take() {
+                                        break 'pump bye_not_sent(reason);
+                                    }
+                                }
+                                close!(CloseReason::LocalBye {
+                                    code: "fed_shutdown".into()
                                 });
                                 continue;
                             }
@@ -1432,8 +1494,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                     outbound = queued_frame.take();
                     write_deadline = None;
-                    if let Some(reason) = closing.take() {
-                        break 'pump reason;
+                    if closing.is_some() {
+                        // The frame that was in flight when the close began is
+                        // finished. Write the bye queued behind it, or end the
+                        // session if the frame just finished was the bye.
+                        if outbound.is_none() {
+                            break 'pump closing.take().unwrap();
+                        }
+                        continue;
                     }
                     next_keepalive = Instant::now() + keepalive_every;
                     if !rekey_notified && self.noise.needs_rekey() {
@@ -1479,7 +1547,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             };
             tokio::select! {
                 biased;
-                () = fence.cancelled() => break 'pump CloseReason::LocalBye { code: "fed_admission_fenced".into() },
+                () = fence.cancelled() => break 'pump CloseReason::LocalClose { code: "fed_admission_fenced".into() },
                 () = sleep_until(write_deadline.unwrap_or_else(far_future)), if write_deadline.is_some() => {},
                 () = sleep_until(stale_timer) => {},
                 () = sleep_until(assembly_timer), if closing.is_none() => {},
@@ -1544,7 +1612,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             write_deadline = Some(Instant::now() + window);
                         },
                         Ok(false) => { write_deadline = Some(Instant::now() + window); },
-                        Err(error) => break 'pump closing.take().unwrap_or_else(|| close_reason_from_transport(TransportError::Io(error))),
+                        Err(error) => break 'pump closing.take().map_or_else(|| close_reason_from_transport(TransportError::Io(error)), bye_not_sent),
                     }
                     },
                     PumpTurn::Command(cmd) => {
@@ -1554,7 +1622,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 let frame = PendingOutboundFrame::from_parts(frame.header_json, frame.body);
                                 if outbound.is_none() { outbound = Some(frame); } else { queued_frame = Some(frame); }
                             } else {
-                                close!(CloseReason::Violation { what: "outbound frame bypassed size admission".into() });
+                                // `SessionHandle` checks every frame before queueing
+                                // it, so this is a local bug, never the peer's:
+                                // close with our own shutdown bye, not a violation.
+                                log::error!("outbound frame bypassed size admission");
+                                close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                             }
                         },
                         Some(SessionCommand::SetWatermark(watermark)) => self.confirmed_watermark = Some(watermark),
@@ -1576,6 +1648,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     PumpTurn::Read(result) => {
                     if let Err(error) = result {
                         if let Some(active) = episode.take() { active.log("read rejected", stale_at); break 'pump CloseReason::Stale; }
+                        if let TransportError::OversizeRecord { .. } = error {
+                            // fed-wire §2 and §12: an authenticated peer declaring an
+                            // outer record over the cap commits a protocol violation,
+                            // which gets the best-effort violation bye.
+                            close!(CloseReason::Violation { what: error.to_string() });
+                            continue;
+                        }
                         break 'pump close_reason_from_transport(error);
                     }
                     let plaintext_len = match self.noise.decrypt_message_into(self.record_reader.ciphertext(), &mut self.plaintext_scratch) {
@@ -1921,6 +2000,15 @@ fn close_reason_from_transport(error: TransportError) -> CloseReason {
     }
 }
 
+/// The close reason to report when a closing session's `bye` never reached
+/// the peer. A violation keeps its reason: its bye is best-effort anyway.
+fn bye_not_sent(reason: CloseReason) -> CloseReason {
+    match reason {
+        CloseReason::LocalBye { code } => CloseReason::LocalClose { code },
+        other => other,
+    }
+}
+
 fn frame_error_label(e: &FrameError) -> &'static str {
     match e {
         FrameError::HeaderTooLarge { .. } => "declared header_len over cap",
@@ -2068,7 +2156,7 @@ fn insert_confirmed_effects(
 ) {
     if !ranges.is_empty() {
         assert!(
-            ranges.len() <= 64,
+            ranges.len() <= MAX_CONFIRMED_RANGES,
             "confirmed_effects exceeds the wire limit"
         );
         obj.insert("confirmed_effects".into(), serde_json::Value::Array(ranges.iter().map(|range| {
@@ -2122,7 +2210,7 @@ pub fn effect_status_header(incarnation: &str, seq: u64) -> Vec<u8> {
 
 /// Build a list query without altering the legacy single-ID request format.
 pub fn effect_status_list_header(query_id: u64, effects: &[EffectRef]) -> Vec<u8> {
-    assert!(!effects.is_empty() && effects.len() <= 32);
+    assert!(!effects.is_empty() && effects.len() <= MAX_LIST_EFFECTS);
     serde_json::to_vec(&serde_json::json!({
         "type": "effect_status_list",
         "query_id": query_id,
@@ -2194,7 +2282,7 @@ pub fn effect_status_list_result_frame(
     let mut body = Vec::new();
     let mut items = Vec::new();
     if let Some(entries) = entries {
-        assert!(!entries.is_empty() && entries.len() <= 32);
+        assert!(!entries.is_empty() && entries.len() <= MAX_LIST_EFFECTS);
         for (item, bytes) in entries {
             assert_ne!(item.status, EffectStatusKind::Busy);
             assert_eq!(item.k.is_some(), item.status == EffectStatusKind::Recorded);
@@ -2266,6 +2354,7 @@ mod tests {
     include!("session_notice_tests.rs");
     include!("session_send_permit_tests.rs");
     include!("session_share_tests.rs");
+    include!("session_close_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};
@@ -3445,7 +3534,7 @@ mod tests {
             "revocation permits no more socket reads"
         );
         assert!(
-            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_admission_fenced")
+            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalClose { code })) if code == "fed_admission_fenced")
         );
     }
 
@@ -3542,16 +3631,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn dropped_handle_closes_credit_wait_with_queued_blocked_frames() {
-        let (mut driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let (driver, handle, mut events, mut peer, mut noise, script) = scripted_driver().await;
         let held = driver
             .catalog_credits
             .acquire(&driver.peer_catalog_slot, 1)
             .await;
-        let stream = driver.stream.take().unwrap();
-        driver.stream = Some(ScriptStream {
-            inner: Box::new(WritePendingStream::blocked(stream.inner).0),
-            script: Arc::clone(&script),
-        });
+        script.lock().unwrap().block_writes = true;
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         script_record(
@@ -3560,16 +3645,22 @@ mod tests {
             &encode_frame(&catalog_header(1), b"held").unwrap(),
         );
         assert!(futures_util::poll!(run.as_mut()).is_pending());
-        for _ in 0..2 {
+        for seq in 1..=2 {
             handle
                 .send(OutboundFrame {
-                    header_json: keepalive_header(None),
+                    header_json: keepalive_header(Some(&EffectRef {
+                        incarnation: INC_A.into(),
+                        seq,
+                    })),
                     body: Vec::new(),
                 })
                 .await
                 .unwrap();
         }
         assert!(futures_util::poll!(run.as_mut()).is_pending());
+        // Unblocking the stream registers no wake-up, so only the dropped
+        // handle can make the driver act on it.
+        script.lock().unwrap().block_writes = false;
         drop(handle);
         assert!(
             futures_util::poll!(run.as_mut()).is_ready(),
@@ -3578,6 +3669,26 @@ mod tests {
         assert!(
             matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_shutdown")
         );
+        // The close finishes the keepalive already being written, then sends
+        // the bye; the keepalive queued behind it is dropped.
+        let mut frames = Vec::new();
+        let mut assembler = FrameAssembler::new(4096);
+        while let Ok(record) = read_outer_record(&mut peer).await {
+            frames.extend(
+                assembler
+                    .feed(&noise.decrypt_message(&record).unwrap())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert!(matches!(
+            &frames[0].header,
+            FedHeader::Keepalive {
+                confirmed_watermark: Some(EffectRef { seq: 1, .. }),
+                ..
+            }
+        ));
+        assert!(matches!(&frames[1].header, FedHeader::Bye { code, .. } if code == "fed_shutdown"));
         drop(held);
     }
 
@@ -3697,7 +3808,7 @@ mod tests {
             "revocation must not perform the pending socket write"
         );
         assert!(
-            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_admission_fenced")
+            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalClose { code })) if code == "fed_admission_fenced")
         );
     }
 
@@ -4008,6 +4119,10 @@ mod tests {
         driver.parked_credit_write = Some(parked);
         let task = tokio::spawn(driver.run());
         barrier.await.unwrap();
+        // The close finishes the parked write before its bye, so the stream must
+        // accept bytes again. Unblocking it registers no wake-up: only the
+        // dropped handle can wake the parked driver.
+        script.lock().unwrap().block_writes = false;
         drop(handle);
         let event = tokio::time::timeout(Duration::from_millis(100), events.recv()).await.expect("last handle must wake the parked select, without a write timer or explicit driver poll");
         assert!(
@@ -4424,7 +4539,7 @@ mod tests {
         sent.unwrap();
         assert!(matches!(
             result,
-            Err(HelloError::Protocol(ref message))
+            Err(HelloError::Protocol { what: ref message, .. })
                 if message.contains("missing required field 'ledger_epoch'")
         ));
     }
@@ -5333,7 +5448,7 @@ mod tests {
         assert!(
             matches!(
                 event,
-                SessionEvent::Closed(CloseReason::LocalBye { ref code })
+                SessionEvent::Closed(CloseReason::LocalClose { ref code })
                     if code == "fed_admission_fenced"
             ),
             "fence must beat a simultaneously ready stale deadline, got {event:?}"
@@ -5351,7 +5466,7 @@ mod tests {
         direct_handle.fence();
         let reason = driver.pump().await;
         assert!(
-            matches!(reason, CloseReason::LocalBye { ref code } if code == "fed_admission_fenced"),
+            matches!(reason, CloseReason::LocalClose { ref code } if code == "fed_admission_fenced"),
             "fence must remain first when its deadline tie is exact, got {reason:?}"
         );
         drop(direct_peer);
@@ -6305,7 +6420,7 @@ mod tests {
         assert!(
             matches!(
                 event,
-                SessionEvent::Closed(CloseReason::LocalBye { ref code })
+                SessionEvent::Closed(CloseReason::LocalClose { ref code })
                     if code == "fed_admission_fenced"
             ),
             "fence must close a backpressured session, got {event:?}"
@@ -6409,20 +6524,31 @@ mod tests {
         exchange_hello(&mut a, &mut na, &params("alice", INC_A)).await
     }
 
+    /// The first bytes of a frame sent in the same Noise message as the hello
+    /// are kept for the session driver, which completes the frame from the
+    /// peer's next message. Dropping them with the hello assembler would
+    /// desynchronise the stream.
     #[tokio::test]
     async fn hello_does_not_accept_and_discard_partial_suffix() {
-        let mut record = encode_frame(
-            &encode_hello(&params("bob", INC_B), &HelloAnnouncement::default()),
-            &[],
-        )
-        .unwrap();
-        record.extend_from_slice(&encode_frame(&keepalive_header(None), &[]).unwrap()[..3]);
+        let keepalive = watermark_keepalive(9);
+        let mut record = bob_hello_frame();
+        record.extend_from_slice(&keepalive[..3]);
+        let (mut events, _handle, mut peer, mut peer_noise) = hello_then_driver(record).await;
+        send_plaintext(&mut peer, &mut peer_noise, &keepalive[3..])
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("the split frame completes in the driver");
         assert!(
             matches!(
-                receive_hello_record(record).await,
-                Err(HelloError::Protocol(_))
+                &event,
+                Some(SessionEvent::Keepalive {
+                    confirmed_watermark: Some(EffectRef { seq: 9, .. }),
+                    ..
+                })
             ),
-            "hello must not accept and discard partial authenticated suffix"
+            "hello must not accept and discard partial authenticated suffix: {event:?}"
         );
     }
 
@@ -6435,7 +6561,7 @@ mod tests {
         let result =
             tokio::time::timeout(Duration::from_millis(100), receive_hello_record(record)).await;
         assert!(
-            matches!(result, Ok(Err(HelloError::Protocol(_)))),
+            matches!(result, Ok(Err(HelloError::Protocol { .. }))),
             "known non-hello header must fail before receiving its body: {result:?}"
         );
     }
@@ -6455,7 +6581,7 @@ mod tests {
             let error = exchange_hello(&mut a, &mut na, &params("alice", INC_A))
                 .await
                 .expect_err("pairing_result before hello must be refused");
-            assert!(matches!(error, HelloError::Protocol(_)));
+            assert!(matches!(error, HelloError::Protocol { .. }));
             assert!(send_hello_refusal_bye(&mut a, &mut na, &error)
                 .await
                 .unwrap());
@@ -6576,7 +6702,7 @@ mod tests {
             let error = exchange_hello(&mut a, &mut na, &params("alice", INC_A))
                 .await
                 .expect_err("a malformed connection_attempt_id must be refused, not normalized");
-            assert!(matches!(error, HelloError::Protocol(_)));
+            assert!(matches!(error, HelloError::Protocol { .. }));
             assert!(
                 send_hello_refusal_bye(&mut a, &mut na, &error)
                     .await
@@ -6598,9 +6724,12 @@ mod tests {
     async fn hello_refusal_bye_does_not_outlive_hello_deadline() {
         let ((stream, mut noise, _), (_peer, _noise, _)) = establish_pair(CarrierKind::Tcp).await;
         let (mut stream, _) = WritePendingStream::blocked(stream);
-        tokio::time::advance(HELLO_DEADLINE - Duration::from_millis(500)).await;
         let start = Instant::now();
-        let error = HelloError::Protocol("bad hello".into());
+        // The refusal carries the end of its hello exchange's budget.
+        let error = HelloError::Protocol {
+            what: "bad hello".into(),
+            deadline: start + Duration::from_millis(500),
+        };
         let mut send = Box::pin(send_hello_refusal_bye(&mut stream, &mut noise, &error));
         assert!(
             futures_util::poll!(send.as_mut()).is_pending(),
@@ -6878,7 +7007,10 @@ mod tests {
             let error = receive_hello(doubled(key))
                 .await
                 .expect_err("a repeated kind must be refused");
-            assert!(matches!(error, HelloError::Protocol(_)), "{key}: {error:?}");
+            assert!(
+                matches!(error, HelloError::Protocol { .. }),
+                "{key}: {error:?}"
+            );
         }
         assert_eq!(
             KeyRecord::new([

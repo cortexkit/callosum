@@ -32,7 +32,15 @@ pub const MAX_CATALOG_BODY_BYTES: u32 = 1_048_576;
 
 const MAX_HELLO_VERSIONS: usize = 16;
 const MAX_HELLO_FEATURES: usize = 64;
-const MAX_HELLO_DEVICE_NAME_BYTES: usize = 256;
+pub(crate) const MAX_HELLO_DEVICE_NAME_BYTES: usize = 256;
+
+/// Most effects one `effect_status_list` query names, and most items its
+/// result carries (fed-wire §8.8). Encoders and the decoder share it.
+pub const MAX_LIST_EFFECTS: usize = 32;
+
+/// Most ranges one `confirmed_effects` array carries on a `call` or
+/// `keepalive` (fed-wire §8.8). Encoders and the decoder share it.
+pub const MAX_CONFIRMED_RANGES: usize = 64;
 
 /// One decoded fed-frame: a validated header and its raw body bytes.
 #[derive(Debug, Clone, PartialEq)]
@@ -678,13 +686,22 @@ pub struct HelloAnnouncement {
     pub key_record_seen: Option<KeyRecordSeen>,
 }
 
-/// The inner protocol version this implementation speaks.
+/// The inner protocol version this implementation speaks. Production code
+/// negotiates from `session::SUPPORTED_VERSIONS`; only the tests use this.
+#[cfg(test)]
 pub const INNER_VERSION: u64 = 1;
 
 impl HelloHeader {
     /// Range-validate an inbound hello (fed-wire §6 valid ranges). A failure
     /// here answers `bye {code:"fed_limits_unsupported"}`.
     pub fn validate_ranges(&self) -> Result<(), HelloRangeError> {
+        self.validated_announcement().map(drop)
+    }
+
+    /// [`validate_ranges`](Self::validate_ranges), returning the validated
+    /// identity fields it had to decode anyway, so a caller that needs both
+    /// decodes them once.
+    pub fn validated_announcement(&self) -> Result<HelloAnnouncement, HelloRangeError> {
         fn range(field: &'static str, v: u64, min: u64, max: u64) -> Result<(), HelloRangeError> {
             if (min..=max).contains(&v) {
                 Ok(())
@@ -734,9 +751,8 @@ impl HelloHeader {
         if self.ledger_epoch.is_empty() {
             return Err(HelloRangeError::EmptyLedgerEpoch);
         }
-        self.announcement()?;
         self.session_kind()?;
-        Ok(())
+        self.announcement()
     }
 
     /// The session this hello asks for (fed-wire §6). Absent means an
@@ -833,9 +849,12 @@ pub enum HelloRangeError {
 impl fmt::Display for HelloRangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadMaxSubscriptions => {
-                write!(f, "hello max_subscriptions must be an integer in 1..=64")
-            }
+            Self::BadMaxSubscriptions => write!(
+                f,
+                "hello max_subscriptions must be an integer in {}..={}",
+                crate::profile::MIN_MAX_SUBSCRIPTIONS,
+                crate::profile::MAX_MAX_SUBSCRIPTIONS
+            ),
             Self::OutOfRange { field, value } => {
                 write!(f, "hello {field} = {value} outside the accepted range")
             }
@@ -1011,7 +1030,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             let entries = require_field(obj, "effects")?
                 .as_array()
                 .ok_or(HeaderError::FieldRange { field: "effects" })?;
-            if !(1..=32).contains(&entries.len()) {
+            if !(1..=MAX_LIST_EFFECTS).contains(&entries.len()) {
                 return Err(HeaderError::FieldRange { field: "effects" });
             }
             let mut effects = Vec::with_capacity(entries.len());
@@ -1033,7 +1052,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             let entries = require_field(obj, "items")?
                 .as_array()
                 .ok_or(HeaderError::FieldRange { field: "items" })?;
-            if entries.len() > 32 || (busy == !entries.is_empty()) {
+            if entries.len() > MAX_LIST_EFFECTS || (busy == !entries.is_empty()) {
                 return Err(HeaderError::FieldRange { field: "items" });
             }
             let items = entries
@@ -1349,7 +1368,7 @@ fn optional_confirmed_effects(obj: &Obj) -> Result<Option<Vec<ConfirmedRange>>, 
     let entries = value.as_array().ok_or(HeaderError::FieldRange {
         field: "confirmed_effects",
     })?;
-    if !(1..=64).contains(&entries.len()) {
+    if !(1..=MAX_CONFIRMED_RANGES).contains(&entries.len()) {
         return Err(HeaderError::FieldRange {
             field: "confirmed_effects",
         });
@@ -1451,15 +1470,20 @@ fn require_safe_int(obj: &Obj, field: &'static str) -> Result<u64, HeaderError> 
     Ok(n)
 }
 
+/// An array of §5.0 safe integers. As in [`require_safe_int`], an entry that
+/// is not a non-negative integer is a type error and one at or above 2^53 is
+/// a range error.
 fn require_u64_array(obj: &Obj, field: &'static str) -> Result<Vec<u64>, HeaderError> {
     let arr = require_field(obj, field)?
         .as_array()
         .ok_or(HeaderError::FieldType { field })?;
     arr.iter()
         .map(|v| {
-            v.as_u64()
-                .filter(|n| *n <= MAX_SAFE_INT)
-                .ok_or(HeaderError::FieldType { field })
+            let n = v.as_u64().ok_or(HeaderError::FieldType { field })?;
+            if n > MAX_SAFE_INT {
+                return Err(HeaderError::FieldRange { field });
+            }
+            Ok(n)
         })
         .collect()
 }
@@ -1605,11 +1629,29 @@ impl FrameAssembler {
         }
     }
 
+    /// An assembler for the hello exchange: it refuses any first frame that
+    /// is not a hello, and stops after the hello so the bytes behind it are
+    /// left for the session (see [`feed_hello`](Self::feed_hello)).
     pub(crate) fn hello_only() -> Self {
         Self {
             hello_only: true,
             ..Self::new(0)
         }
+    }
+
+    /// Feed a hello-only assembler. Returns how many bytes it consumed and
+    /// the hello once it is complete. Bytes after the hello are not consumed:
+    /// a peer may send its first frames in the same Noise message as its
+    /// hello (fed-wire §5: message boundaries carry no meaning), and those
+    /// belong to the session that follows.
+    pub(crate) fn feed_hello(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(usize, Option<FedFrame>), FrameError> {
+        debug_assert!(self.hello_only);
+        let (consumed, mut frames) = self.feed_inner(bytes, false)?;
+        debug_assert!(frames.len() <= 1);
+        Ok((consumed, frames.pop()))
     }
 
     /// True while a frame is partially assembled (drives the caller's §9
@@ -1692,6 +1734,9 @@ impl FrameAssembler {
                 if let Some(frame) = self.start_body(header, body_len) {
                     frames.push(frame);
                 }
+            }
+            if self.hello_only && !frames.is_empty() {
+                break;
             }
 
             let remaining = &bytes[consumed..];
@@ -2888,8 +2933,6 @@ mod tests {
         for (field, wrong) in [
             ("versions", serde_json::json!("1")),
             ("versions", serde_json::json!(["1"])),
-            // One above the safe-integer range (fed-wire §5.0: integers < 2^53).
-            ("versions", serde_json::json!([9_007_199_254_740_992_u64])),
             ("features", serde_json::json!("ledger")),
             ("features", serde_json::json!([1])),
             ("max_body_bytes", serde_json::json!("16777216")),
@@ -2905,6 +2948,28 @@ mod tests {
                 "{field} = {wrong}"
             );
         }
+
+        // An integer at 2^53, one above the safe-integer range (fed-wire
+        // §5.0), has the right type and the wrong value. A version list
+        // reports it the way a single integer field does.
+        assert_eq!(
+            parse_with(
+                &base,
+                "versions",
+                serde_json::json!([9_007_199_254_740_992_u64])
+            ),
+            Err(HeaderError::FieldRange { field: "versions" })
+        );
+        assert_eq!(
+            parse_with(
+                &base,
+                "max_in_flight",
+                serde_json::json!(9_007_199_254_740_992_u64)
+            ),
+            Err(HeaderError::FieldRange {
+                field: "max_in_flight"
+            })
+        );
     }
 
     /// `connection_attempt_id` is 16 bytes as 32 hex characters (fed-wire §6

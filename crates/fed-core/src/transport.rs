@@ -322,7 +322,10 @@ fn validate_ws_message(bytes: &[u8]) -> Result<(), WsFramingError> {
 /// [`MAX_PLAINTEXT`]; the fed-frame layer above reassembles its own framing
 /// from the concatenated stream.
 pub struct NoiseSession {
-    pub(crate) hello_deadline: Option<tokio::time::Instant>,
+    /// Plaintext already decrypted but not yet consumed: what a peer sent in
+    /// the same Noise message right after its hello. The hello exchange stores
+    /// it here and the session driver reads it before the next record.
+    pub(crate) unread_plaintext: Vec<u8>,
     transport: TransportState,
     peer_static: PublicKey,
     /// Whether we were the Noise initiator (drives §2.1/§3.5 precedence rules).
@@ -352,12 +355,14 @@ impl NoiseSession {
     }
 
     /// Messages sent on this session (rekey accounting, §3.5).
+    #[cfg(test)]
     pub fn messages_sent(&self) -> u64 {
         self.messages_sent
     }
 
     /// Set the message count at which this engine asks its owner to rotate.
     /// The nonce exhaustion backstop is independent of this notification threshold.
+    #[cfg(test)]
     pub fn with_rekey_after(mut self, rekey_after: u64) -> Self {
         self.rekey_after = rekey_after;
         self
@@ -371,7 +376,9 @@ impl NoiseSession {
     /// payload. Synchronous by design: the session engine runs one task that
     /// selects across inbound I/O, outbound sends, and timers — crypto must
     /// not hold `&mut self` across an await, so I/O happens on the raw halves
-    /// and this method only transforms bytes.
+    /// and this method only transforms bytes. Production code encrypts with
+    /// [`encrypt_outer_record_into`](Self::encrypt_outer_record_into).
+    #[cfg(test)]
     pub fn encrypt_message(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
         debug_assert!(plaintext.len() <= MAX_PLAINTEXT);
         if self.messages_sent >= NONCE_HARD_LIMIT {
@@ -452,8 +459,9 @@ impl NoiseSession {
         writer: &mut W,
         plaintext: &[u8],
     ) -> Result<(), TransportError> {
-        let ciphertext = self.encrypt_message(plaintext)?;
-        write_outer_record(writer, &ciphertext).await
+        let mut record = Vec::new();
+        self.encrypt_outer_record_into(plaintext, &mut record)?;
+        write_preframed_outer_record(writer, &record).await
     }
 
     /// Split an arbitrary buffer across as many transport messages as needed.
@@ -462,8 +470,9 @@ impl NoiseSession {
         writer: &mut W,
         mut data: &[u8],
     ) -> Result<(), TransportError> {
-        // Zero-length data still sends one (empty) message so callers can use
-        // it as a liveness signal if ever needed; loop bodies below always run.
+        // Zero-length data still sends one empty message, so the loop body
+        // always runs. An empty message is not a liveness signal: fed-wire
+        // §9 says empty records never renew the peer's staleness window.
         loop {
             let take = data.len().min(MAX_PLAINTEXT);
             let (chunk, rest) = data.split_at(take);
@@ -612,7 +621,10 @@ pub async fn read_handshake_record<const N: usize>(
         .await
         .map_err(TransportError::io)?;
     if u32::from_le_bytes(prefix) as usize != N {
-        return Err(TransportError::HandshakePayload);
+        return Err(TransportError::HandshakeRecordLength {
+            expected: N,
+            declared: u32::from_le_bytes(prefix) as usize,
+        });
     }
     let mut record = [0; N];
     stream
@@ -651,7 +663,7 @@ fn finish(
 ) -> Result<NoiseSession, TransportError> {
     let transport = hs.into_transport_mode().map_err(TransportError::noise)?;
     Ok(NoiseSession {
-        hello_deadline: None,
+        unread_plaintext: Vec::new(),
         transport,
         peer_static,
         initiator,
@@ -674,7 +686,7 @@ impl crate::pairing::CompletedHandshake {
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
         Ok(NoiseSession {
-            hello_deadline: None,
+            unread_plaintext: Vec::new(),
             transport: self.transport,
             peer_static: self.initiator_static,
             initiator: false,
@@ -919,6 +931,12 @@ pub enum TransportError {
     },
     /// Handshake message carried a payload where the spec requires none.
     HandshakePayload,
+    /// A handshake record's length prefix was not the one fixed length that
+    /// handshake message has (96 bytes for msg1, 48 for msg2; fed-wire §3).
+    HandshakeRecordLength {
+        expected: usize,
+        declared: usize,
+    },
     HandshakeTimeout,
     /// Outer record declared a length above the Noise message cap.
     OversizeRecord {
@@ -963,6 +981,10 @@ impl fmt::Display for TransportError {
         match self {
             Self::UnknownInitiator { .. } => write!(f, "initiator static key is not pinned"),
             Self::HandshakePayload => write!(f, "handshake message carried a payload"),
+            Self::HandshakeRecordLength { expected, declared } => write!(
+                f,
+                "handshake record declared {declared} bytes (expected exactly {expected})"
+            ),
             Self::HandshakeTimeout => write!(f, "handshake did not complete in time"),
             Self::OversizeRecord { declared } => {
                 write!(
@@ -1380,7 +1402,7 @@ mod tests {
             let negotiation = exchange_hello(&mut stream, &mut phone, &params).await;
             let task = if id == "pairing_result_on_plain_ik" {
                 let error = negotiation.expect_err("a pairing result cannot replace hello");
-                assert!(matches!(error, HelloError::Protocol(_)));
+                assert!(matches!(error, HelloError::Protocol { .. }));
                 assert!(send_hello_refusal_bye(&mut stream, &mut phone, &error)
                     .await
                     .unwrap());
