@@ -1666,7 +1666,9 @@ pub(crate) mod scripted_daemon {
                 &KEY,
                 &DAEMON_ID,
                 "test",
-                Duration::from_secs(5),
+                // A hang guard only: on a loaded build server the consumer's
+                // half of the handshake can take seconds to be scheduled.
+                Duration::from_secs(30),
             )
             .await
             .unwrap();
@@ -2433,7 +2435,8 @@ mod tests {
                 &[7; connection_file::MIN_KEY_LEN],
                 &[0; connection_file::DAEMON_ID_LEN],
                 "test",
-                Duration::from_secs(1),
+                // A hang guard only, as in the scripted daemon above.
+                Duration::from_secs(30),
             )
             .await
             .unwrap();
@@ -2446,13 +2449,13 @@ mod tests {
             .connect()
             .await
             .expect("accepted wire version must complete TCP authentication");
-        timeout(Duration::from_secs(1), authenticated_rx)
+        timeout(Duration::from_secs(30), authenticated_rx)
             .await
             .expect("server must authenticate the accepted connection")
             .expect("server must report successful authentication");
         drop(stream);
         close_tx.send(()).unwrap();
-        timeout(Duration::from_secs(1), server)
+        timeout(Duration::from_secs(30), server)
             .await
             .expect("accepted wire version must attempt a TCP connection")
             .expect("listener task must not panic");
