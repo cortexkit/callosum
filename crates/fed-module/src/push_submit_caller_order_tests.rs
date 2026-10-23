@@ -1,6 +1,7 @@
-// `callosum.push_submit` checks its caller before it parses the params, so a
-// caller that may not submit gets `fed_not_authorized` whatever it sent and
-// learns nothing about which params would have been accepted.
+// `callosum.push_submit` checks its caller before it validates the params, so
+// for any request that parsed as JSON, a caller that may not submit gets
+// `fed_not_authorized` and learns nothing about which params would have been
+// accepted.
 
 use super::*;
 use crate::tests::{temp_dir, test_push_device_reader};
