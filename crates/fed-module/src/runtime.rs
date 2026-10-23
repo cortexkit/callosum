@@ -3613,7 +3613,7 @@ mod push_targets_tests {
         for (byte, class, trust) in [
             (0x11, Some(DeviceClass::Phone), LocalTrust::Verified),
             (0x22, Some(DeviceClass::Sim), LocalTrust::Verified),
-            (0x33, Some(DeviceClass::Mac), LocalTrust::Verified),
+            (0x33, Some(DeviceClass::Computer), LocalTrust::Verified),
             (0x44, None, LocalTrust::Verified),
             (0x55, Some(DeviceClass::Phone), LocalTrust::Pending),
             (0x66, Some(DeviceClass::Phone), LocalTrust::Revoked),
@@ -21796,7 +21796,7 @@ mod tests {
         [
             Some(DeviceClass::Phone),
             Some(DeviceClass::Sim),
-            Some(DeviceClass::Mac),
+            Some(DeviceClass::Computer),
             None,
         ]
         .into_iter()
@@ -31290,7 +31290,7 @@ mod tests {
     #[test]
     fn established_and_unpaired_discovered_peers_are_ok() {
         let health = HealthState::default();
-        health.set_established("paired-mac", CarrierKind::Tcp);
+        health.set_established("paired-computer", CarrierKind::Tcp);
         health.set("rdv-phone", "unpaired");
 
         assert_eq!(
@@ -31976,7 +31976,7 @@ mod tests {
         for (index, (class, label)) in [
             (Some(DeviceClass::Phone), "phone"),
             (Some(DeviceClass::Sim), "sim"),
-            (Some(DeviceClass::Mac), "mac"),
+            (Some(DeviceClass::Computer), "computer"),
             (None, "unknown"),
         ]
         .into_iter()

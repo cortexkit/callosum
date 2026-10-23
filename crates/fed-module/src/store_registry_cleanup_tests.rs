@@ -247,7 +247,7 @@ fn roster_commits_never_overwrite_the_operator_declared_class() {
         .roster_commit(
             peer,
             RosterEntry {
-                device_class: Some(DeviceClass::Mac),
+                device_class: Some(DeviceClass::Computer),
                 ..RosterEntry::local(LocalTrust::Verified, 0)
             },
         )

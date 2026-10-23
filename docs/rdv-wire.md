@@ -1037,7 +1037,7 @@ never by an ad-hoc vendor denylist:
   current interface table); loopback/link-local/multicast are rejected
   even here. IPv4 network and broadcast addresses in those subnets are
   not dialable; /31 point-to-point and /32 host routes have neither.
-  The Mac uses only this observed-subnet rule, not the optional
+  The computer uses only this observed-subnet rule, not the optional
   routed-private extension below.
 - **Tailnet CGNAT (`lan` only).** The rendezvous accepts a `lan`
   candidate in `100.64.0.0/10` and refuses one in `public_candidates`.
@@ -1051,7 +1051,7 @@ never by an ad-hoc vendor denylist:
   relay only. This is the SSRF/port-scan closure (design [#9]): a
   malicious sibling cannot make the dialer probe internal addresses.
 - **Routed-private extension (optional, dialer-side).** A home can route
-  between two private subnets: the phone on 192.168.1.x and the Mac on
+  between two private subnets: the phone on 192.168.1.x and the computer on
   192.168.3.x, for example. The own-subnet rule above then refuses a
   `lan` candidate that is in fact reachable. A dialer MAY try such a
   candidate under all of these conditions, and otherwise MUST NOT:

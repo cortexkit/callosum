@@ -55,7 +55,7 @@ impl rusqlite::types::FromSql for DeviceClass {
         match value.as_str()? {
             "phone" => Ok(Self::Phone),
             "sim" => Ok(Self::Sim),
-            "mac" => Ok(Self::Mac),
+            "computer" => Ok(Self::Computer),
             other => Err(rusqlite::types::FromSqlError::Other(Box::new(
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -80,6 +80,10 @@ pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
 
 /// Logical body bytes compacted in one transaction under normal operation.
 const SEND_LOG_COMPACTION_BATCH_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
+
+/// The schema version whose migration renamed the stored device class `mac`
+/// to `computer`. A trust document exported below it may still carry `mac`.
+const DEVICE_CLASS_COMPUTER_SCHEMA: u32 = 49;
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
@@ -1328,7 +1332,7 @@ const MIGRATIONS: &[Migration] = &[
     // and an open refuses a store newer than the binary's chain. Enrollment no
     // longer registers a vault-held push key: the vault's `kem:mac-push:<n>`
     // key is the sender key outgoing pushes are sealed with, not the key that
-    // pushes to this Mac are sealed to. Nothing reads the recorded key any
+    // pushes to this computer are sealed to. Nothing reads the recorded key any
     // more, so the table goes.
     Migration {
         version: 45,
@@ -1376,6 +1380,25 @@ const MIGRATIONS: &[Migration] = &[
         statements: "
             ALTER TABLE dedup_ledger ADD COLUMN outcome_binary INTEGER NOT NULL DEFAULT 0
                 CHECK (outcome_binary IN (0, 1) AND (outcome_binary = 0 OR outcome_kind = 'response'));
+        ",
+    },
+    Migration {
+        version: DEVICE_CLASS_COMPUTER_SCHEMA,
+        statements: "
+            -- A paired computer's class was stored as 'mac'; it is now
+            -- 'computer', because callosum runs on Linux and Windows too.
+            -- SQLite cannot change a column's CHECK in place, so a new column
+            -- with the new allowed set takes the copied values, old spelling
+            -- rewritten, and then replaces the old column. device_class was
+            -- already the roster's last column, so it keeps its position.
+            -- No table is dropped, so rows that reference roster stay put.
+            ALTER TABLE roster ADD COLUMN device_class_new TEXT NULL
+                CHECK (device_class_new IS NULL
+                       OR device_class_new IN ('phone', 'sim', 'computer'));
+            UPDATE roster SET device_class_new =
+                CASE device_class WHEN 'mac' THEN 'computer' ELSE device_class END;
+            ALTER TABLE roster DROP COLUMN device_class;
+            ALTER TABLE roster RENAME COLUMN device_class_new TO device_class;
         ",
     },
 ];
@@ -1923,6 +1946,16 @@ fn prepared_trust_rows(
     document: &TrustDocument,
 ) -> Result<BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>, StoreError> {
     let mut prepared = BTreeMap::new();
+    // A document exported before the device-class rename spells a paired
+    // computer's class `mac`. Import rewrites it the way the store migration
+    // rewrites a stored row; a newer document carrying `mac` is left as it is
+    // and the roster's CHECK refuses it.
+    let legacy_device_class = |table: &str, column: &str, value: &str| {
+        table == "roster"
+            && column == "device_class"
+            && value == "mac"
+            && document.schema_version < DEVICE_CLASS_COMPUTER_SCHEMA
+    };
     for spec in TRUST_TABLES {
         let rows = document
             .tables
@@ -1941,6 +1974,11 @@ fn prepared_trust_rows(
                                 Ok(rusqlite::types::Value::Integer(*value))
                             }
                             TrustSqlValue::Real(value) => Ok(rusqlite::types::Value::Real(*value)),
+                            TrustSqlValue::Text(value)
+                                if legacy_device_class(spec.name, column, value) =>
+                            {
+                                Ok(rusqlite::types::Value::Text("computer".into()))
+                            }
                             TrustSqlValue::Text(value) => {
                                 Ok(rusqlite::types::Value::Text(value.clone()))
                             }
@@ -3518,7 +3556,7 @@ pub enum RelayAttemptOutcome {
     },
 }
 
-/// A step of a relay dial that the Mac observes before the Noise handshake,
+/// A step of a relay dial that this computer observes before the Noise handshake,
 /// recorded on the `rdv_relay_attempts` row with the local wall-clock time.
 /// `PipeOpen`: the WebSocket to the relay pipe is open. `RelayReady`: the relay
 /// reported both sides present. The row's `outcome` is written later, once the
@@ -4237,9 +4275,9 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_device(
     machine_id: Option<&MachineId>,
     device_class: &str,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    if !matches!(device_class, "phone" | "sim" | "mac") {
+    if !matches!(device_class, "phone" | "sim" | "computer") {
         return Err(StoreError::Backend(
-            "device_class must be phone, sim or mac".into(),
+            "device_class must be phone, sim or computer".into(),
         ));
     }
     rdv_cli_confirm_pairing_ceremony_with_clock(
@@ -15177,7 +15215,7 @@ mod tests {
                     [],
                 )?;
                 assert_eq!(name("new-missing")?, None);
-                assert_eq!(current_schema_version(conn)?, 48);
+                assert_eq!(current_schema_version(conn)?, 49);
                 assert!(conn
                     .execute(
                         "INSERT INTO qr_account_devices VALUES ('missing', NULL)",
@@ -16920,6 +16958,10 @@ mod tests {
 
     mod trust_import_regressions {
         include!("store_trust_tests.rs");
+    }
+
+    mod device_class_computer {
+        include!("store_device_class_tests.rs");
     }
 
     mod schema_indexes {

@@ -125,8 +125,8 @@ async fn push_targets_read_checks_tombstones_in_one_checkout_and_fails_closed_pe
     let phones: Vec<PublicKey> = (0..3)
         .map(|_| DeviceKeypair::generate().unwrap().public())
         .collect();
-    let mac = DeviceKeypair::generate().unwrap().public();
-    let node = node_with_phones("push-targets-batched", &phones, &[mac]);
+    let computer = DeviceKeypair::generate().unwrap().public();
+    let node = node_with_phones("push-targets-batched", &phones, &[computer]);
 
     let before = FedStore::rdv_tombstone_checkouts_for_test();
     let targets = node.runtime.push_targets_read().unwrap();

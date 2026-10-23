@@ -906,7 +906,7 @@ an account can make a sibling's phone show an alert in the operating system's ow
 voice, at a moment the reader has no context. The worker no longer names the
 sending device in that alert; the owner chose the fixed title `Alfonso` and no
 subtitle. A compromised device in the same account can therefore send a
-notification the phone owner cannot distinguish from one sent by their own Mac.
+notification the phone owner cannot distinguish from one sent by their own computer.
 The alert text is limited to the fixed body for its kind, but the sealed payload
 content is not.
 
@@ -1058,7 +1058,7 @@ blob that opens cleanly on that device.** The seal is ephemeral-sender HPKE
 but says NOTHING about who wrote it.
 
 That is why the notification body is generic. Rendering decrypted bytes into an
-OS-trusted banner would hand the lock screen to any such author — "Your Mac
+OS-trusted banner would hand the lock screen to any such author — "Your computer
 needs your password" in a notification the operating system presents as
 trustworthy. **The generic banner is not a placeholder; it is the mitigation.**
 The invariant is therefore NEVER RENDER UNAUTHENTICATED CONTENT, with the
@@ -1135,7 +1135,7 @@ proof's message space.
 ## Local account lookup: `callosum.account_read`
 
 A local consumer can request `{"method":"callosum.account_read","params":{}}`
-to read the account id from this Mac's rendezvous device credential. Callosum
+to read the account id from this computer's rendezvous device credential. Callosum
 reloads the credential on every request and returns exactly `{"account_id":"…"}`;
 an expired bearer token still identifies the account. A missing credential or
 empty device token returns the typed `not_enrolled` refusal, while an unreadable
@@ -1186,7 +1186,7 @@ Example reply (timestamps and addresses are illustrative):
 
 Every peer in the runtime's roster cache appears, ordered by fingerprint,
 including pending and unverified entries; the local identity is excluded.
-`device_class` is the roster declaration (`phone|sim|mac|unknown`), not a name
+`device_class` is the roster declaration (`phone|sim|computer|unknown`), not a name
 or learned platform. `trust` is `tombstoned` when the durable/transient tombstone
 gate or roster tombstone applies, otherwise `verified` for local Verified or org
 Member, otherwise `suspended` (including Pending, Revoked, Suspended and Dissolved).
@@ -1442,7 +1442,7 @@ also checks terminal-window unary completion, SDK stream termination, no words i
 and exactly one grant. No live operator prompt or rendezvous service is used.
 
 Build the test daemon in the sibling subconscious checkout, then run from
-callosum (both commands on Linux, not on the operator's Mac):
+callosum (both commands on Linux, not on the operator's computer):
 
 ```sh
 cargo build --locked --manifest-path ../subconscious/Cargo.toml -p subc-core --features test-support --bin ck-subc-under-test
@@ -1465,7 +1465,7 @@ The reply is `{"targets":[...]}`, ordered by fingerprint. Each entry contains
 `fingerprint` (32 lowercase hex), the operator profile `name` (or fingerprint
 when absent), `device_class: "phone"`, and `target_x25519_pubkey_hex` (64
 lowercase hex). Only effectively verified, non-tombstoned roster phones appear;
-simulators, Macs, unclassified, pending and revoked peers do not.
+simulators, computers, unclassified, pending and revoked peers do not.
 
 Each entry's `push` is the validated hosted reply returned by
 `callosum.push_device_read` (`GET /v1/push/device/{target}` with the device
@@ -1518,7 +1518,7 @@ call is refused with `fed_not_exposed`, even when the operation is exposed.
 
 The reply is `{"devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
 "pairing_id":"<opaque string>"},...]}`, sorted by fingerprint. Class
-is `phone`, `sim`, `mac`, or `unknown` for an unclassified roster entry. Class
+is `phone`, `sim`, `computer`, or `unknown` for an unclassified roster entry. Class
 and fingerprint use the same derivation as the `fed-<class>:<fingerprint>` route
 harness. Only effectively verified peers appear: pending, revoked, suspended,
 dissolved and tombstoned peers are excluded, including durable and transient

@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(f.row(old).state, "expired");
         assert_eq!(row.state, "open");
         for params in [
-            json!({"class":"mac","expose_profile":"mobile"}),
+            json!({"class":"computer","expose_profile":"mobile"}),
             json!({"class":"phone","expose_profile":"absent"}),
             json!({}),
             json!({"class":"phone","expose_profile":"mobile","extra":true}),

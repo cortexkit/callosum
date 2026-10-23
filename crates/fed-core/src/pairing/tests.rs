@@ -135,8 +135,8 @@ fn display_safe_strips_invisible_format_and_separator_characters() {
     assert_eq!(super::qr::display_safe(disguised), "iPhone[31m");
     // Ordinary non-ASCII letters, spaces and emoji stay.
     assert_eq!(
-        super::qr::display_safe("Alex's Mac é 😀"),
-        "Alex's Mac é 😀"
+        super::qr::display_safe("Alex's computer é 😀"),
+        "Alex's computer é 😀"
     );
 }
 

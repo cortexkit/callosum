@@ -101,7 +101,7 @@ fn now() -> u64 {
         .unwrap()
 }
 fn pair(store: &Path, peer: PublicKey, class: &str) {
-    let id = (class == "mac").then(|| MachineId::parse(ID).unwrap());
+    let id = (class == "computer").then(|| MachineId::parse(ID).unwrap());
     rdv_cli_begin_pairing_ceremony_for_machine(store, &peer.to_hex(), now() + 600_000, id.as_ref())
         .unwrap();
     assert_eq!(
@@ -139,7 +139,7 @@ fn refuses(extra: &[&str], message: &str) {
 fn v2_phone_refuses_by_name() {
     refuses(
         &["--peer-machine-id", ID, "--class", "phone"],
-        "ceremony v2 requires --class mac",
+        "ceremony v2 requires --class computer",
     );
 }
 #[test]
@@ -147,8 +147,33 @@ fn v1_missing_class_refuses_by_name() {
     refuses(&[], "ceremony v1 requires --class phone or --class sim");
 }
 #[test]
-fn v1_mac_refuses_by_name() {
-    refuses(&["--class", "mac"], "ceremony v1 refuses --class mac");
+fn v1_computer_refuses_by_name() {
+    refuses(
+        &["--class", "computer"],
+        "ceremony v1 refuses --class computer",
+    );
+}
+/// `mac` was the class name for a paired computer before it was renamed to
+/// `computer`. It is not an alias: both ceremonies and the backfill refuse it,
+/// and the refusal names the new spelling.
+#[test]
+fn renamed_mac_class_is_refused_naming_computer() {
+    const RENAMED: &str = "device class \"mac\" was renamed to \"computer\"";
+    refuses(&["--class", "mac"], RENAMED);
+    refuses(&["--peer-machine-id", ID, "--class", "mac"], RENAMED);
+    let f = Fixture::new();
+    pair(&f.store, f.peer, "phone");
+    let out = f
+        .command()
+        .args(["roster", "set-class", "peer", "mac"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "set-class unexpectedly accepted mac");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(RENAMED),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 #[test]
 fn backfill_existing_class_requires_repair() {
@@ -464,8 +489,8 @@ async fn sim_stamp_reaches_local_handler() {
 }
 #[tokio::test]
 #[ignore = "builds real daemon and binds loopback listener"]
-async fn mac_stamp_reaches_local_handler() {
-    stamp_rig(Some("mac"), false).await;
+async fn computer_stamp_reaches_local_handler() {
+    stamp_rig(Some("computer"), false).await;
 }
 #[tokio::test]
 #[ignore = "builds real daemon and binds loopback listener"]

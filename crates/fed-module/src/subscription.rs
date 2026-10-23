@@ -539,7 +539,7 @@ impl WatchRoutes for PeerWatchRoutes {
         let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
             Some("fed-phone") => Some("phone"),
             Some("fed-sim") => Some("sim"),
-            Some("fed-mac") => Some("mac"),
+            Some("fed-computer") => Some("computer"),
             _ => None,
         };
         {

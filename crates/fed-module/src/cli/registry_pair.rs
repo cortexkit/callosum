@@ -8,7 +8,7 @@ use std::io::{self, BufRead, IsTerminal};
 const MISMATCH: &str = "That code doesn't match. Nothing was paired.";
 const PENDING: &str = "registry_pairing";
 const SCRIPTED: &str =
-    "ck callosum pair --device <fingerprint> --class <phone|sim|mac> --expose-profile <name>";
+    "ck callosum pair --device <fingerprint> --class <phone|sim|computer> --expose-profile <name>";
 
 #[derive(Default)]
 struct Options {
@@ -173,7 +173,7 @@ fn execute(
         .and_then(|number| number.checked_sub(1))
         .and_then(|index| selectable.get(index))
         .ok_or_else(|| CliError::usage("choose one of the listed device numbers"))?;
-    let class = prompt(reader, writer, "Device type (phone, sim or mac): ")?;
+    let class = prompt(reader, writer, "Device type (phone, sim or computer): ")?;
     declared_class(&class)?;
     writeln!(
         writer,
@@ -654,7 +654,7 @@ mod tests {
         );
         result.unwrap();
         assert!(output.ends_with("Paired Alice’s phone.\n"));
-        assert!(output.contains("Device type (phone, sim or mac):"));
+        assert!(output.contains("Device type (phone, sim or computer):"));
         assert_eq!(
             f.store().roster_entry(f.phone).unwrap().unwrap().provenance,
             Provenance::Local(LocalTrust::Verified)
@@ -698,7 +698,7 @@ mod tests {
 
     #[test]
     fn peer_names_are_unique_and_class_is_operator_selected() {
-        for class in ["phone", "sim", "mac"] {
+        for class in ["phone", "sim", "computer"] {
             let f = Fixture::new();
             let mut loaded = load_profile(&f.profile).unwrap();
             for name in ["Alice’s phone", "Alice’s phone-2"] {

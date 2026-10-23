@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux job entrypoint; submit from the Mac with scripts/e2e-remote.sh.
+# Linux job entrypoint; submit from the local computer with scripts/e2e-remote.sh.
 # Suites run concurrently (CALLOSUM_E2E_PARALLEL, default 4): each rig binds a
 # port-0 listener, keeps its directories on tmpfs, and shares only the
 # process-safe daemon build cache. Submit with enough vCPUs for that many rigs.

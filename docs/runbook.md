@@ -33,6 +33,8 @@ reading the launch nonce out of callosum's memory. A plain `codesign --force
 --sign -` without `--options runtime` strips it silently, so the script checks
 the flags on the placed file and refuses to finish unless a debugger attach to
 the running daemon is refused. It deploys only a clean tree at `origin/master`.
+This is the macOS deploy path; on Linux and Windows there is no deploy script
+yet.
 
 The operator CLI is reached as `ck callosum <cmd>` (the umbrella `ck` transparently
 execs `ck-callosum <cmd>`) or as `ck-callosum <cmd>` directly. This runbook uses the
@@ -74,7 +76,7 @@ ck callosum pair
 The computer lists this account's unpaired registry devices by number, device
 name, platform and short fingerprint. Revoked/tombstoned devices, existing peers
 and this computer are hidden. Choose the phone's number, explicitly choose its
-type (`phone`, `sim` or `mac`), and choose one of the profile's permission groups
+type (`phone`, `sim` or `computer`), and choose one of the profile's permission groups
 (`expose_profiles`). The platform is only a display hint, never a type choice.
 Compare the six groups of five digits on both screens and type the code shown
 on the phone into the computer. Whitespace, hyphens and letter case are ignored;
@@ -102,7 +104,7 @@ The store uses `--store` or `FED_STORE_PATH`, else the daemon's data-home path
 `cortexkit/callosum/store.db`. Start the daemon once to migrate the store and sync
 the account registry (including device names). The CLI never migrates a store.
 Registry rows carry no machine ids, so these forms use the existing v1 fallback,
-including for phones. Selecting `mac` declares its type but does **not** bind its
+including for phones. Selecting `computer` declares its type but does **not** bind its
 machine id; use the explicit v2 ceremony below when that binding is needed.
 
 ### Pair a manually configured peer (existing `--peer` form)
@@ -159,7 +161,7 @@ operators resolve the mismatch.
    was deleting the store and the pairing in it.
 
    These v1 examples declare simulated peers, irrespective of their profile
-   names. Use `--class phone` only for an actual phone. Real Macs must use the
+   names. Use `--class phone` only for an actual phone. Real computers must use the
    v2 ceremony below; pairing never infers a class from a name, key or platform.
 
 ```sh
@@ -179,9 +181,9 @@ window OPENS, on both machines:
 
 ```sh
 ck callosum pair /etc/fed/serving-profile.json --peer laptop --window 600 \
-  --peer-machine-id <laptop's machine id> --class mac --store "$FED_STORE_PATH"
+  --peer-machine-id <laptop's machine id> --class computer --store "$FED_STORE_PATH"
 ck callosum pair ~/.config/fed/origin-profile.json --peer box --window 600 \
-  --peer-machine-id <box's machine id> --class mac --store "$FED_STORE_PATH"
+  --peer-machine-id <box's machine id> --class computer --store "$FED_STORE_PATH"
 ```
 
 When both machines have an id, the printed code is v2: it covers both keys AND
@@ -190,10 +192,12 @@ both ids, so matching codes mean the humans compared both. Confirm with
 at open, so it does not need to be repeated, and a different id there is
 refused. Notes:
 
-- v2 forces `device_class=mac`: `--class` may be omitted, but any explicit
-  class other than `mac` is refused. v1 requires `--class phone` or `--class sim`
-  on both window-open and confirmation commands; missing class and `--class mac`
-  are refused by name. `verify-code --confirm` follows the same rules.
+- v2 forces `device_class=computer`: `--class` may be omitted, but any explicit
+  class other than `computer` is refused. v1 requires `--class phone` or `--class sim`
+  on both window-open and confirmation commands; missing class and `--class computer`
+  are refused by name. The class was called `mac` before schema 49; `--class mac`
+  is refused everywhere with a message naming `computer`, and the store migration
+  rewrites rows stored as `mac` to `computer`. `verify-code --confirm` follows the same rules.
 - Without `--peer-machine-id` (a phone never has one) the code is v1, exactly
   as before, and nothing is bound. A re-pair without it CLEARS a previous
   binding and rewrites the class from the new declaration.
@@ -229,7 +233,7 @@ Callosum uses the absolute directory of its opened store as every route's
 session `fed-peer-<name>`, with no project root. The store directory is a temporary
 placeholder, not a peer-selected project. Profiles must not contain `harness`:
 callosum now stamps `fed-phone:<fingerprint>`, `fed-sim:<fingerprint>`,
-`fed-mac:<fingerprint>` or `fed-unknown:<fingerprint>` from the live roster.
+`fed-computer:<fingerprint>` or `fed-unknown:<fingerprint>` from the live roster.
 Only `fed-phone:` denotes an operator-declared phone; a simulator's device key
 is accessible to same-user processes under CoreSimulator and carries no operator
 authority. A NULL class on a legacy row is stamped `fed-unknown:`.
@@ -302,7 +306,7 @@ ck account human-token --output ~/.local/state/cortexkit/account/enroll.jwt
 ck callosum enroll <device-token-path> --key <device-key-path> \
   --control-url https://rdv.cortexkit.io \
   --account-file ~/.local/state/cortexkit/account/enroll.jwt \
-  --device-name "<name the phone shows>" --platform macos
+  --device-name "<name the phone shows>" --platform <linux|macos|windows>
 ```
 
 The profile's `rendezvous` block must point `device_token_path` at the same
@@ -452,7 +456,7 @@ changes: the serving daemon supervises real `aft` (not the stub) and the
 serving profile exposes `{"module":"aft","tool":"read"}` and
 `{"module":"aft","tool":"edit"}`. Callosum supplies the route's harness
 from the roster class; the serving module must admit the appropriate `fed-phone:`,
-`fed-sim:`, `fed-mac:` or `fed-unknown:` prefix with its intended trust posture.
+`fed-sim:`, `fed-computer:` or `fed-unknown:` prefix with its intended trust posture.
 Seed the serving
 project root: `wan-counter.txt` containing `wan-counter: 0` and a
 sentinel file for the partition step.
@@ -763,7 +767,7 @@ edits to seq N, snapshot the box store (see below), run more edits to seq N+k
 > If the directory holds MORE THAN ONE `<hex>.lease` file, the extras are
 > orphans from a module rename: the lease name is derived from the module id,
 > not from the database path, so the pre-rename id left its own file behind
-> (the Mac carries `fdf596b6493749bf.lease` from `subc-federation` beside the
+> (the deployed computer carries `fdf596b6493749bf.lease` from `subc-federation` beside the
 > live `7c73b5ee23670d04.lease` for `callosum`). Do not delete them, and do
 > not read "a lease file exists" as "the daemon is running": the live one is
 > whichever a running process holds open (`lsof`), and an offline tool must
@@ -903,7 +907,7 @@ deploy preflight would refuse the next deploy.
 ## Dev peer provisioning errata (2026-07-25, live pair-today bring-up)
 
 Two version-drift traps in hand-authored dev profiles (both hit standing up
-the prod Mac for the iOS companion; the e2e rigs author these correctly so
+the prod computer for the iOS companion; the e2e rigs author these correctly so
 unit/integration coverage never surfaces them):
 
 1. `bind_identity` is REQUIRED on every peer entry since fed-wire §8.4
@@ -1078,7 +1082,7 @@ before verifying it.
 The store lease is keyed on MODULE IDENTITY, not on the database file path:
 `fnv1a_hex(module_id \x1f backend \x1f scope_key)` names the file. So a module
 rename leaves the OLD identity's lease behind, and both files sit in one
-directory against one database. On the deployed Mac today:
+directory against one database. On the deployed computer today:
 
     7c73b5ee23670d04.lease   module_id "callosum"          <- live
     fdf596b6493749bf.lease   module_id "subc-federation"   <- orphan, 2026-08-06 rename
@@ -1138,7 +1142,7 @@ and the peer reads `fed_suspended`.
 # 1. Update public_key_hex for that peer in the profile (expose list unchanged).
 
 # 2. Open a pairing window; prints the verify code for the NEW key. For a
-#    machine peer, replace --class phone with --class mac and add
+#    machine peer, replace --class phone with --class computer and add
 #    --peer-machine-id <its id> to bind its id as well; a
 #    re-pair without it clears any id bound before. If the OLD key's row holds
 #    that same id, the confirmation refuses until the old row is retired
@@ -1432,7 +1436,7 @@ For each vendored file under `test-vectors/` that carries a `source` key:
 
 Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
 tests, fmt, workspace clippy and cheap scans **on the Linux build server**. The
-Mac only submits gates and deploys; it does not build or test for normal gating.
+operator's computer only submits gates and deploys; it does not build or test for normal gating.
 Quick check snapshots working-tree changes and resolves the base commit before
 submission, so selection does not depend on remote refs in the job's snapshot;
 session, call-path, store/schema and rig changes also run the daemon e2e suites
@@ -1440,7 +1444,8 @@ before deployment. The protected paths are listed in `scripts/lib/quick_check.py
 
 Commit and fast-forward local `master`, then run `scripts/deploy-local.sh` from
 that clean branch. **`scripts/deploy-local.sh` still builds the release binary on
-the Mac**, then signs and deploys it. An unpushed master is allowed with a warning.
+the local computer**, then signs and deploys it. It is macOS-only (it signs with
+`codesign`); on Linux and Windows there is no deploy script yet. An unpushed master is allowed with a warning.
 Watch
 `ck module status callosum` and `ck --json provenance callosum`, exercise the
 phone call path, and fix forward if needed. Signing, debugger refusal, health
@@ -1550,7 +1555,7 @@ cargo install --locked --git https://github.com/cortexkit/commons \
 ```
 
 Run the installation and every check or replay below via `runon: linux`, never
-on the Mac: even `check` builds test targets. Pass `--catalogue mutations.d`
+on the local computer: even `check` builds test targets. Pass `--catalogue mutations.d`
 explicitly in callers. Version 0.12.7 also discovers `mutations.d/` by default
 when the old root file is absent, so no wrapper is needed.
 
@@ -1633,7 +1638,7 @@ repository root.
 The full replay is long: most rows rebuild fed-module and run its whole
 library test target single-threaded (about 160 s per row on its own). The
 first catalogue, about 75 rows, took roughly two and a quarter hours measured
-on a loaded Mac on 2026-10-07; that is an observation, not a budget.
+on a loaded local macOS computer on 2026-10-07; that is an observation, not a budget.
 
 Never edit, stash or `git checkout` a file in the checkout while a replay is
 running: the runner mutates files in place, and a checkout removes the mutant

@@ -207,7 +207,7 @@ fn login_keeps_the_lists_of_an_existing_credential() {
                 fingerprint: "joined".into(),
                 x25519_pubkey_hex: "11".repeat(32),
                 name: "peer".into(),
-                platform: "mac".into(),
+                platform: "macos".into(),
                 issued_at_ms: DecimalString::from(1),
             }],
             acked_device_fingerprints: vec!["acked".into()],
