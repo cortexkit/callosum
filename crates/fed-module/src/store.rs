@@ -1353,7 +1353,39 @@ const MIGRATIONS: &[Migration] = &[
             DROP INDEX send_log_compaction_eligible_by_age;
         ",
     },
+    Migration {
+        version: 47,
+        statements: "
+            CREATE TABLE share_calls (
+                peer_fp TEXT NOT NULL,
+                share_id TEXT NOT NULL,
+                uuid_ms INTEGER NOT NULL,
+                digest BLOB NOT NULL,
+                epoch TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('running','recorded','not_run','ambiguous')),
+                attempt INTEGER NOT NULL,
+                owner TEXT NOT NULL,
+                outcome_kind TEXT,
+                outcome_body BLOB,
+                created_ms INTEGER NOT NULL,
+                settled_ms INTEGER,
+                PRIMARY KEY (peer_fp, share_id)
+            );
+            CREATE INDEX share_calls_retention ON share_calls (created_ms)
+                WHERE state != 'running';
+            CREATE INDEX share_calls_bodies ON share_calls (settled_ms)
+                WHERE state = 'recorded' AND outcome_body IS NOT NULL;
+            CREATE TABLE share_prune_boundary (
+                peer_fp TEXT PRIMARY KEY,
+                through_uuid_ms INTEGER NOT NULL
+            );
+        ",
+    },
 ];
+
+#[path = "store_share.rs"]
+mod share;
+pub(crate) use share::*;
 
 /// Store the cloud-reported platform hint for a registry peer.
 ///
@@ -4995,6 +5027,7 @@ struct LedgerKey {
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     store: SqliteStore,
+    share: ShareStoreState,
     data_dir: std::path::PathBuf,
     incarnation: String,
     ledger_epoch: String,
@@ -5157,8 +5190,9 @@ impl FedStore {
             Ok(rows)
         })?;
 
-        Ok(Self {
+        let result = Self {
             store,
+            share: ShareStoreState::default(),
             data_dir,
             incarnation,
             ledger_epoch,
@@ -5193,7 +5227,10 @@ impl FedStore {
             audit_prune_target_selections: AtomicUsize::new(0),
             #[cfg(test)]
             authority_byte_limit: std::sync::atomic::AtomicU64::new(MAX_AUTHORITY_BYTES),
-        })
+        };
+        // Share admission stays disabled during store initialization until this sweep succeeds.
+        let _ = result.share_boot_sweep();
+        Ok(result)
     }
 
     /// Absolute directory of the opened store, independent of profile scope.
