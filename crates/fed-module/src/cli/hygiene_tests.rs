@@ -33,13 +33,13 @@ fn roster_check_does_not_create_a_missing_store() {
     let path = root.join("store.db");
     let error = ensure_roster_readable(&path).unwrap_err();
     assert!(
+        !path.exists(),
+        "checking the roster created a database at the missing store path"
+    );
+    assert!(
         error.message.contains("does not exist"),
         "{}",
         error.message
-    );
-    assert!(
-        !path.exists(),
-        "checking the roster created a database at the missing store path"
     );
     fs::remove_dir_all(root).unwrap();
 }
@@ -304,7 +304,7 @@ fn devices_reads_the_subcommand_after_flags_and_reports_real_usage() {
         "ack",
         "fingerprint",
     ]))
-    .unwrap();
+    .unwrap_or_else(|error| panic!("an ack after --store was refused: {}", error.message));
 
     for words in [
         vec!["devices", "one", "two", "--store", store_text],
@@ -313,7 +313,7 @@ fn devices_reads_the_subcommand_after_flags_and_reports_real_usage() {
         let error = run(args(&words)).unwrap_err();
         assert!(
             error.message.starts_with("usage: ck callosum devices"),
-            "{words:?}: {}",
+            "a stray word must get the usage line: {words:?}: {}",
             error.message
         );
     }
