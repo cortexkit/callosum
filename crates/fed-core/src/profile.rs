@@ -175,6 +175,8 @@ pub struct Profile {
     pub audit_max_rows: u64,
     pub peers: Vec<Peer>,
     pub expose_profiles: BTreeMap<String, Vec<ExposeEntry>>,
+    /// Additional operation allowlists for short-lived share sessions, by expose profile.
+    pub share_operations: BTreeMap<String, Vec<ExposeEntry>>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +199,8 @@ pub struct Peer {
     pub expose_profile: Option<String>,
     /// Resolved static exposure set; the live admission set is supplied to accessors.
     pub expose: Vec<ExposeEntry>,
+    /// Share sessions require this allowlist as well as ordinary exposure.
+    pub share_operations: Vec<ExposeEntry>,
     pub bind_identity: BindIdentityConfig,
     pub max_body_bytes: u64,
     pub max_in_flight: u64,
@@ -857,6 +861,34 @@ struct RawExposeEntry {
     operation: Option<String>,
 }
 
+fn parse_share_operations(value: Option<&serde_json::Value>) -> Result<Vec<ExposeEntry>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or("share_operations must be an array")?;
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = entry
+            .as_object()
+            .ok_or("share_operations entry must be an object")?;
+        if object.len() != 2 || !object.contains_key("module") || !object.contains_key("operation")
+        {
+            return Err("share_operations entry requires exactly module and operation".into());
+        }
+        let module = object["module"]
+            .as_str()
+            .ok_or("share module must be a string")?;
+        let operation = object["operation"]
+            .as_str()
+            .ok_or("share operation must be a string")?;
+        push_expose_entry(&mut result, module.into(), None, Some(operation.into()))
+            .map_err(|_| "invalid or duplicate share operation".to_string())?;
+    }
+    Ok(result)
+}
+
 #[derive(Deserialize)]
 struct RawBindIdentity {
     session: String,
@@ -877,6 +909,7 @@ impl Profile {
             serde_json::from_value(doc).map_err(|e| ProfileError::Parse(e.to_string()))?;
 
         let mut expose_profiles = BTreeMap::new();
+        let mut share_operations = BTreeMap::new();
         for (profile, value) in raw.expose_profiles {
             let fail = |kind| ProfileError::ExposeProfile {
                 profile: profile.clone(),
@@ -943,6 +976,11 @@ impl Profile {
                     },
                 )?;
             }
+            let share =
+                parse_share_operations(value.get("share_operations")).map_err(|detail| {
+                    fail(ExposeProfileErrorKind::InvalidEntry { index: 0, detail })
+                })?;
+            share_operations.insert(profile.clone(), share);
             expose_profiles.insert(profile, expose);
         }
 
@@ -990,6 +1028,10 @@ impl Profile {
             let expose = expose_profile
                 .as_ref()
                 .map(|name| expose_profiles[name].clone())
+                .unwrap_or_default();
+            let peer_share_operations = expose_profile
+                .as_ref()
+                .map(|name| share_operations[name].clone())
                 .unwrap_or_default();
 
             if peer.legacy_verified.is_some() {
@@ -1085,6 +1127,7 @@ impl Profile {
                 address: peer.address,
                 expose_profile,
                 expose,
+                share_operations: peer_share_operations,
                 bind_identity: BindIdentityConfig {
                     session: peer.bind_identity.session,
                 },
@@ -1162,6 +1205,7 @@ impl Profile {
             audit_max_rows,
             peers,
             expose_profiles,
+            share_operations,
         })
     }
 
@@ -1192,6 +1236,7 @@ impl Profile {
             audit_max_rows,
             peers,
             expose_profiles: _,
+            share_operations: _,
         } = self;
         let mut out = Vec::new();
         let flags = [
@@ -1246,6 +1291,7 @@ impl Profile {
                 public_key: _,
                 address: _,
                 expose: _,
+                share_operations: _,
                 expose_profile: _,
                 bind_identity: _,
                 max_body_bytes,
@@ -1616,6 +1662,43 @@ impl Error for ProfileError {}
 mod tests {
     use super::*;
     use crate::identity::DeviceKeypair;
+
+    #[test]
+    fn share_operations_are_explicit_validated_and_operation_only() {
+        let base = serde_json::json!({
+            "device_key_path": "key", "expose_profiles": {"phone": {"expose": []}},
+            "peers": [{"name": "phone", "public_key_hex": peer_key_hex(),
+                "expose_profile": "phone", "bind_identity": {"session": "phone"}}]
+        });
+        assert!(
+            Profile::parse(&base.to_string(), own_key()).unwrap().peers[0]
+                .share_operations
+                .is_empty()
+        );
+        let mut doc = base.clone();
+        doc["expose_profiles"]["phone"]["share_operations"] = serde_json::json!([
+            {"module": "messages", "operation": "messages.send"}
+        ]);
+        let profile = Profile::parse(&doc.to_string(), own_key()).unwrap();
+        assert_eq!(profile.peers[0].share_operations.len(), 1);
+        assert!(
+            profile.peers[0].expose.is_empty(),
+            "share allowlist cannot grant ordinary exposure"
+        );
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!([{"module": "messages", "tool": "send"}]),
+            serde_json::json!([{"module": "bad.module", "operation": "send"}]),
+            serde_json::json!([{"module": "messages", "operation": "send"}, {"module": "messages", "operation": "send"}]),
+        ] {
+            doc["expose_profiles"]["phone"]["share_operations"] = bad;
+            assert!(
+                Profile::parse(&doc.to_string(), own_key()).is_err(),
+                "invalid share allowlist must fail load"
+            );
+        }
+    }
 
     fn own_key() -> PublicKey {
         DeviceKeypair::generate().unwrap().public()

@@ -785,9 +785,6 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         let FedHeader::Hello(theirs) = frame.header else {
             unreachable!("the hello-only assembler refuses every other first frame");
         };
-        let peer_announcement = theirs
-            .validated_announcement()
-            .map_err(|e| limits(e.to_string()))?;
         let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
             return Err(HelloError::VersionUnsupported { deadline });
         };
@@ -796,6 +793,13 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
             // Only the phone, which dials, opens a share session.
             return Err(protocol("share hello from the Noise responder".to_string()));
         }
+        let peer_announcement = if peer_session_kind == SessionKind::Share {
+            HelloAnnouncement::default()
+        } else {
+            theirs
+                .validated_announcement()
+                .map_err(|e| limits(e.to_string()))?
+        };
         // A peer may send frames in the same Noise message as its hello, once
         // it has our hello (fed-wire §5, §6). Keep those bytes for the session
         // driver, which assembles them under the negotiated limits.

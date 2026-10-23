@@ -237,6 +237,7 @@ impl<'a> NonExposure<'a> {
             audit_max_rows,
             peers,
             expose_profiles: _,
+            share_operations: _,
         } = profile;
         let mut shared_peers = peers
             .iter()
@@ -284,6 +285,7 @@ impl<'a> PeerSettings<'a> {
             address,
             expose_profile: _,
             expose: _,
+            share_operations: _,
             bind_identity: BindIdentityConfig { session },
             max_body_bytes,
             max_in_flight,

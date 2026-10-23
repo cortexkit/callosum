@@ -7936,6 +7936,7 @@ fn clone_profile_peer(peer: &Peer) -> Peer {
         public_key: peer.public_key,
         address: peer.address.clone(),
         expose: peer.expose.clone(),
+        share_operations: peer.share_operations.clone(),
         expose_profile: peer.expose_profile.clone(),
         bind_identity: peer.bind_identity.clone(),
         max_body_bytes: peer.max_body_bytes,
@@ -7967,6 +7968,7 @@ fn synthetic_peer_from_registry(shared: &Shared, pubkey: PublicKey, row: &Regist
         public_key: pubkey,
         address: None,
         expose: Vec::<ExposeEntry>::new(),
+        share_operations: Vec::new(),
         expose_profile: None,
         bind_identity,
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -26992,6 +26994,7 @@ mod tests {
             public_key,
             address: None,
             expose: Vec::new(),
+            share_operations: Vec::new(),
             expose_profile: None,
             bind_identity: BindIdentityConfig {
                 session: "tombstone-test".to_string(),
@@ -44718,6 +44721,7 @@ mod tests {
         profile_peer.expose = vec![read];
         let profile = Profile {
             expose_profiles: BTreeMap::new(),
+            share_operations: BTreeMap::new(),
             device_key_path: root.join("restart-device.key"),
             listen_addr: None,
             mdns_advertise: true,
