@@ -23,7 +23,7 @@ class SelectionTests(unittest.TestCase):
         for path in ("crates/fed-core/src/session.rs", "crates/fed-core/src/frame.rs",
                      "crates/fed-module/src/runtime.rs",
                      "crates/fed-module/src/forwarder.rs", "crates/fed-module/src/store.rs",
-                     "crates/fed-module/migrations/008.sql", "crates/fed-module/tests/common/mod.rs",
+                     "crates/fed-module/tests/common/mod.rs",
                      "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/lib/motor_submit.sh", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertTrue(quick.plan([path], ROOT)[0])
@@ -79,6 +79,21 @@ class SelectionTests(unittest.TestCase):
 
     def test_docs_do_not_select_rust_or_daemon_tests(self):
         self.assertEqual(quick.plan(["docs/runbook.md"], ROOT), (False, []))
+
+    def test_vector_change_runs_both_crates_in_full(self):
+        # Both crates read test-vectors/ at test time, so editing a fixture can
+        # break a test that no Rust change selected.
+        for path in ("test-vectors/rdv-wire/vectors.json", "test-vectors/scan-vendored-ids.py",
+                     "test-vectors/room2-fed-exposure-carriage.json"):
+            with self.subTest(path=path):
+                self.assertEqual(quick.plan([path], ROOT),
+                                 (False, [["cargo", "test", "--locked", "-p", "fed-core"],
+                                          ["cargo", "test", "--locked", "-p", "fed-module"]]))
+
+    def test_vector_change_supersedes_module_filter(self):
+        _, commands = quick.plan(["test-vectors/push-submit/x.json", "crates/fed-core/src/catalog.rs"], ROOT)
+        self.assertIn(["cargo", "test", "--locked", "-p", "fed-core"], commands)
+        self.assertNotIn(["cargo", "test", "--locked", "-p", "fed-core", "--lib", "catalog::"], commands)
 
 
 class GateTests(unittest.TestCase):
@@ -229,9 +244,11 @@ if name in ("cargo", "rustc"):
         self.assertIn(["bash", "scripts/e2e-gates.sh"], self.calls())
 
     def test_terminal_codes_and_reattach_propagate(self):
+        # Exit 200 (refused before the job started) is retried rather than
+        # returned; scripts/tests/test_motor_submit.py covers that path.
         self.init_git()
         for script, args in (("quick-check.sh", ("HEAD",)), ("local-gates.sh", ("--e2e",))):
-            for codes in ([7], [200], [201, 201, 7], [201, 0]):
+            for codes in ([7], [201, 201, 7], [201, 0]):
                 with self.subTest(script=script, codes=codes):
                     self.trace.unlink(missing_ok=True)
                     (self.root / "outcomes").write_text(json.dumps(codes))

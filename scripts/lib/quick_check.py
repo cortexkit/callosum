@@ -21,12 +21,16 @@ E2E_PATHS = (
     "crates/fed-module/src/store.rs", "crates/fed-module/src/subc.rs",
     "crates/fed-module/src/store_pairing.rs", "crates/fed-module/src/qr_pairing*.rs",
     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-module/src/rdv_control.rs",
-    "crates/fed-module/src/main.rs", "crates/*/migrations/*",
+    "crates/fed-module/src/main.rs",
     "crates/*/Cargo.toml", "crates/*/tests/*",
     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
     "scripts/lib/motor_submit.sh",
 )
 CRATES = ("fed-core", "fed-module")
+# Shared vectors are read by tests in both crates, by relative path rather than
+# through Cargo, so a vector edit selects nothing by itself. Run both crates in
+# full: a fixture change that breaks its consuming test must not pass.
+VECTOR_PREFIX = "test-vectors/"
 # These integration tests scan fed-module's whole source and test trees, so a
 # change to any file there can break them, not only a change to the guard
 # itself. They take seconds, so every fed-module change runs all of them.
@@ -58,7 +62,8 @@ def plan(paths, root):
     e2e = any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in E2E_PATHS)
     selections = {crate: set() for crate in CRATES}
     for path in paths:
-        if path in ("Cargo.toml", "Cargo.lock") or path.startswith(".cargo/") or path.startswith("rust-toolchain"):
+        if (path in ("Cargo.toml", "Cargo.lock") or path.startswith(".cargo/") or path.startswith("rust-toolchain")
+                or path.startswith(VECTOR_PREFIX)):
             for crate in CRATES:
                 selections[crate].add(())
         for crate in CRATES:

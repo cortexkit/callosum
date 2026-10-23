@@ -35,7 +35,7 @@ Usage:
 
 from __future__ import annotations
 
-import fnmatch
+import re
 import sys
 from typing import Any
 
@@ -47,7 +47,13 @@ BLOCK_SCALAR_HEADS = ("|", ">", "|-", ">-", "|+", ">+")
 # block sequences, flow sequences, quoted and plain scalars, and block scalars.
 # --------------------------------------------------------------------------
 def _strip_comment(text: str) -> str:
-    """Drop a trailing comment, ignoring '#' inside quotes or ${{ }}."""
+    """Drop a trailing comment: a '#' at the start or after a space or tab,
+    outside single or double quotes.
+
+    `${{ }}` is not tracked. A '#' inside an expression survives anyway when
+    it is quoted or not preceded by whitespace, which covers expressions that
+    workflow files use; an unquoted ' #' inside `${{ }}` would be cut here.
+    """
     quote = ""
     for i, ch in enumerate(text):
         if quote:
@@ -188,10 +194,14 @@ class _Reader:
         return mapping
 
 
+def parse_workflow_text(source: str) -> dict[str, Any]:
+    document = _Reader(source).parse(0)
+    return document if isinstance(document, dict) else {}
+
+
 def parse_workflow(path: str) -> dict[str, Any]:
     with open(path, encoding="utf-8") as handle:
-        document = _Reader(handle.read()).parse(0)
-    return document if isinstance(document, dict) else {}
+        return parse_workflow_text(handle.read())
 
 
 # --------------------------------------------------------------------------
@@ -270,11 +280,48 @@ def branch_patterns_include(ref: str, patterns: list[str]) -> bool:
     included = False
     for pattern in patterns:
         if pattern.startswith("!"):
-            if fnmatch.fnmatchcase(ref, pattern[1:]):
+            if github_glob_match(ref, pattern[1:]):
                 included = False
-        elif fnmatch.fnmatchcase(ref, pattern):
+        elif github_glob_match(ref, pattern):
             included = True
     return included
+
+
+def github_glob_match(ref: str, pattern: str) -> bool:
+    """Match a ref against one GitHub filter pattern.
+
+    GitHub's syntax is not fnmatch's: `*` stops at '/', `**` crosses it, `?`
+    and `+` make the preceding character optional or repeatable, and `[...]`
+    lists characters or ranges. fnmatch lets `*` cross '/' and reads `?` as
+    any one character, so `train/*` would wrongly match `train/a/b`.
+    """
+    atoms: list[str] = []
+    wildcard = (".*", "[^/]*")
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            atoms.append(re.escape(pattern[i + 1]))
+            i += 2
+            continue
+        if pattern.startswith("**", i):
+            atoms.append(".*")
+            i += 2
+            continue
+        if ch == "*":
+            atoms.append("[^/]*")
+        elif ch in "?+" and atoms and atoms[-1] not in wildcard:
+            atoms[-1] = f"(?:{atoms[-1]}){ch}"
+        elif ch == "[" and pattern.find("]", i + 2) != -1:
+            end = pattern.find("]", i + 2)
+            inner = "".join(c if c == "-" else re.escape(c) for c in pattern[i + 1 : end])
+            atoms.append(f"[{inner}]")
+            i = end + 1
+            continue
+        else:
+            atoms.append(re.escape(ch))
+        i += 1
+    return re.fullmatch("".join(atoms), ref, re.DOTALL) is not None
 
 
 def step_label(step: Any) -> str:

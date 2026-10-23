@@ -1010,8 +1010,12 @@ breaks at all.
                                                   so a link walk is blind to it)
     mutation of a prev_hash                      (the link check)
 
-A hash version ABSENT from the store being checked is reported as UNEXERCISED
-rather than passed — an unexercised control must never read as a passed one.
+A hash version ABSENT from the store being checked has its controls run on a
+fixed, independently encoded vector instead, and the output says so ("no
+hash_version 2 row in this store; its controls run on a fixed vector"). Current
+writers emit only v3, so every fresh store, and every store whose v2 rows were
+pruned, takes that path; the v2 code still has to be proven because an older
+store copy carries v2 rows. A store with fewer than 3 rows is still refused.
 
 The controls walk first to establish a baseline and compare only NEWLY-seen
 breaks, so a store that ALREADY has a genuine break does not make the control
@@ -1414,9 +1418,16 @@ All three submission wrappers share `scripts/lib/motor_submit.sh`. It resolves
 sets `SUBCONSCIOUS_ROOT` and `CALLOSUM_SUBC_TARGET_DIR=$PWD/target/subc` in the job.
 The sibling snapshot is read-only, so the daemon must build in the job's own
 writable target directory. Set `SUBCONSCIOUS_ROOT` to override sibling discovery.
-The wrapper saves its reattach secret in a private temporary directory, streams
-all suite logs, reattaches if `ck motor run` returns 201 (connection lost), and
-returns the suites' exit code. It never falls back to a local build.
+The wrapper saves its reattach secret in a private temporary directory and
+streams all suite logs. If `ck motor run` returns 200 (the build server refused
+the job before it started, so nothing ran), it submits again every 15 seconds
+for up to 3 minutes; a job that ran and failed is never submitted again. If it
+returns 201 (connection lost), the wrapper reattaches to the same job, up to 8
+times with growing waits, and then reports the job id to reattach by hand. It
+returns the suites' exit code and never falls back to a local build.
+`scripts/remote-gate.sh` uses the same refusal retry and reattach. Its clean
+commit checkout defaults to `callosum-remote-gate` inside the repository's
+common Git directory; set `CALLOSUM_GATE_DIR` to put it elsewhere.
 `scripts/e2e-gates.sh` is the standalone Linux daemon-rig job entrypoint.
 Full gates retain every test and catalogue
 check, print per-stage timings/log paths, and fail if any stage fails. GitHub CI
@@ -1441,7 +1452,10 @@ cache keyed by runner OS, lockfile and compiler version.
 
 The Windows job is unconditional. `scripts/train-push.sh` delegates the landing
 verdict to `scripts/watch-ci.sh`, which checks the entire `ci.yml` run rather
-than an allowlist of Linux jobs: a Windows failure blocks landing too. The train
+than an allowlist of Linux jobs: a Windows failure blocks landing too. Both
+scripts are lifted unchanged from AFT and watch `tests.yml` by default, so in
+this repository run them with `WATCH_CI_WORKFLOW=ci.yml`; without it they watch
+a workflow callosum does not have. The train
 precondition checker enforces the Windows cache rules as well as the shared
 trigger, condition, concurrency and timeout rules.
 

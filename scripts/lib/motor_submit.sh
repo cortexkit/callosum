@@ -1,5 +1,51 @@
 #!/usr/bin/env bash
 # Submit a gate from the repository root and return its terminal motor exit code.
+
+# `ck motor run` and `ck motor attach` exit statuses (`ck motor run --help`):
+# 200 means the build server refused the job before it started, so nothing ran
+# and submitting again is safe. 201 means the outcome is unknown because the
+# connection was lost; the job may still be running, so it is reattached and
+# never submitted a second time. Every other status is the job's own result.
+
+# Run one submission attempt (the command in "$@"). While it exits 200, wait
+# CALLOSUM_MOTOR_REFUSED_DELAY_S seconds (default 15) and try again, at most 12
+# times: 3 minutes of waiting at the default delay, enough to ride out a busy
+# or restarting build server. Any other status is returned at once, because a
+# job that ran, even one that failed, must not run again.
+motor_retry_refused() {
+    local code retries=0 max=12 delay="${CALLOSUM_MOTOR_REFUSED_DELAY_S:-15}"
+    while :; do
+        code=0
+        "$@" || code=$?
+        if [[ $code -ne 200 || $retries -ge $max ]]; then
+            return "$code"
+        fi
+        retries=$((retries + 1))
+        echo "build server refused the job before it started (exit 200); retry $retries of $max in ${delay}s" >&2
+        sleep "$delay"
+    done
+}
+
+# Reattach to a job whose outcome is unknown: motor_reattach JOB_ID SECRET LOG.
+# The first attempt is immediate; later ones wait CALLOSUM_MOTOR_REATTACH_DELAY_S
+# seconds (default 5), doubling up to 60. After 8 attempts that all lose the
+# connection, return 201 rather than loop forever on an unreachable server.
+motor_reattach() {
+    local job_id="$1" secret="$2" log="$3" code=201 attempt=0 max=8
+    local delay="${CALLOSUM_MOTOR_REATTACH_DELAY_S:-5}"
+    while [[ $code -eq 201 && $attempt -lt $max ]]; do
+        if ((attempt > 0)); then
+            sleep "$delay"
+            delay=$((delay * 2 > 60 ? 60 : delay * 2))
+        fi
+        attempt=$((attempt + 1))
+        echo "connection lost; reattaching to $job_id (attempt $attempt of $max)" >&2
+        ck motor attach "$job_id" --secret-file "$secret" 2>&1 | tee -a "$log"
+        code=${PIPESTATUS[0]}
+    done
+    return "$code"
+}
+
 motor_submit() (
     local name="$1" vcpus="$2" timeout="$3"
     shift 3
@@ -34,9 +80,16 @@ if [[ -n "$logs" ]]; then
 fi;
 exit "$status"' "$sibling" "$run" "$name" "$name"
 
-    ck motor run --vcpus "$vcpus" --timeout "$timeout" --secret-file "$logs/secret" \
-        --sibling "$sibling" -- "$command" 2>&1 | tee "$logs/run.log"
-    code=${PIPESTATUS[0]}
+    submit_once() {
+        # --secret-file must name a new file, and a refused attempt's secret
+        # belongs to no job, so each attempt starts without one.
+        rm -f "$logs/secret"
+        ck motor run --vcpus "$vcpus" --timeout "$timeout" --secret-file "$logs/secret" \
+            --sibling "$sibling" -- "$command" 2>&1 | tee "$logs/run.log"
+        return "${PIPESTATUS[0]}"
+    }
+    code=0
+    motor_retry_refused submit_once || code=$?
     if [[ $code -eq 201 ]]; then
         job_id=$(grep -oE 'job_id=[0-9a-f-]{36}' "$logs/run.log" | sort -u)
         if [[ -z "$job_id" || "$job_id" == *$'\n'* ]]; then
@@ -44,11 +97,11 @@ exit "$status"' "$sibling" "$run" "$name" "$name"
             exit 201
         fi
         job_id=${job_id#job_id=}
-        while [[ $code -eq 201 ]]; do
-            echo "$name: connection lost; reattaching to $job_id" >&2
-            ck motor attach "$job_id" --secret-file "$logs/secret" 2>&1 | tee -a "$logs/attach.log"
-            code=${PIPESTATUS[0]}
-        done
+        code=0
+        motor_reattach "$job_id" "$logs/secret" "$logs/attach.log" || code=$?
+        if [[ $code -eq 201 ]]; then
+            echo "$name: still no outcome for job $job_id; reattach with: ck motor attach $job_id --secret-file $logs/secret" >&2
+        fi
     fi
     exit "$code"
 )
