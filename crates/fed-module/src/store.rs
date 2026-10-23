@@ -4888,6 +4888,10 @@ pub struct LedgerMeta {
     pub reachable_time_ms: u64,
 }
 
+/// One `dedup_ledger` row as `ledger_lookup` reads it: state, outcome kind,
+/// outcome body, and whether that body was a binary module reply.
+type LedgerOutcomeRow = (String, Option<String>, Option<Vec<u8>>, bool);
+
 /// Serving-side answer for one effect lookup (fed-wire §8.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerAnswer {
@@ -9946,6 +9950,7 @@ impl FedStore {
     /// outcome and its audit rows atomic: either both are durable or neither
     /// is. When the record fails, nothing in `audit` is written, so a caller
     /// that must keep some of those rows appends them on its own.
+    #[allow(clippy::too_many_arguments)]
     pub fn ledger_record_audited(
         &self,
         peer_fp: &str,
@@ -10119,7 +10124,7 @@ impl FedStore {
         effect: &EffectRef,
     ) -> Result<LedgerAnswer, StoreError> {
         self.store.with_read(|conn| {
-            let row: Option<(String, Option<String>, Option<Vec<u8>>, bool)> = conn
+            let row: Option<LedgerOutcomeRow> = conn
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body, outcome_binary
                      FROM dedup_ledger

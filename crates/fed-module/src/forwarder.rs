@@ -5612,9 +5612,10 @@ mod tests {
     #[tokio::test]
     async fn a_read_finishing_after_drain_flushes_its_partial_bucket() {
         let profile = test_peer();
-        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-            b"read".to_vec(),
-        )));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"read".to_vec(),
+            binary: false,
+        }));
         let (store, dir) = temp_store("drain-pure-summary");
         let (fwd, mut rx, drain) = drained_ledger_forwarder(
             Arc::clone(&dispatch),
