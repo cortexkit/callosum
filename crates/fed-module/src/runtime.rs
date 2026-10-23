@@ -18214,7 +18214,14 @@ impl PeerSession {
     ) -> Option<CloseReason> {
         loop {
             tokio::select! {
-                _ = &mut barrier.done => return None,
+                done = &mut barrier.done => match done {
+                    Ok(()) => return None,
+                    // Activation sends on the barrier only after serving admission
+                    // opened. A dropped sender means activation was cancelled or
+                    // unwound before that, so this session must close instead of
+                    // starting to serve.
+                    Err(_) => return Some(self.startup_barrier_abandoned(&barrier.pending_status).await),
+                },
                 event = events.recv() => match event {
                     Some(SessionEvent::Frame(frame)) => {
                         if let Some(frame) = self.route_startup_frame(frame, &barrier.pending_status).await {
@@ -18272,15 +18279,43 @@ impl PeerSession {
                     }
                     None => {
                         barrier.pending_status.lock().await.clear();
-                        return Some(CloseReason::LocalBye {
-                            code: SHUTDOWN_BYE.to_string(),
-                        });
+                        return Some(Self::session_events_closed());
                     }
                 },
                 () = self.shared.shutdown.cancelled() => {
                     return Some(self.shutdown_close_reason(catalog_rx).await);
                 }
             }
+        }
+    }
+
+    /// Close a session whose activation ended without opening the startup
+    /// barrier. Serving admission never opened for it, so it must not go on to
+    /// serve buffered or later calls.
+    async fn startup_barrier_abandoned(
+        &self,
+        pending_status: &PendingStatusQueries,
+    ) -> CloseReason {
+        pending_status.lock().await.clear();
+        tracing::warn!(target: "runtime",
+            "session activation for {} ended without opening the startup barrier; closing fail-closed",
+            self.peer().name
+        );
+        // Queue the BYE without fencing the handle: a fence stops the driver at
+        // once and can drop the queued BYE, and the peer should learn why the
+        // session ended. Nothing else writes on this session after it returns.
+        let _ = self.handle.bye("fed_admission_fenced").await;
+        CloseReason::LocalBye {
+            code: "fed_admission_fenced".to_string(),
+        }
+    }
+
+    /// The close reason when the session's event channel ends without a
+    /// `Closed` event. No BYE was sent, so this is a transport loss, not a
+    /// local shutdown.
+    fn session_events_closed() -> CloseReason {
+        CloseReason::Transport {
+            what: "session event channel closed".to_string(),
         }
     }
 
@@ -18520,9 +18555,7 @@ impl PeerSession {
                 );
                 Some(reason)
             }
-            None => Some(CloseReason::LocalBye {
-                code: SHUTDOWN_BYE.to_string(),
-            }),
+            None => Some(Self::session_events_closed()),
         }
     }
 
@@ -19180,22 +19213,12 @@ impl PeerSession {
                 });
             }
             EffectStatusAdmission::Busy => {
-                // `ledger_complete` is schema-required but meaningless for busy;
-                // true avoids implying an incomplete ledger for a throttled query.
-                let header = effect_status_result_header(
-                    &effect.incarnation,
-                    effect.seq,
-                    self.shared.store.ledger_epoch(),
-                    EffectStatusKind::Busy,
-                    None,
-                    false,
-                    true,
-                );
+                let (header, body) = busy_effect_status(&effect, self.shared.store.ledger_epoch());
                 let _ = self
                     .handle
                     .send(OutboundFrame {
                         header_json: header,
-                        body: Vec::new(),
+                        body,
                     })
                     .await;
             }
@@ -19300,7 +19323,11 @@ fn effect_status_answer_for_session(
     }
 }
 
+/// The `busy` answer to an `effect_status` query: sent when the query limiter
+/// throttles it, or when the ledger lookup or its task fails.
 fn busy_effect_status(effect: &EffectRef, ledger_epoch: &str) -> (Vec<u8>, Vec<u8>) {
+    // `ledger_complete` is schema-required but meaningless for busy; true
+    // avoids implying an incomplete ledger for a throttled query.
     (
         effect_status_result_header(
             &effect.incarnation,
@@ -19547,7 +19574,7 @@ impl<F> Drop for ProviderServeTask<F> {
 struct ProviderEntry {
     modules_hash: u64,
     module_version: String,
-    handle: Option<ModuleHandle>,
+    handle: Box<dyn ProviderModuleHandle>,
     task: tokio::task::JoinHandle<()>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
     tool_modes: HashMap<String, WireExecutionMode>,
@@ -19561,6 +19588,82 @@ struct PendingProviderDrain {
     reason: &'static str,
     replacing: bool,
     handoff: RemovedProviderGuard,
+}
+
+/// What a registered re-export provider needs from its subc module
+/// connection: in-place catalog updates. Dropping it releases the
+/// connection's handle. Production providers hold their `ModuleHandle`; the
+/// test fake spawn holds a stand-in, so tests drive the same update branch.
+#[async_trait::async_trait]
+trait ProviderModuleHandle: Send + Sync {
+    async fn catalog_update(
+        &self,
+        provides: Vec<subc_protocol::manifest::ProviderRole>,
+    ) -> Result<(), String>;
+}
+
+#[async_trait::async_trait]
+impl ProviderModuleHandle for ModuleHandle {
+    async fn catalog_update(
+        &self,
+        provides: Vec<subc_protocol::manifest::ProviderRole>,
+    ) -> Result<(), String> {
+        ModuleHandle::catalog_update(self, provides)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The provider handle of the test fake spawn, which starts no module
+/// connection. Its catalog updates always succeed.
+#[cfg(test)]
+struct FakeProviderModuleHandle;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl ProviderModuleHandle for FakeProviderModuleHandle {
+    async fn catalog_update(
+        &self,
+        _provides: Vec<subc_protocol::manifest::ProviderRole>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Turn a manifest preflight into the translated manifests, or into the
+/// health refusal reason when the catalog must not be applied: when a
+/// manifest cannot be serialized, or when their total size is over the
+/// per-peer manifest byte cap.
+fn manifest_preflight_outcome(
+    preflight: Result<
+        (
+            usize,
+            HashMap<String, subc_protocol::manifest::ModuleManifest>,
+        ),
+        serde_json::Error,
+    >,
+    fingerprint: &str,
+) -> Result<HashMap<String, subc_protocol::manifest::ModuleManifest>, String> {
+    let (manifest_bytes, manifests) = match preflight {
+        Ok(preflight) => preflight,
+        Err(error) => {
+            tracing::error!(target: "runtime",
+                "translated manifest serialization failed for peer {fingerprint}: {error}"
+            );
+            return Err(
+                "catalog_local_refusal:translated_manifest_serialization_failed".to_string(),
+            );
+        }
+    };
+    if manifest_bytes > CLASS_B_MANIFEST_BYTES_PER_PEER {
+        let violation = CatalogCapViolation {
+            dimension: "translated_manifest_bytes",
+            observed: manifest_bytes,
+            limit: CLASS_B_MANIFEST_BYTES_PER_PEER,
+        };
+        return Err(format!("catalog_local_refusal:{violation}"));
+    }
+    Ok(manifests)
 }
 
 impl ProviderSet {
@@ -19724,38 +19827,28 @@ impl ProviderSet {
             .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
-        let (manifest_bytes, mut manifests) = match preflight_manifests(
-            &mut self.manifest_cache,
+        let mut manifests = match manifest_preflight_outcome(
+            preflight_manifests(
+                &mut self.manifest_cache,
+                &self.fingerprint,
+                incoming.values().copied(),
+            ),
             &self.fingerprint,
-            incoming.values().copied(),
         ) {
-            Ok(preflight) => preflight,
-            Err(error) => {
-                tracing::error!(target: "runtime",
-                    "translated manifest serialization failed for peer {}: {error}",
-                    self.fingerprint
+            Ok(manifests) => manifests,
+            Err(reason) => {
+                self.shared.health.set_catalog_refusal_for_peer(
+                    self.admission
+                        .health
+                        .as_ref()
+                        .expect("peer admission carries its health identity")
+                        .1,
+                    Some(reason.clone()),
                 );
-                (usize::MAX, HashMap::new())
+                tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
+                return ProviderReconcileStage::Ignored;
             }
         };
-        if manifest_bytes > CLASS_B_MANIFEST_BYTES_PER_PEER {
-            let violation = CatalogCapViolation {
-                dimension: "translated_manifest_bytes",
-                observed: manifest_bytes,
-                limit: CLASS_B_MANIFEST_BYTES_PER_PEER,
-            };
-            let reason = format!("catalog_local_refusal:{violation}");
-            self.shared.health.set_catalog_refusal_for_peer(
-                self.admission
-                    .health
-                    .as_ref()
-                    .expect("peer admission carries its health identity")
-                    .1,
-                Some(reason.clone()),
-            );
-            tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
-            return ProviderReconcileStage::Ignored;
-        }
         let catalog_reservation = match self
             .shared
             .health
@@ -19818,22 +19911,7 @@ impl ProviderSet {
                     // registered manifest describes one build.
                     // Captured mutability must likewise stay unchanged here.
                     let provides = manifests[id].provides.clone();
-                    let update = match entry.handle.as_ref() {
-                        Some(handle) => handle
-                            .catalog_update(provides)
-                            .await
-                            .map_err(|error| error.to_string()),
-                        None => {
-                            #[cfg(test)]
-                            {
-                                Ok(())
-                            }
-                            #[cfg(not(test))]
-                            {
-                                panic!("registered provider must have a module handle")
-                            }
-                        }
-                    };
+                    let update = entry.handle.catalog_update(provides).await;
                     match update {
                         Ok(()) => {
                             self.providers.get_mut(id).unwrap().modules_hash = hash;
@@ -20072,7 +20150,7 @@ impl ProviderSet {
                 entry: ProviderEntry {
                     modules_hash: module_hash(module),
                     module_version: registered_module_version.clone(),
-                    handle: None,
+                    handle: Box::new(FakeProviderModuleHandle),
                     task,
                     concurrency: module.concurrency,
                     tool_modes,
@@ -20134,7 +20212,7 @@ impl ProviderSet {
             entry: ProviderEntry {
                 modules_hash: module_hash(module),
                 module_version: registered_module_version,
-                handle: Some(handle),
+                handle: Box::new(handle),
                 task,
                 concurrency: module.concurrency,
                 tool_modes,
@@ -21830,6 +21908,9 @@ mod tests {
     }
     mod dial_planning_churn {
         include!("dial_planning_churn_tests.rs");
+    }
+    mod serving_session_close {
+        include!("serving_session_close_tests.rs");
     }
     use std::{
         collections::VecDeque,
@@ -27360,7 +27441,7 @@ mod tests {
         });
         // The sender must outlive the barrier wait: dropping it inside the
         // opener races the closed event channel against barrier.done in the
-        // unbiased select, letting the wait observe a spurious shutdown close.
+        // unbiased select, letting the wait observe a spurious close.
         let catalog_rx = session.shared.catalog_tx.subscribe();
 
         let reason = session
