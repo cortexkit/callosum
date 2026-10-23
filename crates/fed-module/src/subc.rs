@@ -1652,7 +1652,12 @@ impl LocalDispatch for PeerDispatch {
             // Nothing was sent, so the module cannot have run the call.
             return DispatchOutcome::Unavailable(CONSUMER_NOT_CONNECTED.to_string(), None);
         };
-        let (cancel, reply) = if framed {
+        // The two SDK calls return different future types, so each branch
+        // awaits its own reply; both register the cancel handle the same way.
+        // The handle stays findable for exactly as long as this call can still
+        // be cancelled: the SDK sends nothing for a call whose reply future is
+        // gone.
+        let reply = if framed {
             // The forwarder built `body` with the same codec, so it decodes;
             // failing here is a local bug, caught before anything is sent.
             let (head, payload) = match subc_protocol::framed_body::decode(&body) {
@@ -1663,21 +1668,22 @@ impl LocalDispatch for PeerDispatch {
             };
             // The SDK re-encodes the head with the same serializer, so the
             // module receives exactly `body`, with FLAG_BINARY on the request.
-            consumer.call_framed_cancellable_with_reply(
+            let (cancel, reply) = consumer.call_framed_cancellable_with_reply(
                 target,
                 identity,
                 head,
                 payload.to_vec(),
                 opts,
-            )
+            );
+            let _pending = self.pending_cancels.register(effect, cancel);
+            reply.await
         } else {
-            consumer.call_cancellable_with_reply(target, identity, body, opts)
+            let (cancel, reply) =
+                consumer.call_cancellable_with_reply(target, identity, body, opts);
+            let _pending = self.pending_cancels.register(effect, cancel);
+            reply.await
         };
-        // The handle stays findable for exactly as long as this call can
-        // still be cancelled: the SDK sends nothing for a call whose reply
-        // future is gone.
-        let _pending = self.pending_cancels.register(effect, cancel);
-        match reply.await {
+        match reply {
             Ok(reply) => {
                 let binary = reply.is_binary();
                 DispatchOutcome::Response {
