@@ -262,6 +262,100 @@ async fn retry_tick_rechecks_authority_and_delivers_once_the_channel_frees() {
 }
 
 #[tokio::test]
+async fn authenticated_session_retries_pending_candidates_without_a_new_update() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let barrier_peer = DeviceKeypair::generate().unwrap().public();
+    let key = AccountSigningKeyPair::from_seed("account-test", [33; 32]);
+    let (root, shared, old_runtime) =
+        test_runtime_with_peer("session-pending-retry", Some((peer, true)));
+    drop(old_runtime);
+    let (mut peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let mut fillers = 0;
+    for _ in 0..64 {
+        if !runtime.live_candidates_send_ready(peer) {
+            break;
+        }
+        runtime.apply_live_candidates(peer, vec![]).await;
+        fillers += 1;
+    }
+    assert!(!runtime.live_candidates_send_ready(peer));
+    let candidates = pending_offer_candidates();
+    let payload = SignedPayload::ConnectAccepted(ConnectAccepted {
+        from: peer.to_hex(),
+        candidates: candidates.clone(),
+        offer_nonce: "ab".repeat(16),
+        server_seq: DecimalString::from(1_u64),
+        issued_at_ms: DecimalString::new("1").unwrap(),
+    });
+    let frames = vec![
+        Message::Text(
+            serde_json::to_string(&ServerMessage::Signed(
+                SignedEnvelope::sign(payload, &key)
+                    .unwrap()
+                    .to_raw()
+                    .unwrap(),
+            ))
+            .unwrap()
+            .into(),
+        ),
+        Message::Text(
+            serde_json::to_string(&signed_tombstone_at_seq(&key, barrier_peer, 2))
+                .unwrap()
+                .into(),
+        ),
+    ];
+    let task = tokio::spawn({
+        let shared = Arc::clone(&shared);
+        let runtime = Arc::clone(&runtime);
+        async move {
+            let mut socket = ScriptedControlSocket::replay(frames);
+            socket.close_when_drained = false;
+            run_liveness_session(&mut socket, &shared, &runtime, &key).await
+        }
+    });
+
+    // The later tombstone proves the session handled the candidate frame while
+    // the peer channel was still full, before any receiver slots are freed.
+    timeout(Duration::from_secs(30), async {
+        while !shared.store.rdv_is_tombstoned(barrier_peer).unwrap() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session must process the candidate frame despite the full peer channel");
+    assert_eq!(
+        peers[0].drain_live_candidates_for_test(),
+        vec![vec![]; fillers],
+        "only filler sets arrive while the peer channel is full"
+    );
+
+    // The scripted socket stays open but supplies no more frames. Only the
+    // session's retry tick can hand off the pending candidates now.
+    let delivered = timeout(Duration::from_secs(30), async {
+        loop {
+            let delivered = peers[0].drain_live_candidates_for_test();
+            if !delivered.is_empty() {
+                break delivered;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the authenticated session must stop on shutdown")
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(root).ok();
+
+    assert_eq!(
+        delivered.expect("the session retry tick must deliver candidates without a new update"),
+        vec![candidates]
+    );
+}
+
+#[tokio::test]
 async fn retry_tick_never_delivers_after_the_pairing_window_closes() {
     let (root, shared, runtime, mut peers, peer, mut state, mut sink) = timeout(
         Duration::from_secs(10),
