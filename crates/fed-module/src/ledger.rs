@@ -200,18 +200,21 @@ impl LedgerRetention {
         self.reachability.close();
     }
 
+    // The async wrappers below are best-effort maintenance, like the store
+    // errors their closures already log and swallow: a panicked task is logged
+    // by `run_blocking` and skipped, and the peer runtime carries on.
     pub(crate) async fn close_reachable_time_async(self: &Arc<Self>) {
         let retention = Arc::clone(self);
-        tokio::task::spawn_blocking(move || retention.close_reachable_time())
-            .await
-            .expect("reachable-time close task panicked");
+        let _ = crate::blocking::run_blocking("reachable-time close", move || {
+            retention.close_reachable_time()
+        })
+        .await;
     }
 
     pub(crate) async fn prune_due_async(self: &Arc<Self>) {
         let retention = Arc::clone(self);
-        tokio::task::spawn_blocking(move || retention.prune_due())
-            .await
-            .expect("ledger retention task panicked");
+        let _ =
+            crate::blocking::run_blocking("ledger retention", move || retention.prune_due()).await;
     }
 
     pub(crate) async fn note_watermark_async(
@@ -219,9 +222,10 @@ impl LedgerRetention {
         watermark: fed_core::frame::EffectRef,
     ) {
         let retention = Arc::clone(self);
-        tokio::task::spawn_blocking(move || retention.note_watermark(&watermark))
-            .await
-            .expect("ledger watermark task panicked");
+        let _ = crate::blocking::run_blocking("ledger watermark", move || {
+            retention.note_watermark(&watermark)
+        })
+        .await;
     }
 
     pub(crate) async fn note_watermark_if_unconfirmed_async(
@@ -229,9 +233,10 @@ impl LedgerRetention {
         watermark: fed_core::frame::EffectRef,
     ) {
         let retention = Arc::clone(self);
-        tokio::task::spawn_blocking(move || retention.note_watermark_if_unconfirmed(&watermark))
-            .await
-            .expect("ledger watermark fallback task panicked");
+        let _ = crate::blocking::run_blocking("ledger watermark fallback", move || {
+            retention.note_watermark_if_unconfirmed(&watermark)
+        })
+        .await;
     }
 
     pub fn note_watermark(&self, watermark: &fed_core::frame::EffectRef) {
@@ -825,6 +830,43 @@ mod tests {
             own,
         )
         .unwrap()
+    }
+
+    /// The async wrappers are best-effort maintenance on the peer runtime's
+    /// task. A panic inside the blocking closure must come back as a logged,
+    /// skipped step: the awaiting task keeps running, writes nothing for the
+    /// panicked call, and the next call persists normally.
+    #[tokio::test]
+    async fn panicked_watermark_task_is_skipped_without_panicking_the_caller() {
+        let (store, dir) = temp_store("watermark-join-error");
+        let peer_fp = "peer-watermark-join-error";
+        let retention = Arc::new(LedgerRetention::new(
+            Arc::clone(&store),
+            peer_fp.to_string(),
+            1_000,
+        ));
+
+        crate::blocking::fault::arm_panic("ledger watermark");
+        retention.note_watermark_async(effect(INCARNATION, 5)).await;
+        assert_eq!(crate::blocking::fault::pending("ledger watermark"), 0);
+        assert!(store
+            .ledger_meta_get(peer_fp, INCARNATION)
+            .unwrap()
+            .is_none());
+
+        retention.note_watermark_async(effect(INCARNATION, 5)).await;
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, INCARNATION)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(5)
+        );
+
+        drop(retention);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

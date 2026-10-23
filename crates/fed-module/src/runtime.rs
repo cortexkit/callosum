@@ -86,6 +86,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::blocking::run_blocking;
 use crate::listener_rate::{admit_inbound, SourceLimits, SourceSlot};
 pub(crate) use crate::store::ExposureProvenance;
 use crate::store::{RosterCasCommit, RosterRetryCommit};
@@ -14714,9 +14715,12 @@ impl ConnectionManager {
         let admission = Arc::clone(admission);
         #[cfg(test)]
         count_manager_blocking_hop();
-        tokio::task::spawn_blocking(move || Self::is_tombstoned(&store, &peer, &admission))
-            .await
-            .expect("manager tombstone lookup task panicked")
+        // A failed lookup refuses, exactly as a store error does inside it.
+        run_blocking("manager tombstone lookup", move || {
+            Self::is_tombstoned(&store, &peer, &admission)
+        })
+        .await
+        .unwrap_or(true)
     }
 
     /// The tombstone and membership checks that open every `run` turn, read in
@@ -14729,7 +14733,9 @@ impl ConnectionManager {
         let origin = self.runtime.origin;
         #[cfg(test)]
         count_manager_blocking_hop();
-        tokio::task::spawn_blocking(move || {
+        // A failed lookup answers Tombstoned, the same fail-closed answer a
+        // tombstone-read store error gives inside it.
+        run_blocking("manager turn gate lookup", move || {
             if Self::is_tombstoned(&store, &peer, &admission) {
                 TurnGate::Tombstoned
             } else {
@@ -14739,7 +14745,7 @@ impl ConnectionManager {
             }
         })
         .await
-        .expect("manager turn gate lookup task panicked")
+        .unwrap_or(TurnGate::Tombstoned)
     }
 
     async fn dial_admitted_async(
@@ -14751,9 +14757,12 @@ impl ConnectionManager {
         let admission = Arc::clone(admission);
         #[cfg(test)]
         count_manager_blocking_hop();
-        tokio::task::spawn_blocking(move || Self::dial_admitted(&store, peer, &admission))
-            .await
-            .expect("dial admission lookup task panicked")
+        // A failed lookup refuses the dial, as a store error inside it does.
+        run_blocking("dial admission lookup", move || {
+            Self::dial_admitted(&store, peer, &admission)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn dial_admitted(store: &FedStore, peer: PublicKey, admission: &PeerAdmission) -> bool {
@@ -15514,11 +15523,12 @@ impl ConnectionManager {
             let receipt_ms = ticket
                 .receipt
                 .receipt_to_dial_monotonic_ms(dial_started_monotonic.into());
-            if let Err(error) = tokio::task::spawn_blocking(move || {
+            // A panicked stamp task was already logged by `run_blocking`; either
+            // way the stamp is dropped and the dial goes on.
+            if let Ok(Err(error)) = run_blocking("relay dial stamp", move || {
                 durable_store.rdv_mark_relay_attempt_dial_started(row_id, unix_now_ms(), receipt_ms)
             })
             .await
-            .expect("relay dial stamp task panicked")
             {
                 // The dial remains authoritative; this row is diagnostic only.
                 tracing::warn!(target: "runtime",
@@ -15533,11 +15543,10 @@ impl ConnectionManager {
             Ok((stream, noise)) => {
                 if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
-                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                    if let Ok(Err(error)) = run_blocking("relay success stamp", move || {
                         durable_store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
                     })
                     .await
-                    .expect("relay success stamp task panicked")
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt success stamp for pipe {}: {error}",
@@ -15558,11 +15567,10 @@ impl ConnectionManager {
                 if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
                     let outcome = relay_attempt_failure(&error);
-                    if let Err(record_error) = tokio::task::spawn_blocking(move || {
+                    if let Ok(Err(record_error)) = run_blocking("relay failure stamp", move || {
                         durable_store.rdv_finish_relay_attempt(row_id, outcome)
                     })
                     .await
-                    .expect("relay failure stamp task panicked")
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt failure stamp for pipe {}: {record_error}",
@@ -16153,9 +16161,13 @@ impl ConnectionManager {
     async fn has_unsettled_for_peer(&self, peer_fp: &str) -> Result<bool, StoreError> {
         let store = Arc::clone(&self.runtime.shared.store);
         let peer_fp = peer_fp.to_owned();
-        tokio::task::spawn_blocking(move || store.send_log_has_unsettled_for_peer(&peer_fp))
-            .await
-            .expect("unsettled send-log read task panicked")
+        // A failed read counts as unsettled, which is what activation
+        // substitutes for a store error; `run_blocking` has logged it.
+        run_blocking("unsettled send-log read", move || {
+            store.send_log_has_unsettled_for_peer(&peer_fp)
+        })
+        .await
+        .unwrap_or(Ok(true))
     }
 
     async fn recorded_sentinel_present_for_activation_async(
@@ -16169,12 +16181,13 @@ impl ConnectionManager {
         let store = Arc::clone(&self.runtime.shared.store);
         let peer_fp = peer_fp.to_owned();
         let epoch = peer_ledger_epoch.to_owned();
-        tokio::task::spawn_blocking(move || {
+        // A failed read assumes the sentinel is present, as a store error does.
+        run_blocking("sentinel send-log read", move || {
             match store.send_log_has_recorded_for_epoch(&peer_fp, &epoch) {
                 Ok(present) => present,
                 Err(error) => { tracing::error!(target: "runtime", "send-log sentinel activation scan failed for peer {peer_fp}: {error}"); true }
             }
-        }).await.expect("sentinel send-log read task panicked")
+        }).await.unwrap_or(true)
     }
 
     async fn activate_prepared_with_recovery(
@@ -16232,15 +16245,17 @@ impl ConnectionManager {
         let local_membership_generation = self.runtime.shared.local_membership.generation();
         let store = Arc::clone(&self.runtime.shared.store);
         let watermark_peer = peer_fp.clone();
-        match tokio::task::spawn_blocking(move || store.send_log_settled_watermark(&watermark_peer))
-            .await
-            .expect("session watermark read task panicked")
+        // A failed read task sets no watermark, like a store error.
+        match run_blocking("session watermark read", move || {
+            store.send_log_settled_watermark(&watermark_peer)
+        })
+        .await
         {
-            Ok(Some(watermark)) => {
+            Ok(Ok(Some(watermark))) => {
                 let _ = handle.set_watermark(watermark).await;
             }
-            Ok(None) => {}
-            Err(e) => {
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(e)) => {
                 tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
             }
         }
@@ -16377,11 +16392,12 @@ impl ConnectionManager {
             let attested_peer = peer.public_key;
             let attested_fp = peer_fp.clone();
             let incarnation = negotiated.peer_incarnation.clone();
-            if let Err(error) = tokio::task::spawn_blocking(move || {
+            // A failed task leaves the incarnation unmapped too; `run_blocking`
+            // has logged it.
+            if let Ok(Err(error)) = run_blocking("serving attestation", move || {
                 store.ledger_note_attested_incarnation(&attested_fp, attested_peer, &incarnation)
             })
             .await
-            .expect("serving attestation task panicked")
             {
                 // A failed attestation read leaves this incarnation unmapped, so
                 // quota remains fail-closed while the otherwise healthy session runs.
@@ -16505,7 +16521,7 @@ impl ConnectionManager {
         #[cfg(test)]
         let before_scan = self.before_final_activation_scan.lock().unwrap().take();
         let scan_peer_fp = peer_fp.clone();
-        let scan = tokio::task::spawn_blocking(move || {
+        let scan = run_blocking("recovery activation scan", move || {
             #[cfg(test)]
             if let Some(hook) = before_scan {
                 hook();
@@ -16515,12 +16531,13 @@ impl ConnectionManager {
                 .send_log_unsettled_for_peer(&scan_peer_fp)
                 .map(|rows| rows.is_empty() && admission.obligations_clear())
         })
-        .await
-        .expect("recovery activation scan task panicked");
+        .await;
         match scan {
-            Ok(true) => ReconcileResult::Complete,
-            Ok(false) => ReconcileResult::Incomplete,
-            Err(error) => {
+            Ok(Ok(true)) => ReconcileResult::Complete,
+            // A failed scan task (logged by `run_blocking`) proves nothing, so
+            // activation stays refused.
+            Ok(Ok(false)) | Err(_) => ReconcileResult::Incomplete,
+            Ok(Err(error)) => {
                 // Activation reports only `fed_recovery_incomplete` to the
                 // peer, so the store error is logged here or nowhere. It is
                 // logged on the calling task, not the blocking thread, so it
@@ -17022,11 +17039,13 @@ impl PeerRuntime {
         let admission = Arc::clone(&self.admission);
         let store = Arc::clone(&self.shared.store);
         let capacity_peer = peer_fp.clone();
-        let trigger_capacity = tokio::task::spawn_blocking(move || {
+        // `false` is what a store failure inside reconstruction returns too:
+        // the capacity waiter is not woken and the manager starts anyway.
+        let trigger_capacity = run_blocking("origin capacity reconstruction", move || {
             admission.reconstruct_origin_send_log_capacity(&store, &capacity_peer)
         })
         .await
-        .expect("origin capacity reconstruction task panicked");
+        .unwrap_or(false);
         let mut compaction_task =
             tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_origin_compaction_task(
                 Arc::clone(&self.shared.store),
@@ -17171,15 +17190,26 @@ impl StartupBufferBudget {
             .is_ok()
     }
 
+    /// Saturates at zero instead of panicking: this runs from
+    /// `StartupEventQueue::drop`, where a panic during an unwind would abort
+    /// the process. An underflow means the accounting has a bug, so it is
+    /// logged; the budget then errs towards admitting more startup bytes,
+    /// which is bounded by the per-session limits.
     fn release(&self, body_bytes: u64) {
         if body_bytes == 0 {
             return;
         }
-        self.retained_body_bytes
+        let previous = self
+            .retained_body_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_sub(body_bytes)
+                Some(current.saturating_sub(body_bytes))
             })
-            .expect("startup buffer aggregate accounting underflow");
+            .unwrap_or_else(|current| current);
+        if previous < body_bytes {
+            tracing::error!(target: "runtime",
+                "startup buffer aggregate accounting underflow: released {body_bytes} bytes with {previous} retained"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -17751,12 +17781,6 @@ fn session_subscription_relay_with_routes(
         health: Arc::clone(&shared.health),
         routes,
     })
-}
-
-async fn confirmation_store_unit<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(work).await
 }
 
 impl PeerSession {
@@ -18539,7 +18563,10 @@ impl PeerSession {
                 let retention = Arc::clone(retention);
                 #[cfg(test)]
                 let before_store = self.before_confirmation_store.lock().unwrap().take();
-                confirmation_store_unit(move || {
+                // A panicked apply is logged by `run_blocking` and skipped, the
+                // same as a failed store apply inside it: both are redone by the
+                // next confirmation.
+                let _ = run_blocking("keepalive confirmation", move || {
                     #[cfg(test)]
                     if let Some(hook) = before_store { hook(); }
                     let _admission_guard = _admission_guard;
@@ -18551,7 +18578,7 @@ impl PeerSession {
                     if let Some(watermark) = confirmed_watermark {
                         retention.note_watermark(&watermark);
                     }
-                }).await.expect("keepalive confirmation task panicked");
+                }).await;
                 None
             }
             Some(SessionEvent::Closed(reason)) => {
@@ -18718,7 +18745,7 @@ impl PeerSession {
         let store = Arc::clone(&self.shared.store);
         #[cfg(test)]
         let before_mint = self.before_snapshot_mint.lock().unwrap().take();
-        let generation = match tokio::task::spawn_blocking(move || {
+        let generation = match run_blocking("catalog generation", move || {
             #[cfg(test)]
             if let Some(hook) = before_mint {
                 hook();
@@ -18726,13 +18753,14 @@ impl PeerSession {
             store.next_catalog_generation()
         })
         .await
-        .expect("catalog generation task panicked")
         {
-            Ok(g) => g,
-            Err(e) => {
+            Ok(Ok(g)) => g,
+            Ok(Err(e)) => {
                 tracing::error!(target: "runtime", "catalog generation mint failed: {e}");
                 return false;
             }
+            // Logged by `run_blocking`; no snapshot is sent, as for a store error.
+            Err(_) => return false,
         };
         // The durable counter can wait behind another store transaction while
         // exposure changes. Rebuild before publishing a body captured under the
@@ -18943,14 +18971,25 @@ impl PeerSession {
                     let peer_fp = self.peer().public_key.fingerprint();
                     #[cfg(test)]
                     let before_store = self.before_confirmation_store.lock().unwrap().take();
-                    confirmation_store_unit(move || {
+                    let applied = run_blocking("call confirmation", move || {
                         #[cfg(test)]
                         if let Some(hook) = before_store { hook(); }
                         if let Err(error) = store.ledger_apply_confirmed_ranges(&peer_fp, &ranges) {
                             tracing::error!(target: "runtime", "confirmation apply failed: {error}");
                         }
                         dispatch_guard
-                    }).await.expect("call confirmation task panicked")
+                    }).await;
+                    match applied {
+                        Ok(dispatch_guard) => dispatch_guard,
+                        // The dispatch guard was dropped with the panicked unit,
+                        // and what that unit left in the ledger is unknown. End
+                        // the session, as when no dispatch guard can be had; the
+                        // peer reconnects and resynchronises.
+                        Err(_) => {
+                            let _ = self.handle.bye("fed_admission_fenced").await;
+                            return PeerSessionState::Closing;
+                        }
+                    }
                 } else {
                     dispatch_guard
                 };
@@ -20675,18 +20714,6 @@ struct ReexportHandler {
     metadata_parse_count: AtomicU64,
 }
 
-async fn origin_store_unit<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(work).await
-}
-
-async fn origin_terminal_store_unit<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(work).await
-}
-
 impl ReexportHandler {
     fn bind_surface(
         &self,
@@ -20816,16 +20843,17 @@ impl ReexportHandler {
         }
 
         let store = Arc::clone(&self.store);
-        let seq = match tokio::task::spawn_blocking(move || store.next_seq())
-            .await
-            .expect("effect sequence task panicked")
-        {
-            Ok(sequence) => sequence,
-            Err(error) => {
+        // No send-log row exists yet, so a failed mint is not-sent either way.
+        let seq = match run_blocking("effect sequence", move || store.next_seq()).await {
+            Ok(Ok(sequence)) => sequence,
+            failed => {
                 if let Some(admission) = mutation.as_mut() {
                     admission.guard.commit_failed();
                 }
-                tracing::error!(target: "runtime", "seq mint failed: {error}");
+                // A failed task was already logged by `run_blocking`.
+                if let Ok(Err(error)) = failed {
+                    tracing::error!(target: "runtime", "seq mint failed: {error}");
+                }
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
                     message: "effect id mint failed".to_string(),
@@ -20844,7 +20872,7 @@ impl ReexportHandler {
             let module = self.remote_module.clone();
             let name = call_name.clone().unwrap_or_default();
             let provider_effects = provider_effects.clone();
-            let (admission, committed) = origin_store_unit(move || {
+            let published = run_blocking("origin intent publication", move || {
                 admission.guard.set_effect(intent_effect.clone());
                 if let Err(error) = store.send_log_intent(
                     &peer_fp,
@@ -20870,8 +20898,18 @@ impl ReexportHandler {
                 }
                 (admission, Ok(committed))
             })
-            .await
-            .expect("origin intent publication task panicked");
+            .await;
+            // The intent may already be durable when the unit panics. Its
+            // admission guard was dropped with the unit, which hands the effect
+            // to recovery, so the caller gets the ambiguous answer.
+            let Ok((admission, committed)) = published else {
+                return self.ambiguous_error(
+                    true,
+                    &effect,
+                    "fed_internal",
+                    "send-log intent publication failed",
+                );
+            };
             mutation = Some(admission);
             let committed = match committed {
                 Ok(committed) => committed,
@@ -20915,15 +20953,19 @@ impl ReexportHandler {
         let watermark = if mutating {
             let store = Arc::clone(&self.store);
             let peer_fp = self.peer_fp.clone();
-            match tokio::task::spawn_blocking(move || store.send_log_settled_watermark(&peer_fp))
-                .await
-                .expect("origin watermark read task panicked")
+            match run_blocking("origin watermark read", move || {
+                store.send_log_settled_watermark(&peer_fp)
+            })
+            .await
             {
-                Ok(watermark) => watermark,
-                Err(error) => {
+                Ok(Ok(watermark)) => watermark,
+                Ok(Err(error)) => {
                     tracing::error!(target: "runtime", "send-log watermark read failed: {error}");
                     None
                 }
+                // Logged by `run_blocking`; the call goes out without a
+                // watermark, as for a store error.
+                Err(_) => None,
             }
         } else {
             None
@@ -21010,7 +21052,7 @@ impl ReexportHandler {
                     let store = Arc::clone(&self.store);
                     let admission = Arc::clone(&self.admission);
                     let refused_effect = effect.clone();
-                    let settled = origin_store_unit(move || {
+                    let settled = run_blocking("origin size refusal publication", move || {
                         let settled = match store.send_log_settle_state(&refused_effect, "not_sent")
                         {
                             Ok(SettlementTransition::Applied) => true,
@@ -21030,7 +21072,9 @@ impl ReexportHandler {
                         settled
                     })
                     .await
-                    .expect("origin size refusal publication task panicked");
+                    // A panicked unit dropped the guard, which hands the effect
+                    // to recovery: answer as an unsettled refusal.
+                    .unwrap_or(false);
                     if !settled {
                         return self.ambiguous_error(
                             true,
@@ -21416,7 +21460,7 @@ impl ReexportHandler {
         let body = terminal.body.clone();
         // Move the guard with the durable write. Dropping the async waiter must
         // neither disarm it early nor separate settlement from reservation release.
-        let (_mutation, result) = origin_terminal_store_unit(move || {
+        let published = run_blocking("origin terminal publication", move || {
             let result = (|| {
                 #[cfg(any(test, feature = "fault-hooks"))]
                 store
@@ -21466,8 +21510,17 @@ impl ReexportHandler {
             })();
             (mutation, result)
         })
-        .await
-        .expect("origin terminal publication task panicked");
+        .await;
+        // A panicked unit dropped the guard, which hands the effect to
+        // recovery; the terminal is not known to be durable, so it is ambiguous.
+        // The guard stays bound until this function returns, as before.
+        let (_mutation, result) = match published {
+            Ok((mutation, result)) => (Some(mutation), result),
+            Err(_) => (
+                None,
+                Err("send-log settlement failed before the terminal could be returned"),
+            ),
+        };
         let (generation, watermark) = result
             .map_err(|message| self.ambiguous_error(true, effect, "fed_internal", message))?;
         match watermark {
@@ -22028,6 +22081,9 @@ mod tests {
     }
     mod call_receipt_deadline {
         include!("call_receipt_deadline_tests.rs");
+    }
+    mod join_error {
+        include!("join_error_tests.rs");
     }
     use std::{
         collections::VecDeque,
@@ -41192,8 +41248,12 @@ mod tests {
         harness.cleanup();
     }
 
+    /// A panic in the intent unit after the intent is durable: the call must
+    /// not reach the wire, the row stays `intent` for recovery, and the local
+    /// caller gets the ambiguous answer naming the effect (the handler used to
+    /// panic here instead of answering).
     #[tokio::test]
-    async fn mutating_intent_hook_panics_before_wire_bytes() {
+    async fn mutating_intent_hook_panic_answers_ambiguous_before_wire_bytes() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -41201,21 +41261,25 @@ mod tests {
             .store
             .fault_hooks()
             .arm(FaultPoint::AfterIntentFsyncBeforeSend);
-        let task = tokio::spawn({
-            let handler = Arc::clone(&handler);
-            async move {
-                handler
-                    .handle_request(CancellationToken::new(), call_body("mutate"))
-                    .await
-            }
-        });
+        let outcome = handler
+            .handle_request(CancellationToken::new(), call_body("mutate"))
+            .await;
 
-        let err = task.await.unwrap_err();
-        assert!(err.is_panic());
         assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
         let rows = harness.store.send_log_unsettled().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "intent");
+        let effect = EffectRef {
+            incarnation: rows[0].incarnation.clone(),
+            seq: rows[0].seq,
+        };
+        assert_eq!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_internal".to_string(),
+                message: with_effect_suffix("send-log intent publication failed", &effect),
+            }
+        );
         harness.cleanup();
     }
 
@@ -41871,8 +41935,12 @@ mod tests {
         harness.cleanup();
     }
 
+    /// A panic in the terminal settlement unit: the peer's response is not
+    /// relayed as a success, the row stays `intent` for recovery, and the local
+    /// caller gets the ambiguous answer naming the effect (the handler used to
+    /// panic here instead of answering).
     #[tokio::test]
-    async fn terminal_before_settle_hook_prevents_local_reply() {
+    async fn terminal_before_settle_hook_panic_answers_ambiguous() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -41894,8 +41962,16 @@ mod tests {
         harness
             .send_terminal(&effect, "response", b"mutated".to_vec())
             .await;
-        let err = task.await.unwrap_err();
-        assert!(err.is_panic());
+        assert_eq!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_internal".to_string(),
+                message: with_effect_suffix(
+                    "send-log settlement failed before the terminal could be returned",
+                    &effect
+                ),
+            }
+        );
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "intent"

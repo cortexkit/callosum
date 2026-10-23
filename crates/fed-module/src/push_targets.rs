@@ -1,10 +1,12 @@
 use super::{push_submit, read_push_device, HandlerOutcome, PushDeviceReader, Value};
+use fed_module::blocking::run_blocking;
 use fed_module::runtime::{PushTarget, RendezvousRuntime};
 use fed_module::PUSH_TARGETS_READ_OPERATION;
 use futures_util::{stream, StreamExt};
 use subc_protocol::Principal;
 
 const LOOKUP_CONCURRENCY: usize = 4;
+const PUSH_TARGETS_ROSTER_LOOKUP: &str = "push targets roster lookup";
 
 fn validate_request(value: &Value) -> Result<(), HandlerOutcome> {
     let error = if value["method"] != PUSH_TARGETS_READ_OPERATION {
@@ -43,12 +45,18 @@ pub(super) async fn handle_value(
             message: "peer runtimes are not ready yet".into(),
         };
     };
-    let targets = tokio::task::spawn_blocking(move || runtime.push_targets_read())
-        .await
-        .expect("push targets roster lookup task panicked");
-    match targets {
-        Ok(targets) => lookup_targets(reader, targets).await,
-        Err(_) => HandlerOutcome::Error {
+    roster_targets_reply(reader, move || runtime.push_targets_read()).await
+}
+
+/// Run the roster lookup on the blocking pool, then read each target's push
+/// device. A panicked lookup gets the same refusal as a store error.
+async fn roster_targets_reply<E: Send + 'static>(
+    reader: Option<&PushDeviceReader>,
+    lookup: impl FnOnce() -> Result<Vec<PushTarget>, E> + Send + 'static,
+) -> HandlerOutcome {
+    match run_blocking(PUSH_TARGETS_ROSTER_LOOKUP, lookup).await {
+        Ok(Ok(targets)) => lookup_targets(reader, targets).await,
+        Ok(Err(_)) | Err(_) => HandlerOutcome::Error {
             code: "fed_target_unavailable".into(),
             message: "could not read push target roster".into(),
         },
@@ -180,6 +188,23 @@ mod tests {
             refusal(handle_value(None, None, Some(&caller()), &request()).await)["code"],
             "fed_not_ready"
         );
+    }
+
+    /// A panic inside the roster lookup's blocking closure gets the same
+    /// `fed_target_unavailable` refusal as a store error, instead of
+    /// panicking the management handler. The unarmed lookup first shows the
+    /// reply is normally built from the roster, so the panic is what changed
+    /// the answer.
+    #[tokio::test]
+    async fn panicked_roster_lookup_answers_target_unavailable() {
+        use fed_module::blocking::fault;
+        let targets = response_value(roster_targets_reply(None, || Ok::<_, ()>(Vec::new())).await);
+        assert_eq!(targets, json!({"targets": []}));
+
+        fault::arm_panic(PUSH_TARGETS_ROSTER_LOOKUP);
+        let refused = refusal(roster_targets_reply(None, || Ok::<_, ()>(Vec::new())).await);
+        assert_eq!(refused["code"], "fed_target_unavailable");
+        assert_eq!(fault::pending(PUSH_TARGETS_ROSTER_LOOKUP), 0);
     }
 
     async fn worker(

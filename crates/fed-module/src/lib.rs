@@ -26,6 +26,7 @@ pub const PAIRED_DEVICES_READ_OPERATION: &str = "callosum.paired_devices_read";
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
 pub mod admission;
+pub mod blocking;
 pub mod cli;
 pub mod devices_read;
 pub mod effect_status_list;
@@ -68,6 +69,7 @@ mod logger_name_tests {
     /// logger name `callosum.<target>`; `main.rs` uses the module id itself,
     /// which the logger renders as the bare root `callosum`.
     const LOGGING_FILES: &[(&str, &str, &str)] = &[
+        ("blocking.rs", include_str!("blocking.rs"), "blocking"),
         ("forwarder.rs", include_str!("forwarder.rs"), "forwarder"),
         ("ledger.rs", include_str!("ledger.rs"), "ledger"),
         ("main.rs", include_str!("main.rs"), "callosum"),

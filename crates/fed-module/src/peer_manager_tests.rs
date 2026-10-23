@@ -209,6 +209,49 @@ async fn failed_final_activation_scan_logs_the_store_error() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// A panic inside the final scan's blocking closure refuses activation, the
+/// same answer as a failed scan, instead of panicking the peer manager. The
+/// panic is logged once at ERROR with its message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn panicked_final_activation_scan_refuses_activation_and_logs_once() {
+    let (root, store, mut manager, prepared, _peer_wire, _health) =
+        first_clean_activation_fixture().await;
+    let shutdown = manager.runtime.shared.shutdown.clone();
+    *manager.before_final_activation_scan.lock().unwrap() = Some(Box::new(|| {
+        panic!("final scan seam panic");
+    }));
+    let log = CapturedLog(Arc::new(StdMutex::new(Vec::new())));
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let active = timeout(
+        Duration::from_secs(30),
+        manager
+            .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
+            .with_subscriber(subscriber),
+    )
+    .await
+    .expect("activation did not finish");
+
+    assert!(active.is_none(), "a panicked final scan must refuse activation");
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("recovery activation scan task panicked: final scan seam panic")
+            .count(),
+        1,
+        "the panic must be logged once with its message, got: {text}"
+    );
+
+    drop(store);
+    shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// A list is charged one token per effect, so a bucket can hold tokens yet
 /// not enough for the list. Refills that still fall short must not re-arm the
 /// busy reply: the list gets one busy answer and is then dropped until the

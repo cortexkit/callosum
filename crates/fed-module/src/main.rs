@@ -20,6 +20,7 @@ use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
+use fed_module::blocking::run_blocking;
 use fed_module::devices_read;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::rdv_control::{
@@ -1047,11 +1048,7 @@ impl ModuleHandler for FedModuleHandler {
             }
         };
         match request.method.as_str() {
-            "fed.effect_status" => tokio::task::spawn_blocking(move || {
-                handle_local_effect_status_value(&store, &request.value)
-            })
-            .await
-            .expect("effect status lookup task panicked"),
+            "fed.effect_status" => local_effect_status(store, request.value).await,
             IDENTITY_READ_OPERATION => {
                 let keypair = self
                     .state
@@ -1068,11 +1065,7 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                tokio::task::spawn_blocking(move || {
-                    handle_local_account_read_value(&request.value, path.as_deref())
-                })
-                .await
-                .expect("account credential read task panicked")
+                local_account_read(request.value, path).await
             }
             PEER_KEYS_READ_OPERATION => {
                 let runtime = self
@@ -1081,9 +1074,7 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                tokio::task::spawn_blocking(move || handle_local_peer_keys_read(runtime.as_deref()))
-                    .await
-                    .expect("peer keys lookup task panicked")
+                local_peer_keys_read(runtime).await
             }
             PAIRING_QR_OPEN_OPERATION
             | PAIRING_QR_WATCH_OPERATION
@@ -1333,19 +1324,25 @@ struct PushDeviceReader {
     credential_path: PathBuf,
 }
 
+/// A panicked load comes back as an ordinary load error, which the push device
+/// read answers with its usual `fed_target_unavailable` refusal.
 async fn load_push_credential_with<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
-) -> T {
+) -> Result<T, String> {
     // Reload on every request so token rotation needs no cache invalidation.
-    tokio::task::spawn_blocking(load)
+    run_blocking(PUSH_CREDENTIAL_LOAD, load)
         .await
-        .expect("credential load task panicked")
+        .map_err(|failed| failed.to_string())
 }
+
+const PUSH_CREDENTIAL_LOAD: &str = "credential load";
 
 async fn load_push_credential(
     path: PathBuf,
 ) -> Result<fed_module::rdv_control::RendezvousCredential, String> {
-    load_push_credential_with(move || load_credential(&path)).await
+    load_push_credential_with(move || load_credential(&path))
+        .await
+        .and_then(|loaded| loaded)
 }
 
 impl PushDeviceReader {
@@ -1443,6 +1440,47 @@ fn handle_local_identity_read(keypair: Option<&DeviceKeypair>) -> HandlerOutcome
     HandlerOutcome::Response(
         serde_json::to_vec(&response).expect("identity response serialization cannot fail"),
     )
+}
+
+const EFFECT_STATUS_LOOKUP: &str = "effect status lookup";
+const ACCOUNT_CREDENTIAL_READ: &str = "account credential read";
+const PEER_KEYS_LOOKUP: &str = "peer keys lookup";
+
+/// Run one local management read on the blocking pool. These reads hold no
+/// state worth keeping across a failure, so a panicked or cancelled lookup
+/// answers `fed_internal` (already logged by `run_blocking`) instead of
+/// taking the management handler down with it.
+async fn blocking_management_read(
+    label: &'static str,
+    read: impl FnOnce() -> HandlerOutcome + Send + 'static,
+) -> HandlerOutcome {
+    run_blocking(label, read)
+        .await
+        .unwrap_or_else(|_| HandlerOutcome::Error {
+            code: "fed_internal".to_string(),
+            message: format!("{label} failed"),
+        })
+}
+
+async fn local_effect_status(store: Arc<FedStore>, value: Value) -> HandlerOutcome {
+    blocking_management_read(EFFECT_STATUS_LOOKUP, move || {
+        handle_local_effect_status_value(&store, &value)
+    })
+    .await
+}
+
+async fn local_account_read(value: Value, credential_path: Option<PathBuf>) -> HandlerOutcome {
+    blocking_management_read(ACCOUNT_CREDENTIAL_READ, move || {
+        handle_local_account_read_value(&value, credential_path.as_deref())
+    })
+    .await
+}
+
+async fn local_peer_keys_read(runtime: Option<Arc<RendezvousRuntime>>) -> HandlerOutcome {
+    blocking_management_read(PEER_KEYS_LOOKUP, move || {
+        handle_local_peer_keys_read(runtime.as_deref())
+    })
+    .await
 }
 
 fn handle_local_account_read_value(
@@ -1923,7 +1961,8 @@ mod tests {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             })
-            .await;
+            .await
+            .unwrap();
         });
         let progressed = result_rx.await.unwrap();
         work.await.unwrap();
@@ -1931,6 +1970,102 @@ mod tests {
             progressed,
             "credential loading blocked the async heartbeat until the file was released"
         );
+    }
+
+    fn refusal_code(outcome: HandlerOutcome) -> String {
+        match outcome {
+            HandlerOutcome::Error { code, .. } => code,
+            other => panic!("expected a typed refusal, got {other:?}"),
+        }
+    }
+
+    /// A panic inside a management read's blocking closure answers
+    /// `fed_internal` rather than panicking the management handler. Each read
+    /// is first run unarmed, so the test also shows the panic is what changed
+    /// the answer.
+    #[tokio::test]
+    async fn panicked_management_reads_answer_fed_internal() {
+        use fed_module::blocking::fault;
+        let root = temp_dir("join-error-reads");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 7,
+        };
+        let status_value = LocalManagementRequest::decode(&request(&effect))
+            .unwrap()
+            .value;
+        let account_value = json!({"method": ACCOUNT_READ_OPERATION, "params": {}});
+
+        assert!(matches!(
+            local_effect_status(Arc::clone(&store), status_value.clone()).await,
+            HandlerOutcome::Response(_)
+        ));
+        assert_eq!(
+            refusal_code(local_account_read(account_value.clone(), None).await),
+            "not_enrolled"
+        );
+        assert_eq!(
+            refusal_code(local_peer_keys_read(None).await),
+            "fed_not_ready"
+        );
+
+        for label in [
+            EFFECT_STATUS_LOOKUP,
+            ACCOUNT_CREDENTIAL_READ,
+            PEER_KEYS_LOOKUP,
+        ] {
+            fault::arm_panic(label);
+        }
+        assert_eq!(
+            refusal_code(local_effect_status(Arc::clone(&store), status_value).await),
+            "fed_internal"
+        );
+        assert_eq!(
+            refusal_code(local_account_read(account_value, None).await),
+            "fed_internal"
+        );
+        assert_eq!(
+            refusal_code(local_peer_keys_read(None).await),
+            "fed_internal"
+        );
+        for label in [
+            EFFECT_STATUS_LOOKUP,
+            ACCOUNT_CREDENTIAL_READ,
+            PEER_KEYS_LOOKUP,
+        ] {
+            assert_eq!(
+                fault::pending(label),
+                0,
+                "{label} never reached run_blocking"
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A panicked credential load is an ordinary load error, so a push device
+    /// read answers its usual `fed_target_unavailable` refusal.
+    #[tokio::test]
+    async fn panicked_push_credential_load_answers_target_unavailable() {
+        use fed_module::blocking::fault;
+        let root = temp_dir("join-error-push-credential");
+        let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
+        fault::arm_panic(PUSH_CREDENTIAL_LOAD);
+        let error = load_push_credential(reader.credential_path.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "credential load task panicked: injected panic in the credential load blocking task"
+        );
+        fault::arm_panic(PUSH_CREDENTIAL_LOAD);
+        let refusal = read_push_device(Some(&reader), &"ab".repeat(32))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal_code(refusal), "fed_target_unavailable");
+        assert_eq!(fault::pending(PUSH_CREDENTIAL_LOAD), 0);
+        std::fs::remove_dir_all(root).ok();
     }
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
