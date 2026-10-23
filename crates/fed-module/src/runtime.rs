@@ -5612,10 +5612,15 @@ impl RendezvousRuntime {
         let store = Arc::clone(&self.shared.store);
         let current = tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
             .await
-            .expect("re-enrollment roster read task panicked")
-            .ok()
-            .flatten()
-            .or_else(|| self.shared.roster.entry(pubkey));
+            .expect("re-enrollment roster read task panicked");
+        let current = match current {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(target: "runtime", "re-enrollment roster read failed for {}; falling back to the in-memory roster: {error}", pubkey.fingerprint());
+                None
+            }
+        }
+        .or_else(|| self.shared.roster.entry(pubkey));
         let mut pending = RosterEntry::local(
             LocalTrust::Pending,
             current.as_ref().map_or(0, |entry| entry.roster_version),
@@ -6048,6 +6053,7 @@ impl RendezvousRuntime {
         if !retiring {
             return;
         }
+        owner.exposure_retry_shutdown.cancel();
         let entry = peers.remove(&pubkey).unwrap();
         self.router
             .inner
@@ -6728,16 +6734,17 @@ impl RendezvousRuntime {
         });
     }
 
-    async fn current_roster_entry(&self, pubkey: PublicKey) -> Option<RosterEntry> {
+    async fn current_roster_entry(
+        &self,
+        pubkey: PublicKey,
+    ) -> Result<Option<RosterEntry>, StoreError> {
         if let Some(entry) = self.shared.roster.entry(pubkey) {
-            return Some(entry);
+            return Ok(Some(entry));
         }
         let store = Arc::clone(&self.shared.store);
         tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
             .await
             .expect("roster fallback read task panicked")
-            .ok()
-            .flatten()
     }
 
     async fn clear_resync_and_publish(
@@ -6779,7 +6786,13 @@ impl RendezvousRuntime {
         claims: EpochPushClaims,
     ) -> EpochPushDisposition {
         let freshness_generation = self.shared.roster.reconnect_generation();
-        let current = self.current_roster_entry(pubkey).await;
+        let current = match self.current_roster_entry(pubkey).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(target: "runtime", "refusing epoch push for {} because the roster fallback read failed: {error}", pubkey.fingerprint());
+                return EpochPushDisposition::Refused;
+            }
+        };
 
         // An epoch push revokes ORGANIZATION membership. A locally-trusted peer
         // has no org membership to revoke, so the push — and the severity maximum
@@ -6981,7 +6994,13 @@ impl RendezvousRuntime {
         anchor_ms: u64,
     ) -> EpochPushDisposition {
         let freshness_generation = self.shared.roster.reconnect_generation();
-        let current = self.current_roster_entry(pubkey).await;
+        let current = match self.current_roster_entry(pubkey).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(target: "runtime", "refusing org grant for {} because the roster fallback read failed: {error}", pubkey.fingerprint());
+                return EpochPushDisposition::Refused;
+            }
+        };
         if let Some(current) = &current {
             // An org grant may never overwrite LOCAL trust, at any epoch, present
             // or absent. The two provenances are different authorities rather than
@@ -7066,7 +7085,8 @@ impl RendezvousRuntime {
         }
     }
 
-    /// Store hook used by every fed-observed successful assertion refresh.
+    /// Persist and publish an org assertion refresh. Deliberately unwired in
+    /// production until org grants have an authenticated refresh path.
     pub async fn record_assertion_refresh(&self, pubkey: PublicKey, anchor_ms: u64) -> bool {
         let runtime = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -9567,9 +9587,8 @@ struct PeerAdmissionState {
     /// marking a call running rejects captured dispatch authority from before
     /// an exposure edit, including withdrawal followed by re-exposure.
     capability_generation: u64,
-    /// Reserved for a future compare-and-swap operation that will safely update
-    /// in-memory exposure while reconciling it with the current org-grant
-    /// authority; it is currently unused.
+    /// Durable generation of the last installed exposure record. Reconciliation
+    /// uses it as the compare-and-swap base to avoid overwriting newer authority.
     exposure_generation: u64,
     /// Identifies the reconcile that owns the provisional phase-2 latch.
     /// Reconciles are serialized by `reconcile_lock`, but the token makes the
@@ -9950,7 +9969,7 @@ impl PeerAdmission {
         authority
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn new_for_peer_with_reconnect_authority(
         store: Arc<FedStore>,
         peer: PublicKey,
@@ -9989,7 +10008,7 @@ impl PeerAdmission {
             Self::new_for_peer_with_exposure(store, peer, health, peer_name, reservation_bytes);
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
         authority_mut.reconnect_authority = Some((peer, roster));
-        authority_mut.exposure_retry_shutdown = shutdown;
+        authority_mut.exposure_retry_shutdown = shutdown.child_token();
         authority_mut.local_membership = local_membership;
         authority_mut.authority_domains = authority_domains;
         authority
@@ -10141,7 +10160,7 @@ impl PeerAdmission {
     /// This setter only publishes the new capability authority. It updates the
     /// authority atomically under the state lock and fails closed; reconciliation
     /// and its serialized caller are implemented separately.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn set_org_grant_exposure(
         &self,
         exposure: Option<Vec<ExposeEntry>>,
@@ -21830,6 +21849,9 @@ mod tests {
     }
     mod dial_planning_churn {
         include!("dial_planning_churn_tests.rs");
+    }
+    mod runtime_cleanup {
+        include!("runtime_cleanup_tests.rs");
     }
     use std::{
         collections::VecDeque,
