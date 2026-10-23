@@ -143,7 +143,21 @@ mod relay_manager_progress {
             let task = tokio::spawn(async move {
                 let mut sockets = tokio::task::JoinSet::new();
                 loop {
-                    let (stream, _) = listener.accept().await.unwrap();
+                    // Join finished socket tasks as they end, so a panic in
+                    // one (a failed WebSocket accept, an unexpected client
+                    // message) ends this task with the same panic and the
+                    // waiting test fails with that message at once.
+                    let stream = tokio::select! {
+                        accepted = listener.accept() => accepted.unwrap().0,
+                        Some(joined) = sockets.join_next() => {
+                            if let Err(error) = joined {
+                                if error.is_panic() {
+                                    std::panic::resume_unwind(error.into_panic());
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     let tx = tx.clone();
                     let closed_tx = closed_tx.clone();
                     sockets.spawn(async move {
@@ -199,17 +213,51 @@ mod relay_manager_progress {
         }
 
         async fn closed(&mut self) {
-            timeout(HANG_GUARD, self.closed.recv())
-                .await
-                .expect("cancelled relay leg stayed open")
-                .expect("relay server stopped");
+            Self::next_event(
+                &mut self.closed,
+                &mut self.task,
+                "cancelled relay leg stayed open",
+            )
+            .await;
         }
 
         async fn opened(&mut self) {
-            timeout(HANG_GUARD, self.opened.recv())
-                .await
-                .expect("second relay grant did not open while the first leg was pending")
-                .expect("relay server stopped");
+            Self::next_event(
+                &mut self.opened,
+                &mut self.task,
+                "second relay grant did not open while the first leg was pending",
+            )
+            .await;
+        }
+
+        /// Wait for one relay-server event. If the server task ends instead,
+        /// re-raise its panic here rather than wait out the hang guard and
+        /// blame the code under test.
+        async fn next_event(
+            events: &mut mpsc::Receiver<()>,
+            task: &mut tokio::task::JoinHandle<()>,
+            awaited: &str,
+        ) {
+            let ended = timeout(HANG_GUARD, async {
+                tokio::select! {
+                    biased;
+                    ended = &mut *task => Some(ended),
+                    received = events.recv() => match received {
+                        Some(()) => None,
+                        // Every sender is gone, so the server task has ended.
+                        None => Some((&mut *task).await),
+                    },
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{awaited}"));
+            match ended {
+                None => {}
+                Some(Err(error)) if error.is_panic() => {
+                    std::panic::resume_unwind(error.into_panic())
+                }
+                Some(ended) => panic!("relay server stopped: {ended:?}"),
+            }
         }
     }
 
@@ -217,6 +265,31 @@ mod relay_manager_progress {
         fn drop(&mut self) {
             self.task.abort();
         }
+    }
+
+    /// A panic in the relay server's own socket handling must fail the test
+    /// waiting on the server with that panic, instead of surfacing after the
+    /// hang guard as a message that blames the connection manager.
+    #[tokio::test]
+    async fn relay_server_panic_fails_the_waiting_test_with_its_own_message() {
+        use futures_util::FutureExt;
+        let mut relay = PendingRelay::new().await;
+        // Closing without a WebSocket handshake makes the server's accept
+        // fail, and the server unwraps that failure.
+        drop(TcpStream::connect(relay.address).await.unwrap());
+        let failure = std::panic::AssertUnwindSafe(relay.opened())
+            .catch_unwind()
+            .await
+            .expect_err("the relay server's panic must fail the wait");
+        let message = failure
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| failure.downcast_ref::<&str>().map(|text| text.to_string()))
+            .unwrap_or_default();
+        assert!(
+            message.contains("Result::unwrap()"),
+            "the wait failed with something other than the server's panic: {message}"
+        );
     }
 
     fn idle_fixture() -> (ActiveFixture, ConnectionManager) {
@@ -947,7 +1020,24 @@ mod relay_manager_progress {
         relay.opened().await;
         grant(&fixture, &relay, "01ARZ3NDEKTSV4RRFFQ69G5FAW").await;
         relay.opened().await;
-        let attempts = fixture.shared.store.rdv_relay_attempts().unwrap();
+        // Stage stamps are written by background blocking tasks, so the second
+        // open can be observed before its pipe-open stamp lands. Wait for the
+        // stamps rather than reading the rows once.
+        let attempts = timeout(HANG_GUARD, async {
+            loop {
+                let attempts = fixture.shared.store.rdv_relay_attempts().unwrap();
+                if attempts.len() == 2
+                    && attempts
+                        .iter()
+                        .all(|row| row.local_pipe_open_at_ms.is_some())
+                {
+                    return attempts;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both relay attempts must record their pipe-open stamps");
         assert_eq!(attempts.len(), 2);
         // PendingRelay withholds RelayReady until shutdown, so the second open proves
         // it started while the first dial was still stalled; event order, not elapsed

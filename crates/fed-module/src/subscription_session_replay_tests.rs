@@ -97,8 +97,8 @@ use tokio::sync::Semaphore;
 
 const SESSIONS: &str = include_str!("../../../test-vectors/fed-subscriptions-v1/sessions.json");
 const FRAMES: &str = include_str!("../../../test-vectors/fed-subscriptions-v1/frames.json");
-/// The number of transcripts the vectors hold; the replay fails if it runs
-/// any other number.
+/// The number of transcripts the vectors hold; the coverage test fails if
+/// the vectors, the case table or the replay tests hold any other number.
 const TRANSCRIPTS: usize = 47;
 /// The incarnation the vectors' phone announces and names in effect refs.
 const PHONE_INCARNATION: &str = "00000000-0000-0000-0000-000000000001";
@@ -1086,23 +1086,107 @@ async fn replay(spec: &CaseSpec, transcript: &serde_json::Value, frames: &Frames
     replay.finish();
 }
 
-// Every transcript in sessions.json, through the real serving session, in
-// the vectors' order. The case table above says what each one checks.
-#[tokio::test]
-async fn every_sessions_json_transcript_replays_through_the_serving_relay() {
+/// Replays the transcript `id` of sessions.json against its case-table row.
+async fn replay_case(id: &str) {
     let doc: serde_json::Value = serde_json::from_str(SESSIONS).unwrap();
-    let transcripts = doc["cases"].as_array().unwrap();
-    let frames = Frames::load();
-    let specs = cases();
+    let transcript = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|transcript| transcript["id"] == id)
+        .unwrap_or_else(|| panic!("sessions.json has no transcript {id}"));
+    let spec = cases()
+        .into_iter()
+        .find(|spec| spec.id == id)
+        .unwrap_or_else(|| panic!("the case table has no row {id}"));
+    replay(&spec, transcript, &Frames::load()).await;
+}
+
+/// One test per transcript, so a failure names its transcript and the
+/// transcripts run in parallel. `REPLAYED` lists the generated tests, and
+/// `every_sessions_json_transcript_has_a_replay_test` checks that list
+/// against the vectors and the case table.
+macro_rules! transcript_tests {
+    ($($id:ident),* $(,)?) => {
+        const REPLAYED: &[&str] = &[$(stringify!($id)),*];
+
+        mod transcript {
+            $(
+                #[tokio::test]
+                async fn $id() {
+                    super::replay_case(stringify!($id)).await;
+                }
+            )*
+        }
+    };
+}
+
+transcript_tests!(
+    ordered_interleaved_unary,
+    refusal_fed_not_exposed,
+    refusal_fed_unknown_module,
+    refusal_fed_bad_call,
+    refusal_fed_subscription_limit,
+    refusal_fed_target_unavailable,
+    refusal_fed_cancelled,
+    refusal_future_refusal,
+    ending_completed,
+    ending_module_error,
+    ending_unsubscribed,
+    ending_lagged,
+    ending_module_restarted,
+    ending_not_exposed,
+    ending_revoked,
+    ending_rotating,
+    ending_draining,
+    module_error_reserved_code,
+    unknown_reason_retained,
+    cancel_before_open,
+    cancel_after_open,
+    cancel_races_peer_end_end_first,
+    cancel_races_peer_end_cancel_first,
+    cancel_unknown_ignored,
+    closed_without_end,
+    closed_pending_without_end,
+    unnegotiated_subscribe,
+    unnegotiated_open,
+    unnegotiated_subscription_refused,
+    unnegotiated_notice,
+    unnegotiated_end,
+    unnegotiated_unsubscribe,
+    notice_before_open,
+    duplicate_live_id,
+    reused_ended_id,
+    reused_refused_id,
+    duplicate_open,
+    duplicate_end,
+    unknown_id_notice,
+    unknown_id_open,
+    unknown_id_end,
+    unknown_id_refusal,
+    post_end_notice,
+    end_before_open,
+    end_after_refusal,
+    open_after_cancel_received,
+    end_instead_of_cancel_refusal,
+);
+
+// Every transcript in sessions.json has a row in the case table and its own
+// replay test above, all in the vectors' order. The case table above says
+// what each transcript checks.
+#[test]
+fn every_sessions_json_transcript_has_a_replay_test() {
+    let doc: serde_json::Value = serde_json::from_str(SESSIONS).unwrap();
+    let transcripts: Vec<&str> = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|transcript| transcript["id"].as_str().unwrap())
+        .collect();
+    let rows: Vec<&str> = cases().iter().map(|spec| spec.id).collect();
     assert_eq!(transcripts.len(), TRANSCRIPTS, "sessions.json transcripts");
-    assert_eq!(specs.len(), TRANSCRIPTS, "case table rows");
-    let mut replayed = 0;
-    for (transcript, spec) in transcripts.iter().zip(&specs) {
-        assert_eq!(transcript["id"], spec.id, "the case table follows the vectors' order");
-        replay(spec, transcript, &frames).await;
-        replayed += 1;
-    }
-    assert_eq!(replayed, TRANSCRIPTS, "replayed transcripts");
+    assert_eq!(rows, transcripts, "the case table follows the vectors' order");
+    assert_eq!(REPLAYED, transcripts, "one replay test per transcript");
 }
 
 // The bytes of `subscription_refused {fed_bad_call}`, which no transcript can

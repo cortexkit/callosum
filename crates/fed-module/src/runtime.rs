@@ -23308,29 +23308,59 @@ mod tests {
     /// The hello's display name must come from the OS, not from `$HOSTNAME`.
     /// Under launchd and systemd that variable is unset, so an env-based read
     /// announces the sentinel on every real session while every developer
-    /// shell -- where HOSTNAME is set -- shows a correct name. The test runs
-    /// with the variable removed, which is the supervised condition.
+    /// shell -- where HOSTNAME is set -- shows a correct name.
+    ///
+    /// Changing the environment of this process would race every other test
+    /// running in parallel, so the test re-runs itself in a child process
+    /// whose environment is set up at spawn: once with HOSTNAME removed (the
+    /// supervised condition) and once with HOSTNAME naming a decoy that no
+    /// OS hostname matches, which an environment read would announce.
     #[test]
     fn hello_device_name_is_read_from_the_os_not_the_shell_environment() {
-        // Process-global env under a parallel runner. Safe only while NO other
-        // test or production path in this binary reads HOSTNAME (production
-        // reads the OS, not the variable) -- a future reader inherits a race,
-        // not this comment's assurance. Restored before returning.
-        let saved = std::env::var_os("HOSTNAME");
-        std::env::remove_var("HOSTNAME");
-        let announced = hostname();
-        if let Some(saved) = saved {
-            std::env::set_var("HOSTNAME", saved);
+        const DECOY: &str = "callosum-test-decoy-not-the-os-hostname";
+        const CHILD: &str = "CALLOSUM_TEST_HOSTNAME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let announced = hostname();
+            assert_ne!(
+                announced, "unknown-device",
+                "with HOSTNAME unset the daemon must still announce the host's real name"
+            );
+            assert_ne!(announced, DECOY, "the announced name came from $HOSTNAME");
+            assert_eq!(
+                announced,
+                hostname::get().unwrap().to_string_lossy(),
+                "the announced name is the OS hostname"
+            );
+            return;
         }
-        assert_ne!(
-            announced, "unknown-device",
-            "with HOSTNAME unset the daemon must still announce the host's real name"
-        );
-        assert_eq!(
-            announced,
-            hostname::get().unwrap().to_string_lossy(),
-            "the announced name is the OS hostname"
-        );
+        let mut failed = Vec::new();
+        for decoy in [None, Some(DECOY)] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "runtime::tests::hello_device_name_is_read_from_the_os_not_the_shell_environment",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1");
+            match decoy {
+                Some(decoy) => child.env("HOSTNAME", decoy),
+                None => child.env_remove("HOSTNAME"),
+            };
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // The filter must have selected exactly this test, or a renamed
+            // test would make the child pass without checking anything.
+            if !output.status.success() || !stdout.contains("1 passed") {
+                failed.push(format!(
+                    "HOSTNAME={decoy:?}: {}\n{stdout}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     /// The prose generation counts in `source`: a count word directly before
@@ -23748,6 +23778,43 @@ mod tests {
         }
     }
 
+    impl Shared {
+        /// A `Shared` for unit tests: no daemon connection or relay, a catalog
+        /// client whose connection file does not exist, and fresh health,
+        /// shutdown and budget state. Tests override the fields they care
+        /// about with struct-update syntax (`Shared { health, ..for_test }`),
+        /// so a new `Shared` field needs a test default here only.
+        pub(crate) fn for_test(
+            keypair: Arc<DeviceKeypair>,
+            profile: Profile,
+            store: Arc<FedStore>,
+            root: &Path,
+        ) -> Self {
+            Self {
+                keypair,
+                profile,
+                store,
+                roster: RosterAuthority::new(),
+                local_membership: LocalMembershipAuthority::new(),
+                authority_domains: AuthorityDomains::ready_for_test(),
+                catalog: CatalogClient::new(&root.join("missing-connection.json")),
+                catalog_tx: new_catalog_watch(),
+                active_peers: Default::default(),
+                catalog_hub_wake: Default::default(),
+                dispatch: ConsumerDispatchShared::disconnected(),
+                relay_control: None,
+                connection_file: root.join("missing-connection.json"),
+                own_module_id: "fed-test".to_string(),
+                health: Arc::new(HealthState::default()),
+                probe_watch: ProbeWatch::default(),
+                shutdown: CancellationToken::new(),
+                catalog_credit_pool: new_catalog_credit_pool(),
+                catalog_parse_permits: new_catalog_parse_permits(),
+                startup_buffer_budget: new_startup_buffer_budget(),
+            }
+        }
+    }
+
     fn catalog_test_shared(
         label: &str,
         results: Vec<ScriptedCatalogResult>,
@@ -23763,30 +23830,13 @@ mod tests {
         )
         .unwrap();
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
-        let health = Arc::new(HealthState::default());
         (
             root.clone(),
             Arc::new(Shared {
-                keypair,
-                profile,
-                store,
-                roster: RosterAuthority::new(),
-                local_membership: LocalMembershipAuthority::new(),
-                authority_domains: AuthorityDomains::ready_for_test(),
                 catalog: CatalogClient::scripted(results),
-                catalog_tx: new_catalog_watch(),
-                active_peers: Default::default(),
-                catalog_hub_wake: Default::default(),
-                dispatch: ConsumerDispatchShared::disconnected(),
-                relay_control: None,
                 connection_file: root.join("unused-connection.json"),
                 own_module_id: "fed-catalog-hub-test".to_string(),
-                health,
-                probe_watch: ProbeWatch::default(),
-                shutdown: CancellationToken::new(),
-                catalog_credit_pool: new_catalog_credit_pool(),
-                catalog_parse_permits: new_catalog_parse_permits(),
-                startup_buffer_budget: new_startup_buffer_budget(),
+                ..Shared::for_test(keypair, profile, store, &root)
             }),
         )
     }
@@ -24886,26 +24936,11 @@ mod tests {
             self.admission.state.lock().unwrap().static_expose = peer.expose.clone().into();
             let dispatch = ConsumerDispatchShared::disconnected();
             let shared = Arc::new(Shared {
-                keypair: own_keypair,
-                profile,
-                store: Arc::clone(&self.store),
-                roster: RosterAuthority::new(),
-                local_membership: LocalMembershipAuthority::new(),
-                authority_domains: AuthorityDomains::ready_for_test(),
                 catalog,
-                catalog_tx: new_catalog_watch(),
-                active_peers: Default::default(),
-                catalog_hub_wake: Default::default(),
                 dispatch: Arc::clone(&dispatch),
-                relay_control: None,
-                connection_file: self.root.join("missing-connection.json"),
-                own_module_id: "fed-test".to_string(),
                 health: Arc::clone(&self.health),
-                probe_watch: ProbeWatch::default(),
-                shutdown: CancellationToken::new(),
                 catalog_credit_pool: self.catalog_credit_pool.clone(),
-                catalog_parse_permits: new_catalog_parse_permits(),
-                startup_buffer_budget: new_startup_buffer_budget(),
+                ..Shared::for_test(own_keypair, profile, Arc::clone(&self.store), &self.root)
             });
             let (_accepted_tx, accepted_rx) = mpsc::channel(1);
             let (_control_tx, control_rx) = mpsc::channel(1);
@@ -25396,10 +25431,41 @@ mod tests {
             })
         }
 
+        /// End the harness explicitly. Dropping it does the same; this name
+        /// only marks the end of a test's use of the harness.
         fn cleanup(self) {
-            self.driver_task.abort();
-            std::fs::remove_dir_all(&self.root).ok();
+            drop(self);
         }
+    }
+
+    /// Teardown runs on drop so that a test which forgets to call `cleanup`
+    /// (or returns early) still stops the session driver and removes its
+    /// store directory. A panicking test keeps the directory so the store
+    /// can be inspected after the failure.
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.driver_task.abort();
+            if !std::thread::panicking() {
+                std::fs::remove_dir_all(&self.root).ok();
+            }
+        }
+    }
+
+    /// A test that never calls `cleanup` must not leak its store directory.
+    #[tokio::test]
+    async fn dropped_harness_removes_its_store_directory() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let root = harness.root.clone();
+        assert!(
+            root.is_dir(),
+            "the harness store directory exists while in use"
+        );
+        drop(harness);
+        assert!(
+            !root.exists(),
+            "dropping the harness must remove {}",
+            root.display()
+        );
     }
 
     fn hold_first_call_event(
@@ -26288,11 +26354,23 @@ mod tests {
         assert_eq!(health.snapshot()["audit"]["reason"], "audit_chain_broken");
         assert_eq!(health.snapshot()["audit"]["row_id"], 2);
         let selections = store.audit_prune_target_selection_count();
-        for _ in 0..3 {
+        // A pass that reads the retention snapshot ends by writing the oldest
+        // retained row into health, so a
+        // sentinel there that a pass overwrites marks a finished pass. The
+        // first overwrite may come from a pass already running; the second
+        // comes from a pass that started after the latch, and only such a
+        // pass shows whether the latch holds.
+        for _ in 0..2 {
+            *health.audit_oldest_retained_ms.lock().unwrap() = Some(u64::MAX);
             wake.notify_one();
-            tokio::task::yield_now().await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while *health.audit_oldest_retained_ms.lock().unwrap() == Some(u64::MAX) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("retention stopped running passes after the fault latched");
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             store.audit_prune_target_selection_count(),
             selections,
@@ -28451,26 +28529,9 @@ mod tests {
         let shutdown = CancellationToken::new();
         let health = Arc::new(HealthState::default());
         let shared = Arc::new(Shared {
-            keypair: local_key,
-            profile,
-            store: Arc::clone(&store),
-            roster: RosterAuthority::new(),
-            local_membership: LocalMembershipAuthority::new(),
-            authority_domains: AuthorityDomains::ready_for_test(),
-            catalog: CatalogClient::new(&root.join("missing-connection.json")),
-            catalog_tx: new_catalog_watch(),
-            active_peers: Default::default(),
-            catalog_hub_wake: Default::default(),
-            dispatch: ConsumerDispatchShared::disconnected(),
-            relay_control: None,
-            connection_file: root.join("missing-connection.json"),
-            own_module_id: "fed-test".to_string(),
             health,
-            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
-            catalog_credit_pool: new_catalog_credit_pool(),
-            catalog_parse_permits: new_catalog_parse_permits(),
-            startup_buffer_budget: new_startup_buffer_budget(),
+            ..Shared::for_test(local_key, profile, Arc::clone(&store), &root)
         });
         let router = AcceptRouter::new(Arc::clone(&store));
         let control = RendezvousRuntime::new(shared, router.clone());
@@ -29974,26 +30035,9 @@ mod tests {
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
-            keypair: Arc::clone(&local_key),
-            profile,
-            store: Arc::clone(&store),
-            roster: RosterAuthority::new(),
-            local_membership: LocalMembershipAuthority::new(),
-            authority_domains: AuthorityDomains::ready_for_test(),
-            catalog: CatalogClient::new(&root.join("missing-connection.json")),
-            catalog_tx: new_catalog_watch(),
-            active_peers: Default::default(),
-            catalog_hub_wake: Default::default(),
-            dispatch: ConsumerDispatchShared::disconnected(),
-            relay_control: None,
-            connection_file: root.join("missing-connection.json"),
-            own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
-            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
-            catalog_credit_pool: new_catalog_credit_pool(),
-            catalog_parse_permits: new_catalog_parse_permits(),
-            startup_buffer_budget: new_startup_buffer_budget(),
+            ..Shared::for_test(Arc::clone(&local_key), profile, Arc::clone(&store), &root)
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -31718,26 +31762,9 @@ mod tests {
         health.set_for_peer(peer_public, &peer.name, "awaiting_dial");
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
-            keypair: local_key,
-            profile,
-            store: Arc::clone(&store),
-            roster: RosterAuthority::new(),
-            local_membership: LocalMembershipAuthority::new(),
-            authority_domains: AuthorityDomains::ready_for_test(),
-            catalog: CatalogClient::new(&root.join("missing-connection.json")),
-            catalog_tx: new_catalog_watch(),
-            active_peers: Default::default(),
-            catalog_hub_wake: Default::default(),
-            dispatch: ConsumerDispatchShared::disconnected(),
-            relay_control: None,
-            connection_file: root.join("missing-connection.json"),
-            own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
-            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
-            catalog_credit_pool: new_catalog_credit_pool(),
-            catalog_parse_permits: new_catalog_parse_permits(),
-            startup_buffer_budget: new_startup_buffer_budget(),
+            ..Shared::for_test(local_key, profile, Arc::clone(&store), &root)
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -33148,26 +33175,9 @@ mod tests {
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
-            keypair: Arc::clone(&local_key),
-            profile,
-            store: Arc::clone(&store),
-            roster: RosterAuthority::new(),
-            local_membership: LocalMembershipAuthority::new(),
-            authority_domains: AuthorityDomains::ready_for_test(),
-            catalog: CatalogClient::new(&root.join("missing-connection.json")),
-            catalog_tx: new_catalog_watch(),
-            active_peers: Default::default(),
-            catalog_hub_wake: Default::default(),
-            dispatch: ConsumerDispatchShared::disconnected(),
-            relay_control: None,
-            connection_file: root.join("missing-connection.json"),
-            own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
-            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
-            catalog_credit_pool: new_catalog_credit_pool(),
-            catalog_parse_permits: new_catalog_parse_permits(),
-            startup_buffer_budget: new_startup_buffer_budget(),
+            ..Shared::for_test(Arc::clone(&local_key), profile, Arc::clone(&store), &root)
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -33341,26 +33351,9 @@ mod tests {
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
-            keypair: local_key,
-            profile,
-            store: Arc::clone(&store),
-            roster: RosterAuthority::new(),
-            local_membership: LocalMembershipAuthority::new(),
-            authority_domains: AuthorityDomains::ready_for_test(),
-            catalog: CatalogClient::new(&root.join("missing-connection.json")),
-            catalog_tx: new_catalog_watch(),
-            active_peers: Default::default(),
-            catalog_hub_wake: Default::default(),
-            dispatch: ConsumerDispatchShared::disconnected(),
-            relay_control: None,
-            connection_file: root.join("missing-connection.json"),
-            own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
-            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
-            catalog_credit_pool: new_catalog_credit_pool(),
-            catalog_parse_permits: new_catalog_parse_permits(),
-            startup_buffer_budget: new_startup_buffer_budget(),
+            ..Shared::for_test(local_key, profile, Arc::clone(&store), &root)
         });
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
@@ -40234,8 +40227,14 @@ mod tests {
             .unwrap();
         harness.admission.freeze_provider(generation);
         let started = Instant::now();
+        // The task's drop blocks until `release_tx` fires, which happens only
+        // after this drain returns. So the drain returning at all proves it
+        // gave up at its deadline instead of waiting for the task. The timeout
+        // only turns a broken drain into a named failure; it is not a
+        // measurement, because a loaded machine can stretch any real-clock
+        // bound.
         let drained = tokio::time::timeout(
-            Duration::from_millis(250),
+            Duration::from_secs(30),
             drain_provider_generation(
                 &harness.admission,
                 generation,
@@ -40245,14 +40244,14 @@ mod tests {
             ),
         )
         .await
-        .expect("serve-task termination exceeded the freeze-time drain bound");
+        .expect("serve-task termination waited for the task instead of the freeze-time deadline");
         assert_eq!(
             drained, None,
             "an unacknowledged serve-task abort must exhaust the bounded drain"
         );
         assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "serve-task termination must be governed by the freeze-time deadline"
+            started.elapsed() >= Duration::from_millis(25),
+            "the drain gave up before its graceful deadline"
         );
 
         defer_provider_replacement(Arc::clone(&harness.admission), generation);
@@ -44678,37 +44677,20 @@ mod tests {
         let keypair = Arc::new(DeviceKeypair::generate().expect("generate restart identity"));
         let mut profile_peer = peer_for_tombstone_test(peer);
         profile_peer.expose = vec![read];
+        let profile = Profile {
+            expose_profiles: BTreeMap::new(),
+            device_key_path: root.join("restart-device.key"),
+            listen_addr: None,
+            mdns_advertise: true,
+            wan_port_mapping: true,
+            rendezvous: None,
+            audit_retention_ms: DEFAULT_AUDIT_RETENTION_MS,
+            audit_max_rows: DEFAULT_AUDIT_MAX_ROWS,
+            peers: vec![profile_peer],
+        };
         let shared = Arc::new(Shared {
-            keypair,
-            profile: Profile {
-                expose_profiles: BTreeMap::new(),
-                device_key_path: root.join("restart-device.key"),
-                listen_addr: None,
-                mdns_advertise: true,
-                wan_port_mapping: true,
-                rendezvous: None,
-                audit_retention_ms: DEFAULT_AUDIT_RETENTION_MS,
-                audit_max_rows: DEFAULT_AUDIT_MAX_ROWS,
-                peers: vec![profile_peer],
-            },
-            store: Arc::clone(&store),
-            roster: RosterAuthority::new(),
-            local_membership: LocalMembershipAuthority::new(),
-            authority_domains: AuthorityDomains::ready_for_test(),
-            catalog: CatalogClient::new(&root.join("missing-connection.json")),
-            catalog_tx: new_catalog_watch(),
-            active_peers: Default::default(),
-            catalog_hub_wake: Default::default(),
-            dispatch: ConsumerDispatchShared::disconnected(),
-            relay_control: None,
-            connection_file: root.join("missing-connection.json"),
             own_module_id: "exposure-restart-test".to_string(),
-            health: Arc::new(HealthState::default()),
-            probe_watch: ProbeWatch::default(),
-            shutdown: CancellationToken::new(),
-            catalog_credit_pool: new_catalog_credit_pool(),
-            catalog_parse_permits: new_catalog_parse_permits(),
-            startup_buffer_budget: new_startup_buffer_budget(),
+            ..Shared::for_test(keypair, profile, Arc::clone(&store), &root)
         });
         let (runtimes, _, _) = build_runtimes_with_control(shared);
         let restarted = Arc::clone(&runtimes[0].admission);
@@ -47330,26 +47312,10 @@ mod n1_identity_tests {
             )
             .unwrap();
             let shared = Arc::new(Shared {
-                keypair: Arc::clone(&keypair),
-                profile,
-                store,
-                roster: RosterAuthority::new(),
-                local_membership: LocalMembershipAuthority::new(),
-                authority_domains: AuthorityDomains::ready_for_test(),
                 catalog: CatalogClient::scripted(Vec::new()),
-                catalog_tx: new_catalog_watch(),
-                active_peers: Default::default(),
-                catalog_hub_wake: Default::default(),
-                dispatch: ConsumerDispatchShared::disconnected(),
-                relay_control: None,
                 connection_file: root.join("unused-connection.json"),
                 own_module_id: "fed-n1-identity".to_string(),
-                health: Arc::new(HealthState::default()),
-                probe_watch: ProbeWatch::default(),
-                shutdown: CancellationToken::new(),
-                catalog_credit_pool: new_catalog_credit_pool(),
-                catalog_parse_permits: new_catalog_parse_permits(),
-                startup_buffer_budget: new_startup_buffer_budget(),
+                ..Shared::for_test(Arc::clone(&keypair), profile, store, root)
             });
             let (peers, _router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
             Self {
@@ -47581,6 +47547,7 @@ mod n1_identity_tests {
             remote_endpoint: RemoteEndpoint::Unknown,
         };
         let mut remote_noise = remote_noise.unwrap();
+        let (decided_tx, decided_rx) = tokio::sync::oneshot::channel::<()>();
         let remote_side = async move {
             match remote_hello {
                 RemoteHello::Announce(announce) => Some(
@@ -47597,13 +47564,23 @@ mod n1_identity_tests {
                         .send_all(&mut b, &encode_frame(&header, &[]).unwrap())
                         .await
                         .unwrap();
-                    // Hold the pipe open until the local side has decided.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    // Hold the pipe open until the local side has decided, so
+                    // the decision is about the header and never about the
+                    // pipe closing under it.
+                    let _ = decided_rx.await;
                     None
                 }
             }
         };
-        let (prepared, remote_view) = tokio::join!(manager.prepare_session(raw), remote_side);
+        let local_side = async move {
+            let prepared =
+                tokio::time::timeout(Duration::from_secs(30), manager.prepare_session(raw))
+                    .await
+                    .expect("the local side never decided on the remote hello");
+            let _ = decided_tx.send(());
+            prepared
+        };
+        let (prepared, remote_view) = tokio::join!(local_side, remote_side);
         (prepared.is_some(), remote_view)
     }
 
