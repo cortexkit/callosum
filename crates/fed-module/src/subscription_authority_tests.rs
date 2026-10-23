@@ -110,7 +110,7 @@ async fn opening_exposure_withdrawal_ends_without_another_change() {
 async fn opening_device_class_change_ends_without_another_change() {
     opening_change(
         |fixture| {
-            *fixture.authority.device_class.lock().unwrap() = Some("mac");
+            *fixture.authority.device_class.lock().unwrap() = Some("computer");
         },
         END_REVOKED,
     )
@@ -154,7 +154,7 @@ async fn accepting_watch_keeps_its_bound_device_class() {
         admitted,
     ));
     fixture.routes.wait_requests(1).await;
-    *fixture.authority.device_class.lock().unwrap() = Some("mac");
+    *fixture.authority.device_class.lock().unwrap() = Some("computer");
     gate.add_permits(1);
     tokio::time::timeout(Duration::from_secs(30), dispatch)
         .await
@@ -162,7 +162,7 @@ async fn accepting_watch_keeps_its_bound_device_class() {
         .unwrap();
     assert!(
         !fixture.relay.entries().contains_key(&1),
-        "a watch bound as phone must not adopt mac authority after acceptance"
+        "a watch bound as phone must not adopt computer authority after acceptance"
     );
     fixture.expect_open(1).await;
     assert_eq!(
@@ -192,7 +192,7 @@ async fn idle_watch_route_closes_every_bound_identity_once() {
     // subscribes with one identity must not count as distinct routes.
     assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
     assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
-    identity.lock().unwrap().harness = "fed-mac:peer".to_string();
+    identity.lock().unwrap().harness = "fed-computer:peer".to_string();
     assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
     let identities = routes.opened.lock().unwrap().get(MODULE).unwrap().clone();
     assert_eq!(
@@ -201,7 +201,7 @@ async fn idle_watch_route_closes_every_bound_identity_once() {
         "retain both device-class route identities"
     );
     assert_eq!(identities[0].harness, "fed-phone:peer");
-    assert_eq!(identities[1].harness, "fed-mac:peer");
+    assert_eq!(identities[1].harness, "fed-computer:peer");
     routes.close_route(MODULE).await;
     assert_eq!(dispatch.route_endings(), 2);
     routes.close_route(MODULE).await;

@@ -972,7 +972,7 @@ pub(crate) mod tests {
                     fingerprint: "joined".into(),
                     x25519_pubkey_hex: "11".repeat(32),
                     name: "peer".into(),
-                    platform: "mac".into(),
+                    platform: "macos".into(),
                     issued_at_ms: DecimalString::new("1").unwrap(),
                 }],
                 acked_device_fingerprints: vec!["acked".into()],

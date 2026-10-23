@@ -3979,7 +3979,7 @@ fn spawn_enroll_server(
             // and `set_read_timeout` governs nothing at all -- so the deadline
             // below was decorative on the platform where this actually failed.
             //
-            // That is why the failure was load-sensitive and Mac-only: the test
+            // That is why the failure was load-sensitive and macOS-only: the test
             // spawns the real CLI binary, which must be scheduled and finish its
             // Ed25519/X25519 proof work before its first byte arrives, and under
             // saturation it loses that race. Reproduced at 1 in 8 with the cores

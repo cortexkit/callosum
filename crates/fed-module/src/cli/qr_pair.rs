@@ -362,9 +362,9 @@ mod tests {
     }
 
     #[test]
-    fn qr_options_cannot_mix_ceremonies_or_choose_mac_class() {
+    fn qr_options_cannot_mix_ceremonies_or_choose_computer_class() {
         for args in [
-            vec!["--qr", "--class", "mac", "--expose-profile", "mobile"],
+            vec!["--qr", "--class", "computer", "--expose-profile", "mobile"],
             vec!["--qr", "--device", "phone", "--confirm-code", "code"],
             vec!["--qr", "--class", "phone"],
         ] {

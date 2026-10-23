@@ -281,7 +281,7 @@ fn identity_matches_stamped_peer_harness_for_every_class() {
         None,
         Some(DeviceClass::Phone),
         Some(DeviceClass::Sim),
-        Some(DeviceClass::Mac),
+        Some(DeviceClass::Computer),
     ] {
         fixture.pair(peer_key, class);
         let entry = fixture.store.roster_entry(peer_key).unwrap().unwrap();
@@ -322,7 +322,7 @@ fn pairing_id_changes_on_repair_and_survives_reopen() {
     let third = fixture.devices()[0].pairing_id.clone();
     assert_ne!(third, second);
     fixture.store.roster_delete(peer).unwrap();
-    fixture.pair(peer, Some(DeviceClass::Mac));
+    fixture.pair(peer, Some(DeviceClass::Computer));
     assert_ne!(fixture.devices()[0].pairing_id, third);
 }
 
@@ -379,9 +379,9 @@ async fn each_read_observes_unpair_and_repair_without_a_roster_poll() {
         response(handle_value(Some(&runtime), Some(&caller()), &request()).await),
         json!({"devices": []}),
     );
-    fixture.pair(peer, Some(DeviceClass::Mac));
+    fixture.pair(peer, Some(DeviceClass::Computer));
     let second = response(handle_value(Some(&runtime), Some(&caller()), &request()).await);
-    assert_eq!(second["devices"][0]["class"], "mac");
+    assert_eq!(second["devices"][0]["class"], "computer");
     assert_ne!(
         first["devices"][0]["pairing_id"],
         second["devices"][0]["pairing_id"]
@@ -401,7 +401,7 @@ async fn vectors_match_production() {
     for (byte, class) in [
         (1, Some(DeviceClass::Phone)),
         (2, Some(DeviceClass::Sim)),
-        (3, Some(DeviceClass::Mac)),
+        (3, Some(DeviceClass::Computer)),
         (4, None),
     ] {
         fixture.pair(key(byte), class);

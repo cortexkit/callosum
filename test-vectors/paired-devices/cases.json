@@ -30,7 +30,7 @@
       "reply": {
         "devices": [
           {
-            "class": "mac",
+            "class": "computer",
             "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
             "pairing_id": "11111111-2222-4333-8444-555555555555:3"
           },

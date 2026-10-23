@@ -112,7 +112,7 @@ fn v46_upgrade_preserves_rows_and_matches_fresh_schema() {
     old.migrate("fed", MIGRATIONS).unwrap();
     let upgraded = old
         .with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?, 47);
+            assert_eq!(current_schema_version(conn)?, 48);
             assert_eq!(snapshot(conn), before);
             Ok(index_names(conn))
         })
@@ -161,7 +161,7 @@ fn v46_failure_rolls_back_indexes_and_can_retry() {
     store.migrate("fed", MIGRATIONS).unwrap();
     store
         .with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?, 47);
+            assert_eq!(current_schema_version(conn)?, 48);
             Ok(())
         })
         .unwrap();

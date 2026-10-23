@@ -102,7 +102,7 @@ const CONTROL_HEALTHY_SESSION: Duration = Duration::from_secs(300);
 /// failure loop. Without a healthy-session reset, a connection lost after
 /// hours of healthy service waited as long as the last failure streak left
 /// the backoff, and on a long-running daemon that ratchets to the 60s cap and
-/// stays there, keeping the Mac out of the directory (and unreachable by
+/// stays there, keeping this computer out of the directory (and unreachable by
 /// relay) for about a minute after every network blip.
 fn backoff_after_session(current: Duration, _ended_ok: bool, lasted: Duration) -> Duration {
     if lasted >= CONTROL_HEALTHY_SESSION {

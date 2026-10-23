@@ -97,7 +97,7 @@ fn display_safe_strips_every_invisible_or_disguising_character() {
     }
 
     for visible in [
-        "Alex's Mac é 😀",
+        "Alex's computer é 😀",
         "Ünïcödé",
         "中文电脑",
         "مرحبا",

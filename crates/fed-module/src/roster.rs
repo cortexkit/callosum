@@ -73,7 +73,8 @@ impl OrgMembership {
 pub enum DeviceClass {
     Phone,
     Sim,
-    Mac,
+    /// A paired computer running callosum, on any operating system.
+    Computer,
 }
 
 impl DeviceClass {
@@ -81,7 +82,7 @@ impl DeviceClass {
         match self {
             Self::Phone => "phone",
             Self::Sim => "sim",
-            Self::Mac => "mac",
+            Self::Computer => "computer",
         }
     }
 }

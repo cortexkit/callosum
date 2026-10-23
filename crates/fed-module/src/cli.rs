@@ -530,7 +530,7 @@ fn peer_verification_statuses(
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|mac] [--store <store-path>]]",
+            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|computer] [--store <store-path>]]",
         ));
     };
     let profile_path = Path::new(profile_path);
@@ -550,7 +550,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|mac] [--store <store-path>]])"
+                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|computer] [--store <store-path>]])"
                 )));
             }
         }
@@ -1249,7 +1249,7 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
     let Some(subcommand) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|mac [--store <store-path>]",
+            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|computer [--store <store-path>]",
         ));
     };
     match string_arg(subcommand, "roster subcommand")?.as_str() {
@@ -1308,30 +1308,35 @@ fn format_audit_row(row: &crate::store::AuditEvent) -> String {
 }
 
 fn declared_class(class: &str) -> Result<&str, CliError> {
-    if matches!(class, "phone" | "sim" | "mac") {
-        Ok(class)
-    } else {
-        Err(CliError::usage(format!(
-            "--class {class:?} must be phone, sim or mac"
-        )))
+    match class {
+        "phone" | "sim" | "computer" => Ok(class),
+        // A paired computer's class used to be spelled `mac`. It is refused
+        // rather than accepted as an alias, and the refusal names the new
+        // spelling so an operator following old instructions can correct it.
+        "mac" => Err(CliError::usage(
+            "device class \"mac\" was renamed to \"computer\"; pass computer instead (for example --class computer)",
+        )),
+        _ => Err(CliError::usage(format!(
+            "--class {class:?} must be phone, sim or computer"
+        ))),
     }
 }
 
 fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<String, CliError> {
     let class = class.map(declared_class).transpose()?;
     if peer_id.is_some() {
-        if class.is_some_and(|class| class != "mac") {
+        if class.is_some_and(|class| class != "computer") {
             return Err(CliError::usage(
-                "ceremony v2 requires --class mac; --peer-machine-id cannot pair a phone or sim",
+                "ceremony v2 requires --class computer; --peer-machine-id cannot pair a phone or sim",
             ));
         }
-        Ok("mac".into())
+        Ok("computer".into())
     } else {
         let class = class
             .ok_or_else(|| CliError::usage("ceremony v1 requires --class phone or --class sim"))?;
-        if class == "mac" {
+        if class == "computer" {
             return Err(CliError::usage(
-                "ceremony v1 refuses --class mac; a Mac requires --peer-machine-id (ceremony v2)",
+                "ceremony v1 refuses --class computer; a computer requires --peer-machine-id (ceremony v2)",
             ));
         }
         Ok(class.into())
@@ -1339,7 +1344,7 @@ fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<Str
 }
 
 fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|mac [--store <store-path>] (names require FED_PROFILE; --yes is not allowed)";
+    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|computer [--store <store-path>] (names require FED_PROFILE; --yes is not allowed)";
     if args.len() < 2 {
         return Err(CliError::usage(usage));
     }
@@ -1567,7 +1572,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     if args.is_empty() || args[0].to_string_lossy().starts_with('-') {
         return registry_pair::run(args);
     }
-    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|mac] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
+    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|computer] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(usage));
     };
