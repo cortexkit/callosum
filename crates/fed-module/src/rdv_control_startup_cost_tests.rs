@@ -289,14 +289,14 @@ async fn authenticated_session_retries_pending_candidates_without_a_new_update()
     }
     assert!(!runtime.live_candidates_send_ready(peer));
     let candidates = pending_offer_candidates();
-    let payload = SignedPayload::ConnectAccepted(ConnectAccepted {
-        from: peer.to_hex(),
-        candidates: candidates.clone(),
-        offer_nonce: "ab".repeat(16),
-        server_seq: DecimalString::from(1_u64),
-        issued_at_ms: DecimalString::new("1").unwrap(),
-    });
-    let frames = vec![
+    // An offer rather than an accept: an accept is applied only when it
+    // answers a request this session sent, and a replayed frame cannot know
+    // that request's random nonce. Both park the same pending candidates.
+    let SignedPayload::ConnectOffer(mut offer) = connect_offer(peer, candidates.clone()) else {
+        unreachable!("connect_offer builds an offer")
+    };
+    offer.server_seq = DecimalString::from(2_u64);
+    let signed_text = |payload: SignedPayload| {
         Message::Text(
             serde_json::to_string(&ServerMessage::Signed(
                 SignedEnvelope::sign(payload, &key)
@@ -306,9 +306,17 @@ async fn authenticated_session_retries_pending_candidates_without_a_new_update()
             ))
             .unwrap()
             .into(),
-        ),
+        )
+    };
+    let frames = vec![
+        // The session's barrier snapshot comes first.
+        signed_text(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1_u64),
+            devices: vec![registry_row(peer, Vec::new())],
+        })),
+        signed_text(SignedPayload::ConnectOffer(offer)),
         Message::Text(
-            serde_json::to_string(&signed_tombstone_at_seq(&key, barrier_peer, 2))
+            serde_json::to_string(&signed_tombstone_at_seq(&key, barrier_peer, 3))
                 .unwrap()
                 .into(),
         ),

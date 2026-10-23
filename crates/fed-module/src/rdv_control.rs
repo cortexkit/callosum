@@ -20,10 +20,10 @@ use fed_core::{
         canonical_json, is_global_unicast, parse_epoch_push_jws, parse_server_message,
         parse_signed_payload_value_tolerating_oversized_snapshot_rows, prove_hello_context,
         verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
-        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
-        EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord,
-        MessageError, PrivateSubnet, PublicCandidate, RawSignedEnvelope, Refusal, RegistryRow,
-        RelayOpen, ServerMessage, SignedPayload, TombstoneAck,
+        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedAck,
+        DeviceJoinedReceipt, EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate,
+        LocalTombstoneRecord, MessageError, PrivateSubnet, PublicCandidate, RawSignedEnvelope,
+        Refusal, RegistryRow, RelayOpen, ServerMessage, SignedPayload, TombstoneAck,
     },
 };
 use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
@@ -59,7 +59,16 @@ use crate::{
 #[path = "rdv_control/default_route.rs"]
 mod default_route;
 
-const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// The upgrade is a TCP and TLS handshake plus an HTTP round trip to a cloud
+// edge. On a slow or lossy uplink (tethering, congested Wi-Fi) that can take
+// several seconds, and every timeout costs a backoff step, so the budget is
+// sized for a slow link rather than a good one.
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// After the upgrade the service sends `hello_challenge` at once; the only
+// work in this wait is waking the account's durable object. It gets its own,
+// shorter budget so a server that accepts the socket and stays silent is
+// noticed quickly.
+const CONTROL_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const FED_SERVE_CAPABILITY: &str = "fed-serve";
 
@@ -118,9 +127,20 @@ const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 // republish only matters while a socket is connected.
 const CANDIDATE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
+// Resend timing after a transient candidate_update refusal: the service's
+// `retry_after_ms` when it gives one, otherwise one refresh interval, and
+// never sooner than a second so a zero hint cannot become a tight loop.
+const CANDIDATE_UPDATE_RETRY_DEFAULT: Duration = CANDIDATE_REFRESH_INTERVAL;
+const CANDIDATE_UPDATE_RETRY_FLOOR: Duration = Duration::from_secs(1);
 const PENDING_RELAY_TTL: Duration = Duration::from_secs(60);
 const REQUEST_RETRY_TTL: Duration = Duration::from_secs(60);
 const CONNECT_RETRY_PACE: Duration = Duration::from_millis(6_000);
+// A target answers nothing to a connect_request it will not accept (an
+// unpaired sibling outside its pairing window, or an offline device), so an
+// unanswered request is retried with a growing delay instead of once a minute
+// for the life of the session. The delay is capped so a peer that starts
+// answering is found again within a quarter of an hour.
+const UNANSWERED_REQUEST_BACKOFF_CAP: Duration = Duration::from_secs(15 * 60);
 const MAX_CONNECT_RETRY_PEERS: usize = 50;
 const SERVER_CURSOR_WINDOW: usize = 4096;
 const DETERMINISTIC_REFUSAL_THRESHOLD: usize = 3;
@@ -155,10 +175,14 @@ struct DeviceTokenClaims {
     expires_at_ms: DecimalString,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RequestedConnect {
     sent_at: Instant,
     seq: u64,
+    /// The nonce this request offered. A `connect_accepted` answers exactly
+    /// one request, so an accept carrying another nonce is stale and must not
+    /// replace the peer's fresher candidates.
+    offer_nonce: String,
 }
 
 /// The service expires a candidate 24h after it was observed, so a registry row
@@ -197,7 +221,13 @@ struct SessionState {
     /// At most one capability update attempt per connection, including when the
     /// token already exists or the eight-token limit leaves no room to add it.
     capability_update_checked: bool,
+    /// When to resend the current advertisement after the service refused one
+    /// for a reason that may pass (`rate_limited`, `internal`).
+    candidate_republish_at: Option<Instant>,
     requested: HashMap<PublicKey, RequestedConnect>,
+    /// How many connect_requests in a row each peer has left unanswered in
+    /// this session; it sets the delay before the next retry.
+    unanswered_requests: HashMap<PublicKey, u32>,
     inflight_seq: HashMap<u64, PublicKey>,
     connect_retries: VecDeque<PublicKey>,
     connect_retry_set: HashSet<PublicKey>,
@@ -236,9 +266,8 @@ impl FrameDigest {
 
 #[derive(Debug, Default)]
 struct ServerCursor {
+    /// Unset until the session's registry_snapshot barrier verifies.
     expected_next: Option<u64>,
-    legacy: bool,
-    quarantined: bool,
     seen: HashMap<u64, FrameDigest>,
     seen_order: VecDeque<u64>,
     duplicate_count: u64,
@@ -266,7 +295,9 @@ impl SessionState {
             local_candidates: Vec::new(),
             saw_self_row: false,
             capability_update_checked: false,
+            candidate_republish_at: None,
             requested: HashMap::new(),
+            unanswered_requests: HashMap::new(),
             inflight_seq: HashMap::new(),
             connect_retries: VecDeque::new(),
             connect_retry_set: HashSet::new(),
@@ -280,12 +311,13 @@ impl SessionState {
         }
     }
 
-    fn record_connect_request(&mut self, peer: PublicKey, seq: u64) {
+    fn record_connect_request(&mut self, peer: PublicKey, seq: u64, offer_nonce: String) {
         if let Some(previous) = self.requested.insert(
             peer,
             RequestedConnect {
                 sent_at: Instant::now(),
                 seq,
+                offer_nonce,
             },
         ) {
             self.inflight_seq.remove(&previous.seq);
@@ -340,8 +372,25 @@ impl SessionState {
             if lower_pubkey_initiates(local_pubkey, peer)
                 && self.authoritative_peers.contains(&peer)
             {
-                self.enqueue_connect_retry(peer, now, false);
+                let unanswered = self.unanswered_requests.entry(peer).or_insert(0);
+                *unanswered = unanswered.saturating_add(1);
+                let delay = unanswered_request_retry_delay(*unanswered);
+                let due = now.checked_add(delay).unwrap_or(now);
+                self.enqueue_connect_retry(peer, due, false);
             }
+        }
+    }
+
+    /// The peer answered, or its registry row changed, so the next request is
+    /// worth sending without the delay its earlier silence earned. A retry
+    /// already waiting out that delay is withdrawn so the caller can send at
+    /// once; an outstanding request is left alone.
+    fn forget_unanswered_requests(&mut self, peer: PublicKey) {
+        if self.unanswered_requests.remove(&peer).is_some() && self.connect_retry_set.remove(&peer)
+        {
+            self.connect_retries.retain(|queued| *queued != peer);
+            self.connect_retry_due.remove(&peer);
+            self.recompute_retry_not_before();
         }
     }
 
@@ -377,6 +426,7 @@ impl SessionState {
 
     fn drop_connect_peer(&mut self, peer: PublicKey) {
         self.clear_connect_state(peer);
+        self.unanswered_requests.remove(&peer);
         self.pending_candidates.remove(&peer);
     }
 
@@ -444,49 +494,54 @@ impl SessionState {
         is_snapshot: bool,
         bytes: &[u8],
     ) -> CursorAction {
+        // `epoch_push` is the one dispatched kind outside the server_seq domain
+        // (rdv-wire.md section 4). It neither seeds nor advances the cursor, so
+        // it cannot switch sequence checking off for the frames after it.
         let Some(server_seq) = server_seq else {
-            if self.server_cursor.expected_next.is_none() && !self.server_cursor.legacy {
-                self.server_cursor.legacy = true;
-                tracing::info!(target: "rdv-control",
-                    "rendezvous server did not provide a snapshot barrier; using legacy control sequencing"
-                );
-            }
             return CursorAction::Process;
         };
 
-        if self.server_cursor.legacy {
-            return CursorAction::Process;
-        }
-
-        if self.server_cursor.expected_next.is_none() {
+        let Some(expected) = self.server_cursor.expected_next else {
+            // The first server_seq frame of a session must be the verified
+            // registry_snapshot barrier. Anything else arrived ahead of the
+            // state it depends on, so the session restarts for a fresh barrier
+            // rather than acting on it.
             if !is_snapshot {
-                self.server_cursor.legacy = true;
-                tracing::info!(target: "rdv-control",
-                    "rendezvous session began without a registry_snapshot barrier; using legacy control sequencing"
+                tracing::warn!(target: "rdv-control",
+                    "rendezvous server_seq {} arrived before the registry_snapshot barrier; closing control WS",
+                    server_seq
                 );
-                return CursorAction::Process;
+                return CursorAction::Close;
             }
-            self.server_cursor.quarantined = false;
             self.server_cursor.expected_next = Some(server_seq.saturating_add(1));
             self.remember_server_frame(server_seq, bytes);
             return CursorAction::Process;
+        };
+
+        // An exact redelivery of a frame already acted on is dropped before the
+        // snapshot rule below, so a redelivered snapshot is not applied twice.
+        if server_seq < expected
+            && self.server_cursor.seen.get(&server_seq) == Some(&FrameDigest::from_bytes(bytes))
+        {
+            self.server_cursor.duplicate_count =
+                self.server_cursor.duplicate_count.saturating_add(1);
+            tracing::debug!(target: "rdv-control",
+                "dropping exact duplicate rendezvous server_seq {} (duplicate count {})",
+                server_seq,
+                self.server_cursor.duplicate_count
+            );
+            return CursorAction::Drop;
         }
 
-        // A verified registry snapshot resets gap/quarantine cursor state and
-        // defines the sequence baseline for this connection, even after a gap.
+        // A verified registry snapshot defines the sequence baseline for this
+        // connection, even after a gap.
         if is_snapshot {
-            self.server_cursor.quarantined = false;
             self.server_cursor.expected_next = Some(server_seq.saturating_add(1));
             self.server_cursor.reset_seen();
             self.remember_server_frame(server_seq, bytes);
             return CursorAction::Process;
         }
 
-        if self.server_cursor.quarantined {
-            return CursorAction::Drop;
-        }
-
-        let expected = self.server_cursor.expected_next.expect("cursor seeded");
         if server_seq == expected {
             self.server_cursor.expected_next = Some(expected.saturating_add(1));
             self.remember_server_frame(server_seq, bytes);
@@ -496,30 +551,23 @@ impl SessionState {
         if server_seq < expected {
             self.server_cursor.duplicate_count =
                 self.server_cursor.duplicate_count.saturating_add(1);
-            if let Some(previous) = self.server_cursor.seen.get(&server_seq) {
-                if *previous != FrameDigest::from_bytes(bytes) {
-                    tracing::error!(target: "rdv-control",
-                        "rendezvous server_seq {} carried different bytes on a repeated frame; closing control WS",
-                        server_seq
-                    );
-                    return CursorAction::Close;
-                }
-                tracing::debug!(target: "rdv-control",
-                    "dropping exact duplicate rendezvous server_seq {} (duplicate count {})",
-                    server_seq,
-                    self.server_cursor.duplicate_count
+            if self.server_cursor.seen.contains_key(&server_seq) {
+                tracing::error!(target: "rdv-control",
+                    "rendezvous server_seq {} carried different bytes on a repeated frame; closing control WS",
+                    server_seq
                 );
-            } else {
-                tracing::debug!(target: "rdv-control",
-                    "dropping regressed rendezvous server_seq {} (duplicate count {})",
-                    server_seq,
-                    self.server_cursor.duplicate_count
-                );
+                return CursorAction::Close;
             }
+            tracing::debug!(target: "rdv-control",
+                "dropping regressed rendezvous server_seq {} (duplicate count {})",
+                server_seq,
+                self.server_cursor.duplicate_count
+            );
             return CursorAction::Drop;
         }
 
-        self.server_cursor.quarantined = true;
+        // Closing ends the session, so no frame past the gap is ever acted on;
+        // the reconnect's barrier snapshot is the recovery.
         tracing::warn!(target: "rdv-control",
             "rendezvous server_seq gap: expected {}, received {}; closing control WS",
             expected,
@@ -625,57 +673,49 @@ impl PendingRelayGrants {
         Ok(())
     }
 
-    fn grant<F>(
-        &mut self,
-        mut ticket: RelayGrantTicket,
-        of_seq: Option<&str>,
-        mut capture_receipt: F,
-    ) -> Option<RelayGrantTicket>
-    where
-        F: FnMut(&mut RelayGrantTicket),
-    {
+    /// Decides where a relay_grant goes. Only the opener's copy carries
+    /// `of_seq` (rdv-wire.md section 6.6); the target side's copy omits it by
+    /// design and answers no relay_open of ours, so it is never matched to a
+    /// pending open, even one for the same peer.
+    fn route(&mut self, ticket: RelayGrantTicket, of_seq: Option<&str>) -> GrantRoute {
         // An event that logs only on failure cannot distinguish "did not happen" from "happened and succeeded": both read as silence, and the silence looks like evidence.
         self.prune_expired();
-        let seq = if let Some(of_seq) = of_seq {
-            let Some((stored_peer, _, _)) = self.by_seq.get(of_seq) else {
-                let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
-                    .map(|p| p.fingerprint())
-                    .unwrap_or_else(|_| "<unparseable>".to_string());
-                tracing::info!(target: "rdv-control",
-                    "relay_grant discarded as stale for peer {grant_peer} answering relay_open seq {of_seq}"
-                );
-                return None;
-            };
-            let Ok(grant_peer) = PublicKey::from_hex(&ticket.grant.peer) else {
-                return None;
-            };
-            if grant_peer != *stored_peer {
-                tracing::info!(target: "rdv-control",
-                    "relay_grant discarded for relay_open seq {of_seq}: grant peer {} does not match pending peer {}",
-                    grant_peer.fingerprint(),
-                    stored_peer.fingerprint()
-                );
-                return None;
+        let Some(of_seq) = of_seq else {
+            if PublicKey::from_hex(&ticket.grant.peer).is_err() {
+                return GrantRoute::Discarded;
             }
-            of_seq.to_string()
-        } else {
-            let Ok(peer) = PublicKey::from_hex(&ticket.grant.peer) else {
-                return None;
-            };
-            let Some(seq) = self.by_peer.get(&peer).cloned() else {
-                return Some(ticket);
-            };
-            seq
+            return GrantRoute::Unsolicited(ticket);
         };
-        let (peer, response, _) = self.by_seq.remove(&seq)?;
+        let Some((stored_peer, _, _)) = self.by_seq.get(of_seq) else {
+            let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
+                .map(|p| p.fingerprint())
+                .unwrap_or_else(|_| "<unparseable>".to_string());
+            tracing::info!(target: "rdv-control",
+                "relay_grant discarded as stale for peer {grant_peer} answering relay_open seq {of_seq}"
+            );
+            return GrantRoute::Discarded;
+        };
+        let Ok(grant_peer) = PublicKey::from_hex(&ticket.grant.peer) else {
+            return GrantRoute::Discarded;
+        };
+        if grant_peer != *stored_peer {
+            tracing::info!(target: "rdv-control",
+                "relay_grant discarded for relay_open seq {of_seq}: grant peer {} does not match pending peer {}",
+                grant_peer.fingerprint(),
+                stored_peer.fingerprint()
+            );
+            return GrantRoute::Discarded;
+        }
+        let Some((peer, response, _)) = self.by_seq.remove(of_seq) else {
+            return GrantRoute::Discarded;
+        };
         self.by_peer.remove(&peer);
-        capture_receipt(&mut ticket);
-        let _ = response.send(Ok(ticket));
-        tracing::info!(target: "rdv-control",
-            "relay_grant routed to waiter for peer {} answering relay_open seq {seq}",
-            peer.fingerprint()
-        );
-        None
+        GrantRoute::Waiter(GrantWaiter {
+            seq: of_seq.to_string(),
+            peer,
+            response,
+            ticket,
+        })
     }
 
     fn refusal(&mut self, refusal: &Refusal) -> bool {
@@ -705,6 +745,79 @@ impl Drop for PendingRelayGrants {
     }
 }
 
+/// A grant that answers one of this device's pending relay_opens.
+struct GrantWaiter {
+    seq: String,
+    peer: PublicKey,
+    response: tokio::sync::oneshot::Sender<Result<RelayGrantTicket, RelayControlError>>,
+    ticket: RelayGrantTicket,
+}
+
+impl GrantWaiter {
+    fn deliver(self) {
+        let _ = self.response.send(Ok(self.ticket));
+        tracing::info!(target: "rdv-control",
+            "relay_grant routed to waiter for peer {} answering relay_open seq {}",
+            self.peer.fingerprint(),
+            self.seq
+        );
+    }
+}
+
+enum GrantRoute {
+    Waiter(GrantWaiter),
+    /// The target side's copy, redeemed through the runtime.
+    Unsolicited(RelayGrantTicket),
+    Discarded,
+}
+
+/// Routes a relay_grant and returns it when it is the target side's
+/// unsolicited copy. Only the attempt-receipt write runs on the blocking pool:
+/// the waiter map stays with the session, so a failed write can cost at most
+/// the one grant it was writing for, never the other pending opens.
+async fn route_relay_grant<C>(
+    pending: &mut PendingRelayGrants,
+    ticket: RelayGrantTicket,
+    of_seq: Option<&str>,
+    capture_receipt: C,
+) -> Result<Option<RelayGrantTicket>, ControlError>
+where
+    C: FnOnce(&mut RelayGrantTicket) + Send + 'static,
+{
+    let GrantWaiter {
+        seq,
+        peer,
+        response,
+        ticket,
+    } = match pending.route(ticket, of_seq) {
+        GrantRoute::Waiter(waiter) => waiter,
+        GrantRoute::Unsolicited(ticket) => return Ok(Some(ticket)),
+        GrantRoute::Discarded => return Ok(None),
+    };
+    match blocking_control_unit(move || {
+        let mut ticket = ticket;
+        capture_receipt(&mut ticket);
+        ticket
+    })
+    .await
+    {
+        Ok(ticket) => {
+            GrantWaiter {
+                seq,
+                peer,
+                response,
+                ticket,
+            }
+            .deliver();
+            Ok(None)
+        }
+        Err(error) => {
+            let _ = response.send(Err(RelayControlError::Disconnected));
+            Err(error)
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ControlError {
     /// The local credential file or the token in it cannot be used. Retrying
@@ -719,7 +832,6 @@ enum ControlError {
     RegistryDeltaNotDurable,
     RosterResyncNotDurable,
     SequenceViolation,
-    ResyncRequired,
     ControlWriteTimeout,
     ControlPongStale,
     CandidateUpdateRefused(String),
@@ -840,7 +952,6 @@ impl fmt::Display for ControlError {
             Self::SequenceViolation => {
                 write!(f, "rendezvous server sequence requires a fresh barrier")
             }
-            Self::ResyncRequired => write!(f, "rendezvous requested a fresh registry snapshot"),
             Self::ControlWriteTimeout => {
                 write!(f, "rendezvous control websocket write timed out")
             }
@@ -1027,12 +1138,13 @@ where
 {
     let seq = state.next_seq()?;
     let seq_number = state.seq;
+    let offer_nonce = mint_offer_nonce();
     let request = ClientMessage::ConnectRequest(ConnectRequest {
         seq,
         to: peer.to_hex(),
-        offer_nonce: mint_offer_nonce(),
+        offer_nonce: offer_nonce.clone(),
     });
-    state.record_connect_request(peer, seq_number);
+    state.record_connect_request(peer, seq_number, offer_nonce);
     if let Err(error) = send_client_message(ws, &request).await {
         state.clear_requested_seq(seq_number);
         return Err(error);
@@ -1129,19 +1241,13 @@ async fn run_control_session_with_health(
         .await
         .map_err(|_| ControlError::Protocol("connect timeout".to_string()))?
         .map_err(control_connect_error)?;
-    let protocol_ok = response
-        .headers()
-        .get(SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').any(|p| p.trim() == RDV_SUBPROTOCOL))
-        .unwrap_or(false);
-    if !protocol_ok {
+    if !negotiated_rdv_subprotocol(response.headers().get(SEC_WEBSOCKET_PROTOCOL)) {
         return Err(ControlError::Protocol(
             "rendezvous server did not negotiate rdv-v1".to_string(),
         ));
     }
 
-    let challenge = tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, async {
+    let challenge = tokio::time::timeout(CONTROL_CHALLENGE_TIMEOUT, async {
         loop {
             let first = ws
                 .next()
@@ -1186,6 +1292,16 @@ async fn run_control_session_with_health(
         healthy_since,
     )
     .await
+}
+
+/// rdv-wire.md requires the upgrade to select exactly one subprotocol the
+/// client offered. This client offers only `rdv-v1`, so any other answer,
+/// including a list that merely contains it, is a server speaking something
+/// else.
+fn negotiated_rdv_subprotocol(
+    header: Option<&tokio_tungstenite::tungstenite::http::HeaderValue>,
+) -> bool {
+    header.is_some_and(|value| value.as_bytes() == RDV_SUBPROTOCOL.as_bytes())
 }
 
 struct ControlSocketLiveness {
@@ -1294,15 +1410,27 @@ where
         let mut liveness = ControlSocketLiveness::new();
         let mut candidate_retry = tokio::time::interval(Duration::from_secs(1));
         candidate_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The advertiser closes its channel only by dying. Reconnecting cannot
+        // revive it, and ending the session would also stop tombstones and
+        // signaling, so the session keeps running and goes on republishing the
+        // last advertisement it received.
+        let mut candidate_producer_open = true;
         loop {
             tokio::select! {
                 () = shared.shutdown.cancelled() => return Ok(()),
                 _ = candidate_retry.tick(), if !state.pending_candidates.is_empty() => {
                     retry_pending_candidates(ws, shared, runtime, &mut state).await?;
                 }
-                changed = candidate_updates.changed() => {
+                changed = candidate_updates.changed(), if candidate_producer_open => {
                     if changed.is_err() {
-                        return Err(ControlError::Protocol("local candidate producer closed".into()));
+                        candidate_producer_open = false;
+                        tracing::error!(target: "rdv-control",
+                            "local candidate advertiser stopped; keeping the last advertisement until the daemon restarts"
+                        );
+                        shared
+                            .health
+                            .set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
+                        continue;
                     }
                     let candidates = candidate_updates.borrow_and_update().clone();
                     let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
@@ -1313,8 +1441,14 @@ where
                     );
                 }
                 // Re-send the last settled advertisement so a stable address set
-                // cannot expire out of discovery while this socket stays up.
-                _ = sleep_until(next_candidate_keepalive) => {
+                // cannot expire out of discovery while this socket stays up, and
+                // sooner when the service asked for a retry after a transient
+                // refusal.
+                _ = sleep_until(
+                    state
+                        .candidate_republish_at
+                        .map_or(next_candidate_keepalive, |at| at.min(next_candidate_keepalive)),
+                ) => {
                     let candidates = candidate_updates.borrow().clone();
                     let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
                     next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
@@ -1323,7 +1457,7 @@ where
                         advertised
                     );
                 }
-                _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
+                _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() => {
                     pending_relay.prune_expired();
                     drain_ack_outbox(ws, shared, &mut state).await?;
                 }
@@ -1422,9 +1556,28 @@ where
         }
         message => message_bytes(message)?,
     };
-    let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
+    let server = match parse_server_message(&bytes) {
+        Ok(server) => server,
+        // The AccountDO answers a text `ping` with a text `pong` at the
+        // WebSocket layer, outside its dispatcher, so the reply carries no
+        // server_seq and can arrive at any moment, even before the barrier.
+        // It is not a control message: it never reaches the cursor.
+        Err(_) if is_unsequenced_pong(&bytes) => return Ok(true),
+        Err(error) => return Err(ControlError::Message(error)),
+    };
     handle_server_message(ws, context, state, pending_relay, server, &bytes).await?;
     Ok(true)
+}
+
+/// Whether a data frame is the service's WebSocket-layer `pong`, sent either
+/// as the bare text `pong` or as a JSON object of type `pong`.
+fn is_unsequenced_pong(bytes: &[u8]) -> bool {
+    if bytes.trim_ascii() == b"pong" {
+        return true;
+    }
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .is_some_and(|value| value.get("type").and_then(Value::as_str) == Some("pong"))
 }
 
 struct ControlSessionContext<'a> {
@@ -1449,18 +1602,9 @@ fn parse_control_signed_payload(value: Value) -> Result<ParsedSignedPayload, Mes
     )
 }
 
-#[cfg(test)]
-fn parse_strict_signed_payload(value: Value) -> Result<ParsedSignedPayload, MessageError> {
-    fed_core::rdv::message::parse_signed_payload_value(value).map(|payload| ParsedSignedPayload {
-        payload,
-        dropped_registry_rows: Vec::new(),
-    })
-}
-
 struct AuthenticatedSignedPayload {
     payload: SignedPayload,
     dropped_registry_rows: Vec<RegistryRow>,
-    join_event_id: Option<String>,
     is_snapshot: bool,
 }
 
@@ -1477,17 +1621,22 @@ where
     // Authentication must precede cursor mutation and typed payload parsing.
     verify_signed_payload(pin, &raw.key_id, &raw.payload, &raw.sig_hex)?;
     let server_seq = signed_server_seq(&raw.payload)?;
-    let payload_type = raw.payload.get("type").and_then(Value::as_str);
-    let is_snapshot = payload_type.is_some_and(|kind| kind == "registry_snapshot");
+    let is_snapshot = raw.payload.get("type").and_then(Value::as_str) == Some("registry_snapshot");
     match state.observe_server_frame(server_seq, is_snapshot, bytes) {
         CursorAction::Process => {}
         CursorAction::Drop => return Ok(None),
         CursorAction::Close => return Err(ControlError::SequenceViolation),
     }
-    let join_event_id = (payload_type == Some("device_joined"))
-        .then(|| raw.payload.get("join_event_id").and_then(Value::as_str))
-        .flatten()
-        .map(str::to_owned);
+    if is_device_joined_without_event_id(&raw.payload) {
+        // Backlog replay sends stored payloads verbatim, and rows stored
+        // before join_event_id existed lack it. Refusing the frame would close
+        // the session, and the reconnect would replay the same row and close
+        // again, forever. Without an id the notice can be neither stored nor
+        // acknowledged, so this one frame is dropped; its sequence slot is
+        // consumed, so the frames after it are processed normally.
+        warn_device_joined_without_event_id(&raw.payload);
+        return Ok(None);
+    }
     let ParsedSignedPayload {
         payload,
         dropped_registry_rows,
@@ -1495,9 +1644,47 @@ where
     Ok(Some(AuthenticatedSignedPayload {
         payload,
         dropped_registry_rows,
-        join_event_id,
         is_snapshot,
     }))
+}
+
+fn is_device_joined_without_event_id(payload: &Value) -> bool {
+    payload.get("type").and_then(Value::as_str) == Some("device_joined")
+        && payload
+            .get("join_event_id")
+            .and_then(Value::as_str)
+            .is_none()
+}
+
+/// Devices already warned about, so a notice replayed on every reconnect
+/// logs once per device for the life of the process. Bounded because the
+/// key comes from the frame; past the bound the warning is no longer logged.
+static WARNED_JOINS_WITHOUT_EVENT_ID: LazyLock<std::sync::Mutex<HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+const WARNED_JOINS_WITHOUT_EVENT_ID_LIMIT: usize = 1024;
+
+fn warn_device_joined_without_event_id(payload: &Value) {
+    let device = payload.get("device");
+    let field = |name: &str| {
+        device
+            .and_then(|device| device.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or("<missing>")
+            .to_string()
+    };
+    let pubkey = field("x25519_pubkey_hex");
+    let first = {
+        let mut warned = WARNED_JOINS_WITHOUT_EVENT_ID
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        warned.len() < WARNED_JOINS_WITHOUT_EVENT_ID_LIMIT && warned.insert(pubkey.clone())
+    };
+    if first {
+        tracing::warn!(target: "rdv-control",
+            "dropping device_joined for device '{}' ({pubkey}) without join_event_id: it cannot be stored or acknowledged",
+            field("name")
+        );
+    }
 }
 
 fn log_dropped_registry_rows(rows: &[RegistryRow], local_pubkey: PublicKey) {
@@ -1543,7 +1730,6 @@ where
             let AuthenticatedSignedPayload {
                 payload,
                 dropped_registry_rows,
-                join_event_id,
                 is_snapshot,
             } = authenticated;
             log_dropped_registry_rows(&dropped_registry_rows, context.shared.keypair.public());
@@ -1566,15 +1752,7 @@ where
                 }
                 _ => None,
             };
-            handle_signed_payload(
-                ws,
-                context.shared,
-                context.runtime,
-                state,
-                payload,
-                join_event_id.as_deref(),
-            )
-            .await?;
+            handle_signed_payload(ws, context.shared, context.runtime, state, payload).await?;
             if let Some(capabilities) = self_row_capabilities {
                 // Callosum stores no copy of its own registry row, so this one
                 // line per connection is the operator's only view of what the
@@ -1587,6 +1765,7 @@ where
                     &capabilities,
                     &context.config.control_url,
                     &context.credential.device_token,
+                    &context.shared.shutdown,
                 );
             }
             if is_snapshot {
@@ -1595,7 +1774,10 @@ where
         }
         ServerMessage::Refusal(refusal) => {
             match state.observe_server_frame(
-                Some(decimal_u64(refusal.server_seq.as_str())?),
+                Some(decimal_u64(
+                    "refusal server_seq",
+                    refusal.server_seq.as_str(),
+                )?),
                 false,
                 bytes,
             ) {
@@ -1606,7 +1788,7 @@ where
             if pending_relay.refusal(&refusal) {
                 // Relay-open refusals retain their existing one-shot completion path.
             } else if refusal.of_type == "connect_request" {
-                let of_seq = match decimal_u64(refusal.of_seq.as_str()) {
+                let of_seq = match decimal_u64("refusal of_seq", refusal.of_seq.as_str()) {
                     Ok(of_seq) => of_seq,
                     Err(error) => {
                         tracing::warn!(target: "rdv-control",
@@ -1641,13 +1823,34 @@ where
                         refusal.message
                     );
                 }
-            } else if refusal.of_type == "candidate_update"
-                && refusal.code != "rendezvous_unreachable"
-            {
-                return Err(ControlError::CandidateUpdateRefused(format!(
-                    "{}: {}",
-                    refusal.code, refusal.message
-                )));
+            } else if refusal.of_type == "candidate_update" {
+                if !candidate_update_refusal_is_transient(&refusal.code) {
+                    // The rendezvous refuses a candidate_update only with
+                    // `bad_request` (rdv-wire.md section 8.1): the same
+                    // advertisement would be refused again, so the session
+                    // restarts, and repeated refusals mark the rendezvous
+                    // health state `refused`.
+                    return Err(ControlError::CandidateUpdateRefused(format!(
+                        "{}: {}",
+                        refusal.code, refusal.message
+                    )));
+                }
+                let retry_after = refusal
+                    .retry_after_ms
+                    .as_ref()
+                    .and_then(|value| value.parse_u64().ok())
+                    .map(Duration::from_millis)
+                    .unwrap_or(CANDIDATE_UPDATE_RETRY_DEFAULT)
+                    .max(CANDIDATE_UPDATE_RETRY_FLOOR);
+                tracing::warn!(target: "rdv-control",
+                    "rendezvous refused candidate_update seq {} with {}: {}; resending in {:?}",
+                    refusal.of_seq.as_str(),
+                    refusal.code,
+                    refusal.message,
+                    retry_after
+                );
+                let now = Instant::now();
+                state.candidate_republish_at = Some(now.checked_add(retry_after).unwrap_or(now));
             } else {
                 tracing::warn!(target: "rdv-control",
                     "rendezvous refused {} seq {} with {}: {}",
@@ -1657,16 +1860,13 @@ where
                     refusal.message
                 );
             }
-            if refusal.code == "rendezvous_unreachable" {
-                context
-                    .shared
-                    .health
-                    .set_rendezvous(RendezvousHealth::Unreachable);
-            }
         }
         ServerMessage::RelayGrant(grant) => {
             match state.observe_server_frame(
-                Some(decimal_u64(grant.server_seq.as_str())?),
+                Some(decimal_u64(
+                    "relay_grant server_seq",
+                    grant.server_seq.as_str(),
+                )?),
                 false,
                 bytes,
             ) {
@@ -1682,16 +1882,12 @@ where
                 grant,
             );
             let store = Arc::clone(&context.shared.store);
-            let mut pending = std::mem::replace(pending_relay, PendingRelayGrants::new());
-            let (restored_pending, ticket) = blocking_control_unit(move || {
-                let ticket = pending.grant(ticket, of_seq.as_deref(), |ticket| {
+            let unsolicited =
+                route_relay_grant(pending_relay, ticket, of_seq.as_deref(), move |ticket| {
                     crate::runtime::capture_relay_attempt_receipt(&store, ticket);
-                });
-                (pending, ticket)
-            })
-            .await?;
-            *pending_relay = restored_pending;
-            if let Some(ticket) = ticket {
+                })
+                .await?;
+            if let Some(ticket) = unsolicited {
                 context.runtime.apply_relay_grant(ticket).await;
             }
         }
@@ -1709,10 +1905,19 @@ where
     Ok(())
 }
 
-fn decimal_u64(value: &str) -> Result<u64, ControlError> {
-    value.parse::<u64>().map_err(|e| {
-        ControlError::Protocol(format!("invalid rendezvous server_seq '{value}': {e}"))
-    })
+/// The rendezvous refuses a candidate_update only with `bad_request`, which a
+/// resend cannot fix. `rate_limited` and `internal` would pass with time, so
+/// they keep the session and resend instead of reconnecting.
+fn candidate_update_refusal_is_transient(code: &str) -> bool {
+    matches!(code, "rate_limited" | "internal")
+}
+
+/// Parses a decimal sequence number, naming `field` in the error so a bad
+/// value is reported against the field that carried it.
+fn decimal_u64(field: &str, value: &str) -> Result<u64, ControlError> {
+    value
+        .parse::<u64>()
+        .map_err(|e| ControlError::Protocol(format!("invalid rendezvous {field} '{value}': {e}")))
 }
 
 fn signed_server_seq(payload: &Value) -> Result<Option<u64>, ControlError> {
@@ -1722,7 +1927,7 @@ fn signed_server_seq(payload: &Value) -> Result<Option<u64>, ControlError> {
             value
                 .as_str()
                 .ok_or_else(|| ControlError::Protocol("signed server_seq is not a string".into()))
-                .and_then(decimal_u64)
+                .and_then(|value| decimal_u64("signed server_seq", value))
         })
         .transpose()
 }
@@ -1810,12 +2015,11 @@ where
         .await?
         .map_err(|e| ControlError::Protocol(format!("read rendezvous ack outbox: {e}")))?;
     for row in rows {
-        let message = serde_json::json!({
-            "type": "device_joined_ack",
-            "seq": state.next_seq()?,
-            "join_event_id": row.join_event_id,
+        let ack = ClientMessage::DeviceJoinedAck(DeviceJoinedAck {
+            seq: state.next_seq()?,
+            join_event_id: row.join_event_id,
         });
-        send_json_message(ws, &message).await?;
+        send_client_message(ws, &ack).await?;
     }
     Ok(())
 }
@@ -1829,15 +2033,6 @@ where
         .await
         .map_err(|_| ControlError::ControlWriteTimeout)?
         .map_err(|e| ControlError::Protocol(format!("websocket write: {e}")))
-}
-
-async fn send_json_message<W>(ws: &mut W, message: &Value) -> Result<(), ControlError>
-where
-    W: Sink<Message> + Unpin,
-    W::Error: fmt::Display,
-{
-    let text = canonical_json(message).map_err(ControlError::Message)?;
-    write_control_message(ws, Message::Text(text.into())).await
 }
 
 async fn candidate_exchange_allowed(
@@ -2008,6 +2203,7 @@ fn maybe_announce_capabilities(
     current: &[String],
     control_url: &str,
     device_token: &str,
+    shutdown: &tokio_util::sync::CancellationToken,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if state.capability_update_checked {
         return None;
@@ -2035,9 +2231,13 @@ fn maybe_announce_capabilities(
         }
     };
     let device_token = device_token.to_string();
+    let shutdown = shutdown.clone();
 
     // This detached request is deliberately bounded so an HTTP refusal or a
     // stalled endpoint cannot interrupt the authenticated control websocket.
+    // It also stops at daemon shutdown rather than outliving it. A `ws://`
+    // control URL maps to plain `http://` here, which carries the bearer token
+    // in clear; profile validation allows `ws://` only for a loopback host.
     Some(tokio::spawn(async move {
         let client = match reqwest::Client::builder()
             .timeout(CAPABILITIES_UPDATE_TIMEOUT)
@@ -2055,7 +2255,14 @@ fn maybe_announce_capabilities(
             .bearer_auth(device_token)
             .json(&serde_json::json!({"capabilities": capabilities}))
             .send();
-        let response = match tokio::time::timeout(CAPABILITIES_UPDATE_TIMEOUT, request).await {
+        let response = tokio::select! {
+            () = shutdown.cancelled() => {
+                tracing::debug!(target: "rdv-control", "rendezvous capabilities update abandoned at shutdown");
+                return;
+            }
+            response = tokio::time::timeout(CAPABILITIES_UPDATE_TIMEOUT, request) => response,
+        };
+        let response = match response {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 tracing::warn!(target: "rdv-control", "rendezvous capabilities update failed: {error}");
@@ -2089,7 +2296,6 @@ async fn handle_signed_payload<W>(
     runtime: &Arc<RendezvousRuntime>,
     state: &mut SessionState,
     payload: SignedPayload,
-    join_event_id: Option<&str>,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
@@ -2097,7 +2303,8 @@ where
 {
     match payload {
         SignedPayload::RegistrySnapshot(snapshot) => {
-            let server_seq = decimal_u64(snapshot.server_seq.as_str())?;
+            let server_seq =
+                decimal_u64("registry_snapshot server_seq", snapshot.server_seq.as_str())?;
             let dropped = std::mem::take(&mut state.dropped_snapshot_peers);
             if !runtime
                 .apply_registry_snapshot_retaining(
@@ -2146,7 +2353,7 @@ where
             }
         }
         SignedPayload::RegistryDelta(delta) => {
-            let server_seq = decimal_u64(delta.server_seq.as_str())?;
+            let server_seq = decimal_u64("registry_delta server_seq", delta.server_seq.as_str())?;
             let removed = matches!(delta.change, fed_core::rdv::RegistryChange::Removed);
             let peer = PublicKey::from_hex(&delta.device.x25519_pubkey_hex).map_err(|error| {
                 ControlError::Protocol(format!("registry row has invalid public key: {error}"))
@@ -2156,6 +2363,16 @@ where
                     peer,
                     !matches!(delta.change, fed_core::rdv::RegistryChange::Removed),
                 );
+                if matches!(
+                    delta.change,
+                    fed_core::rdv::RegistryChange::Added
+                        | fed_core::rdv::RegistryChange::Updated
+                        | fed_core::rdv::RegistryChange::Online
+                ) {
+                    // The peer is back or changed, so a request it ignored
+                    // earlier may now be answered: ask again without waiting.
+                    state.forget_unanswered_requests(peer);
+                }
             }
             if removed {
                 let store = Arc::clone(&shared.store);
@@ -2199,6 +2416,21 @@ where
             let pubkey = PublicKey::from_hex(&accepted.from).map_err(|e| {
                 ControlError::Protocol(format!("connect_accepted.from is not a public key: {e}"))
             })?;
+            let answers_outstanding_request = state
+                .requested
+                .get(&pubkey)
+                .is_some_and(|requested| requested.offer_nonce == accepted.offer_nonce);
+            if !answers_outstanding_request {
+                // An accept answers one connect_request by its offer nonce. One
+                // for a request this session no longer holds (superseded,
+                // expired, or from an earlier session) carries an older
+                // candidate set than the peer's current one, so it is dropped.
+                tracing::debug!(target: "rdv-control",
+                    "dropping connect_accepted from {} that answers no outstanding connect_request",
+                    pubkey.fingerprint()
+                );
+                return Ok(());
+            }
             let allowed = candidate_exchange_allowed(shared, runtime, pubkey).await;
             if !allowed {
                 // Pairing approval can expire while a connect_request is in
@@ -2207,29 +2439,26 @@ where
                 state.drop_connect_peer(pubkey);
                 return Ok(());
             }
+            state.forget_unanswered_requests(pubkey);
             queue_pending_candidates(state, pubkey, accepted.candidates, None)?;
             flush_pending_candidates(ws, runtime, state, pubkey).await?;
         }
         SignedPayload::DeviceJoined(joined) => {
-            if let Some(join_event_id) = join_event_id {
-                let pubkey =
-                    PublicKey::from_hex(&joined.device.x25519_pubkey_hex).map_err(|e| {
-                        ControlError::Protocol(format!("device_joined has invalid public key: {e}"))
-                    })?;
-                let store = Arc::clone(&shared.store);
-                let join_event_id = join_event_id.to_owned();
-                blocking_control_unit(move || {
-                    store.rdv_insert_join_notice(
-                        &join_event_id,
-                        pubkey,
-                        &joined.device.name,
-                        &joined.device.platform,
-                        joined.issued_at_ms.as_str(),
-                    )
-                })
-                .await?
-                .map_err(|e| ControlError::Protocol(format!("persist device_joined: {e}")))?;
-            }
+            let pubkey = PublicKey::from_hex(&joined.device.x25519_pubkey_hex).map_err(|e| {
+                ControlError::Protocol(format!("device_joined has invalid public key: {e}"))
+            })?;
+            let store = Arc::clone(&shared.store);
+            blocking_control_unit(move || {
+                store.rdv_insert_join_notice(
+                    &joined.join_event_id,
+                    pubkey,
+                    &joined.device.name,
+                    &joined.device.platform,
+                    joined.issued_at_ms.as_str(),
+                )
+            })
+            .await?
+            .map_err(|e| ControlError::Protocol(format!("persist device_joined: {e}")))?;
         }
         SignedPayload::DeviceJoinedReceipt(receipt) => {
             handle_join_receipt(shared, &receipt).await?;
@@ -2262,7 +2491,15 @@ where
             send_client_message(ws, &ack).await?;
         }
         SignedPayload::ResyncRequired(_) => {
-            return Err(ControlError::ResyncRequired);
+            // `resync_required` carries server_seq, and the cursor refuses any
+            // such frame before the session's barrier snapshot, so that snapshot
+            // has already been applied here. It is the resync the service asks
+            // for (rdv-wire.md section 4): peers absent from it were withdrawn
+            // when it was applied. Reconnecting would only fetch the same
+            // snapshot again.
+            tracing::info!(target: "rdv-control",
+                "rendezvous sent resync_required; the barrier snapshot already applied in this session is the resync"
+            );
         }
         SignedPayload::EpochPush(push) => {
             let claims = parse_epoch_push_jws(&push.jws).map_err(|error| {
@@ -2514,6 +2751,8 @@ where
     };
     let advertised = sent.lan_candidates.len() + sent.public_candidates.len();
     send_client_message(ws, &update).await?;
+    // Any advertisement sent supersedes a resend still waiting on a refusal.
+    state.candidate_republish_at = None;
     Ok(advertised)
 }
 
@@ -4053,6 +4292,8 @@ fn candidates_for_ip(
     is_tailnet_interface: bool,
 ) -> (Vec<LanCandidate>, Vec<PublicCandidate>) {
     let addr = SocketAddr::new(ip, port).to_string();
+    // A tailnet CGNAT address goes out as `lan` (rdv-wire.md section 6.5.1):
+    // the rendezvous accepts 100.64.0.0/10 there and refuses it as `public`.
     let lan = if (is_lan_advertisable(ip) || (is_tailnet_interface && is_carrier_grade_nat(ip)))
         && !is_link_local(ip)
     {
@@ -4528,58 +4769,18 @@ fn lower_pubkey_initiates(local: PublicKey, peer: PublicKey) -> bool {
     fed_core::rdv::lower_pubkey_initiates(local, peer)
 }
 
-#[cfg(test)]
-async fn run_control_session(
-    shared: Arc<Shared>,
-    runtime: Arc<RendezvousRuntime>,
-    config: &fed_core::profile::RendezvousConfig,
-    relay_requests: &mut RelayControlReceiver,
-    candidate_updates: &mut watch::Receiver<CandidateSet>,
-) -> Result<(), ControlError> {
-    run_control_session_with_health(
-        shared,
-        runtime,
-        config,
-        relay_requests,
-        candidate_updates,
-        &mut None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-async fn test_authenticated_control_session<W, E>(
-    ws: &mut W,
-    shared: &Arc<Shared>,
-    runtime: &Arc<RendezvousRuntime>,
-    config: &fed_core::profile::RendezvousConfig,
-    credential: &RendezvousCredential,
-    claims: &DeviceTokenClaims,
-    challenge: ChallengeBody,
-    reconnect_generation: u64,
-    relay_requests: &mut RelayControlReceiver,
-    candidate_updates: &mut watch::Receiver<CandidateSet>,
-) -> Result<(), ControlError>
-where
-    W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
-    W::Error: fmt::Display,
-    E: fmt::Display,
-{
-    run_authenticated_control_session(
-        ws,
-        shared,
-        runtime,
-        config,
-        credential,
-        claims,
-        challenge,
-        reconnect_generation,
-        relay_requests,
-        candidate_updates,
-        &mut None,
-    )
-    .await
+/// The delay before retrying a connect_request a peer has now left unanswered
+/// `unanswered` times in a row. The first retry follows the request's expiry
+/// at once, as a single lost offer is common; later ones wait twice as long
+/// each time, up to the cap.
+fn unanswered_request_retry_delay(unanswered: u32) -> Duration {
+    if unanswered <= 1 {
+        return Duration::ZERO;
+    }
+    let doublings = (unanswered - 2).min(16);
+    REQUEST_RETRY_TTL
+        .saturating_mul(1 << doublings)
+        .min(UNANSWERED_REQUEST_BACKOFF_CAP)
 }
 
 // Other modules' tests share this module's mark-based log reader and its one
@@ -4610,6 +4811,96 @@ mod tests {
     // advertisement waits for. Kept in its own file.
     mod startup_cost {
         include!("rdv_control_startup_cost_tests.rs");
+    }
+    // Session sequencing, signaling correlation and refusal handling on the
+    // control socket. Kept in its own file.
+    mod session_protocol {
+        include!("rdv_control_session_protocol_tests.rs");
+    }
+
+    async fn run_control_session(
+        shared: Arc<Shared>,
+        runtime: Arc<RendezvousRuntime>,
+        config: &fed_core::profile::RendezvousConfig,
+        relay_requests: &mut RelayControlReceiver,
+        candidate_updates: &mut watch::Receiver<CandidateSet>,
+    ) -> Result<(), ControlError> {
+        run_control_session_with_health(
+            shared,
+            runtime,
+            config,
+            relay_requests,
+            candidate_updates,
+            &mut None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn test_authenticated_control_session<W, E>(
+        ws: &mut W,
+        shared: &Arc<Shared>,
+        runtime: &Arc<RendezvousRuntime>,
+        config: &fed_core::profile::RendezvousConfig,
+        credential: &RendezvousCredential,
+        claims: &DeviceTokenClaims,
+        challenge: ChallengeBody,
+        reconnect_generation: u64,
+        relay_requests: &mut RelayControlReceiver,
+        candidate_updates: &mut watch::Receiver<CandidateSet>,
+    ) -> Result<(), ControlError>
+    where
+        W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
+        W::Error: fmt::Display,
+        E: fmt::Display,
+    {
+        run_authenticated_control_session(
+            ws,
+            shared,
+            runtime,
+            config,
+            credential,
+            claims,
+            challenge,
+            reconnect_generation,
+            relay_requests,
+            candidate_updates,
+            &mut None,
+        )
+        .await
+    }
+
+    fn parse_strict_signed_payload(value: Value) -> Result<ParsedSignedPayload, MessageError> {
+        fed_core::rdv::message::parse_signed_payload_value(value).map(|payload| {
+            ParsedSignedPayload {
+                payload,
+                dropped_registry_rows: Vec::new(),
+            }
+        })
+    }
+
+    impl PendingRelayGrants {
+        /// Routes a grant and delivers it to its waiter in one synchronous
+        /// step, running `capture_receipt` inline.
+        fn grant<F>(
+            &mut self,
+            ticket: RelayGrantTicket,
+            of_seq: Option<&str>,
+            capture_receipt: F,
+        ) -> Option<RelayGrantTicket>
+        where
+            F: FnOnce(&mut RelayGrantTicket),
+        {
+            match self.route(ticket, of_seq) {
+                GrantRoute::Waiter(mut waiter) => {
+                    capture_receipt(&mut waiter.ticket);
+                    waiter.deliver();
+                    None
+                }
+                GrantRoute::Unsolicited(ticket) => Some(ticket),
+                GrantRoute::Discarded => None,
+            }
+        }
     }
 
     async fn assert_blocking_unit_keeps_heartbeat_running<F, Fut>(run: F)
@@ -4929,6 +5220,7 @@ mod tests {
             &current,
             &format!("ws://{}/v1/ws", base.trim_start_matches("http://")),
             "device-token-test",
+            &CancellationToken::new(),
         )
         .expect("missing fed-serve must schedule a PUT");
         assert!(
@@ -4937,6 +5229,7 @@ mod tests {
                 &current,
                 &format!("ws://{}/v1/ws", base.trim_start_matches("http://")),
                 "device-token-test",
+                &CancellationToken::new(),
             )
             .is_none(),
             "a session must schedule at most one PUT"
@@ -4969,6 +5262,7 @@ mod tests {
             &current,
             "https://control.example/v1/ws",
             "device-token-test",
+            &CancellationToken::new(),
         )
         .is_none());
         assert!(state.capability_update_checked);
@@ -4983,6 +5277,7 @@ mod tests {
             &[],
             &format!("ws://{}/v1/ws", base.trim_start_matches("http://")),
             "device-token-test",
+            &CancellationToken::new(),
         )
         .expect("missing fed-serve must schedule a PUT");
         server.await.unwrap();
@@ -5058,9 +5353,11 @@ mod tests {
     async fn control_4008_and_closed_inputs_preserve_failure_backoff() {
         let (root, shared, runtime) = test_runtime("control-failure-backoff");
         let account_key = AccountSigningKeyPair::from_seed("account-test", [7; 32]);
-        for case in ["4008", "candidates", "relay", "eof"] {
+        // A closed candidate producer no longer ends the session; see
+        // `session_protocol::closed_candidate_producer_keeps_the_session_and_reports_health`.
+        for case in ["4008", "relay", "eof"] {
             let (relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
-            let (candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
+            let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
             let (credential, claims, config, challenge) =
                 authenticated_session_inputs(&shared, &account_key);
             let mut socket = if case == "4008" {
@@ -5075,9 +5372,6 @@ mod tests {
             } else {
                 ScriptedControlSocket::silent()
             };
-            if case == "candidates" {
-                drop(candidate_sender);
-            }
             if case == "relay" {
                 drop(relay_handle);
             }
@@ -6127,6 +6421,29 @@ mod tests {
         .await
     }
 
+    /// Most handler tests start mid-session with a fresh `SessionState`. When
+    /// the first frame delivered is not a registry_snapshot, seed the cursor as
+    /// though this session's barrier had just been applied, so that frame is
+    /// next in sequence instead of arriving ahead of the barrier.
+    fn seed_cursor_before_first_frame(state: &mut SessionState, server: &ServerMessage) {
+        if state.server_cursor.expected_next.is_some() {
+            return;
+        }
+        let server_seq = match server {
+            ServerMessage::Signed(raw)
+                if raw.payload.get("type").and_then(Value::as_str) != Some("registry_snapshot") =>
+            {
+                raw.payload.get("server_seq").and_then(Value::as_str)
+            }
+            ServerMessage::Refusal(refusal) => Some(refusal.server_seq.as_str()),
+            ServerMessage::RelayGrant(grant) => Some(grant.server_seq.as_str()),
+            _ => None,
+        };
+        if let Some(server_seq) = server_seq.and_then(|seq| seq.parse::<u64>().ok()) {
+            state.server_cursor.expected_next = Some(server_seq);
+        }
+    }
+
     async fn deliver_server_message(
         runtime: &Arc<RendezvousRuntime>,
         shared: &Arc<Shared>,
@@ -6137,6 +6454,7 @@ mod tests {
     ) -> Result<(), ControlError> {
         let bytes = canonical_json(&wire).unwrap().into_bytes();
         let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
+        seed_cursor_before_first_frame(state, &server);
         let credential = RendezvousCredential {
             device_token: "unused-test-token".to_string(),
             account_signing_key: account_key.pin(),
@@ -6375,7 +6693,7 @@ mod tests {
         sink: &mut RecordingSink,
         payload: SignedPayload,
     ) {
-        handle_signed_payload(sink, shared, runtime, state, payload, None)
+        handle_signed_payload(sink, shared, runtime, state, payload)
             .await
             .unwrap();
     }
@@ -6399,22 +6717,21 @@ mod tests {
     fn authenticated_signed_payload_parses_once_and_carries_join_event_id() {
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [31; 32]);
         let peer = DeviceKeypair::generate().unwrap().public();
-        let mut payload = serde_json::to_value(SignedPayload::DeviceJoined(DeviceJoined {
+        let payload = serde_json::to_value(SignedPayload::DeviceJoined(DeviceJoined {
             server_seq: DecimalString::from(1),
             device: registry_row(peer, Vec::new()),
             issued_at_ms: DecimalString::new("4102444700000").unwrap(),
+            join_event_id: "join-event-parse-once".to_string(),
         }))
         .unwrap();
-        payload.as_object_mut().unwrap().insert(
-            "join_event_id".to_string(),
-            Value::String("join-event-parse-once".to_string()),
-        );
         let (_, bytes) = signed_raw(&account_key, payload);
         let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
             panic!("expected signed device_joined");
         };
         let parse_count = Cell::new(0);
         let mut state = SessionState::new();
+        // As if this session's barrier snapshot had been applied at seq 0.
+        state.server_cursor.expected_next = Some(1);
 
         let authenticated =
             authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
@@ -6425,13 +6742,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(parse_count.get(), 1);
-        assert_eq!(
-            authenticated.join_event_id.as_deref(),
-            Some("join-event-parse-once")
-        );
         assert!(matches!(
             authenticated.payload,
-            SignedPayload::DeviceJoined(_)
+            SignedPayload::DeviceJoined(ref joined) if joined.join_event_id == "join-event-parse-once"
         ));
     }
 
@@ -6544,7 +6857,7 @@ mod tests {
         assert!(matches!(result, Err(ControlError::BadSignature(_))));
         assert_eq!(parse_count.get(), 0);
         assert_eq!(state.server_cursor.expected_next, None);
-        assert!(!state.server_cursor.legacy);
+        assert!(state.server_cursor.seen.is_empty());
     }
 
     #[tokio::test]
@@ -6896,7 +7209,7 @@ mod tests {
             .await
             .unwrap();
         let mut state = SessionState::new();
-        state.record_connect_request(peer, 1);
+        state.record_connect_request(peer, 1, "ab".repeat(16));
         let mut sink = RecordingSink::default();
         deliver_payload(
             &runtime,
@@ -6944,37 +7257,48 @@ mod tests {
         }
         let first = registry_candidate(CandidateKind::Public, Some("203.0.113.8:7841"), 2);
         let latest = registry_candidate(CandidateKind::Public, Some("203.0.113.9:7841"), 3);
-        let frames = [first.clone(), latest.clone()]
-            .into_iter()
-            .enumerate()
-            .map(|(i, candidate)| {
-                let payload = SignedPayload::ConnectAccepted(ConnectAccepted {
-                    from: peer.to_hex(),
-                    candidates: vec![candidate],
-                    offer_nonce: "ab".repeat(16),
-                    server_seq: DecimalString::from(i as u64 + 1),
-                    issued_at_ms: DecimalString::new("1").unwrap(),
-                });
-                Message::Text(
-                    serde_json::to_string(&ServerMessage::Signed(
-                        SignedEnvelope::sign(payload, &key)
-                            .unwrap()
-                            .to_raw()
-                            .unwrap(),
-                    ))
-                    .unwrap()
-                    .into(),
-                )
-            })
-            .chain([
-                Message::Pong(Vec::new().into()),
-                Message::Text(
-                    serde_json::to_string(&signed_tombstone_at_seq(&key, other, 3))
+        let signed_text = |payload: SignedPayload| {
+            Message::Text(
+                serde_json::to_string(&ServerMessage::Signed(
+                    SignedEnvelope::sign(payload, &key)
                         .unwrap()
-                        .into(),
-                ),
-            ])
-            .collect();
+                        .to_raw()
+                        .unwrap(),
+                ))
+                .unwrap()
+                .into(),
+            )
+        };
+        // The session's barrier snapshot comes first, then two offers from the
+        // verified peer. Offers rather than accepts: an accept is applied only
+        // when it answers a request this session sent, and these replayed
+        // frames cannot know that request's random nonce.
+        let barrier = signed_text(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices: vec![registry_row(peer, Vec::new())],
+        }));
+        let frames =
+            std::iter::once(barrier)
+                .chain([first.clone(), latest.clone()].into_iter().enumerate().map(
+                    |(i, candidate)| {
+                        let SignedPayload::ConnectOffer(mut offer) =
+                            connect_offer(peer, vec![candidate])
+                        else {
+                            unreachable!("connect_offer builds an offer")
+                        };
+                        offer.server_seq = DecimalString::from(i as u64 + 2);
+                        signed_text(SignedPayload::ConnectOffer(offer))
+                    },
+                ))
+                .chain([
+                    Message::Pong(Vec::new().into()),
+                    Message::Text(
+                        serde_json::to_string(&signed_tombstone_at_seq(&key, other, 4))
+                            .unwrap()
+                            .into(),
+                    ),
+                ])
+                .collect();
         let task = tokio::spawn({
             let shared = Arc::clone(&shared);
             let runtime = Arc::clone(&runtime);
@@ -7168,13 +7492,18 @@ mod tests {
         shared.store.roster_commit(peer, downgraded).unwrap();
         sink.sent.clear();
         let reads_before_downgrade = shared.store.roster_read_counts();
+        // The next frame of the same session carries the next server_seq.
+        let SignedPayload::ConnectOffer(mut next_offer) = connect_offer(peer, Vec::new()) else {
+            unreachable!("connect_offer builds an offer")
+        };
+        next_offer.server_seq = DecimalString::from(3);
         deliver_signed_value(
             &runtime,
             &shared,
             &account_key,
             &mut state,
             &mut sink,
-            serde_json::to_value(connect_offer(peer, Vec::new())).unwrap(),
+            serde_json::to_value(SignedPayload::ConnectOffer(next_offer)).unwrap(),
         )
         .await
         .unwrap();
@@ -7525,12 +7854,15 @@ mod tests {
             credential: &credential,
             claims: &claims,
         };
+        let message = signed_tombstone(account_key, peer);
+        let mut state = SessionState::new();
+        seed_cursor_before_first_frame(&mut state, &message);
         handle_server_message(
             sink,
             context,
-            &mut SessionState::new(),
+            &mut state,
             &mut PendingRelayGrants::new(),
-            signed_tombstone(account_key, peer),
+            message,
             &[],
         )
         .await
@@ -7601,20 +7933,19 @@ mod tests {
         )
     }
 
-    fn rendezvous_unreachable_frame() -> Message {
-        let refusal = Refusal {
-            server_seq: DecimalString::new("1").unwrap(),
-            of_type: "candidate_update".to_string(),
-            of_seq: DecimalString::new("2").unwrap(),
-            code: "rendezvous_unreachable".to_string(),
-            message: "test refusal".to_string(),
-            retry_after_ms: None,
-        };
-        Message::Text(
-            canonical_json(&ServerMessage::Refusal(refusal))
+    /// A data frame the session processes without ending: this session's
+    /// signed registry_snapshot barrier.
+    fn barrier_snapshot_frame(account_key: &AccountSigningKeyPair) -> Message {
+        let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices: Vec::new(),
+        });
+        server_message_frame(&ServerMessage::Signed(
+            SignedEnvelope::sign(payload, account_key)
                 .unwrap()
-                .into(),
-        )
+                .to_raw()
+                .unwrap(),
+        ))
     }
 
     async fn assert_control_frame_is_skipped(tag: &str, frame: Message) {
@@ -7625,6 +7956,7 @@ mod tests {
             control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
         let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
         let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
+        let data_frame = barrier_snapshot_frame(&account_key);
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_hdr_async(stream, negotiate_rdv_subprotocol)
@@ -7635,11 +7967,10 @@ mod tests {
                 let _ = timeout(std::time::Duration::from_secs(1), ws.next()).await;
             }
             let _ = ws.send(frame).await;
-            let _ = ws.send(rendezvous_unreachable_frame()).await;
+            let _ = ws.send(data_frame).await;
             let _ = timeout(std::time::Duration::from_secs(1), ws.next()).await;
             let _ = ws.send(Message::Close(None)).await;
         });
-
         let result = timeout(
             CONTROL_CONNECT_TIMEOUT * 2,
             run_control_session(
@@ -7655,7 +7986,7 @@ mod tests {
         if let Err(error) = result {
             assert!(
                 matches!(error, ControlError::Protocol(ref message) if message == "websocket closed"),
-                "the server closed only after the refusal data frame: {error:?}"
+                "the server closed only after the barrier data frame: {error:?}"
             );
         }
         server.await.unwrap();
@@ -8018,8 +8349,9 @@ mod tests {
             let _ = timeout(CONTROL_CONNECT_TIMEOUT * 2, ws.next()).await;
         });
 
+        // The challenge wait has its own, shorter budget than the upgrade.
         let error = timeout(
-            CONTROL_CONNECT_TIMEOUT * 2,
+            CONTROL_CHALLENGE_TIMEOUT * 2,
             run_control_session(
                 Arc::clone(&shared),
                 Arc::clone(&runtime),
@@ -8246,9 +8578,9 @@ mod tests {
     async fn slow_progressing_control_write_finishes_before_established_deadline() {
         let mut sink = SlowProgressSink::new();
         let started = Instant::now();
-        send_json_message(
+        write_control_message(
             &mut sink,
-            &serde_json::json!({"type": "candidate_update", "seq": "1"}),
+            Message::Text(r#"{"seq":"1","type":"candidate_update"}"#.into()),
         )
         .await
         .expect("a progressing 20-second write must not be treated as stalled");
@@ -8457,6 +8789,7 @@ mod tests {
                 vec![registry_candidate(CandidateKind::Relay, None, 1)],
             ),
             issued_at_ms: DecimalString::new("4102444700000").unwrap(),
+            join_event_id: "join-event-test".to_string(),
         }))
         .unwrap();
         joined_payload.as_object_mut().unwrap().insert(
@@ -9189,7 +9522,7 @@ mod tests {
         assert_eq!(state.clear_requested_seq(old_seq), Some(peer));
         let newer_seq = old_seq + 1;
         state.seq = newer_seq;
-        state.record_connect_request(peer, newer_seq);
+        state.record_connect_request(peer, newer_seq, mint_offer_nonce());
 
         deliver_server_message(
             &runtime,
@@ -9536,12 +9869,13 @@ mod tests {
 
     #[test]
     fn server_cursor_seeds_only_from_verified_snapshot_barrier() {
+        // A server_seq frame ahead of the barrier is never acted on and does not
+        // seed the cursor; the session restarts for a fresh barrier.
         let mut state = SessionState::new();
         assert_eq!(
-            state.observe_server_frame(Some(9), false, b"legacy"),
-            CursorAction::Process
+            state.observe_server_frame(Some(9), false, b"before-barrier"),
+            CursorAction::Close
         );
-        assert!(state.server_cursor.legacy);
         assert_eq!(state.server_cursor.expected_next, None);
 
         let mut state = SessionState::new();
@@ -9563,9 +9897,11 @@ mod tests {
             state.observe_server_frame(Some(3), false, b"gap"),
             CursorAction::Close
         );
+        // The gap closes the session, so a later frame is never acted on
+        // either: it reads as the same gap.
         assert_eq!(
-            state.observe_server_frame(Some(4), false, b"quarantined"),
-            CursorAction::Drop
+            state.observe_server_frame(Some(4), false, b"after-gap"),
+            CursorAction::Close
         );
         assert_eq!(
             state.observe_server_frame(Some(20), true, b"snapshot-20"),
@@ -10063,13 +10399,11 @@ mod tests {
             state.observe_server_frame(Some(4), false, b"gap"),
             CursorAction::Close
         );
-        assert!(state.server_cursor.quarantined);
 
         assert_eq!(
             state.observe_server_frame(Some(20), true, b"snapshot-20"),
             CursorAction::Process
         );
-        assert!(!state.server_cursor.quarantined);
         assert_eq!(state.server_cursor.expected_next, Some(21));
         assert_eq!(state.server_cursor.seen.len(), 1);
         assert_eq!(state.server_cursor.seen_order.len(), 1);
@@ -10285,7 +10619,6 @@ mod tests {
                 server_seq: DecimalString::from(1),
                 devices: vec![row],
             }),
-            None,
         )
         .await
         .unwrap();
@@ -10394,7 +10727,6 @@ mod tests {
                 server_seq: DecimalString::from(1),
                 devices: vec![missing_generation],
             }),
-            None,
         )
         .await
         .unwrap_err();
@@ -10418,7 +10750,6 @@ mod tests {
                 device: invalid_generation,
                 change: RegistryChange::Updated,
             }),
-            None,
         )
         .await
         .unwrap_err();
@@ -10437,7 +10768,6 @@ mod tests {
                 device: empty_enrollment,
                 change: RegistryChange::Updated,
             }),
-            None,
         )
         .await
         .unwrap_err();

@@ -119,6 +119,7 @@ fn registry_row_key_must_be_64_lowercase_hex_and_not_small_order() {
             server_seq: DecimalString::from(7),
             device,
             issued_at_ms: DecimalString::from(1_700_000_000_000),
+            join_event_id: "01J4K9P5M7Q8R2S3T4V6W1X0YZ".into(),
         });
         let value = serde_json::to_value(payload).unwrap();
         assert_key_case(
