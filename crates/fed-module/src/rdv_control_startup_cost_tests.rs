@@ -64,6 +64,15 @@ async fn session_start_loads_the_credential_off_the_async_worker() {
 async fn expired_credential_wait_loads_the_credential_off_the_async_worker() {
     use crate::rdv_renew::tests::Harness;
     let harness = Harness::new(-1);
+    // The wait asks for a renewal of the rejected token before it looks for a
+    // replacement. A retryable refusal keeps that attempt from succeeding, so
+    // the wait goes on to its own loads.
+    for _ in 0..4 {
+        harness.http.push(Ok(crate::rdv_renew::tests::reply(
+            503,
+            serde_json::json!({"code": "account_check_unavailable"}),
+        )));
+    }
     let before = credential_load_threads(&harness.path).len();
     // Cancelled up front: the wait loads the rejected token, loads again to
     // look for a replacement, finds none, and then observes the shutdown.
