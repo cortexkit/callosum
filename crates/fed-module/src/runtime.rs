@@ -8821,6 +8821,10 @@ enum ActiveEvent {
     AcceptedClosed,
     Control(PeerControl),
     ControlClosed,
+    /// The session task dropped its notice sender. The task's own exit is
+    /// reported separately as `SessionClosed`, so this needs no action; the
+    /// arm that yields it stops being polled once the channel is closed.
+    NoticesClosed,
     Shutdown,
 }
 
@@ -8836,7 +8840,7 @@ async fn wait_active_event(
         _ = admission.wait_for_drain(drain_deadline.unwrap_or_else(tokio::time::Instant::now)), if drain_deadline.is_some() => ActiveEvent::DrainReady,
         notice = active.notices.recv(), if drain_deadline.is_none() && !active.notices.is_closed() => match notice {
             Some(SessionNotice::RekeyDue(at)) => ActiveEvent::RekeyDue(at),
-            None => ActiveEvent::ControlClosed,
+            None => ActiveEvent::NoticesClosed,
         },
         joined = &mut active.task => {
             ActiveEvent::SessionClosed(joined.unwrap_or_else(|e| CloseReason::Transport {
@@ -14735,7 +14739,7 @@ impl ConnectionManager {
                 ActiveEvent::Control(command) => {
                     self.apply_control(command, &mut active, &mut dormant).await;
                 }
-                ActiveEvent::ControlClosed => {}
+                ActiveEvent::ControlClosed | ActiveEvent::NoticesClosed => {}
                 ActiveEvent::Shutdown => {
                     self.close_active_for_shutdown(active, dormant).await;
                     return;
@@ -15330,44 +15334,65 @@ impl ConnectionManager {
             .set_for_peer(self.peer().public_key, &peer_name, "dialing");
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
-        tokio::select! {
-            joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
-                self.finish_preparation(joined.expect("preparation task set was nonempty"))
-                    .map_or(DialAttempt::Retry, |prepared| DialAttempt::Prepared(Box::new(prepared)))
-            }
-            joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
-                self.finish_relay_dial(joined.expect("relay task set was nonempty"))
-                    .map_or(DialAttempt::Retry, |raw| DialAttempt::Connected(Box::new(raw)))
-            }
-            dialed = Self::dial_candidates_with(
-                keypair,
-                Arc::clone(&self.runtime.shared.store),
-                peer_key,
-                peer_name.clone(),
-                &candidates,
-                relay_control,
-                Arc::clone(&self.runtime.admission),
-            ) => {
-                match dialed {
-                    Some(raw) => DialAttempt::Connected(Box::new(raw)),
-                    None => DialAttempt::Backoff,
+        let dial = Self::dial_candidates_with(
+            keypair,
+            Arc::clone(&self.runtime.shared.store),
+            peer_key,
+            peer_name.clone(),
+            &candidates,
+            relay_control,
+            Arc::clone(&self.runtime.admission),
+        );
+        // The dial is created once and polled across loop iterations, as in
+        // the dormant turn. A dial can be seconds into a TCP connect, a Noise
+        // handshake or a relay redemption whose pipe the rendezvous has already
+        // granted; dropping it abandons that work and the next turn starts
+        // again from the first candidate. Events that produce nothing to act
+        // on (an inbound hello that failed, a relay dial that yielded no
+        // connection, a closed channel, a relay grant, which only adds a task
+        // to `relay_dials`) therefore keep the dial running. An event that
+        // yields a connection, or a command that may change what is dialled or
+        // whether dialling is allowed, leaves the loop and drops the dial.
+        tokio::pin!(dial);
+        loop {
+            tokio::select! {
+                joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                    if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                        return DialAttempt::Prepared(Box::new(prepared));
+                    }
                 }
-            }
-            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                match accepted {
-                    Some((stream, noise, remote_endpoint)) => DialAttempt::Connected(Box::new(
-                        RawConnection::accepted_tcp(stream, noise, remote_endpoint),
-                    )),
-                    None => DialAttempt::Retry,
+                joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                    if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                        return DialAttempt::Connected(Box::new(raw));
+                    }
                 }
-            }
-            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                match command {
-                    Some(command) => self.handle_dial_control(command).await,
-                    None => DialAttempt::Retry,
+                dialed = &mut dial => {
+                    return match dialed {
+                        Some(raw) => DialAttempt::Connected(Box::new(raw)),
+                        None => DialAttempt::Backoff,
+                    };
                 }
+                accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                    if let Some((stream, noise, remote_endpoint)) = accepted {
+                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(
+                            stream,
+                            noise,
+                            remote_endpoint,
+                        )));
+                    }
+                }
+                command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                    let Some(command) = command else {
+                        continue;
+                    };
+                    let relay_grant = matches!(command, PeerControl::RelayGrant(_));
+                    let outcome = self.handle_dial_control(command).await;
+                    if !relay_grant || self.withdrawn || !matches!(outcome, DialAttempt::Retry) {
+                        return outcome;
+                    }
+                }
+                () = self.runtime.shared.shutdown.cancelled() => return DialAttempt::Shutdown,
             }
-            () = self.runtime.shared.shutdown.cancelled() => DialAttempt::Shutdown,
         }
     }
 
@@ -16272,7 +16297,7 @@ impl ConnectionManager {
         }
 
         let pending_status = Arc::clone(&self.link.pending_status);
-        let (barrier_tx, startup_barrier) = activation_startup_barrier(recovery, pending_status);
+        let (barrier_tx, startup_barrier) = activation_startup_barrier(pending_status);
 
         let driver_abort = driver_task.abort_handle();
         let session = PeerSession {
@@ -16281,7 +16306,7 @@ impl ConnectionManager {
             negotiated: negotiated.clone(),
             handle: handle.clone(),
             link: Arc::clone(&self.link),
-            startup_barrier,
+            startup_barrier: Some(startup_barrier),
             admission_generation,
             authority_generation,
             local_membership_generation,
@@ -16444,9 +16469,7 @@ impl ConnectionManager {
             driver_abort.abort();
             return None;
         }
-        if let Some(tx) = barrier_tx {
-            let _ = tx.send(());
-        }
+        let _ = barrier_tx.send(());
         self.runtime
             .shared
             .health
@@ -16532,21 +16555,33 @@ impl ConnectionManager {
         let admission = Arc::clone(&self.link.admission);
         #[cfg(test)]
         let before_scan = self.before_final_activation_scan.lock().unwrap().take();
-        tokio::task::spawn_blocking(move || {
+        let scan_peer_fp = peer_fp.clone();
+        let scan = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(hook) = before_scan {
                 hook();
             }
             let _permit = permit;
-            match store.send_log_unsettled_for_peer(&peer_fp) {
-                Ok(rows) if rows.is_empty() && admission.obligations_clear() => {
-                    ReconcileResult::Complete
-                }
-                Ok(_) | Err(_) => ReconcileResult::Incomplete,
-            }
+            store
+                .send_log_unsettled_for_peer(&scan_peer_fp)
+                .map(|rows| rows.is_empty() && admission.obligations_clear())
         })
         .await
-        .expect("recovery activation scan task panicked")
+        .expect("recovery activation scan task panicked");
+        match scan {
+            Ok(true) => ReconcileResult::Complete,
+            Ok(false) => ReconcileResult::Incomplete,
+            Err(error) => {
+                // Activation reports only `fed_recovery_incomplete` to the
+                // peer, so the store error is logged here or nowhere. It is
+                // logged on the calling task, not the blocking thread, so it
+                // keeps the caller's tracing context.
+                tracing::error!(target: "runtime",
+                    "final unsettled send-log scan before activation failed for {peer_fp}: {error}"
+                );
+                ReconcileResult::Incomplete
+            }
+        }
     }
 
     async fn after_session_close(
@@ -17310,26 +17345,28 @@ impl Drop for StartupEventQueue {
     }
 }
 
-/// One established, negotiated session's composition state.
+/// Holds a new session's ordinary frames back until activation finishes:
+/// `done` resolves when activation opens serving admission, and recovery's
+/// status replies that arrive meanwhile are routed through `pending_status`.
 struct StartupBarrier {
     done: oneshot::Receiver<()>,
     pending_status: PendingStatusQueries,
 }
 
 // Even a clean first connection awaits store bookkeeping before serving
-// admission opens. Buffer ordinary frames until that work and activation finish;
-// hello completion alone must not allow calls to hit the still-closed gate.
+// admission opens, so every activation gets a barrier, whatever its recovery
+// mode. Buffer ordinary frames until that work and activation finish; hello
+// completion alone must not allow calls to hit the still-closed gate.
 fn activation_startup_barrier(
-    _recovery: ActivationRecovery,
     pending_status: PendingStatusQueries,
-) -> (Option<oneshot::Sender<()>>, Option<StartupBarrier>) {
+) -> (oneshot::Sender<()>, StartupBarrier) {
     let (tx, rx) = oneshot::channel();
     (
-        Some(tx),
-        Some(StartupBarrier {
+        tx,
+        StartupBarrier {
             done: rx,
             pending_status,
-        }),
+        },
     )
 }
 
@@ -17339,6 +17376,7 @@ enum PeerSessionState {
     Closing,
 }
 
+/// One established, negotiated session's composition state.
 struct PeerSession {
     shared: Arc<Shared>,
     peer: Arc<Peer>,
@@ -17421,13 +17459,20 @@ impl EffectStatusLimiter {
 
     fn admit_at(&mut self, n: usize, now: Instant) -> EffectStatusAdmission {
         self.refill_at(now);
+        // Only a query the bucket can pay for re-arms the busy reply. A list
+        // is charged one token per effect, so re-arming on any refill would
+        // answer an underfunded list `busy` on every attempt and never reach
+        // the drop that follows the first over-rate reply.
+        let affordable = self.tokens >= n as f64;
+        if affordable {
+            self.rate_limited_once = false;
+        }
         if self.outstanding >= EFFECT_STATUS_CONCURRENT_LIMIT {
             return EffectStatusAdmission::Busy;
         }
-        if self.tokens >= n as f64 {
+        if affordable {
             self.tokens -= n as f64;
             self.outstanding += 1;
-            self.rate_limited_once = false;
             return EffectStatusAdmission::Admit;
         }
         if self.rate_limited_once {
@@ -17447,9 +17492,6 @@ impl EffectStatusLimiter {
         self.last_refill = now;
         self.tokens =
             (self.tokens + elapsed * EFFECT_STATUS_RATE_PER_SECOND).min(EFFECT_STATUS_RATE_BURST);
-        if self.tokens >= 1.0 {
-            self.rate_limited_once = false;
-        }
     }
 }
 
@@ -20189,9 +20231,9 @@ async fn drain_provider_generation(
     drain_provider_requests(admission, generation, graceful_deadline, forced_budget).await
 }
 
-/// Wait for accepted handlers and mutation guards to drain. `None` means a
-/// force-cancel request did not reach observable quiescence within the bounded
-/// acknowledgement budget, so the caller must defer fresh-provider exposure.
+/// In the background, wait until every accepted handler and mutation guard of
+/// `generation` has finished, then retire it. If this call retired it, close the
+/// bound session so the next session's catalog replay installs the fresh provider.
 fn defer_provider_replacement(admission: Arc<PeerAdmission>, generation: u64) {
     tokio::spawn(async move {
         admission.wait_provider_fully_quiescent(generation).await;
@@ -20213,8 +20255,12 @@ fn retire_abandoned_provider_without_session_close(admission: Arc<PeerAdmission>
     });
 }
 
-/// Drain independent generations against one grace window and one force-cancel window.
-/// Each result is graceful (`Some(false)`), force-cancelled (`Some(true)`), or unacknowledged.
+/// Drain independent generations against one grace window and one force-cancel window,
+/// waiting for each generation's accepted handlers and mutation guards to finish.
+/// Each result is graceful (`Some(false)`), force-cancelled (`Some(true)`), or
+/// unacknowledged (`None`): the force-cancel request did not reach observable
+/// quiescence within the bounded acknowledgement budget, so the caller must defer
+/// fresh-provider exposure.
 async fn drain_provider_requests_batch(
     admission: &Arc<PeerAdmission>,
     generations: &[u64],
@@ -21836,6 +21882,9 @@ mod tests {
     }
     mod dial_planning_churn {
         include!("dial_planning_churn_tests.rs");
+    }
+    mod peer_manager {
+        include!("peer_manager_tests.rs");
     }
     use std::{
         collections::VecDeque,
@@ -29537,6 +29586,7 @@ mod tests {
             ActiveEvent::AcceptedClosed => panic!("accepted channel closed after bye"),
             ActiveEvent::Control(_) => panic!("control command received after bye"),
             ActiveEvent::ControlClosed => panic!("control channel closed after bye"),
+            ActiveEvent::NoticesClosed => panic!("session notice channel closed after bye"),
             ActiveEvent::Shutdown => panic!("shutdown won after bye"),
             ActiveEvent::RelayDialFinished(_) | ActiveEvent::Prepared(_) => {
                 panic!("standalone active wait cannot receive manager tasks")

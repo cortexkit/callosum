@@ -49,15 +49,18 @@ fn list_limiter_debits_atomically_and_keeps_saturation_separate() {
         EffectStatusAdmission::Busy
     ));
     assert_eq!(limiter.tokens, 0.5);
+    // A list the bucket cannot pay for follows the same busy-then-drop policy
+    // as a single query, even though the bucket holds more than one token.
     limiter.tokens = 31.0;
+    limiter.rate_limited_once = false;
     assert!(matches!(
         limiter.admit_at(32, now),
         EffectStatusAdmission::Busy
     ));
-    assert!(matches!(
-        limiter.admit_at(32, now),
-        EffectStatusAdmission::Busy
-    ));
+    assert!(
+        matches!(limiter.admit_at(32, now), EffectStatusAdmission::Drop),
+        "a list the bucket cannot pay for must not re-arm the busy reply"
+    );
     assert_eq!(limiter.tokens, 31.0);
     limiter.outstanding = 16;
     limiter.rate_limited_once = false;

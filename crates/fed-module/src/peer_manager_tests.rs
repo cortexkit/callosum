@@ -1,0 +1,242 @@
+// Connection-manager and session-limiter behaviour that is easy to lose
+// without anything else noticing: an outbound dial must survive events that
+// produce nothing to act on, a failed final activation scan must say why, and
+// an underfunded effect-status list must follow the busy-then-drop policy.
+
+use super::*;
+use tracing::instrument::WithSubscriber;
+
+/// The events that reach `next_connection` while a dial is in flight and
+/// carry nothing for the manager to act on.
+#[derive(Clone, Copy, Debug)]
+enum IdleDialEvent {
+    /// An inbound connection's hello failed, so its preparation finished
+    /// without a session.
+    FailedInboundHello,
+    /// The accepted-connection channel closed.
+    AcceptedChannelClosed,
+}
+
+fn describe_attempt(attempt: &DialAttempt) -> &'static str {
+    match attempt {
+        DialAttempt::Prepared(_) => "Prepared",
+        DialAttempt::Connected(_) => "Connected",
+        DialAttempt::Retry => "Retry",
+        DialAttempt::Backoff => "Backoff",
+        DialAttempt::Shutdown => "Shutdown",
+    }
+}
+
+/// An outbound dial can be seconds into a connect or handshake. Before the
+/// dial was held across loop turns, any event that won the race against it
+/// dropped it, even one that yielded nothing, and the next turn redialled from
+/// the first candidate. Here the dial's TCP connection is accepted and its
+/// Noise handshake held open while the event fires; the original dial must
+/// then complete on that same connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_dial_survives_events_that_yield_no_connection() {
+    for event in [
+        IdleDialEvent::FailedInboundHello,
+        IdleDialEvent::AcceptedChannelClosed,
+    ] {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx,
+            control_tx: _control_tx,
+        } = dormant_relay_test_manager("in-flight-dial-survives");
+        let peer_public = peer_key.public();
+        let local_key = Arc::clone(&shared.keypair);
+        let local_public = local_key.public();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let candidates = CandidateSet {
+            direct: vec![DirectCandidate {
+                source: CandidateSource::StaticProfile,
+                kind: DirectCandidateKind::StaticProfile,
+                provenance: None,
+                addr: Some(listener.local_addr().unwrap().to_string()),
+            }],
+        };
+
+        // An inbound connection whose hello will fail once the test drops the
+        // remote half. It is authenticated, so it occupies a preparation slot
+        // without suppressing the outbound dial.
+        let mut inbound_remote = None;
+        if matches!(event, IdleDialEvent::FailedInboundHello) {
+            let (mut local_stream, mut remote_stream) = tokio::io::duplex(1 << 16);
+            let pinned_peer = [peer_public];
+            let (local_noise, remote_noise) = tokio::join!(
+                respond(&mut local_stream, &local_key, &pinned_peer),
+                initiate(&mut remote_stream, &peer_key, local_public),
+            );
+            remote_noise.unwrap();
+            manager.start_preparation(RawConnection {
+                stream: Box::new(local_stream),
+                noise: local_noise.unwrap(),
+                local_attempt_id: None,
+                source: CandidateSource::StaticProfile,
+                carrier: CarrierKind::Tcp,
+                remote_endpoint: RemoteEndpoint::Unknown,
+            });
+            inbound_remote = Some(remote_stream);
+        }
+        assert!(
+            !manager.dialable_candidates(&candidates).is_empty(),
+            "{event:?}: the listener candidate must be dialable"
+        );
+
+        let mut dial = tokio::spawn(async move {
+            let attempt = manager.next_connection(&candidates).await;
+            (manager, attempt)
+        });
+        let mut accepted = tokio::select! {
+            accepted = timeout(Duration::from_secs(30), listener.accept()) => {
+                accepted
+                    .unwrap_or_else(|_| panic!("{event:?}: the dial never reached the listener"))
+                    .unwrap()
+                    .0
+            }
+            finished = &mut dial => {
+                let (_, attempt) = finished.unwrap();
+                panic!("{event:?}: next_connection returned {} before dialling", describe_attempt(&attempt));
+            }
+        };
+
+        // The dial now waits for the second Noise message. Fire the event.
+        match event {
+            IdleDialEvent::FailedInboundHello => drop(inbound_remote.take()),
+            IdleDialEvent::AcceptedChannelClosed => drop(accepted_tx),
+        }
+        // Well inside the dial's handshake budget.
+        if let Ok(finished) = timeout(Duration::from_millis(200), &mut dial).await {
+            let (_, attempt) = finished.unwrap();
+            panic!(
+                "{event:?}: the in-flight dial was abandoned; next_connection returned {}",
+                describe_attempt(&attempt)
+            );
+        }
+
+        respond(&mut accepted, &peer_key, &[local_public])
+            .await
+            .expect("the original dial must still be handshaking");
+        let (manager, attempt) = timeout(Duration::from_secs(30), &mut dial)
+            .await
+            .unwrap_or_else(|_| panic!("{event:?}: the held dial did not finish"))
+            .unwrap();
+        let DialAttempt::Connected(raw) = attempt else {
+            panic!(
+                "{event:?}: expected the dial's connection, got {}",
+                describe_attempt(&attempt)
+            );
+        };
+        assert!(
+            raw.local_attempt_id.is_some() && raw.noise.is_initiator(),
+            "{event:?}: the connection must be the outbound dial's"
+        );
+        assert!(
+            manager.preparations.is_empty(),
+            "{event:?}: the failed inbound hello must have been consumed while the dial ran"
+        );
+
+        drop(raw);
+        drop(manager);
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+}
+
+#[derive(Clone)]
+struct CapturedLog(Arc<StdMutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Activation answers a failed final scan with `fed_recovery_incomplete`
+/// alone, which names no cause. The store error must reach the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn failed_final_activation_scan_logs_the_store_error() {
+    let (root, store, mut manager, prepared, _peer_wire, _health) =
+        first_clean_activation_fixture().await;
+    let shutdown = manager.runtime.shared.shutdown.clone();
+    // The final scan reads through this index by name, so dropping it makes
+    // that read, and only that read, fail.
+    let db_path = root.join("store.db");
+    *manager.before_final_activation_scan.lock().unwrap() = Some(Box::new(move || {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("DROP INDEX send_log_mutating_unsettled_peer_seq")
+            .unwrap();
+    }));
+    let log = CapturedLog(Arc::new(StdMutex::new(Vec::new())));
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let active = timeout(
+        Duration::from_secs(30),
+        manager
+            .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
+            .with_subscriber(subscriber),
+    )
+    .await
+    .expect("activation did not finish");
+
+    assert!(active.is_none(), "a failed final scan must refuse activation");
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("final unsettled send-log scan before activation failed")
+            && text.contains("send_log_mutating_unsettled_peer_seq"),
+        "the scan's store error must be logged, got: {text}"
+    );
+
+    drop(store);
+    shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A list is charged one token per effect, so a bucket can hold tokens yet
+/// not enough for the list. Refills that still fall short must not re-arm the
+/// busy reply: the list gets one busy answer and is then dropped until the
+/// bucket can pay for it.
+#[test]
+fn underfunded_list_is_busy_once_then_dropped_until_affordable() {
+    let mut limiter = EffectStatusLimiter::new();
+    let start = Instant::now();
+    limiter.last_refill = start;
+    limiter.tokens = 0.0;
+    assert!(matches!(
+        limiter.admit_at(32, start),
+        EffectStatusAdmission::Busy
+    ));
+    // Each step refills 8 tokens (a quarter second at 32 per second), which
+    // leaves the bucket able to pay for single queries but not for the list.
+    for step in 1..=3u32 {
+        let now = start + Duration::from_millis(250) * step;
+        assert!(
+            matches!(limiter.admit_at(32, now), EffectStatusAdmission::Drop),
+            "refill step {step} ({} tokens) must not re-arm the busy reply",
+            limiter.tokens
+        );
+    }
+    let affordable = start + Duration::from_secs(1);
+    assert!(matches!(
+        limiter.admit_at(32, affordable),
+        EffectStatusAdmission::Admit
+    ));
+    assert!(!limiter.rate_limited_once);
+}
