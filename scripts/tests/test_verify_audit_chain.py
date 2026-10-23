@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
+import contextlib
 import hashlib
 import importlib.util
+import io
 from pathlib import Path
+import sqlite3
+import tempfile
 import unittest
 
 SPEC = importlib.util.spec_from_file_location(
@@ -79,6 +83,80 @@ class AuditBoundaries(unittest.TestCase):
         changed = list(rows[1])
         changed[10] = "corrupt"
         self.assertEqual(len(verifier.walk([rows[0], tuple(changed), rows[2]])[3]), 1)
+
+
+def run_self_test(rows):
+    """Run the mandatory controls on a clean chain; return (exit code, output)."""
+    output = io.StringIO()
+    findings = verifier.walk(rows)
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            verifier.self_test(rows, findings[3], findings[4])
+    except SystemExit as error:
+        return error.code, output.getvalue()
+    return 0, output.getvalue()
+
+
+def chain_of(versions):
+    rows = []
+    previous = GENESIS
+    for row_id, version in enumerate(versions, start=1):
+        rows.append(encoded_row(row_id, previous, version))
+        previous = rows[-1][11]
+    return rows
+
+
+class SelfTestByVersion(unittest.TestCase):
+    def test_v3_only_store_is_verified(self):
+        # Current writers emit only hash_version 3, so this is every fresh store.
+        code, output = run_self_test(chain_of([3, 3, 3]))
+        self.assertEqual(code, 0, "self_test refused a v3-only store:\n" + output)
+        self.assertIn("no hash_version 2 row in this store", output)
+        self.assertIn("self-test v2 payload, fixed vector: OK", output)
+        self.assertIn("self-test v2 legacy detail, fixed vector: OK", output)
+        self.assertIn("self-test v3 payload, live row: OK", output)
+
+    def test_v2_only_store_is_verified(self):
+        code, output = run_self_test(chain_of([2, 2, 2]))
+        self.assertEqual(code, 0, "self_test refused a v2-only store:\n" + output)
+        self.assertIn("self-test v2 payload, live row: OK", output)
+        self.assertIn("self-test v3 payload, fixed vector: OK", output)
+
+    def test_mixed_store_uses_live_rows_for_every_version(self):
+        code, output = run_self_test(chain_of([2, 3, 3]))
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("fixed vector", output)
+
+    def test_too_few_rows_still_refuses(self):
+        code, _ = run_self_test(chain_of([3, 3]))
+        self.assertEqual(code, 2)
+
+
+class ReadOnlyOpen(unittest.TestCase):
+    def test_store_path_with_uri_metacharacters_is_read(self):
+        # A '#' or '%' in the path must not cut the URI short or decode into a
+        # different name, which would open (or create) some other file. ('?' is
+        # just as harmful but cannot appear in a Windows file name.)
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "copy #1 %3F"
+            folder.mkdir()
+            path = folder / "store.db"
+            rows = chain_of([3, 3, 3])
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute(
+                    "CREATE TABLE fed_audit (row_id INTEGER PRIMARY KEY, ts_unix_ms, "
+                    "peer_fingerprint, incarnation, seq, module, tool, decision, outcome, "
+                    "duration_ms, prev_hash, row_hash, hash_version, detail)"
+                )
+                db.executemany("INSERT INTO fed_audit VALUES (" + ",".join("?" * 14) + ")", rows)
+                db.commit()
+            try:
+                read, checkpoint = verifier.read_store(str(path))
+            except sqlite3.Error as error:
+                self.fail(f"read-only open lost part of the path: {error}")
+            self.assertEqual(read, rows, "read-only open lost part of the path")
+            self.assertIsNone(checkpoint)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["store.db"])
 
 
 if __name__ == "__main__":
