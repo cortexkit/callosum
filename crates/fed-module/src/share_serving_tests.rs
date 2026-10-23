@@ -564,7 +564,11 @@ async fn share_dispatch_bound_marks_ambiguous_and_releases_permit_and_drain_once
         .await;
     dispatched(&dispatch, 1).await;
     assert_eq!(h.health.serving_drain().ledgered_in_flight(), 1);
-    tokio::time::advance(SHARE_DISPATCH_BOUND + Duration::from_secs(1)).await;
+    // The store's real monotonic clock keeps moving while Tokio is paused.
+    let bound = tokio::time::Instant::from_std(
+        std::time::Instant::now() + SHARE_DISPATCH_BOUND + Duration::from_secs(1),
+    );
+    tokio::time::advance(bound.saturating_duration_since(tokio::time::Instant::now())).await;
     let terminal = {
         let pending = phone.next();
         tokio::pin!(pending);
