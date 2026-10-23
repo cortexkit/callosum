@@ -26,10 +26,15 @@ if git check-ignore -q --no-index .cortexkit/release-notes/control.md; then
   exit 2
 fi
 
-tracked="$(git ls-files -ci --exclude-standard -- .cortexkit)"
+# Quote the listing when printing it: unquoted, a tracked name with a space
+# would print as two paths and a name with '*' would expand to other files.
+if ! tracked="$(git ls-files -ci --exclude-standard -- .cortexkit)"; then
+  echo "BLIND: git ls-files failed; tracked files under .cortexkit/ are unknown" >&2
+  exit 2
+fi
 if [ -n "$tracked" ]; then
   echo "tracked files under .cortexkit/ that the layout keeps out of git:" >&2
-  printf '  %s\n' $tracked >&2
+  printf '%s\n' "$tracked" | sed 's/^/  /' >&2
   echo "move them to .cortexkit/internal-docs/ (or remove them) and 'git rm --cached' them" >&2
   exit 1
 fi

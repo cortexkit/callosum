@@ -215,7 +215,10 @@ esac
 # restart, so wait for a verdict; a degraded or failing one ends the deploy.
 health=""
 while [ $SECONDS -lt $deadline ]; do
-  health="$(ck module status callosum | sed -n '1s/.* — //p')"
+  # A failed status read (for example while the supervisor restarts) only
+  # means no verdict yet; under pipefail it would otherwise end the deploy and
+  # roll back a binary that may be healthy. The deadline still bounds the wait.
+  health="$(ck module status callosum | sed -n '1s/.* — //p')" || health=""
   case "$health" in
     "running, healthy") break ;;
     *degraded*|*failing*) fail "callosum reports '${health}' after the restart" ;;
@@ -226,7 +229,7 @@ done
 echo "deploy-local: running build ${head:0:7}, schema $(echo "$provenance" | cut -d' ' -f2), image matches"
 
 # The JSON status carries no pid; the human status line does ("pid N · started").
-pid="$(ck module status callosum | sed -n 's/^ *pid \([0-9][0-9]*\) .*/\1/p' | head -1)"
+pid="$(ck module status callosum | sed -n 's/^ *pid \([0-9][0-9]*\) .*/\1/p' | head -1)" || pid=""
 [ -n "$pid" ] || fail "could not read callosum's pid"
 
 # The check that hardening works on the running process, not only on the file:
@@ -241,7 +244,9 @@ rm -f "$debug_output"
 debug_output=""
 echo "deploy-local: debugger attach to pid ${pid} refused"
 
-counts="$(sqlite3 "$store" "SELECT (SELECT COUNT(*) FROM roster), (SELECT COUNT(*) FROM dedup_ledger WHERE state = 'admitted')")"
+# Informational only: the deploy has passed every check by now, so a failed
+# read (a busy or locked store) must not roll it back.
+counts="$(sqlite3 "$store" "SELECT (SELECT COUNT(*) FROM roster), (SELECT COUNT(*) FROM dedup_ledger WHERE state = 'admitted')")" || counts=unavailable
 echo "deploy-local: roster rows and admitted ledger rows: ${counts}"
 # Keep one committed previous binary, replacing it only after all deploy checks
 # succeed. Failed deploys never destroy that known recovery option.

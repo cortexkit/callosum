@@ -27,6 +27,7 @@ run_gate() {
 run_scans() {
     run_gate path-deps python3 scripts/check-path-deps.py || :
     run_gate cortexkit-layout bash scripts/check-cortexkit-layout.sh || :
+    run_gate cortexkit-layout-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_cortexkit_layout.py || :
     run_gate audit-verifier env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_verify_audit_chain.py || :
     run_gate local-gates-script bash scripts/tests/local-gates.test.sh || :
     run_gate quick-check-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_quick_check.py || :

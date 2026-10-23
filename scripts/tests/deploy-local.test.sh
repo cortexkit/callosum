@@ -42,11 +42,14 @@ case "$name" in
         else sha="$(printf '%040d' 1)"; fi
         printf '{"modules":[{"module_declared":{"build":{"build_git_sha":"%s","store_schema_version":"7"}},"daemon_observed":{"running_image":{"status":"match"}}}]}\n' "$sha" ;;
       'module status callosum')
-        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead ]]; then
+        if [ "$CK_TEST_CASE" = flaky_reads ] && [ ! -e "$CK_TEST_DIR/status-failed-once" ]; then
+          touch "$CK_TEST_DIR/status-failed-once"; exit 1
+        fi
+        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead || "$CK_TEST_CASE" = flaky_reads ]]; then
           printf 'callosum — running, healthy\n  pid 123 · started\n'
         else printf 'callosum — running, degraded\n  pid 123 · started\n'; fi ;;
     esac ;;
-  sqlite3) echo '0|0' ;;
+  sqlite3) [ "$CK_TEST_CASE" != flaky_reads ] || exit 1; echo '0|0' ;;
   *) echo "unexpected mock $name $*" >&2; exit 2 ;;
 esac
 MOCK
@@ -95,6 +98,12 @@ ENV
       if [ "$1" = ahead ] && ! grep -q "isn't pushed yet" "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: unpushed commit warning missing"; failed=1; return
       fi ;;
+    flaky_reads)
+      test_name=deploy_local_tolerates_failed_informational_reads
+      if [ "$status" != 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'new binary' ] \
+        || ! grep -q 'admitted ledger rows: unavailable' "$CK_TEST_DIR/output" || [ ! -e "$CK_TEST_DIR/status-failed-once" ]; then
+        echo "FAIL $test_name: a failed status or count read rolled back a healthy deploy"; failed=1; return
+      fi ;;
     dirty|task_branch|detached|missing_origin)
       test_name="deploy_local_refuses_$1"
       if [ "$status" = 0 ] || [ -f "$repo/target/release/ck-callosum" ]; then
@@ -128,9 +137,12 @@ run_case no_backup 7
 run_case unknown_schema 7
 run_case master 7
 run_case ahead 7
+# A status read that fails once while the daemon restarts, and a row count the
+# store refuses, are not deploy failures.
+run_case flaky_reads 7
 run_case dirty 7
 run_case task_branch 7
 run_case detached 7
 run_case missing_origin 7
 [ "$failed" = 0 ]
-echo 'deploy-local: 11 mocked tests passed'
+echo 'deploy-local: 12 mocked tests passed'

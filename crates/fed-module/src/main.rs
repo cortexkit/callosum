@@ -1696,6 +1696,9 @@ fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod push_device_live_states_tests;
+
+#[cfg(test)]
 fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
     match decode_management_body(body) {
         Ok(value) => handle_local_effect_status_value(store, &value),
