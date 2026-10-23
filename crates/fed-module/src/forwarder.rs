@@ -1570,14 +1570,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                 ));
             }
             canonicalize_framed_management_body(&call.body)
+                .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
         } else {
-            surface.canonicalize(&call.body)
-        };
-        let canonical = match canonical {
-            Ok(canonical) => canonical,
-            Err(message) => {
-                return Err(PreAdmissionRefusal::new("", "fed_bad_call", &message));
-            }
+            surface
+                .canonicalize(&call.body)
+                .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
         };
         if !peer.configured_module(
             &call.module,
@@ -3953,6 +3950,10 @@ mod tests {
 
     mod call_handling {
         include!("forwarder_call_handling_tests.rs");
+    }
+
+    mod framed_call {
+        include!("forwarder_framed_call_tests.rs");
     }
 
     fn inline_forwarder_send_sites(source: &str) -> Vec<String> {

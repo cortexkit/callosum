@@ -2856,6 +2856,76 @@ mod tests {
         assert!(!plain.is_watch_operation("usage.get"));
     }
 
+    /// The framed-body-v1 manifest cases, projected as a `catalog.list` entry
+    /// the way the daemon copies `operation_payload`. The daemon refuses the
+    /// invalid manifests at HELLO; callosum still reads each invalid case as
+    /// no declaration, so an operation never accepts payloads on a daemon
+    /// that relayed one anyway.
+    #[test]
+    fn catalog_entry_payload_declarations_follow_the_manifest_vectors() {
+        macro_rules! vector {
+            ($name:literal) => {
+                (
+                    $name,
+                    include_bytes!(concat!("../../../test-vectors/framed-body-v1/", $name))
+                        .as_slice(),
+                )
+            };
+        }
+        let cases: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../test-vectors/framed-body-v1/cases.json"
+        ))
+        .unwrap();
+        let files = [
+            vector!("manifest-declared.json"),
+            vector!("manifest-max-payload.json"),
+            vector!("manifest-over-max-payload.json"),
+            vector!("manifest-zero-payload-limit.json"),
+            vector!("manifest-unknown-operation.json"),
+            vector!("manifest-watch-payload.json"),
+        ];
+        let manifests = cases["manifests"].as_array().unwrap();
+        assert_eq!(manifests.len(), files.len());
+        for case in manifests {
+            let name = case["file"].as_str().unwrap();
+            let (_, bytes) = files
+                .iter()
+                .find(|(file, _)| *file == name)
+                .unwrap_or_else(|| panic!("{name} is not loaded"));
+            let manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let entry = json!({
+                "module_id": manifest["module_id"],
+                "module_version": manifest["module_version"],
+                "roles": manifest["provides"],
+                "control_ops": [],
+                "operation_payload": manifest["operation_payload"],
+                "operation_delivery": manifest.get("operation_delivery").cloned().unwrap_or(json!({})),
+            });
+            let body = serde_json::to_vec(
+                &json!({"op": "catalog.list", "generation": 1, "modules": [entry], "subc_ops": []}),
+            )
+            .unwrap();
+            let ClientControlResponse::CatalogList { mut modules, .. } =
+                decode_catalog_response(&body).unwrap()
+            else {
+                panic!("catalog.list response expected");
+            };
+            let module = local_module_from_catalog_entry(modules.remove(0)).unwrap();
+            let (op, declared) = manifest["operation_payload"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap();
+            let accepted = module.payload_max_bytes(op);
+            if case["error"].is_null() {
+                assert_eq!(accepted, declared["max_bytes"].as_u64(), "{name}");
+            } else {
+                assert_eq!(accepted, None, "{name} ({})", case["error"]);
+            }
+        }
+    }
+
     #[test]
     fn catalog_entry_missing_management_concurrency_is_serial() {
         let mut entry = serde_json::to_value(CatalogEntry::new(

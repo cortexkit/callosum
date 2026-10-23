@@ -949,6 +949,94 @@ mod tests {
         }
     }
 
+    /// A payload declaration counts only for a declared, non-watch management
+    /// operation with a limit from 1 byte to 8 MiB; anything else reads as no
+    /// declaration, which refuses framed calls to that operation.
+    #[test]
+    fn payload_limits_need_a_declared_unary_operation_and_an_in_range_limit() {
+        let mut module = local_catalog().remove(0);
+        module.operation_payload = BTreeMap::from([
+            ("usage.get".into(), 1),
+            ("usage.reset".into(), MAX_DECLARED_PAYLOAD_BYTES),
+            ("stub_echo".into(), 10),
+            ("missing".into(), 10),
+        ]);
+        assert_eq!(module.payload_max_bytes("usage.get"), Some(1));
+        assert_eq!(
+            module.payload_max_bytes("usage.reset"),
+            Some(MAX_DECLARED_PAYLOAD_BYTES)
+        );
+        // A tool name and an undeclared name are not management operations.
+        assert_eq!(module.payload_max_bytes("stub_echo"), None);
+        assert_eq!(module.payload_max_bytes("missing"), None);
+        for out_of_range in [0, MAX_DECLARED_PAYLOAD_BYTES + 1] {
+            module
+                .operation_payload
+                .insert("usage.get".into(), out_of_range);
+            assert_eq!(
+                module.payload_max_bytes("usage.get"),
+                None,
+                "{out_of_range}"
+            );
+        }
+        module.operation_payload.insert("usage.get".into(), 4);
+        module
+            .operation_delivery
+            .insert("usage.get".into(), "watch".into());
+        assert_eq!(module.payload_max_bytes("usage.get"), None, "watch");
+    }
+
+    /// `payload` sits beside `delivery`, joined by operation name, and only a
+    /// framed-calls-v1 session sees it; every other session gets the bytes it
+    /// got before declarations existed.
+    #[test]
+    fn payload_declarations_reach_only_framed_sessions() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            r#"{ "module": "stub", "operation": "usage.reset" }"#,
+        ]);
+        let mut local = local_catalog();
+        let snapshot = |local: &[LocalModule], framed: bool| {
+            serde_json::to_vec(&build_snapshot_with_exposure(
+                local,
+                &peer,
+                true,
+                &peer.expose,
+                None,
+                true,
+                false,
+                framed,
+            ))
+            .unwrap()
+        };
+        let baseline = snapshot(&local, false);
+        assert_eq!(baseline, snapshot(&local, true), "no declarations");
+        local[0].operation_payload =
+            BTreeMap::from([("usage.reset".into(), 1_048_576), ("usage.get".into(), 0)]);
+        assert_eq!(snapshot(&local, false), baseline, "not negotiated");
+        let framed: Value = serde_json::from_slice(&snapshot(&local, true)).unwrap();
+        assert_eq!(
+            framed["modules"][0]["management"]["operations"],
+            json!([
+                {"name": "usage.get", "kind": "query"},
+                {"name": "usage.reset", "kind": "mutate", "payload": {"max_bytes": 1_048_576}}
+            ]),
+            "an invalid declaration is not shown"
+        );
+        // No management surface without mgmt-v1, whatever else is negotiated.
+        let without_mgmt = build_snapshot_with_exposure(
+            &local,
+            &peer,
+            true,
+            &peer.expose,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(without_mgmt, json!({"modules": []}));
+    }
+
     #[test]
     fn translate_drops_every_present_delivery_value() {
         let body = json!({"modules": [{

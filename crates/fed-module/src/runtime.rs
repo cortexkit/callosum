@@ -21859,6 +21859,9 @@ mod tests {
     mod catalog_send_cap {
         include!("catalog_send_cap_tests.rs");
     }
+    mod framed_calls {
+        include!("runtime_framed_call_tests.rs");
+    }
     mod pure_call_terminal {
         include!("pure_call_terminal_tests.rs");
     }
