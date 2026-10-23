@@ -213,14 +213,19 @@ pub(super) fn snapshot(
     };
     tx.execute("INSERT INTO qr_account_snapshot VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET binding = excluded.binding", [binding])?;
     tx.execute("DELETE FROM qr_account_devices", [])?;
+    // The first name given for a key wins, as a linear search would pick.
+    let mut names_by_key = std::collections::HashMap::with_capacity(names.len());
+    for (key, name) in names {
+        names_by_key.entry(*key).or_insert(*name);
+    }
     for (peer, ..) in rows {
-        let name = names
-            .iter()
-            .find(|(key, _)| key == peer)
-            .map(|(_, name)| *name)
-            .unwrap_or("Unnamed device");
+        let name = names_by_key.get(peer).copied().unwrap_or("Unnamed device");
+        // A conforming service never lists a key twice, but if it did, a
+        // plain insert would fail and roll back the whole snapshot, so a
+        // repeated key updates its row as `registry_row` does.
         tx.execute(
-            "INSERT INTO qr_account_devices VALUES (?1, ?2)",
+            "INSERT INTO qr_account_devices VALUES (?1, ?2)
+             ON CONFLICT(peer_pubkey_hex) DO UPDATE SET name = excluded.name",
             rusqlite::params![peer.to_hex(), name],
         )?;
     }
@@ -332,9 +337,11 @@ fn live_device(conn: &rusqlite::Connection, peer: PublicKey) -> rusqlite::Result
         return Ok(None);
     }
     conn.query_row(
-        "SELECT d.name FROM qr_account_devices d LEFT JOIN roster r USING (peer_pubkey_hex)
-         WHERE d.peer_pubkey_hex = ?1 AND COALESCE(r.provenance NOT IN
-             ('local_revoked','org_tombstoned','org_dissolved'), 1)",
+        &format!(
+            "SELECT d.name FROM qr_account_devices d LEFT JOIN roster r USING (peer_pubkey_hex)
+             WHERE d.peer_pubkey_hex = ?1 AND COALESCE(r.provenance NOT IN
+                 {UNAVAILABLE_PROVENANCES_SQL}, 1)"
+        ),
         [hex],
         |row| row.get(0),
     )
@@ -354,23 +361,23 @@ fn audit(
         decision: outcome.into(), outcome: Some(outcome.into()), duration_ms: None,
         detail: Some(serde_json::json!({"source": row.source, "typed_words_audit_hash": hex::encode(digest)}).to_string()),
     };
-    let prev = audit_predecessor_hash(tx)?;
-    let hash = hash_row(&prev, &event, AUDIT_HASH_VERSION);
-    tx.execute("INSERT INTO fed_audit (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool, decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", rusqlite::params![
-        event.ts_unix_ms, event.peer_fingerprint, event.incarnation, event.seq, event.module, event.tool,
-        event.decision, event.outcome, event.duration_ms, event.detail, prev, hash, AUDIT_HASH_VERSION])?;
+    // Ceremony rows are rare, so they do not wake audit retention; its
+    // periodic timer prunes after them. Some run in a CLI process, where the
+    // daemon's wake is unreachable anyway.
+    append_audit_rows_tx(tx, std::slice::from_ref(&event))?;
     Ok(())
 }
 
 /// Active windows that `expire` retires: every one when `?2` (a replacement or
 /// a lost account binding) is true, otherwise those past their lifetime or
-/// their 120 s pending deadline at `?1`. `retirement_due` runs the same text, so
-/// it agrees with `expire` about which windows are due.
+/// their pending deadline at `?1`. `?3` is that deadline's length,
+/// `QR_PENDING_MS`, bound as a parameter so the SQL cannot drift from the
+/// listener's own timer. `retirement_due` runs the same text, so it agrees
+/// with `expire` about which windows are due.
 macro_rules! due_windows {
     () => {
         "state IN ('open','claimed','pending') AND
-        (?2 OR (state = 'open' AND expires_at_ms <= ?1) OR (state IN ('claimed','pending') AND claimed_at_ms + 120000 <= ?1))"
+        (?2 OR (state = 'open' AND expires_at_ms <= ?1) OR (state IN ('claimed','pending') AND claimed_at_ms + ?3 <= ?1))"
     };
 }
 
@@ -384,7 +391,7 @@ fn expire(tx: &rusqlite::Transaction<'_>, now: u64, replace: bool) -> rusqlite::
             " RETURNING ",
             window_columns!()
         ))?
-        .query_map(rusqlite::params![now, replace], window_row)?
+        .query_map(rusqlite::params![now, replace, QR_PENDING_MS], window_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // RETURNING order is unspecified; chain the audit rows by window id.
     expired.sort_by_key(|row| row.id);
@@ -415,7 +422,9 @@ fn retirement_due(conn: &rusqlite::Connection, now: u64) -> rusqlite::Result<boo
         due_windows!(),
         ")"
     ))?
-    .query_row(rusqlite::params![now, unbound], |row| row.get(0))
+    .query_row(rusqlite::params![now, unbound, QR_PENDING_MS], |row| {
+        row.get(0)
+    })
 }
 
 /// Read a window as `invalidate`, `expire` and `window` would leave it,
@@ -746,8 +755,17 @@ impl FedStore {
                 "UPDATE qr_pairing_windows SET state = 'claimed', psk = zeroblob(32),
                 peer_pubkey_hex = ?2, source = ?3, device_name = ?4, claimed_at_ms = ?5,
                 expected_roster_version = ?6, expected_enrollment_id = ?7
-                WHERE id = ?1 AND state = 'open' AND expires_at_ms > ?5 AND failed_trials < 64",
-                rusqlite::params![id, peer.to_hex(), source, name, now, version, enrollment],
+                WHERE id = ?1 AND state = 'open' AND expires_at_ms > ?5 AND failed_trials < ?8",
+                rusqlite::params![
+                    id,
+                    peer.to_hex(),
+                    source,
+                    name,
+                    now,
+                    version,
+                    enrollment,
+                    QR_FAILED_TRIAL_CAP
+                ],
             )? == 1;
             Ok(QrClaimOutcome {
                 claimed,

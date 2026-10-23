@@ -8782,7 +8782,7 @@ mod tests {
                 );
                 assert!(
                     shared.store.rdv_registry_platform(peer).unwrap().is_none(),
-                    "Removed delta must durably withdraw platform hints"
+                    "Removed delta must durably withdraw an unrostered peer's platform hint"
                 );
             }
         }
