@@ -1420,8 +1420,9 @@ The sibling snapshot is read-only, so the daemon must build in the job's own
 writable target directory. Set `SUBCONSCIOUS_ROOT` to override sibling discovery.
 The wrapper saves its reattach secret in a private temporary directory and
 streams all suite logs. If `ck motor run` returns 200 (the build server refused
-the job before it started, so nothing ran), it submits again every 15 seconds
-for up to 3 minutes; a job that ran and failed is never submitted again. If it
+the job before it started, so nothing ran), it submits again up to 12 times,
+15 seconds apart (3 minutes of waiting); a job that ran and failed is never
+submitted again. If it
 returns 201 (connection lost), the wrapper reattaches to the same job, up to 8
 times with growing waits, and then reports the job id to reattach by hand. It
 returns the suites' exit code and never falls back to a local build.
