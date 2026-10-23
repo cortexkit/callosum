@@ -170,6 +170,10 @@ pub struct LedgerRetention {
 }
 
 impl LedgerRetention {
+    /// Production builds retention through `with_reachability` so it shares the
+    /// peer's reachable-time clock with admission; this standalone form exists
+    /// only for tests.
+    #[cfg(test)]
     pub fn new(store: Arc<FedStore>, peer_fp: String, retention_grace_ms: u64) -> Self {
         let reachability = Arc::new(LedgerReachability::new(Arc::clone(&store), peer_fp.clone()));
         Self::with_reachability(store, peer_fp, retention_grace_ms, reachability)
@@ -329,13 +333,17 @@ impl LedgerRetention {
     }
 }
 
-/// Effects-v1 serving admission: durable dedup for mutating calls, the legacy
-/// in-memory ring for pure calls, and one shared namespace so a ledgered effect
-/// id cannot be replayed later as `mutating:false`.
+/// Told when a ledgered admission is refused with `fed_ledger_full` because the
+/// peer's byte quota would be exceeded (reserved plus settled bytes plus the
+/// call's own reservation), rather than only its row cap. The runtime uses it
+/// to flag a quota too small to sustain the local execution target.
 pub trait LedgerQuotaObserver: Send + Sync + 'static {
     fn observe_reservation_driven_full(&self);
 }
 
+/// Effects-v1 serving admission: durable dedup for mutating calls, the legacy
+/// in-memory ring for pure calls, and one shared namespace so a ledgered effect
+/// id cannot be replayed later as `mutating:false`.
 pub struct LedgerAdmission {
     store: Arc<FedStore>,
     pure_dedup: Arc<PureDedupTracker>,
@@ -346,6 +354,10 @@ pub struct LedgerAdmission {
 }
 
 impl LedgerAdmission {
+    /// Admission without a reachable-time clock: its ledger writes never accrue
+    /// reachable time. Production always uses `with_reachability`; this form
+    /// exists only for tests.
+    #[cfg(test)]
     pub fn new(
         store: Arc<FedStore>,
         max_rows_per_peer: u64,

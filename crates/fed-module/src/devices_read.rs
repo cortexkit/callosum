@@ -38,22 +38,43 @@ pub async fn handle_value(
     };
     // A panicking lookup becomes the same typed refusal as a store error,
     // rather than taking the management handler down with it.
-    match tokio::task::spawn_blocking(move || runtime.devices_read().map_err(|_| ()))
-        .await
-        .unwrap_or(Err(()))
-    {
-        Ok(mut reply) => {
+    let lookup = tokio::task::spawn_blocking(move || runtime.devices_read()).await;
+    match inventory_or_log(lookup) {
+        Some(mut reply) => {
             reply["self"]["listen_addr"] =
                 serde_json::json!(listen_addr.map(|addr| addr.to_string()));
             reply["self"]["lan_addrs"] = serde_json::json!(lan_addrs);
             HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap())
         }
-        Err(_) => HandlerOutcome::Error {
+        None => HandlerOutcome::Error {
             code: "fed_target_unavailable".into(),
             message: "could not read device inventory".into(),
         },
     }
 }
+
+/// The inventory, or `None` after logging why it could not be read. The
+/// caller gets one generic refusal for both failures, so the log is the only
+/// place an operator can tell a store error from a panicked lookup.
+fn inventory_or_log(
+    lookup: Result<Result<Value, cortexkit_store::StoreError>, tokio::task::JoinError>,
+) -> Option<Value> {
+    match lookup {
+        Ok(Ok(reply)) => Some(reply),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "callosum", "callosum.devices_read store lookup failed: {error}");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(target: "callosum", "callosum.devices_read lookup task failed: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "devices_read_lookup_log_tests.rs"]
+mod lookup_log_tests;
 
 #[cfg(test)]
 mod tests {

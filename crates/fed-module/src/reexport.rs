@@ -52,12 +52,20 @@ pub(crate) fn validate_class_a(modules: &[RemoteModule]) -> Result<(), CatalogCa
 
 /// Count the actual outbound operations, including watches that the receive
 /// translator deliberately drops because they cannot be re-exported.
+///
+/// A snapshot without a `modules` array cannot be counted, so it is reported
+/// as a violation: the caller then sends the empty snapshot instead of a body
+/// the receiver would reject.
 pub(crate) fn validate_outbound_class_a(
     snapshot: &serde_json::Value,
 ) -> Result<(), CatalogCapViolation> {
-    let modules = snapshot["modules"]
-        .as_array()
-        .expect("locally built catalog has modules");
+    let Some(modules) = snapshot["modules"].as_array() else {
+        return Err(CatalogCapViolation {
+            dimension: "modules_array_missing",
+            observed: 0,
+            limit: 0,
+        });
+    };
     validate_class_a_counts(
         modules.len(),
         modules.iter().map(|module| {
@@ -199,6 +207,10 @@ pub(crate) fn manifest_sizings_for_test() -> usize {
 #[cfg(test)]
 #[path = "reexport_manifest_cache_tests.rs"]
 mod manifest_cache_tests;
+
+#[cfg(test)]
+#[path = "reexport_outbound_shape_tests.rs"]
+mod outbound_shape_tests;
 
 /// True when this build can re-export the remote module through a loopback
 /// provider connection.
