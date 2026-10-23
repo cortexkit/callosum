@@ -38886,9 +38886,12 @@ mod tests {
             .await
             .unwrap();
 
-        timeout(Duration::from_secs(1), async {
+        // Anti-hang bounds only: each mutating call commits ledger rows on the
+        // blocking pool before it dispatches, which takes seconds on a loaded
+        // build server.
+        timeout(Duration::from_secs(30), async {
             while dispatch.dispatched_calls() < 2 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -38896,7 +38899,7 @@ mod tests {
         assert_eq!(dispatch.dispatched_calls(), 2);
 
         harness.send_peer_bye("test_complete").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("the positive-control session did not close")
             .unwrap();
