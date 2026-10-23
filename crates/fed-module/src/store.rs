@@ -69,8 +69,11 @@ impl rusqlite::types::FromSql for DeviceClass {
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
-/// Schema version compiled into this binary, defined by the migration count.
-pub const STORE_SCHEMA_VERSION: usize = MIGRATIONS.len();
+/// Schema version compiled into this binary: the version of the last
+/// migration, which is the number the store's schema ledger records once every
+/// migration has run. Not the migration count, which agrees only while the
+/// versions are dense.
+pub const STORE_SCHEMA_VERSION: usize = MIGRATIONS[MIGRATIONS.len() - 1].version as usize;
 
 /// Recorded origin bodies remain available for at least this long before compaction.
 pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
@@ -1427,16 +1430,7 @@ fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bo
 /// The machine id recorded in `fed_identity`, or `None` when none is recorded
 /// or the store predates the column (a backup taken before it existed).
 fn recorded_machine_id_conn(conn: &rusqlite::Connection) -> Result<Option<MachineId>, StoreError> {
-    let has_column: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM pragma_table_info('fed_identity') WHERE name = 'machine_id'
-             )",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| trust_error(format!("inspect fed_identity columns: {error}")))?;
-    if !has_column {
+    if !table_has_column(conn, "fed_identity", "machine_id")? {
         return Ok(None);
     }
     let recorded: Option<String> = conn
@@ -1513,16 +1507,15 @@ fn shared_lease_files(
 
     let mut handles = Vec::with_capacity(paths.len());
     for path in paths {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|error| {
-                trust_error(format!(
-                    "open co-located lease '{}': {error}",
-                    path.display()
-                ))
-            })?;
+        // Read access is enough for a shared lock, and asking for write
+        // access would refuse an export from a directory whose lease files
+        // the exporting user cannot write.
+        let file = OpenOptions::new().read(true).open(&path).map_err(|error| {
+            trust_error(format!(
+                "open co-located lease '{}': {error}",
+                path.display()
+            ))
+        })?;
         match file.try_lock_shared() {
             Ok(()) => handles.push(file),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -1579,16 +1572,8 @@ fn export_table_rows(
     }
     // A backup taken before roster rows carried a machine id has no such
     // column; its rows are unbound, so export them as NULL rather than refuse.
-    let roster_unbound = spec.name == "roster"
-        && !conn
-            .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM pragma_table_info('roster') WHERE name = 'peer_machine_id'
-                 )",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|error| trust_error(format!("inspect source roster columns: {error}")))?;
+    let roster_unbound =
+        spec.name == "roster" && !table_has_column(conn, "roster", "peer_machine_id")?;
     let class_missing = spec.name == "roster" && !table_has_column(conn, "roster", "device_class")?;
     let selected = spec
         .columns
@@ -2691,12 +2676,13 @@ pub fn import_trust_document(
         store_directory,
         Some(OsStr::new(own_lease_filename.as_str())),
     )?;
-    // Test-only fault injection, compiled out of release builds. The window
+    // Test-only fault injection, compiled in only by test builds and the
+    // `fault-hooks` feature. The window
     // this fences is between preflight_target's read and FedStore::open taking
     // the lease, and a test cannot hit it from outside because both happen
     // inside this call. The integration test sets this to a peer key and
     // expects the import to refuse under the write handle rather than commit.
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, feature = "fault-hooks"))]
     if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_PAIR_BEFORE_LEASE") {
         let peer = peer.to_string_lossy().into_owned();
         let racer = FedStore::open(&trust_store_descriptor(&store_path))?;
@@ -2705,8 +2691,8 @@ pub fn import_trust_document(
             // being non-empty rather than on the row granting trust, so this
             // proves the same thing without the seam minting trust.
             // `every_verified_trust_mint_is_enumerated` scans the file's
-            // production half, which a `#[cfg(debug_assertions)]` block is part
-            // of, and would refuse a verified mint here.
+            // production half, which a block gated on the `fault-hooks`
+            // feature is part of, and would refuse a verified mint here.
             connection.execute(
                 "INSERT INTO roster
                      (peer_pubkey_hex, provenance, roster_version, device_epoch)
@@ -2803,12 +2789,13 @@ pub fn import_trust_document(
         Ok((reapplied, retired_keys))
     })?;
 
-    // Test-only fault injection, compiled out of release builds: the only way
+    // Test-only fault injection, compiled in only by test builds and the
+    // `fault-hooks` feature: the only way
     // to prove the post-commit verification below is load-bearing is to hand
     // it a store that is inconsistent AFTER commit, and there is no public
     // seam between commit and verify. The integration test sets this to a
     // peer key and expects the import to exit non-zero naming that peer.
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, feature = "fault-hooks"))]
     if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY") {
         let peer = peer.to_string_lossy();
         store.store.with_conn(|connection| {
@@ -3631,7 +3618,7 @@ pub fn rdv_cli_pairing_fingerprint_unavailable(
     path: &Path,
     fingerprint: &str,
 ) -> Result<bool, StoreError> {
-    let conn = open_daemon_migrated_store(path)?;
+    let conn = open_daemon_migrated_store_read_only(path)?;
     let mut statement = conn.prepare(
         "SELECT peer_pubkey_hex FROM roster WHERE provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved')
          UNION SELECT x25519_pubkey_hex FROM rdv_tombstones",
@@ -3664,13 +3651,18 @@ pub fn rdv_cli_pairing_fingerprint_unavailable(
 pub fn rdv_cli_registry_pairing_devices(
     path: &Path,
 ) -> Result<Vec<RegistryPairingDevice>, StoreError> {
-    let conn = open_daemon_migrated_store(path)?;
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
     if !table_has_column(&conn, "rdv_registry_platform", "registry_name")? {
         return Err(StoreError::Backend(
             "registry names are unavailable; start the daemon once so it migrates and syncs the store, then re-run pairing".into(),
         ));
     }
-    let mut statement = conn
+    // One read transaction, so the listing and every device's tombstone
+    // status come from the same snapshot even while the daemon writes.
+    let snapshot = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| StoreError::Backend(format!("begin registry device read: {error}")))?;
+    let mut statement = snapshot
         .prepare(
             "SELECT p.peer_pubkey_hex, p.registry_name, p.platform,
                 COALESCE(r.provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved'), 0)
@@ -3690,12 +3682,13 @@ pub fn rdv_cli_registry_pairing_devices(
         .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?;
+    drop(statement);
     rows.into_iter()
         .map(|(hex, name, platform, revoked)| {
             let public_key = PublicKey::from_hex(&hex)
                 .map_err(|error| StoreError::Backend(format!("invalid registry key: {error}")))?;
             let unavailable = revoked
-                || rdv_is_tombstoned_conn(&conn, &hex).map_err(|error| {
+                || rdv_is_tombstoned_conn(&snapshot, &hex).map_err(|error| {
                     StoreError::Backend(format!("read registry tombstone: {error}"))
                 })?;
             Ok(RegistryPairingDevice {
@@ -3717,23 +3710,29 @@ pub fn rdv_cli_request_join_acks(
     requested_at_ms: u64,
 ) -> Result<usize, StoreError> {
     let mut conn = open_daemon_migrated_store(path)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT join_event_id, device_pubkey
-             FROM rdv_join_notices WHERE acked_at_ms IS NULL",
-        )
-        .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
-    drop(statement);
+    // The control session marks notices acknowledged as receipts arrive. The
+    // selection and the outbox writes share one immediate transaction, and
+    // each write re-checks the notice is still unacknowledged, so an ack that
+    // lands while this runs cannot have its notice re-requested.
     let transaction = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin fed ack transaction: {error}")))?;
+    let rows = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT join_event_id, device_pubkey
+                 FROM rdv_join_notices WHERE acked_at_ms IS NULL ORDER BY join_event_id",
+            )
+            .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
+        rows
+    };
     let mut requested = 0;
     for (join_event_id, device_pubkey) in rows {
         let Ok(pubkey) = PublicKey::from_hex(&device_pubkey) else {
@@ -3742,8 +3741,9 @@ pub fn rdv_cli_request_join_acks(
         if pubkey.fingerprint() == fingerprint {
             requested += transaction
                 .execute(
-                    "INSERT OR IGNORE INTO rdv_ack_outbox
-                     (join_event_id, requested_at_ms) VALUES (?1, ?2)",
+                    "INSERT OR IGNORE INTO rdv_ack_outbox (join_event_id, requested_at_ms)
+                     SELECT join_event_id, ?2 FROM rdv_join_notices
+                      WHERE join_event_id = ?1 AND acked_at_ms IS NULL",
                     rusqlite::params![join_event_id, requested_at_ms as i64],
                 )
                 .map_err(|error| StoreError::Backend(format!("write fed ack outbox: {error}")))?;
@@ -3774,7 +3774,6 @@ pub fn rdv_cli_upsert_pairing_window(
     Ok(())
 }
 
-/// Delete one peer's pairing window from the separate CLI process.
 /// List roster rows from a separate CLI process without taking the daemon's
 /// single-writer lease. The daemon applies migrations before operators use this
 /// command, so this deliberately reads the durable schema as it stands.
@@ -3784,20 +3783,30 @@ pub fn rdv_cli_roster_list(path: &Path) -> Result<Vec<(PublicKey, RosterEntry)>,
         .map_err(|error| StoreError::Backend(format!("read roster list: {error}")))
 }
 
+/// Delete one peer's pairing window from the separate CLI process. The window
+/// and its ceremony go together in one transaction: a window left without its
+/// ceremony, or a ceremony without its window, is never visible.
 pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
-    let conn = open_daemon_migrated_store(path)?;
+    let mut conn = open_daemon_migrated_store(path)?;
     refuse_pre_ceremony_schema(&conn)?;
-    conn.execute(
-        "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
-        rusqlite::params![peer_pubkey_hex],
-    )
-    .map_err(|error| StoreError::Backend(format!("delete fed pairing window: {error}")))?;
-    conn.execute(
-        "DELETE FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
-        rusqlite::params![peer_pubkey_hex],
-    )
-    .map_err(|error| StoreError::Backend(format!("delete pairing ceremony: {error}")))?;
-    Ok(())
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin pairing-window delete: {error}")))?;
+    transaction
+        .execute(
+            "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+        )
+        .map_err(|error| StoreError::Backend(format!("delete fed pairing window: {error}")))?;
+    transaction
+        .execute(
+            "DELETE FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+        )
+        .map_err(|error| StoreError::Backend(format!("delete pairing ceremony: {error}")))?;
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit pairing-window delete: {error}")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3810,10 +3819,17 @@ pub struct RdvPairingCeremony {
 }
 
 /// Result of atomically checking and consuming a local pairing ceremony.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RdvPairingConfirmationOutcome {
     /// The live window and pinned authority coordinates matched; trust was granted.
     Granted,
+    /// Trust was granted and committed, but the Repair record that cancels an
+    /// earlier retirement of this peer could not be written to the roster
+    /// retirement journal. The grant stands (the ceremony is consumed, so a
+    /// retry would only report it missing); the journal still ends in that
+    /// Retire record, so a later trust import retires this peer again until
+    /// the journal is fixed and the peer is re-paired.
+    GrantedJournalRepairFailed { reason: String },
     /// The window existed but was no longer live at the confirmation instant.
     Expired,
     /// The peer's durable enrollment lineage or roster version changed.
@@ -3953,6 +3969,20 @@ fn table_has_column(
 /// number: each command probes the columns it needs, and those refusals name
 /// the same fix.
 fn open_daemon_migrated_store(path: &Path) -> Result<rusqlite::Connection, StoreError> {
+    open_daemon_migrated_store_with(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+}
+
+/// [`open_daemon_migrated_store`] for a CLI command that only reads: the same
+/// refusals, on a read-only connection, so reading never needs write access
+/// to the store and the command cannot write by accident.
+fn open_daemon_migrated_store_read_only(path: &Path) -> Result<rusqlite::Connection, StoreError> {
+    open_daemon_migrated_store_with(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn open_daemon_migrated_store_with(
+    path: &Path,
+    access: rusqlite::OpenFlags,
+) -> Result<rusqlite::Connection, StoreError> {
     let refusal = |reason: String| {
         StoreError::Backend(format!(
             "{reason}, so the daemon has never created and migrated it; start the daemon once \
@@ -3967,9 +3997,7 @@ fn open_daemon_migrated_store(path: &Path) -> Result<rusqlite::Connection, Store
     }
     let conn = rusqlite::Connection::open_with_flags(
         path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        access | rusqlite::OpenFlags::SQLITE_OPEN_URI | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
     let ledger_exists = table_exists(&conn, "cortexkit_schema_version")
@@ -4034,7 +4062,7 @@ fn refuse_pre_device_class_schema(conn: &rusqlite::Connection) -> Result<(), Sto
 
 /// Resolve fingerprints from durable rows without requiring a profile name.
 pub fn roster_cli_class_peers(path: &Path) -> Result<Vec<PublicKey>, StoreError> {
-    let conn = open_daemon_migrated_store(path)?;
+    let conn = open_daemon_migrated_store_read_only(path)?;
     refuse_pre_device_class_schema(&conn)?;
     roster_entries_conn(&conn)
         .map(|rows| rows.into_iter().map(|(peer, _)| peer).collect())
@@ -4046,7 +4074,7 @@ pub fn roster_cli_class_binding(
     path: &Path,
     peer: PublicKey,
 ) -> Result<(Option<String>, Option<String>, u64), StoreError> {
-    let conn = open_daemon_migrated_store(path)?;
+    let conn = open_daemon_migrated_store_read_only(path)?;
     refuse_pre_device_class_schema(&conn)?;
     conn.query_row(
         "SELECT device_class, peer_machine_id, roster_version FROM roster WHERE peer_pubkey_hex = ?1",
@@ -4087,7 +4115,7 @@ pub fn rdv_cli_pairing_ceremony(
     path: &Path,
     peer_pubkey_hex: &str,
 ) -> Result<Option<RdvPairingCeremony>, StoreError> {
-    let conn = open_daemon_migrated_store(path)?;
+    let conn = open_daemon_migrated_store_read_only(path)?;
     refuse_pre_ceremony_schema(&conn)?;
     read_pairing_ceremony(&conn, peer_pubkey_hex)
 }
@@ -4164,6 +4192,9 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_device(
     )
 }
 
+/// The shared confirmation. `device_class` is the class the operator
+/// declared; only the older wrappers that predate classes pass `None`, which
+/// leaves the stored class as it is.
 fn rdv_cli_confirm_pairing_ceremony_with_clock(
     path: &Path,
     peer_pubkey_hex: &str,
@@ -4218,14 +4249,19 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
                     ceremony.expected_roster_version,
                     machine_id,
                 )? {
-                    transaction
-                        .execute(
-                            "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
-                            rusqlite::params![peer_pubkey_hex, device_class],
-                        )
-                        .map_err(|error| {
-                            StoreError::Backend(format!("write paired device_class: {error}"))
-                        })?;
+                    // The legacy helpers that declare no class leave the
+                    // stored one alone: writing their `None` would erase the
+                    // class an earlier pairing recorded.
+                    if let Some(device_class) = device_class {
+                        transaction
+                            .execute(
+                                "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+                                rusqlite::params![peer_pubkey_hex, device_class],
+                            )
+                            .map_err(|error| {
+                                StoreError::Backend(format!("write paired device_class: {error}"))
+                            })?;
+                    }
                     RdvPairingConfirmationOutcome::Granted
                 } else {
                     RdvPairingConfirmationOutcome::Stale
@@ -4235,7 +4271,7 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     };
 
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, feature = "fault-hooks"))]
     if std::env::var_os("CK_CALLOSUM_TEST_FAULT_REPAIR_BEFORE_COMMIT").is_some() {
         return Err(StoreError::Backend(
             "injected pairing fault before commit".into(),
@@ -4250,7 +4286,16 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     // Repair append makes the next trust import retire this peer again. That's
     // the safe direction, and pairing again fixes it.
     if outcome == RdvPairingConfirmationOutcome::Granted {
-        pairing_roster_repair(&mut journal, store_dir, peer_pubkey_hex, now_ms as u64)?;
+        // The grant is committed by now, so a journal failure must not be
+        // reported as a failed confirmation: the ceremony is consumed and a
+        // retry could only answer `Missing`.
+        if let Err(error) =
+            pairing_roster_repair(&mut journal, store_dir, peer_pubkey_hex, now_ms as u64)
+        {
+            return Ok(RdvPairingConfirmationOutcome::GrantedJournalRepairFailed {
+                reason: error.to_string(),
+            });
+        }
     }
     Ok(outcome)
 }
@@ -4424,10 +4469,11 @@ pub fn rdv_cli_retire_roster_entry(
                     },
                 )?;
 
-                // Test-only fault injection, compiled out of release builds: prove the journal
+                // Test-only fault injection, compiled in only by test builds and the
+                // `fault-hooks` feature: prove the journal
                 // append and fsync must occur before SQLite transaction commit so a crash
                 // between them leaves an extra journal entry rather than a lost retirement.
-                #[cfg(debug_assertions)]
+                #[cfg(any(test, feature = "fault-hooks"))]
                 if std::env::var_os("CK_CALLOSUM_TEST_FAULT_RETIRE_BEFORE_COMMIT").is_some() {
                     return Err(StoreError::Backend(
                         "injected fault after journal append and before commit".into(),
@@ -4586,8 +4632,14 @@ fn roster_cli_compare_and_grant_tx(
                 // provenance to a NULL account is still owed as defence in
                 // depth — a type-level fix cannot reach either arm, since both
                 // are raw SQL against columns and neither builds a RosterEntry.
+                //
+                // The assertion anchor and the resync flag are reset to the
+                // insert arm's values for the same reason: a re-pair starts the
+                // row's session history afresh, and neither may survive from
+                // the trust it replaces. `device_epoch` is left as it is.
                 "UPDATE roster SET provenance = 'local_verified', roster_version = ?1,
                         org = NULL, account = NULL, membership_epoch = NULL, grant_ref = NULL,
+                        session_assertion_anchor_ms = NULL, resync_required = 0,
                         peer_machine_id = ?5, ceremony_counter = ?6
                  WHERE peer_pubkey_hex = ?2
                    AND reenrollment_enrollment_id IS ?3
@@ -4655,65 +4707,74 @@ fn roster_cli_compare_and_grant_tx(
     Ok(changed == 1)
 }
 
+/// One pending roster entry that [`roster_cli_reenrolled_pending`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReenrolledPending {
+    /// The authoritative generation strictly supersedes every local tombstone
+    /// for this key, so the device is re-enrolling and needs a re-pair.
+    RepairRequired { peer_pubkey_hex: String },
+    /// This key's tombstone state could not be validated. It is not reported
+    /// as re-enrolling; the other keys are still checked.
+    Unreadable {
+        peer_pubkey_hex: String,
+        reason: String,
+    },
+}
+
 /// Return pending roster entries whose authoritative generation strictly
 /// supersedes a local tombstone. This is the CLI's re-pair-required surface.
-pub fn roster_cli_reenrolled_pending(path: &Path) -> Result<Vec<String>, StoreError> {
-    let conn = open_read_only_store(path)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT r.peer_pubkey_hex, r.reenrollment_enrollment_id,
-                    s.superseded_through_generation, t.record_json
-             FROM roster r
-             JOIN rdv_supersession s ON s.peer_pubkey_hex = r.peer_pubkey_hex
-             JOIN rdv_tombstones t ON t.x25519_pubkey_hex = r.peer_pubkey_hex
-             WHERE r.provenance = 'local_pending'
-               AND r.reenrollment_enrollment_id = s.reenrollment_enrollment_id",
-        )
-        .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?;
-    let mut histories: BTreeMap<String, (String, u64, Option<u64>, bool)> = BTreeMap::new();
-    for row in rows {
-        let (peer, enrollment_id, watermark, record_json) = row.map_err(|error| {
-            StoreError::Backend(format!("read re-enrolled device row: {error}"))
-        })?;
-        let watermark = watermark
-            .parse::<u64>()
-            .map_err(|error| StoreError::Backend(format!("re-enrollment watermark: {error}")))?;
-        let entry = histories
-            .entry(peer)
-            .or_insert((enrollment_id, watermark, None, false));
-        let record: LocalTombstoneRecord = serde_json::from_str(&record_json)
-            .map_err(|error| StoreError::Backend(format!("read re-enrolled tombstone: {error}")))?;
-        let Some(generation) = record.supersession_generation else {
-            entry.3 = true;
-            continue;
-        };
-        let generation = generation.parse_u64().map_err(|error| {
-            StoreError::Backend(format!("re-enrolled tombstone generation: {error}"))
-        })?;
-        entry.2 = Some(
-            entry
-                .2
-                .map_or(generation, |current| current.max(generation)),
-        );
+///
+/// Each candidate is judged by [`rdv_is_tombstoned_conn`], the same predicate
+/// admission uses, so the answer includes its summary and revision checks.
+/// A key that fails validation is reported on its own rather than failing
+/// the whole listing.
+pub fn roster_cli_reenrolled_pending(path: &Path) -> Result<Vec<ReenrolledPending>, StoreError> {
+    let mut conn = open_read_only_store(path)?;
+    let snapshot = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| StoreError::Backend(format!("begin re-enrolled device read: {error}")))?;
+    let peers = {
+        let mut statement = snapshot
+            .prepare(
+                "SELECT r.peer_pubkey_hex
+                 FROM roster r
+                 JOIN rdv_supersession s ON s.peer_pubkey_hex = r.peer_pubkey_hex
+                 WHERE r.provenance = 'local_pending'
+                   AND r.reenrollment_enrollment_id = s.reenrollment_enrollment_id
+                   AND r.reenrollment_enrollment_id != ''
+                   AND EXISTS (
+                       SELECT 1 FROM rdv_tombstones t
+                        WHERE t.x25519_pubkey_hex = r.peer_pubkey_hex
+                   )
+                 ORDER BY r.peer_pubkey_hex",
+            )
+            .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?;
+        let peers = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| {
+                StoreError::Backend(format!("read re-enrolled device row: {error}"))
+            })?;
+        peers
+    };
+    let mut pending = Vec::new();
+    for peer_pubkey_hex in peers {
+        match rdv_is_tombstoned_conn(&snapshot, &peer_pubkey_hex) {
+            Ok(true) => {}
+            Ok(false) => pending.push(ReenrolledPending::RepairRequired { peer_pubkey_hex }),
+            Err(error) => pending.push(ReenrolledPending::Unreadable {
+                peer_pubkey_hex,
+                reason: error.to_string(),
+            }),
+        }
     }
-    Ok(histories
-        .into_iter()
-        .filter_map(|(peer, (enrollment_id, watermark, maximum, legacy))| {
-            (!legacy && !enrollment_id.is_empty() && maximum.is_some_and(|max| max < watermark))
-                .then_some(peer)
-        })
-        .collect())
+    Ok(pending)
 }
+
+#[cfg(test)]
+#[path = "store_cli_tests.rs"]
+mod cli_tests;
 
 /// Durable origin-side row for one ledgered mutating call (fed-wire §8.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14733,7 +14794,6 @@ fn hash_row(prev_hash: &str, event: &AuditEvent, hash_version: i64) -> String {
 pub enum FaultPoint {
     AfterIntentFsyncBeforeSend,
     BeforeTransmitTokenMint,
-    AfterTransmitBeforeOutcome,
     AfterTerminalReceivedBeforeOriginSettle,
     AfterTerminalBeforeSettle,
     AfterAdmittedFsyncBeforeDispatch,
@@ -14828,6 +14888,14 @@ impl FaultHooks {
             callback();
             return true;
         }
+        self.take_armed(point)
+    }
+
+    /// Consume one shot armed at `point`, by [`Self::arm_times`] or
+    /// [`Self::arm`], and say whether there was one. [`Self::fail`] and
+    /// [`Self::check`] share it so a point armed for N shots fires N times
+    /// whichever of them observes it.
+    fn take_armed(&self, point: FaultPoint) -> bool {
         let fired_repeated = {
             let mut repeated = self
                 .repeated
@@ -14862,12 +14930,7 @@ impl FaultHooks {
             callback();
             return;
         }
-        let armed = self
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&point);
-        if armed {
+        if self.take_armed(point) {
             panic!("fed-module fault hook fired at {point:?}");
         }
     }

@@ -20963,12 +20963,6 @@ impl ReexportHandler {
             };
             return self.ambiguous_error(mutating, &effect, code, message);
         }
-        #[cfg(any(test, feature = "fault-hooks"))]
-        if mutating {
-            self.store
-                .fault_hooks()
-                .check(FaultPoint::AfterTransmitBeforeOutcome);
-        }
         self.await_outcome(
             effect,
             reply_rx,

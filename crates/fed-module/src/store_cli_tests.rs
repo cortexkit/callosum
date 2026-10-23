@@ -1,0 +1,363 @@
+//! The store functions the operator CLI calls from its own process: pairing
+//! windows and confirmations, join-notice acks, the re-enrollment listing,
+//! read-only opens and trust export, plus the fault hooks they share with the
+//! daemon's store.
+
+use super::*;
+use cortexkit_store::{Isolation, StorageBackend};
+use fed_core::identity::DeviceKeypair;
+
+fn descriptor(dir: &Path) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: "callosum".to_string(),
+        storage_namespace: "default".to_string(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: dir.join("store.db").to_string_lossy().into_owned(),
+        },
+    }
+}
+
+/// A fresh directory holding a store the daemon has created and migrated, as
+/// every CLI command requires. Returns the directory and the store file.
+fn migrated_store(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("fed-store-cli-{tag}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    (dir, path)
+}
+
+fn peer_key() -> PublicKey {
+    DeviceKeypair::generate().unwrap().public()
+}
+
+fn raw(path: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(path).unwrap()
+}
+
+fn pair(path: &Path, peer: PublicKey, class: &str) {
+    rdv_cli_begin_pairing_ceremony(path, &peer.to_hex(), i64::MAX as u64).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(path, &peer.to_hex(), None, class).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+}
+
+#[test]
+fn deleting_a_pairing_window_removes_its_ceremony_in_the_same_transaction() {
+    let (_dir, path) = migrated_store("delete-window");
+    let peer = peer_key().to_hex();
+    rdv_cli_begin_pairing_ceremony(&path, &peer, i64::MAX as u64).unwrap();
+    // Make the second of the two deletes fail. Done atomically, the first
+    // must roll back with it.
+    raw(&path)
+        .execute_batch(
+            "CREATE TRIGGER refuse_ceremony_delete BEFORE DELETE ON rdv_pairing_ceremonies
+             BEGIN SELECT RAISE(ABORT, 'ceremony delete refused'); END;",
+        )
+        .unwrap();
+
+    let error = rdv_cli_delete_pairing_window(&path, &peer).unwrap_err();
+
+    assert!(
+        error.to_string().contains("ceremony delete refused"),
+        "{error}"
+    );
+    let windows: i64 = raw(&path)
+        .query_row(
+            "SELECT COUNT(*) FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
+            [&peer],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        windows, 1,
+        "a failed ceremony delete must leave the pairing window in place"
+    );
+}
+
+#[test]
+fn join_ack_request_skips_a_notice_acknowledged_while_it_runs() {
+    let (_dir, path) = migrated_store("join-acks");
+    let device = peer_key();
+    let conn = raw(&path);
+    for id in ["notice-a", "notice-b"] {
+        conn.execute(
+            "INSERT INTO rdv_join_notices
+                 (join_event_id, device_pubkey, device_name, platform, issued_at_ms)
+             VALUES (?1, ?2, 'Phone', 'iOS', '1')",
+            rusqlite::params![id, device.to_hex()],
+        )
+        .unwrap();
+    }
+    // Stand in for the control session: the moment the first outbox row is
+    // written, the receipt for the second notice arrives and marks it acked.
+    conn.execute_batch(
+        "CREATE TRIGGER ack_arrives BEFORE INSERT ON rdv_ack_outbox
+         WHEN NEW.join_event_id = 'notice-a'
+         BEGIN UPDATE rdv_join_notices SET acked_at_ms = 5 WHERE join_event_id = 'notice-b'; END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let requested = rdv_cli_request_join_acks(&path, &device.fingerprint(), 7).unwrap();
+
+    let outbox: Vec<String> = {
+        let conn = raw(&path);
+        let mut statement = conn
+            .prepare("SELECT join_event_id FROM rdv_ack_outbox ORDER BY join_event_id")
+            .unwrap();
+        let ids = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        ids
+    };
+    assert_eq!(
+        outbox,
+        vec!["notice-a".to_string()],
+        "an already-acknowledged notice must not be re-requested"
+    );
+    assert_eq!(requested, 1);
+}
+
+#[test]
+fn a_journal_repair_failure_after_commit_still_reports_the_grant() {
+    let (dir, path) = migrated_store("repair-after-commit");
+    let peer = peer_key();
+    rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), i64::MAX as u64).unwrap();
+    // The journal is parsed only after the grant commits, to decide whether a
+    // Repair record is owed; a malformed line makes that step fail.
+    fs::write(
+        dir.join(ROSTER_RETIREMENTS_JOURNAL),
+        "not a journal record\n",
+    )
+    .unwrap();
+
+    let outcome =
+        rdv_cli_confirm_pairing_ceremony_for_device(&path, &peer.to_hex(), None, "phone").unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { .. }
+        ),
+        "the committed grant must be reported, with the journal failure: {outcome:?}"
+    );
+    let provenance: String = raw(&path)
+        .query_row(
+            "SELECT provenance FROM roster WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(provenance, "local_verified");
+}
+
+#[test]
+fn a_confirmation_that_declares_no_class_keeps_the_stored_class() {
+    let (_dir, path) = migrated_store("keep-class");
+    let peer = peer_key();
+    pair(&path, peer, "phone");
+
+    rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), i64::MAX as u64).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony(&path, &peer.to_hex()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+
+    let class: Option<String> = raw(&path)
+        .query_row(
+            "SELECT device_class FROM roster WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        class.as_deref(),
+        Some("phone"),
+        "a confirmation without a class must not erase the recorded one"
+    );
+}
+
+#[test]
+fn a_repair_of_an_existing_row_resets_its_session_history() {
+    let (_dir, path) = migrated_store("repair-resets-anchor");
+    let peer = peer_key();
+    pair(&path, peer, "phone");
+    raw(&path)
+        .execute(
+            "UPDATE roster SET session_assertion_anchor_ms = 123, resync_required = 1
+             WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+        )
+        .unwrap();
+
+    pair(&path, peer, "phone");
+
+    let (anchor, resync): (rusqlite::types::Value, i64) = raw(&path)
+        .query_row(
+            "SELECT session_assertion_anchor_ms, resync_required FROM roster
+             WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (anchor, resync),
+        (rusqlite::types::Value::Null, 0),
+        "a re-pair must clear the assertion anchor and the resync flag, as a first pairing does"
+    );
+}
+
+#[test]
+fn reenrollment_listing_reports_an_unreadable_key_without_hiding_the_others() {
+    let (dir, path) = migrated_store("reenrolled");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let mut peers = [peer_key(), peer_key()];
+    peers.sort_by_key(|peer| peer.to_hex());
+    for peer in peers {
+        let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
+        pending.reenrollment_enrollment_id = Some("enrollment-a".into());
+        store.roster_commit(peer, pending).unwrap();
+        store
+            .rdv_append_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "enrollment-old".into(),
+                generation: DecimalString::from(1),
+                supersession_generation: Some(DecimalString::from(3)),
+                issued_at_ms: DecimalString::from(1),
+            })
+            .unwrap();
+        store
+            .rdv_record_supersession(peer, 5, "enrollment-a", 10)
+            .unwrap();
+    }
+    drop(store);
+    let [good, bad] = peers;
+    // Larger than any u64, so this key's watermark cannot be validated.
+    raw(&path)
+        .execute(
+            "UPDATE rdv_supersession SET superseded_through_generation = '99999999999999999999999'
+             WHERE peer_pubkey_hex = ?1",
+            [bad.to_hex()],
+        )
+        .unwrap();
+
+    let listed = roster_cli_reenrolled_pending(&path).unwrap();
+
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(
+        listed[0],
+        ReenrolledPending::RepairRequired {
+            peer_pubkey_hex: good.to_hex()
+        }
+    );
+    assert!(
+        matches!(
+            &listed[1],
+            ReenrolledPending::Unreadable { peer_pubkey_hex, .. } if *peer_pubkey_hex == bad.to_hex()
+        ),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn read_only_cli_opens_cannot_write_the_store() {
+    let (_dir, path) = migrated_store("read-only-open");
+    let conn = open_daemon_migrated_store_read_only(&path).unwrap();
+    let error = conn
+        .execute(
+            "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms) VALUES ('a', 1)",
+            [],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly),
+        "a read-only command's connection must refuse writes: {error}"
+    );
+}
+
+#[test]
+fn read_only_cli_opens_keep_the_migrated_store_refusals() {
+    let dir =
+        std::env::temp_dir().join(format!("fed-store-cli-unmigrated-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let missing = open_daemon_migrated_store_read_only(&dir.join("store.db")).unwrap_err();
+    assert!(missing.to_string().contains("does not exist"), "{missing}");
+    assert!(
+        !dir.join("store.db").exists(),
+        "a read must not create the store"
+    );
+
+    drop(rusqlite::Connection::open(dir.join("store.db")).unwrap());
+    let unmigrated = open_daemon_migrated_store_read_only(&dir.join("store.db")).unwrap_err();
+    assert!(
+        unmigrated
+            .to_string()
+            .contains("no record of a fed schema migration"),
+        "{unmigrated}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_export_succeeds_beside_a_lease_file_it_cannot_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, path) = migrated_store("export-read-only-lease");
+    let lease = dir.join("other-module.lease");
+    fs::write(&lease, b"").unwrap();
+    fs::set_permissions(&lease, fs::Permissions::from_mode(0o444)).unwrap();
+    // Guard against running where permissions are not enforced (as root):
+    // there the test could not tell the two opens apart.
+    assert!(
+        OpenOptions::new().write(true).open(&lease).is_err(),
+        "the lease file must be unwritable for this test to mean anything"
+    );
+
+    let exported = export_trust_document(&path);
+
+    assert!(
+        exported.is_ok(),
+        "a shared lock needs only read access to the lease file: {:?}",
+        exported.err()
+    );
+}
+
+#[test]
+fn a_check_point_armed_for_several_shots_fires_once_per_shot() {
+    let hooks = FaultHooks::default();
+    hooks.arm_times(FaultPoint::RosterRead, 2);
+    let fires = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hooks.check(FaultPoint::RosterRead)
+        }))
+        .is_err()
+    };
+    assert_eq!(
+        [fires(), fires(), fires()],
+        [true, true, false],
+        "check must fire exactly as many times as the point was armed for"
+    );
+}
+
+#[test]
+fn store_schema_version_is_the_last_migration_version() {
+    let versions: Vec<u32> = MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .collect();
+    assert!(
+        versions.windows(2).all(|pair| pair[0] < pair[1]),
+        "migration versions must strictly increase: {versions:?}"
+    );
+    assert_eq!(
+        STORE_SCHEMA_VERSION,
+        *versions.last().unwrap() as usize,
+        "the published schema version must be the version the ledger records"
+    );
+}
