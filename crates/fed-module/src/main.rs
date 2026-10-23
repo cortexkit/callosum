@@ -74,10 +74,6 @@ const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
 const PUSH_DEVICE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const PUSH_DEVICE_REPLY_LIMIT: usize = 64 * 1024;
 
-#[cfg(test)]
-static STARTUP_REPLAY_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
-
 async fn replay_tombstones_then_bind(
     store: &Arc<FedStore>,
     tombstones: &[LocalTombstoneRecord],
@@ -85,13 +81,7 @@ async fn replay_tombstones_then_bind(
 ) -> Result<Option<tokio::net::TcpListener>, String> {
     for record in tombstones {
         #[cfg(test)]
-        if let Some(hook) = STARTUP_REPLAY_HOOK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            hook();
-        }
+        tests::run_startup_replay_hook();
         store.rdv_append_tombstone(record).map_err(|error| {
             format!(
                 "startup tombstone replay for {} failed: {error}",
@@ -1519,26 +1509,6 @@ fn peer_keys_response(peers: &[PeerKeys]) -> Value {
     serde_json::json!({ "peers": peers })
 }
 
-#[cfg(test)]
-async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -> HandlerOutcome {
-    match decode_management_body(body) {
-        Ok(value) => {
-            handle_local_push_device_read_value(
-                Some(reader),
-                Some(&subc_protocol::Principal::Reserved {
-                    module_id: "prefrontal-core".to_string(),
-                }),
-                &value,
-            )
-            .await
-        }
-        Err(message) => HandlerOutcome::Error {
-            code: "fed_bad_request".into(),
-            message,
-        },
-    }
-}
-
 async fn handle_local_push_device_read_value(
     reader: Option<&PushDeviceReader>,
     caller: Option<&subc_protocol::Principal>,
@@ -1609,14 +1579,9 @@ fn validate_local_account_read(value: &Value) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static MANAGEMENT_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn decode_management_body(body: &[u8]) -> Result<Value, String> {
     #[cfg(test)]
-    MANAGEMENT_DECODES.with(|count| count.set(count.get() + 1));
+    tests::count_management_decode();
     serde_json::from_slice(body).map_err(|error| format!("request body must be JSON: {error}"))
 }
 
@@ -1695,17 +1660,6 @@ fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
-    match decode_management_body(body) {
-        Ok(value) => handle_local_effect_status_value(store, &value),
-        Err(message) => HandlerOutcome::Error {
-            code: "fed_bad_request".into(),
-            message,
-        },
-    }
-}
-
 fn handle_local_effect_status_value(store: &FedStore, value: &Value) -> HandlerOutcome {
     let effect = match parse_local_effect_status_value(value) {
         Ok(effect) => effect,
@@ -1779,13 +1733,21 @@ fn local_effect_status_response(
                     obj.insert("outcome_kind".into(), serde_json::Value::String(kind));
                 }
                 // The local management response remains bounded even if the
-                // serving ledger retained a large terminal body.
+                // send log retained a large terminal body. A body over
+                // the cap is left out, and `outcome_omitted` says so: without
+                // it a caller could not tell that answer from a recorded row
+                // that has no body at all.
                 if let Some(body) = row.outcome_body {
                     if body.len() <= LOCAL_STATUS_BODY_CAP {
                         let outcome = serde_json::from_slice(&body).unwrap_or_else(|_| {
                             serde_json::Value::String(String::from_utf8_lossy(&body).into_owned())
                         });
                         obj.insert("outcome".into(), outcome);
+                    } else {
+                        obj.insert(
+                            "outcome_omitted".into(),
+                            serde_json::Value::String("too_large".into()),
+                        );
                     }
                 }
                 serde_json::Value::Object(obj)
@@ -1795,6 +1757,9 @@ fn local_effect_status_response(
         },
     }
 }
+
+#[cfg(test)]
+mod effect_status_outcome_cap_tests;
 
 fn parse_local_effect_status_value(value: &Value) -> Result<EffectRef, String> {
     let obj = value
@@ -1957,6 +1922,63 @@ mod tests {
     }
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+
+    /// Runs once, inside the startup tombstone replay before its first
+    /// append, so a test can hold the replay at that point.
+    static STARTUP_REPLAY_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn run_startup_replay_hook() {
+        if let Some(hook) = STARTUP_REPLAY_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            hook();
+        }
+    }
+
+    thread_local! {
+        /// How many times this thread decoded a management request body, so
+        /// a test can prove one request is parsed once and not per handler.
+        static MANAGEMENT_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count_management_decode() {
+        MANAGEMENT_DECODES.with(|count| count.set(count.get() + 1));
+    }
+
+    fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
+        match decode_management_body(body) {
+            Ok(value) => handle_local_effect_status_value(store, &value),
+            Err(message) => HandlerOutcome::Error {
+                code: "fed_bad_request".into(),
+                message,
+            },
+        }
+    }
+
+    async fn handle_local_push_device_read(
+        reader: &PushDeviceReader,
+        body: &[u8],
+    ) -> HandlerOutcome {
+        match decode_management_body(body) {
+            Ok(value) => {
+                handle_local_push_device_read_value(
+                    Some(reader),
+                    Some(&subc_protocol::Principal::Reserved {
+                        module_id: "prefrontal-core".to_string(),
+                    }),
+                    &value,
+                )
+                .await
+            }
+            Err(message) => HandlerOutcome::Error {
+                code: "fed_bad_request".into(),
+                message,
+            },
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn module_teardown_waits_for_advertiser_mapping_delete() {
@@ -3146,6 +3168,7 @@ mod tests {
                 "status": "recorded",
                 "body_compacted": false,
                 "outcome_kind": "response",
+                "outcome_omitted": "too_large",
             })
         );
         drop(store);
