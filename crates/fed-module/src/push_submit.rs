@@ -222,51 +222,14 @@ pub(super) async fn handle_value(
     caller: Option<&Principal>,
     value: &Value,
 ) -> HandlerOutcome {
-    let request = match request_value(value) {
-        Ok(request) => request,
-        Err(error) => {
-            let target = value["params"]["target_x25519_pubkey_hex"]
-                .as_str()
-                .unwrap_or("");
-            use sha2::Digest;
-            let fingerprint = if validate_target_x25519_pubkey_hex(target).is_ok() {
-                hex::encode(sha2::Sha256::digest(hex::decode(target).unwrap()))[..8].to_string()
-            } else {
-                "unknown".into()
-            };
-            tracing::info!(target: "callosum", kind = value["params"]["kind"].as_str().filter(|kind| matches!(*kind, "delivery" | "thread_update" | "retraction" | "resolved")).unwrap_or("unknown"), outcome = "fed_bad_request", target_fingerprint = fingerprint, "push submit");
-            return bad(error);
-        }
-    };
-    let target = request["x25519_pubkey_hex"].as_str().unwrap();
-    use sha2::Digest;
-    let fingerprint = hex::encode(sha2::Sha256::digest(hex::decode(target).unwrap()));
-    let result = if let Err(refusal) = authorize_caller(caller, PUSH_SUBMIT_OPERATION) {
-        refusal
-    } else if let Some(reader) = reader {
-        match load_push_credential(reader.credential_path.clone()).await {
-            Err(_) => unavailable(),
-            Ok(credential) => {
-                let url = reader.base_url.join("/v1/push/submit").unwrap();
-                let bytes = match reader
-                    .client
-                    .post(url)
-                    .bearer_auth(credential.device_token)
-                    .json(&request)
-                    .send()
-                    .await
-                {
-                    Err(error) => transport(&error),
-                    Ok(response) if response.status() != StatusCode::OK => {
-                        non_200(response.status().as_u16())
-                    }
-                    Ok(response) => bounded_reply(response).await,
-                };
-                HandlerOutcome::Response(bytes)
-            }
-        }
-    } else {
-        unavailable()
+    // The caller is checked before the params are parsed, so a caller that may
+    // not submit learns nothing about which of its params would be accepted.
+    let result = match authorize_caller(caller, PUSH_SUBMIT_OPERATION) {
+        Err(refusal) => refusal,
+        Ok(()) => match request_value(value) {
+            Err(error) => bad(error),
+            Ok(request) => submit(reader, &request).await,
+        },
     };
     let code = match &result {
         HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(bytes)
@@ -285,8 +248,60 @@ pub(super) async fn handle_value(
         HandlerOutcome::Error { code, .. } => code.clone(),
         _ => "internal".into(),
     };
-    tracing::info!(target: "callosum", kind = request["kind"].as_str().unwrap(), outcome = code, target_fingerprint = &fingerprint[..8], "push submit");
+    let kind = value["params"]["kind"]
+        .as_str()
+        .filter(|kind| {
+            matches!(
+                *kind,
+                "delivery" | "thread_update" | "retraction" | "resolved"
+            )
+        })
+        .unwrap_or("unknown");
+    tracing::info!(target: "callosum", kind, outcome = code, target_fingerprint = target_fingerprint(value), "push submit");
     result
+}
+
+/// The first 8 hex digits of the SHA-256 of the target key, for logs, or
+/// `unknown` when the request does not carry a valid key. Logs name the
+/// target this way so they never carry the key itself.
+fn target_fingerprint(value: &Value) -> String {
+    use sha2::Digest;
+    let target = value["params"]["target_x25519_pubkey_hex"]
+        .as_str()
+        .unwrap_or("");
+    if validate_target_x25519_pubkey_hex(target).is_ok() {
+        hex::encode(sha2::Sha256::digest(hex::decode(target).unwrap()))[..8].to_string()
+    } else {
+        "unknown".into()
+    }
+}
+
+/// Send a validated request to the rendezvous worker.
+async fn submit(reader: Option<&PushDeviceReader>, request: &Value) -> HandlerOutcome {
+    let Some(reader) = reader else {
+        return unavailable();
+    };
+    match load_push_credential(reader.credential_path.clone()).await {
+        Err(_) => unavailable(),
+        Ok(credential) => {
+            let url = reader.base_url.join("/v1/push/submit").unwrap();
+            let bytes = match reader
+                .client
+                .post(url)
+                .bearer_auth(credential.device_token)
+                .json(request)
+                .send()
+                .await
+            {
+                Err(error) => transport(&error),
+                Ok(response) if response.status() != StatusCode::OK => {
+                    non_200(response.status().as_u16())
+                }
+                Ok(response) => bounded_reply(response).await,
+            };
+            HandlerOutcome::Response(bytes)
+        }
+    }
 }
 fn unavailable() -> HandlerOutcome {
     HandlerOutcome::Error {
@@ -294,6 +309,10 @@ fn unavailable() -> HandlerOutcome {
         message: "could not read push device state".into(),
     }
 }
+
+#[cfg(test)]
+#[path = "push_submit_caller_order_tests.rs"]
+mod caller_order_tests;
 
 #[cfg(test)]
 mod tests {

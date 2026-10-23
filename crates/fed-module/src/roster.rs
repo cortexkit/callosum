@@ -169,13 +169,9 @@ pub fn org_session_grace_expired(entry: &RosterEntry, now_ms: u64) -> bool {
     }
 }
 
-/// A versioned process-wide authority for the local account/org membership.
-///
-/// This is intentionally separate from [`RosterAuthority`]: roster entries for
-/// remote transport keys remain remote authorities, while an epoch push for the
-/// local device must be consumed by every remote session without copying the
-/// self row into those sessions. The admission barrier lets callers hold one
-/// short-lived lock across a predicate check and its admission state update.
+/// A point-in-time copy of [`LocalMembershipAuthority`]'s state: the local
+/// membership row, the generation that advances on every change, whether new
+/// sessions and calls may start, and whether the device is hard-fenced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalMembershipSnapshot {
     pub entry: Option<RosterEntry>,
@@ -191,6 +187,13 @@ pub(crate) struct LocalMembershipGate {
     pub(crate) hard_fenced: bool,
 }
 
+/// A versioned process-wide authority for the local account/org membership.
+///
+/// This is intentionally separate from [`RosterAuthority`]: roster entries for
+/// remote transport keys remain remote authorities, while an epoch push for the
+/// local device must be consumed by every remote session without copying the
+/// self row into those sessions. The admission barrier lets callers hold one
+/// short-lived lock across a predicate check and its admission state update.
 #[derive(Debug)]
 pub struct LocalMembershipAuthority {
     state: Mutex<LocalMembershipState>,
@@ -270,12 +273,6 @@ impl LocalMembershipAuthority {
             allows_new: state.allows_new,
             hard_fenced: state.hard_fenced,
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn snapshot_with_barrier(&self) -> LocalMembershipSnapshot {
-        let _barrier = self.admission_barrier();
-        self.snapshot()
     }
 
     /// The F7 fence is read at roughly twenty production sites, and they SHADOW
@@ -365,8 +362,9 @@ impl LocalMembershipAuthority {
     }
 
     /// Publish a durable or startup row after the storage boundary. A hard
-    /// fence is retained until a separate authority reset, so a durable device
-    /// tombstone cannot be cleared by an ordinary member row.
+    /// fence is permanent for this device key: no later member row clears it,
+    /// and a restart replays the persisted tombstone, so it comes back. Only a
+    /// new device key serves again.
     pub(crate) fn publish_entry(&self, entry: RosterEntry) -> Option<u64> {
         let _barrier = self.admission_barrier();
         let mut state = self
