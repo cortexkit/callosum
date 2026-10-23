@@ -1398,27 +1398,54 @@ async fn share_maintenance_sweeps_stranded_rows_while_serving_is_ready() {
 
 #[tokio::test]
 async fn share_replay_precedes_fresh_pre_authorization_refusal() {
-    let mut h=Harness::new(&[]).await;
-    let (context,session,_events,dispatch)=context(&mut h);
-    let mut phone=Phone::open(&context,&h.phone_keypair,false,Some("share")).await;phone.ready().await;
-    let id=share_id(106);
-    assert_eq!(phone.call(&id,"messages.send").await.body,b"answer");
-    context.admission.lock_state().share_operations=Arc::from([]);
-    assert_eq!(phone.call(&id,"messages.send").await.body,b"answer","replay must not consume a failed pre-authorization result");
-    error(&phone.call(&share_id(107),"messages.send").await,"fed_not_exposed",true);
-    assert_eq!(dispatch.dispatched_calls(),1);
-    drop(session);h.cleanup();
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let id = share_id(106);
+    assert_eq!(phone.call(&id, "messages.send").await.body, b"answer");
+    context.admission.lock_state().share_operations = Arc::from([]);
+    assert_eq!(
+        phone.call(&id, "messages.send").await.body,
+        b"answer",
+        "replay must not consume a failed pre-authorization result"
+    );
+    error(
+        &phone.call(&share_id(107), "messages.send").await,
+        "fed_not_exposed",
+        true,
+    );
+    assert_eq!(dispatch.dispatched_calls(), 1);
+    drop(session);
+    h.cleanup();
 }
 
 #[tokio::test]
 async fn share_static_peer_snapshot_loss_is_not_peer_removal() {
-    let RelayManagerFixture {root,shared,mut manager,peer_key,accepted_tx:_accepted,control_tx:_control}=dormant_relay_test_manager("share-static-snapshot");
-    let context=manager.preparation_context();
-    let mut phone=Phone::open(&context,&peer_key,false,Some("share")).await;phone.ready().await;
-    assert_eq!(manager.runtime.origin,PeerOrigin::StaticProfile);
-    manager.apply_control(PeerControl::SnapshotWithdrawn,&mut None,&mut None).await;
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted,
+        control_tx: _control,
+    } = dormant_relay_test_manager("share-static-snapshot");
+    let context = manager.preparation_context();
+    let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
+    phone.ready().await;
+    assert_eq!(manager.runtime.origin, PeerOrigin::StaticProfile);
+    manager
+        .apply_control(PeerControl::SnapshotWithdrawn, &mut None, &mut None)
+        .await;
     assert!(!manager.withdrawn);
-    assert!(timeout(Duration::from_secs(2),phone.next()).await.is_err(),"losing discovery must not remove a statically configured peer's share");
-    shared.shutdown.cancel();drop(phone);drop(context);drop(manager);drop(shared);
-    let _=std::fs::remove_dir_all(root);
+    assert!(
+        timeout(Duration::from_secs(2), phone.next()).await.is_err(),
+        "losing discovery must not remove a statically configured peer's share"
+    );
+    shared.shutdown.cancel();
+    drop(phone);
+    drop(context);
+    drop(manager);
+    drop(shared);
+    let _ = std::fs::remove_dir_all(root);
 }
