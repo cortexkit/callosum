@@ -328,6 +328,51 @@ fn trust_export_succeeds_beside_a_lease_file_it_cannot_write() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn trust_probe_releases_lease_while_a_child_keeps_a_duplicate_descriptor() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let (dir, _path) = migrated_store("inherited-probe");
+    let probes = shared_lease_files(&dir, None).unwrap();
+    assert_eq!(probes.len(), 1);
+    // dup and fork share the same open file description on Linux. Pass a
+    // duplicate as stderr to retain that description after exec, extending
+    // the lifetime that ordinary fork inheritance has only until exec.
+    let inherited = probes[0].file.try_clone().unwrap();
+    let mut child = std::thread::spawn(move || {
+        Command::new("sh")
+            .args(["-c", "printf ready; read -r release"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(inherited))
+            .spawn()
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    let mut ready = [0; 5];
+    child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready");
+    assert_eq!(
+        fs::read_link(format!("/proc/{}/fd/2", child.id())).unwrap(),
+        dir.join(trust_store_lease_filename())
+    );
+    assert!(matches!(
+        FedStore::open(&descriptor(&dir)),
+        Err(StoreError::Lease(cortexkit_lease::LeaseError::Held { .. }))
+    ));
+
+    drop(probes);
+    let reopened = FedStore::open(&descriptor(&dir));
+    // Release and reap the child before asserting so a red test cannot leak it.
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    drop(reopened.expect("trust probe must unlock even while a child retains its descriptor"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_check_point_armed_for_several_shots_fires_once_per_shot() {
     let hooks = FaultHooks::default();
