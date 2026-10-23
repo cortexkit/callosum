@@ -18,8 +18,11 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         Arc, Mutex as StdMutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[cfg(test)]
+use std::time::Instant;
 
 use fed_core::{
     catalog::{WireExecutionMode, WireOpKind},
@@ -27,7 +30,7 @@ use fed_core::{
     profile::{valid_operation_name, ExposeEntry, Peer},
 };
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
-use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -405,12 +408,6 @@ pub trait EffectAdmission: Send + Sync + 'static {
     /// Classify a pure call without durable writes.
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision;
 
-    /// Check the pure-call ring without performing I/O.
-    fn pure_is_settled(&self, effect: &EffectRef) -> bool;
-
-    /// Publish a pure-call terminal to the in-memory ring without performing I/O.
-    fn settle_pure(&self, effect: &EffectRef);
-
     /// Run the ledgered classification and durable admission transaction. The
     /// closure is invoked only after dedup and quota checks have passed.
     fn admit_ledgered(
@@ -435,6 +432,9 @@ pub trait EffectAdmission: Send + Sync + 'static {
     fn abandon_admitted(&self, _peer_fp: &str, _effect: &EffectRef) {}
 
     /// Durable settlement before the forwarder can externalize a terminal.
+    /// The forwarder calls it only for ledgered calls: a pure call's terminal
+    /// settles in the peer's [`PureDedupTracker`] through the call's
+    /// reservation, never through this.
     fn settle(
         &self,
         peer_fp: &str,
@@ -472,6 +472,49 @@ pub(crate) struct PureReservation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PureOwner(u64);
+
+/// Owns one pure reservation until its terminal settles or releases it.
+///
+/// Dropping it unsettled releases the reservation as ambiguous, the same
+/// thing an explicit `release` does. That covers a panic between admission
+/// and the terminal: without it the effect would stay reserved in the
+/// peer-wide tracker, counted in flight and refused as a duplicate, for the
+/// life of the peer's runtime.
+struct PureReservationGuard {
+    tracker: Arc<PureDedupTracker>,
+    reservation: Option<PureReservation>,
+}
+
+impl PureReservationGuard {
+    fn new(tracker: Arc<PureDedupTracker>, reservation: PureReservation) -> Self {
+        Self {
+            tracker,
+            reservation: Some(reservation),
+        }
+    }
+
+    /// Move the effect from in flight to the settled ring.
+    fn settle(mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            self.tracker.settle_and_release(&reservation);
+        }
+    }
+
+    /// Give the effect up without settling it, so the origin may retry it.
+    fn release(mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            self.tracker.release_ambiguous(&reservation);
+        }
+    }
+}
+
+impl Drop for PureReservationGuard {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            self.tracker.release_ambiguous(&reservation);
+        }
+    }
+}
 
 struct PureInFlight {
     token: u64,
@@ -643,18 +686,25 @@ pub struct RingAdmission {
 }
 
 impl RingAdmission {
-    pub fn new() -> Self {
+    /// A ring with its own tracker. Sessions share their peer's tracker
+    /// through [`RingAdmission::with_tracker`]; only tests want a fresh one.
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
         Self::with_tracker(PureDedupTracker::new())
     }
 
     pub(crate) fn with_tracker(pure_dedup: Arc<PureDedupTracker>) -> Self {
         Self { pure_dedup }
     }
-}
 
-impl Default for RingAdmission {
-    fn default() -> Self {
-        Self::new()
+    /// Whether `effect` is in the settled ring. No I/O.
+    pub(crate) fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+        self.pure_dedup.is_settled(effect)
+    }
+
+    /// Record `effect` in the settled ring. No I/O.
+    pub(crate) fn settle_pure(&self, effect: &EffectRef) {
+        self.pure_dedup.settle_without_reservation(effect);
     }
 }
 
@@ -674,14 +724,6 @@ impl EffectAdmission for RingAdmission {
         }
     }
 
-    fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-        self.pure_dedup.is_settled(effect)
-    }
-
-    fn settle_pure(&self, effect: &EffectRef) {
-        self.pure_dedup.settle_without_reservation(effect);
-    }
-
     fn settle(
         &self,
         _peer_fp: &str,
@@ -696,6 +738,7 @@ impl EffectAdmission for RingAdmission {
 
 /// One terminal (or, later, interim) frame the forwarder asks the session
 /// layer to send. `kind`/`binary`/`last` map onto the §8.5 header.
+#[derive(Clone)]
 pub struct OutboundCallFrame {
     pub effect: EffectRef,
     pub kind: &'static str,
@@ -705,18 +748,6 @@ pub struct OutboundCallFrame {
     /// Keeps the inbound-dispatch guard alive until the session command is queued,
     /// so membership drain cannot finish before the terminal handoff.
     pub(crate) wire_handoff: Option<Arc<InboundDispatchGuard>>,
-}
-
-impl Clone for OutboundCallFrame {
-    fn clone(&self) -> Self {
-        Self {
-            effect: self.effect.clone(),
-            kind: self.kind,
-            body: self.body.clone(),
-            body_omitted: self.body_omitted,
-            wire_handoff: self.wire_handoff.clone(),
-        }
-    }
 }
 
 impl std::fmt::Debug for OutboundCallFrame {
@@ -1031,14 +1062,16 @@ fn remove_pending(state: &mut ForwarderState, effect: &EffectRef, pending_id: u6
     removed
 }
 
-/// One session's serving forwarder. The execution budget, unlike this
-/// forwarder, is shared across every session for the authenticated peer key.
+/// Test hook that parks a forwarder just before it queues an inline
+/// terminal, so a test can observe the moment between deciding and sending.
 #[cfg(test)]
 pub(crate) struct TestInlineOutputWait {
-    pub(crate) entered: oneshot::Sender<()>,
-    pub(crate) release: oneshot::Receiver<()>,
+    pub(crate) entered: tokio::sync::oneshot::Sender<()>,
+    pub(crate) release: tokio::sync::oneshot::Receiver<()>,
 }
 
+/// One session's serving forwarder. The execution budget, unlike this
+/// forwarder, is shared across every session for the authenticated peer key.
 pub struct Forwarder<D> {
     dispatch: Arc<D>,
     admission: Arc<dyn EffectAdmission>,
@@ -1074,30 +1107,18 @@ pub struct Forwarder<D> {
 struct ForwarderState {
     pending_admissions: HashMap<EffectRef, Vec<PendingAdmission>>,
     next_pending_id: u64,
+    /// This session's admitted ledgered calls, by effect. Pure calls are
+    /// owned by the peer-wide `PureDedupTracker` instead.
     in_flight: HashMap<EffectRef, InFlightEntry>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EffectClass {
-    Ledgered,
 }
 
 struct InFlightEntry {
     cancel: CancellationToken,
-    class: EffectClass,
 }
 
 impl ForwarderState {
-    fn owns(&self, effect: &EffectRef, class: EffectClass) -> bool {
-        self.in_flight
-            .get(effect)
-            .is_some_and(|entry| entry.class == class)
-    }
-
-    fn remove_owner(&mut self, effect: &EffectRef, class: EffectClass) -> bool {
-        if !self.owns(effect, class) {
-            return false;
-        }
+    /// Stop tracking a ledgered call. False when it was no longer tracked.
+    fn remove_owner(&mut self, effect: &EffectRef) -> bool {
         self.in_flight.remove(effect).is_some()
     }
 }
@@ -1122,10 +1143,14 @@ pub struct InboundCall {
 }
 
 impl<D: LocalDispatch> Forwarder<D> {
+    /// A forwarder with its own execution budget and no runtime authority,
+    /// for tests. Production sessions use
+    /// [`Forwarder::with_execution_budget_and_authority`].
     // Each argument is an independently configured serving boundary; grouping
     // them would hide which negotiated values are bound to this forwarder.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         dispatch: Arc<D>,
         admission: Arc<dyn EffectAdmission>,
         store: Arc<FedStore>,
@@ -1149,6 +1174,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         )
     }
 
+    /// A forwarder sharing `execution_budget` but with no runtime authority,
+    /// for tests.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_execution_budget(
         dispatch: Arc<D>,
@@ -1326,9 +1354,25 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
+    /// [`Forwarder::on_session_call_at`] for a call received just now.
+    #[cfg(test)]
+    pub(crate) async fn on_session_call(
+        &self,
+        peer: &Peer,
+        call: InboundCall,
+    ) -> Option<OutboundCallFrame> {
+        self.on_session_call_at(peer, call, tokio::time::Instant::now())
+            .await
+    }
+
     /// Handle one inbound `call`. Admission is decided inline; an admitted call
     /// spawns its dispatch task and returns. Immediate terminals are returned to
     /// the session so it can place them on the bounded output queue itself.
+    ///
+    /// `received_at` is when the session read the `call` frame. The call's
+    /// `deadline_ms` budget runs from then (fed-wire §8.4: "enforced
+    /// serving-side from receipt"), so the session's own work before this
+    /// method, such as applying confirmed ranges, is charged to the call.
     ///
     /// The session's frame loop awaits this call before it reads its next
     /// frame, so admission always finishes first: a ledgered call's durable
@@ -1346,10 +1390,11 @@ impl<D: LocalDispatch> Forwarder<D> {
     ///
     /// `peer` is the live profile entry for the session's authenticated key —
     /// looked up per call, never cached across profile reloads (§8.3).
-    pub(crate) async fn on_session_call(
+    pub(crate) async fn on_session_call_at(
         &self,
         peer: &Peer,
         mut call: InboundCall,
+        received_at: tokio::time::Instant,
     ) -> Option<OutboundCallFrame> {
         // Refresh peer authority without adopting a replacement session's
         // generation. The final-start fence rechecks this handoff before pure
@@ -1360,7 +1405,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                 ..authority.authority_snapshot()
             };
         }
-        let received_at = Instant::now();
         let effect = call.effect.clone();
 
         if matches!(call.mutating, Some(true)) && !self.effects_v1 {
@@ -1495,13 +1539,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                     })
                 });
         if is_watch {
+            // A watch is never a unary call, whatever this session negotiated:
+            // it is held open only as a subscription (fed-wire §8.1, §8.9).
             return Some(
                 self.refuse(
                     &effect,
                     &call,
                     &canonical.name,
                     "fed_not_exposed",
-                    "watch operations require subscribe-v1",
+                    "watch operations are not callable; open them with subscribe",
                 )
                 .await,
             );
@@ -1541,7 +1587,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // One unit of the drain gauge, taken by the ledger admission
         // transaction (see below); pure calls never take one.
         let mut ledgered_hold = None;
-        let (cancel, mut execution_permit, admitted_at, pure_reservation) = if ledgered {
+        let (cancel, mut execution_permit, admitted_at, mut pure_reservation) = if ledgered {
             let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             if elapsed_ms >= call.deadline_ms {
                 return Some(
@@ -1637,7 +1683,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             let drain = Arc::clone(&self.drain);
             let blocking_precommit = Arc::clone(&precommit);
             let reservation_bytes = self.peer_max_body_bytes;
-            let admission_task = tokio::task::spawn_blocking(move || {
+            let mut admission_task = tokio::task::spawn_blocking(move || {
                 let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
                 // After the daemon's drain notice no new call may start, so
                 // no execution slot is granted. The check sits in the slot
@@ -1697,20 +1743,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
                 result
             });
-            let (completion_tx, mut completion_rx) = oneshot::channel();
-            tokio::spawn(async move {
-                let result = match admission_task.await {
-                    Ok(result) => result,
-                    Err(error) => Err(format!("admission task failed: {error}")),
-                };
-                let _ = completion_tx.send(result);
-            });
 
             let remaining = Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms));
             enum PrecommitTransition {
                 Completed(Result<TypedAdmissionResult, String>),
                 Released(&'static str, &'static str),
             }
+            // Leaving through a release arm drops the join handle, which
+            // detaches the blocking transaction without stopping it. It then
+            // finds its owner gone: `precommit` and the pending-owner guard
+            // release or abandon whatever it committed.
             let transition = tokio::select! {
                 biased;
                 () = tokio::time::sleep(remaining) => {
@@ -1722,9 +1764,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 () = self.shutdown.cancelled() => {
                     PrecommitTransition::Released("fed_session_closed", SESSION_ENDED_MESSAGE)
                 }
-                result = &mut completion_rx => {
-                    PrecommitTransition::Completed(result.unwrap_or_else(|_| {
-                        Err("admission completion watcher stopped unexpectedly".to_string())
+                joined = &mut admission_task => {
+                    PrecommitTransition::Completed(joined.unwrap_or_else(|error| {
+                        Err(format!("admission task failed: {error}"))
                     }))
                 }
             };
@@ -1831,7 +1873,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                             } else if let Some(slot) = precommit.transfer() {
                                 entry.insert(InFlightEntry {
                                     cancel: cancel.clone(),
-                                    class: EffectClass::Ledgered,
                                 });
                                 (Some(slot), false)
                             } else {
@@ -1953,6 +1994,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                         message: "effect id already used".to_string(),
                     });
                 };
+                let reservation =
+                    PureReservationGuard::new(Arc::clone(&self.pure_dedup), reservation);
                 break 'admission Ok((cancel, permit, reservation));
             };
             let (cancel, permit, reservation) = match pure_admission {
@@ -2000,11 +2043,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                 None
             };
             if let Some((code, message)) = release {
-                self.pure_dedup.release_ambiguous(
-                    pure_reservation
-                        .as_ref()
-                        .expect("admitted pure call must own a reservation"),
-                );
+                pure_reservation
+                    .take()
+                    .expect("admitted pure call must own a reservation")
+                    .release();
                 drop(execution_permit.take());
                 return Some(
                     self.refuse(&effect, &call, &canonical.name, code, message)
@@ -2020,11 +2062,10 @@ impl<D: LocalDispatch> Forwarder<D> {
             ) {
                 Ok(guard) => guard,
                 Err(()) => {
-                    self.pure_dedup.release_ambiguous(
-                        pure_reservation
-                            .as_ref()
-                            .expect("admitted pure call must own a reservation"),
-                    );
+                    pure_reservation
+                        .take()
+                        .expect("admitted pure call must own a reservation")
+                        .release();
                     drop(execution_permit.take());
                     return Some(
                         self.refuse(
@@ -2042,7 +2083,6 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let dispatch = Arc::clone(&self.dispatch);
         let admission = Arc::clone(&self.admission);
-        let pure_dedup = Arc::clone(&self.pure_dedup);
         let state = Arc::clone(&self.state);
         let out = self.out.clone();
         #[cfg(test)]
@@ -2166,9 +2206,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .check(FaultPoint::AfterTerminalBeforeSettle);
                     // The peer-wide tracker performs the in-flight-to-settled
                     // handoff under one lock, so no session can observe a gap.
-                    pure_dedup.settle_and_release(&reservation);
+                    reservation.settle();
                 } else {
-                    pure_dedup.release_ambiguous(&reservation);
+                    reservation.release();
                 }
 
                 // Pure calls now append their terminal-complete audit in one row. Historical
@@ -2307,7 +2347,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         let settled = settlement_state
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .remove_owner(&settlement_effect, EffectClass::Ledgered)
+                            .remove_owner(&settlement_effect)
                             && should_settle;
                         if settled {
                             if let Err(error) = audit.settle(
@@ -2328,7 +2368,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 );
                                 // Dispatch ran, but its outcome is not durable. Keep the
                                 // admitted row and notify the caller without claiming success.
-                                return Some((
+                                return (
                                     control_terminal(
                                         &settlement_effect,
                                         FED_DISPATCH_AMBIGUOUS,
@@ -2336,29 +2376,30 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     )
                                     .0,
                                     false,
-                                ));
+                                );
                             }
                         } else {
                             audit.append_allowed();
                             settlement_admission
                                 .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect);
                         }
-                        Some((frame, settled))
+                        (frame, settled)
                     })
                     .await;
 
                     match settlement {
-                        Ok(Some(completion)) => {
+                        Ok((frame, settled)) => {
                             #[cfg(any(test, feature = "fault-hooks"))]
-                            if completion.1 {
+                            if settled {
                                 store
                                     .fault_hooks()
                                     .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
                             }
-                            let frame = completion.0.with_wire_handoff(wire_handoff.take());
+                            #[cfg(not(any(test, feature = "fault-hooks")))]
+                            let _ = settled;
+                            let frame = frame.with_wire_handoff(wire_handoff.take());
                             let _ = out.send(frame).await;
                         }
-                        Ok(None) => {}
                         Err(error) => {
                             tracing::error!(target: "forwarder",
                                 "ledgered terminal completion task failed for {}:{}: {error}",
@@ -2368,7 +2409,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             state
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
-                                .remove_owner(&effect, EffectClass::Ledgered);
+                                .remove_owner(&effect);
                             admission.abandon_admitted(&peer_fingerprint, &effect);
                             let frame = control_terminal(
                                 &effect,
@@ -2403,7 +2444,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .remove_owner(&effect, EffectClass::Ledgered);
+                        .remove_owner(&effect);
                     let frame = frame.with_wire_handoff(wire_handoff.take());
                     let _ = out.send(frame).await;
 
@@ -2519,7 +2560,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         state
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .remove_owner(&effect, EffectClass::Ledgered);
+                            .remove_owner(&effect);
                         admission.abandon_admitted(&peer_fingerprint, &effect);
                     })
                     .await
@@ -2537,11 +2578,11 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// effects are a no-op, never an error.
     ///
     /// The session calls this from the same frame loop that awaits
-    /// [`Forwarder::on_session_call`], so in production it never runs while
+    /// [`Forwarder::on_session_call_at`], so in production it never runs while
     /// that call's admission is pending; see that method for why. Pending
     /// admissions are still cancelled here for a caller that runs both
     /// concurrently.
-    pub async fn on_cancel(&self, effect: &EffectRef) {
+    pub fn on_cancel(&self, effect: &EffectRef) {
         let tokens = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let mut tokens = state
@@ -2573,9 +2614,10 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// Membership drain deliberately does not cancel admitted work. Existing
     /// dispatch tasks keep their ledger_dispatch_max bound and emit their
     /// terminal; this wait only keeps the serving owner alive until they finish.
-    pub async fn drain_until(&self, deadline: Instant) {
+    #[cfg(test)]
+    pub(crate) async fn drain_until(&self, deadline: Instant) {
         loop {
-            if self.in_flight().await == 0 {
+            if self.in_flight() == 0 {
                 return;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2587,7 +2629,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     }
 
     /// In-flight count (health reporting).
-    pub async fn in_flight(&self) -> usize {
+    pub fn in_flight(&self) -> usize {
         let ledgered = self
             .state
             .lock()
@@ -3317,6 +3359,194 @@ pub struct CanonicalCall {
     pub bytes: Vec<u8>,
 }
 
+/// Top-level body fields a peer may never set, on either call surface.
+///
+/// `preset` (subc-protocol `ToolCallRequest.preset`) is chosen by the
+/// session's owner and forwarded by its carrier, and a remote peer is
+/// neither. Stripping it instead would fail open, because the forwarded call
+/// is unscoped and a multi-preset provider gives such a call its local
+/// default. A management body has no preset today; it is refused there too so
+/// that a later protocol version adding one cannot open the same hole on the
+/// other surface.
+const PEER_RESERVED_BODY_FIELDS: &[&str] = &["preset"];
+
+fn refuse_peer_reserved_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    match PEER_RESERVED_BODY_FIELDS
+        .iter()
+        .find(|field| obj.contains_key(**field))
+    {
+        Some(field) => Err(format!("body '{field}' is never accepted from a peer")),
+        None => Ok(()),
+    }
+}
+
+/// Re-serialize a strict-parsed body, refusing it when any number in it would
+/// change value on the way.
+///
+/// The forwarded body is the re-serialization of the parsed document, and
+/// the parser keeps numbers as 64-bit integers or doubles. Member order and
+/// number spelling may change (`1E2` goes out as `100.0`), but a number's
+/// value must not: an integer beyond 64 bits or a decimal with more digits
+/// than a double holds would otherwise reach the module as a different
+/// number than the peer sent (fed-wire §8.3).
+fn reserialize_exactly(body: &[u8], doc: &serde_json::Value) -> Result<Vec<u8>, String> {
+    if let Some(lexeme) = first_inexact_number(body) {
+        const SHOWN: usize = 40;
+        let shown = if lexeme.len() > SHOWN {
+            // Number text is ASCII, so any byte index is a char boundary.
+            format!("{}...", &lexeme[..SHOWN])
+        } else {
+            lexeme.to_string()
+        };
+        return Err(format!(
+            "body number {shown} cannot be forwarded exactly; send it as a string"
+        ));
+    }
+    Ok(serde_json::to_vec(doc).expect("re-serialization of parsed JSON cannot fail"))
+}
+
+/// The first number in `body` whose value changes when it is parsed and
+/// written back out, as its text in `body`. `body` must already have passed
+/// the strict parse, so it is valid JSON: every byte that starts a number
+/// outside a string is a number's first byte.
+fn first_inexact_number(body: &[u8]) -> Option<&str> {
+    let mut index = 0;
+    while index < body.len() {
+        match body[index] {
+            b'"' => {
+                // Skip the string. UTF-8 continuation bytes are never `"` or
+                // `\`, so a byte scan finds the closing quote.
+                index += 1;
+                while index < body.len() {
+                    match body[index] {
+                        b'\\' => index += 2,
+                        b'"' => {
+                            index += 1;
+                            break;
+                        }
+                        _ => index += 1,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = index;
+                while index < body.len()
+                    && matches!(body[index], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
+                    index += 1;
+                }
+                let lexeme =
+                    std::str::from_utf8(&body[start..index]).expect("number text is ASCII");
+                if !number_round_trips(lexeme) {
+                    return Some(lexeme);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Whether the number `lexeme` keeps its exact decimal value when parsed and
+/// serialized the way a forwarded body is.
+fn number_round_trips(lexeme: &str) -> bool {
+    let Ok(number) = serde_json::from_str::<serde_json::Number>(lexeme) else {
+        return false;
+    };
+    let Ok(written) = serde_json::to_string(&number) else {
+        return false;
+    };
+    match (ExactDecimal::parse(lexeme), ExactDecimal::parse(&written)) {
+        (Some(sent), Some(forwarded)) => sent == forwarded,
+        _ => false,
+    }
+}
+
+/// The exact value of a JSON number's text: its significant digits, with no
+/// leading or trailing zeros, times ten to `exponent`. Zero has no digits and
+/// no sign, so `-0` and `0.0` compare equal.
+#[derive(Debug, PartialEq, Eq)]
+struct ExactDecimal {
+    negative: bool,
+    digits: Vec<u8>,
+    exponent: i64,
+}
+
+impl ExactDecimal {
+    fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let (negative, rest) = match bytes.split_first() {
+            Some((b'-', rest)) => (true, rest),
+            _ => (false, bytes),
+        };
+        let mantissa_end = rest
+            .iter()
+            .position(|byte| matches!(byte, b'e' | b'E'))
+            .unwrap_or(rest.len());
+        let (mantissa, exponent_text) = rest.split_at(mantissa_end);
+        // An exponent too large for i64 saturates. Such a number never
+        // parses to a finite non-zero value, so the comparison still fails
+        // unless both sides are zero.
+        let mut exponent: i64 = 0;
+        if let Some((_, exponent_text)) = exponent_text.split_first() {
+            let (exponent_negative, exponent_digits) = match exponent_text.split_first() {
+                Some((b'-', digits)) => (true, digits),
+                Some((b'+', digits)) => (false, digits),
+                _ => (false, exponent_text),
+            };
+            if exponent_digits.is_empty() {
+                return None;
+            }
+            for byte in exponent_digits {
+                if !byte.is_ascii_digit() {
+                    return None;
+                }
+                exponent = exponent
+                    .saturating_mul(10)
+                    .saturating_add(i64::from(byte - b'0'));
+            }
+            if exponent_negative {
+                exponent = -exponent;
+            }
+        }
+        let (integer, fraction) = match mantissa.iter().position(|byte| *byte == b'.') {
+            Some(dot) => (&mantissa[..dot], &mantissa[dot + 1..]),
+            None => (mantissa, &mantissa[mantissa.len()..]),
+        };
+        if integer.is_empty() {
+            return None;
+        }
+        let mut digits = Vec::with_capacity(integer.len() + fraction.len());
+        for byte in integer.iter().chain(fraction) {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            digits.push(*byte);
+        }
+        exponent = exponent.saturating_sub(i64::try_from(fraction.len()).unwrap_or(i64::MAX));
+        let leading = digits.iter().take_while(|digit| **digit == b'0').count();
+        digits.drain(..leading);
+        if digits.is_empty() {
+            return Some(Self {
+                negative: false,
+                digits,
+                exponent: 0,
+            });
+        }
+        while digits.last() == Some(&b'0') {
+            digits.pop();
+            exponent = exponent.saturating_add(1);
+        }
+        Some(Self {
+            negative,
+            digits,
+            exponent,
+        })
+    }
+}
+
 pub fn canonicalize_call_body(body: &[u8]) -> Result<CanonicalCall, String> {
     let doc = fed_core::strict_json::parse(body).map_err(|e| format!("body: {e}"))?;
     let obj = doc.as_object().expect("strict parse guarantees an object");
@@ -3332,16 +3562,10 @@ pub fn canonicalize_call_body(body: &[u8]) -> Result<CanonicalCall, String> {
         Some(_) => return Err("body 'arguments' must be an object".to_string()),
         None => return Err("body must carry an 'arguments' object".to_string()),
     }
-    // Unknown fields pass through (fed-wire §8.3), but `preset` is a known
-    // field a peer must never set: the session's owner chooses it and its
-    // carrier forwards it, and a remote peer is neither. Stripping it instead
-    // would fail open, because the forwarded call is unscoped and a
-    // multi-preset provider gives such a call its local default.
-    if obj.contains_key("preset") {
-        return Err("body 'preset' is never accepted from a peer".to_string());
-    }
+    // Unknown fields pass through (fed-wire §8.3); the reserved ones never do.
+    refuse_peer_reserved_fields(obj)?;
 
-    let bytes = serde_json::to_vec(&doc).expect("re-serialization of parsed JSON cannot fail");
+    let bytes = reserialize_exactly(body, &doc)?;
     Ok(CanonicalCall {
         name: name.to_string(),
         bytes,
@@ -3363,8 +3587,9 @@ fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
         Some(_) => return Err("body 'params' must be an object".to_string()),
         None => return Err("body must carry a 'params' object".to_string()),
     }
+    refuse_peer_reserved_fields(obj)?;
 
-    let bytes = serde_json::to_vec(&doc).expect("re-serialization of parsed JSON cannot fail");
+    let bytes = reserialize_exactly(body, &doc)?;
     Ok(CanonicalCall {
         name: method.to_string(),
         bytes,
@@ -3411,6 +3636,14 @@ mod tests {
 
     mod admission_offload {
         include!("forwarder_admission_offload_tests.rs");
+    }
+
+    mod body_canonical {
+        include!("forwarder_body_canonical_tests.rs");
+    }
+
+    mod call_handling {
+        include!("forwarder_call_handling_tests.rs");
     }
 
     fn inline_forwarder_send_sites(source: &str) -> Vec<String> {
@@ -3739,14 +3972,6 @@ mod tests {
             self.inner.admit(peer_fp, call)
         }
 
-        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-            self.inner.pure_is_settled(effect)
-        }
-
-        fn settle_pure(&self, effect: &EffectRef) {
-            self.inner.settle_pure(effect);
-        }
-
         fn admit_ledgered(
             &self,
             peer_fp: &str,
@@ -3790,14 +4015,6 @@ mod tests {
 
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             self.inner.admit(peer_fp, call)
-        }
-
-        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-            self.inner.pure_is_settled(effect)
-        }
-
-        fn settle_pure(&self, effect: &EffectRef) {
-            self.inner.settle_pure(effect);
         }
 
         fn admit_ledgered(
@@ -3864,14 +4081,6 @@ mod tests {
 
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             self.inner.admit(peer_fp, call)
-        }
-
-        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-            self.inner.pure_is_settled(effect)
-        }
-
-        fn settle_pure(&self, effect: &EffectRef) {
-            self.inner.settle_pure(effect);
         }
 
         fn admit_ledgered(
@@ -3988,14 +4197,6 @@ mod tests {
             self.inner.admit(peer_fp, call)
         }
 
-        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-            self.inner.pure_is_settled(effect)
-        }
-
-        fn settle_pure(&self, effect: &EffectRef) {
-            self.inner.settle_pure(effect);
-        }
-
         fn admit_ledgered(
             &self,
             peer_fp: &str,
@@ -4081,14 +4282,6 @@ mod tests {
             decision
         }
 
-        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-            self.inner.pure_is_settled(effect)
-        }
-
-        fn settle_pure(&self, effect: &EffectRef) {
-            self.inner.settle_pure(effect);
-        }
-
         fn admit_ledgered(
             &self,
             peer_fp: &str,
@@ -4127,14 +4320,6 @@ mod tests {
                 code: "fed_internal",
                 message: "sqlite failed at /private/ledger.db".to_string(),
             }
-        }
-
-        fn pure_is_settled(&self, _effect: &EffectRef) -> bool {
-            false
-        }
-
-        fn settle_pure(&self, _effect: &EffectRef) {
-            unreachable!("a refused call cannot settle")
         }
 
         fn settle(
@@ -4646,7 +4831,7 @@ mod tests {
     async fn wait_for_in_flight_drain<D: LocalDispatch>(forwarder: &Forwarder<D>) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if forwarder.in_flight().await == 0 {
+                if forwarder.in_flight() == 0 {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -5227,7 +5412,7 @@ mod tests {
                 .body
             );
             assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
-            assert_eq!(fwd.in_flight().await, 0);
+            assert_eq!(fwd.in_flight(), 0);
             assert_eq!(fwd.execution_budget.available_permits(), permits_before);
             assert!(!admission.pure_is_settled(&effect(1)));
             assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
@@ -6110,7 +6295,7 @@ mod tests {
             error_code(&rx.recv().await.unwrap()),
             FED_DISPATCH_AMBIGUOUS
         );
-        assert_eq!(forwarder.in_flight().await, 0);
+        assert_eq!(forwarder.in_flight(), 0);
         assert!(!admission.pure_is_settled(&effect(1)));
 
         forwarder.on_call(peer, pure_call(1, false)).await;
@@ -6252,7 +6437,7 @@ mod tests {
         first.on_call(peer, inbound).await;
         dispatch.wait_call_entered().await;
 
-        first.on_cancel(&effect(1)).await;
+        first.on_cancel(&effect(1));
         assert_eq!(error_code(&first_rx.recv().await.unwrap()), "fed_cancelled");
         assert_eq!(budget.available_permits(), 0);
 
@@ -6566,7 +6751,7 @@ mod tests {
             tokio::spawn(async move { forwarder.on_call(&profile.peers[0], call).await })
         };
         wait_for_live_reservation(&store, &effect).await;
-        forwarder.on_cancel(&effect).await;
+        forwarder.on_cancel(&effect);
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_cancelled");
         owner.await.unwrap();
         wait_for_orphan_queue(&store).await;
@@ -6755,7 +6940,7 @@ mod tests {
         let terminal = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(terminal.kind, "response");
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 0);
-        assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(fwd.in_flight(), 0);
         let row = store.ledger_lookup("fp", &effect).unwrap();
         assert!(matches!(row, LedgerAnswer::Recorded { .. }), "row: {row:?}");
         std::fs::remove_dir_all(&dir).ok();
@@ -6774,14 +6959,14 @@ mod tests {
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        fwd.on_cancel(&effect(1)).await;
+        fwd.on_cancel(&effect(1));
 
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_cancelled");
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
 
         // Cancel for an unknown/settled effect: no-op, no frame.
-        fwd.on_cancel(&effect(99)).await;
+        fwd.on_cancel(&effect(99));
         assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv())
             .await
             .is_err());
@@ -8600,7 +8785,7 @@ mod tests {
             error_code(&rx.recv().await.unwrap()),
             FED_DISPATCH_AMBIGUOUS
         );
-        assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(fwd.in_flight(), 0);
         assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
@@ -8649,7 +8834,7 @@ mod tests {
             ),
             FED_DISPATCH_AMBIGUOUS
         );
-        assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(fwd.in_flight(), 0);
         assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
@@ -9344,7 +9529,7 @@ mod tests {
         dispatch.wait_call_entered().await;
         assert_eq!(drain.ledgered_in_flight(), 1);
 
-        fwd.on_cancel(&effect(1)).await;
+        fwd.on_cancel(&effect(1));
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_cancelled");
         assert_eq!(
             drain.ledgered_in_flight(),
@@ -9380,7 +9565,7 @@ mod tests {
         inbound.deadline_ms = 120_000;
         fwd.on_call(&profile.peers[0], inbound).await;
         dispatch.wait_call_entered().await;
-        fwd.on_cancel(&effect(1)).await;
+        fwd.on_cancel(&effect(1));
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_cancelled");
         let (park, progress) = crate::runtime::async_progress_probe::probe();
         store

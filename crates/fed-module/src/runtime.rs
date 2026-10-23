@@ -18168,7 +18168,7 @@ impl PeerSession {
                 self.send_forwarder_output(output).await;
             }
 
-            if forwarder.in_flight().await == 0 && self.link.admission.inbound_dispatches() == 0 {
+            if forwarder.in_flight() == 0 && self.link.admission.inbound_dispatches() == 0 {
                 // The queue send happens before a dispatch count can reach zero.
                 // Recheck after observing zero so that transition cannot strand
                 // a ready terminal.
@@ -18827,6 +18827,9 @@ impl PeerSession {
                 confirmed_effects,
                 deadline_ms,
             } => {
+                // The call's deadline runs from here, before the confirmation
+                // and watermark work below, not from when the forwarder starts.
+                let received_at = tokio::time::Instant::now();
                 if confirmed_effects.is_some() && !self.negotiated.peer_supports_effects_v2() {
                     return self.begin_protocol_close().await;
                 }
@@ -18908,7 +18911,7 @@ impl PeerSession {
                 }
                 let authority_snapshot = permit.snapshot.clone();
                 let inline_output = forwarder
-                    .on_session_call(
+                    .on_session_call_at(
                         self.peer(),
                         InboundCall {
                             effect,
@@ -18921,6 +18924,7 @@ impl PeerSession {
                             deadline_ms,
                             body: frame.body,
                         },
+                        received_at,
                     )
                     .await;
                 if ledgered {
@@ -18954,7 +18958,7 @@ impl PeerSession {
                 }
             }
             FedHeader::CallCancel { effect } => {
-                forwarder.on_cancel(&effect).await;
+                forwarder.on_cancel(&effect);
             }
             FedHeader::CallFrame {
                 effect,
@@ -21830,6 +21834,9 @@ mod tests {
     }
     mod dial_planning_churn {
         include!("dial_planning_churn_tests.rs");
+    }
+    mod call_receipt_deadline {
+        include!("call_receipt_deadline_tests.rs");
     }
     use std::{
         collections::VecDeque,
@@ -41134,7 +41141,7 @@ mod tests {
         assert_eq!(refusal.kind, "error");
         let refusal_body: subc_protocol::ErrorBody = serde_json::from_slice(&refusal.body).unwrap();
         assert_eq!(refusal_body.code, "fed_ledger_full");
-        assert_eq!(forwarder.in_flight().await, 0);
+        assert_eq!(forwarder.in_flight(), 0);
         let serving_health = serving.health.snapshot();
         let capacity = &serving_health["peers"]["peer"]["ledger_capacity"];
         assert_eq!(capacity["reservation_full_observed"], true);

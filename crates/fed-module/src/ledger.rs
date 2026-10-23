@@ -428,14 +428,6 @@ impl EffectAdmission for LedgerAdmission {
         self.admit_pure(peer_fp, call)
     }
 
-    fn pure_is_settled(&self, effect: &fed_core::frame::EffectRef) -> bool {
-        self.pure_dedup.is_settled(effect)
-    }
-
-    fn settle_pure(&self, effect: &fed_core::frame::EffectRef) {
-        self.pure_dedup.settle_without_reservation(effect);
-    }
-
     fn admit_ledgered(
         &self,
         peer_fp: &str,
@@ -554,7 +546,7 @@ impl EffectAdmission for LedgerAdmission {
                 )
             })
         } else {
-            self.settle_pure(&call.effect);
+            self.pure_dedup.settle_without_reservation(&call.effect);
             Ok(false)
         }
     }

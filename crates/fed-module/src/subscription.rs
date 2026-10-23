@@ -5,9 +5,12 @@
 //! local module and one of its watch operations. This file decides, in a fixed
 //! order, whether that subscription may start. When it may, the request goes to
 //! the module as a held `SubcConsumer::subscribe` on its management surface,
-//! and `open` is sent only once the module accepted it and the peer's authority
-//! still allows it. Every refusal is answered with one `subscription_refused`
-//! code, and nothing reaches the module for a refusal decided before dispatch.
+//! and `open` is sent only once that request was delivered and the peer's
+//! authority still allows it. The local protocol has no acceptance signal, so
+//! a module that refuses answers with an Error frame, which ends the open
+//! subscription `module_error`. Every refusal decided here is answered with
+//! one `subscription_refused` code, and nothing reaches the module for a
+//! refusal decided before dispatch.
 //!
 //! The limits are kept per peer fingerprint for the life of the process, so a
 //! peer's concurrent sessions share them and a reconnect does not reset them:
@@ -489,7 +492,8 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
     /// Production routes derive it from their live bind identity instead of
     /// assuming the caller's earlier authority read is still current.
     /// Send `request` to the module's management surface as a held
-    /// subscription on the peer's watch route. `Ok` means the module accepted it.
+    /// subscription on the peer's watch route. `Ok` means the request was
+    /// delivered; a module that refuses it answers on the returned watch.
     async fn subscribe(
         &self,
         module: &str,
@@ -1083,7 +1087,8 @@ impl SubscriptionRelay {
     /// 10. a token was available and the peer and route are under their caps
     ///     (`fed_subscription_limit`).
     ///
-    /// Check 11, the module accepting (`fed_target_unavailable`), happens in
+    /// Check 11, delivering the request to the module
+    /// (`fed_target_unavailable`), happens in
     /// [`SubscriptionRelay::dispatch`].
     fn admit(&self, module: &str, op: &str, body: &[u8]) -> Result<Admitted, &'static str> {
         let snapshot = self.authority.snapshot();
