@@ -691,9 +691,9 @@ pub(crate) async fn route_open(
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
-    // Every route shares one project directory, so each gets its own session
-    // name: the identities stay as distinct as they were when each route had
-    // a directory of its own.
+    // Every route shares one project directory, so each route this test
+    // process opens gets its own session name, and its daemons still see a
+    // distinct identity per route.
     static ROUTES: AtomicU64 = AtomicU64::new(0);
     let session = format!("session-{}", ROUTES.fetch_add(1, Ordering::Relaxed) + 1);
     let identity = BindIdentity::new(consumer_project_root(), "fed-e2e".to_string(), session);

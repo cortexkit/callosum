@@ -1,9 +1,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-// The script regressions live beside the shared helpers but run only in this
-// target: `common` is also compiled into other test targets, which would run
-// every script again.
+// The script regressions live beside the shared helpers but are declared
+// only in this target, so they run once: other test targets include `common`
+// without them.
 #[path = "../common/audit_scripts.rs"]
 mod audit_scripts;
 

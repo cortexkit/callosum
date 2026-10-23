@@ -457,7 +457,7 @@ async fn origin_14b_3_feature_downgrade() {
         .expect("OC initial ledgered arm terminates")
         .unwrap();
     // fed-wire §9: losing the session fails only the consumer arm of a
-    // ledgered effect, with `fed_partition` naming the effect.
+    // ledgered effect, with `fed_partition` and the effect id attached.
     assert_eq!(error_code(&terminal), "fed_partition");
     assert_effect_suffix(&terminal);
     let log = fixture

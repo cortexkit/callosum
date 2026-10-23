@@ -18,6 +18,11 @@ use subc_protocol::MachineId;
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The pause between sessions while waiting for a stamp. The listener limits
+/// each source to a burst of 12 Noise first messages, then 6 a minute, and
+/// every attempt here spends one; this pace stays inside that budget for the
+/// two roster polls (one per default keepalive interval) that `TIMEOUT` spans.
+const STAMP_POLL_PAUSE: Duration = Duration::from_secs(3);
 struct Fixture {
     root: PathBuf,
     profile: PathBuf,
@@ -297,13 +302,15 @@ fn locate_store(root: &Path) -> Option<PathBuf> {
         .map(|_| root.to_path_buf())
 }
 /// Open one session, call the probe, and return the route identity the
-/// local handler was bound with.
+/// local handler was bound with. Returns `None` when the daemon closes the
+/// connection during the Noise handshake: it refuses the peer's key in the
+/// window between a CLI pairing write and the roster poll that applies it.
 async fn observe_session_stamp(
     rig: &crate::common::serving_peer::ServingPeerRig,
     received: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-) -> String {
+) -> Option<String> {
     use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
-    let mut peer = ConformancePeer::dial(
+    let dialled = ConformancePeer::try_dial(
         &rig.listen_addr,
         &rig.peer_key,
         &rig.serving_public_key,
@@ -320,6 +327,11 @@ async fn observe_session_stamp(
         },
     )
     .await;
+    let mut peer = match dialled {
+        Ok(peer) => peer,
+        Err((fed_core::transport::TransportError::Io(_), _)) => return None,
+        Err((error, local)) => panic!("Noise IK initiator: {error:?} (from {local:?})"),
+    };
     peer.hello().await;
     // This peer advertised a 1 s keepalive interval, and the daemon closes a
     // peer silent for three intervals as stale, with no bye. Keep the
@@ -357,14 +369,15 @@ async fn observe_session_stamp(
         .unwrap()
         .unwrap();
     peer.bye("done").await;
-    observed
+    Some(observed)
 }
 
 /// Open sessions until one is stamped `expected`. The daemon applies a CLI
 /// roster write when its roster poller next runs, and a session takes its
-/// stamp when it opens, so sessions opened before that poll still carry the
-/// previous class. Polling for the stamp itself, rather than sleeping for one
-/// poll interval, holds on a host slow enough to miss that interval.
+/// stamp when it opens, so until that poll a dial is refused or the session
+/// carries the previous class. Polling for the stamp itself, rather than
+/// sleeping for one poll interval, holds on a host slow enough to miss that
+/// interval.
 async fn assert_session_stamp(
     rig: &crate::common::serving_peer::ServingPeerRig,
     received: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -373,14 +386,14 @@ async fn assert_session_stamp(
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     loop {
         let observed = observe_session_stamp(rig, received).await;
-        if observed == expected {
+        if observed.as_deref() == Some(expected) {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "sessions still stamped {observed:?}, not {expected:?}, after {TIMEOUT:?}"
+            "sessions still stamped {observed:?} (None: dial refused), not {expected:?}, after {TIMEOUT:?}"
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(STAMP_POLL_PAUSE).await;
     }
 }
 async fn stamp_rig(class: Option<&str>, repair: bool) {

@@ -180,7 +180,8 @@ struct RunningListener {
 
 impl RunningListener {
     /// Stop the listener, wait for its accept loop to exit, and delete its
-    /// store. No further connection can be accepted and logged after this.
+    /// store. No new connection is accepted after this; a connection accepted
+    /// earlier is handled in a task of its own, which may still log.
     async fn stop(self) {
         self.shutdown.cancel();
         self.task.await.unwrap();
@@ -244,10 +245,11 @@ async fn exchange_preface(addr: SocketAddr, preface: [u8; PROBE_PREFACE_BYTES]) 
 }
 
 /// Wait until a captured line at `level` contains `message_part`. The
-/// listener handles each connection in a task that logs exactly one outcome
-/// line, so once that connection's line is seen it can log nothing more, and
-/// a check that some other line is absent reads a complete capture. Waiting
-/// for the first line of any kind would not show that.
+/// listener handles each connection in a task of its own, and a refused
+/// handshake logs one outcome line there and nothing after it. Once a test's
+/// only connection has logged that line, a check that some other line is
+/// absent reads a complete capture; waiting for the first line of any kind
+/// would not show that.
 async fn wait_for_record(level: Level, message_part: &str) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
