@@ -25,9 +25,8 @@ fn every_captured_push_device_reply_is_an_accepted_state() {
             .as_str()
             .unwrap_or_else(|| panic!("line {}: no case name", index + 1));
         let reply = serde_json::to_vec(&entry["reply"]).unwrap();
-        validate_push_device_reply(&reply).unwrap_or_else(|error| {
-            panic!("captured {case} reply was refused: {error}")
-        });
+        validate_push_device_reply(&reply)
+            .unwrap_or_else(|error| panic!("captured {case} reply was refused: {error}"));
         assert_eq!(
             entry["reply"]["state"].as_str(),
             Some(case),
