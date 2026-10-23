@@ -1411,7 +1411,7 @@ fn x25519_shared_secret(
     // would be keyed by a constant anyone can compute. Refuse rather than
     // prove under it.
     let server_pub = PublicKey::try_from_bytes(server_pub).map_err(MessageError::Identity)?;
-    Ok(MontgomeryPoint(server_pub.0)
+    Ok(MontgomeryPoint(*server_pub.as_bytes())
         .mul_clamped(*private_key)
         .to_bytes())
 }
@@ -1443,7 +1443,7 @@ impl PipeToken {
         }
         body.extend_from_slice(self.pipe_id.as_bytes());
         body.push(self.side.as_u8());
-        body.extend_from_slice(&self.device_x25519_pubkey.0);
+        body.extend_from_slice(self.device_x25519_pubkey.as_bytes());
         body.extend_from_slice(&self.token_version.to_be_bytes());
         body.extend_from_slice(&self.exp_ms.to_be_bytes());
         body.extend_from_slice(&self.nonce);

@@ -1341,8 +1341,8 @@ fn candidate_hygiene_table_and_dial_order_follow_the_spec() {
 
 #[test]
 fn initiator_rule_and_session_arbitration_use_attempt_then_pubkey() {
-    let low = PublicKey([0x01; 32]);
-    let high = PublicKey([0x02; 32]);
+    let low = PublicKey::try_from_bytes([0x01; 32]).unwrap();
+    let high = PublicKey::try_from_bytes([0x02; 32]).unwrap();
     assert!(lower_pubkey_initiates(low, high));
     assert!(!lower_pubkey_initiates(high, low));
 
@@ -1520,8 +1520,8 @@ fn tombstone_predicate_is_keyed_on_the_peer_static() {
         issued_at_ms: DecimalString::from(1_783_419_580_900),
     };
     let local = LocalTombstoneRecord::from(&tombstone);
-    assert!(local.forbids_pubkey(PublicKey([0xab; 32])));
-    assert!(!local.forbids_pubkey(PublicKey([0xcd; 32])));
+    assert!(local.forbids_pubkey(PublicKey::try_from_bytes([0xab; 32]).unwrap()));
+    assert!(!local.forbids_pubkey(PublicKey::try_from_bytes([0xcd; 32]).unwrap()));
 }
 
 #[test]

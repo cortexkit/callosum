@@ -1006,8 +1006,8 @@ never by an ad-hoc vendor denylist:
   every cloud-metadata endpoint (169.254.169.254 ⊂ link-local,
   100.100.100.200 ⊂ 100.64.0.0/10, 192.0.0.192 ⊂ 192.0.0.0/24,
   fd00:ec2::254 ⊂ fc00::/7) without naming any vendor. The registry is
-  the rule; the lists below are what callosum rejects today, and a
-  block IANA adds later is rejected too. Rejected IPv4:
+  the rule; the lists below are the blocks callosum rejects today, and
+  they are updated when the registry changes. Rejected IPv4:
   `0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
   172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.31.196.0/24,
   192.52.193.0/24, 192.88.99.0/24, 192.168.0.0/16, 192.175.48.0/24,

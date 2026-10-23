@@ -42,7 +42,7 @@ fn blake2s() -> Box<dyn Hash> {
 pub fn derive_psk(computer_key: PublicKey, secret: &[u8; 32]) -> [u8; 32] {
     let mut hash = blake2s();
     let mut prk = [0; 32];
-    hash.hmac(&computer_key.0, secret, &mut prk);
+    hash.hmac(computer_key.as_bytes(), secret, &mut prk);
     let mut info = PSK_LABEL.to_vec();
     info.push(1);
     let mut psk = [0; 32];

@@ -801,7 +801,7 @@ Top-level fields:
 
 | field | type | default | constraint / meaning |
 |---|---|---|---|
-| `device_key_path` | string | required | JSON key file `{private_key_hex, public_key_hex, ed25519_private_hex?}` (the optional Ed25519 seed is rdv-wire §2.1's companion signing key); MUST be mode `0600` and the private keys never leave it |
+| `device_key_path` | string | required | JSON key file `{private_key_hex, public_key_hex, ed25519_private_hex?}` (the optional Ed25519 seed is rdv-wire §2.1's companion signing key); MUST be mode `0600`; the private keys stay on this device and are never sent to a peer |
 | `listen_addr` | string | absent | omit on a dial-only node |
 | `audit_retention_ms` | integer | `2592000000` (30 d) | minimum `3600000` (1 h); age window for local serving-audit rows — older rows are pruned in bounded batches behind a chain checkpoint that keeps the retained audit log tamper-verifiable |
 | `audit_max_rows` | integer | `500000` | minimum `1000`; local serving-audit row target — a storage-safety backstop allowed to prune rows still inside the age window under pressure |

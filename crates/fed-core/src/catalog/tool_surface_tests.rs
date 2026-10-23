@@ -58,7 +58,11 @@ fn tools_without_a_concurrency_class_are_not_advertised() {
     let peer = peer_exposing_tool_and_operation();
 
     let only_tools = snapshot(&[module_without_concurrency(false)], &peer);
-    assert_eq!(only_tools, json!({ "modules": [] }));
+    assert_eq!(
+        only_tools,
+        json!({ "modules": [] }),
+        "tools without a concurrency class must not be advertised"
+    );
 
     let with_operations = snapshot(&[module_without_concurrency(true)], &peer);
     let modules = with_operations["modules"].as_array().unwrap();

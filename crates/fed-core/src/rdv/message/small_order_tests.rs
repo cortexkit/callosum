@@ -37,9 +37,9 @@ fn proof_of_possession_refuses_a_small_order_server_key() {
     // Control: an ordinary server key proves, and the server, holding its own
     // private half, derives the same proof key from the device's public key.
     let server = DeviceKeypair::generate().unwrap();
-    let context = relay_context(&device, server.public().0);
+    let context = relay_context(&device, *server.public().as_bytes());
     let proof = prove_relay_context(&device, &context).expect("ordinary server key proves");
-    let shared = MontgomeryPoint(device.public().0)
+    let shared = MontgomeryPoint(*device.public().as_bytes())
         .mul_clamped(*server.private_bytes())
         .to_bytes();
     let pop_key = Sha256::digest([POP_HMAC_DOMAIN, shared.as_slice()].concat());
@@ -68,7 +68,7 @@ fn a_pipe_token_naming_a_small_order_device_is_refused() {
     for small_order in SMALL_ORDER_SAMPLES {
         // A correctly authenticated token: the refusal is about the key, not
         // the MAC.
-        let token = token_for(PublicKey(small_order))
+        let token = token_for(PublicKey::from_bytes_unchecked(small_order))
             .encode(&relay_key)
             .unwrap();
         match PipeToken::decode(&token, &relay_key) {

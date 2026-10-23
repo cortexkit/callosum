@@ -34,8 +34,12 @@ pub const MACHINE_ID_LEN: usize = 16;
 const CLOUD_KEY_UPGRADE_HINT: &str = "ck callosum key upgrade <device-key-path>";
 
 /// A peer's authoritative identity: its 32-byte X25519 static public key.
+///
+/// The bytes are private so that every key built from outside input passes
+/// through [`PublicKey::from_hex`] or [`PublicKey::try_from_bytes`], which
+/// refuse small-order points; read them back with [`PublicKey::as_bytes`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PublicKey(pub [u8; KEY_LEN]);
+pub struct PublicKey([u8; KEY_LEN]);
 
 impl PublicKey {
     /// Parse from the profile's 64-hex-char encoding.
@@ -62,6 +66,18 @@ impl PublicKey {
 
     pub fn to_hex(self) -> String {
         hex::encode(self.0)
+    }
+
+    /// The raw 32 key bytes.
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+
+    /// Wrap 32 bytes without the small-order check, so tests can build the
+    /// hostile keys that the checked constructors refuse.
+    #[cfg(test)]
+    pub(crate) fn from_bytes_unchecked(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
     }
 
     /// fed-wire §4: lowercase hex of the first 16 bytes of SHA-256(pubkey).
@@ -215,9 +231,9 @@ fn render_verification_digest(digest: &[u8]) -> String {
 
 /// Ed25519 companion keypair used only for rdv-wire signatures and proofs.
 ///
-/// Deliberately not `Clone`, and it hands out signatures rather than its
-/// secret: every copy of the seed is one more place the secret lives in
-/// memory. Callers that need a signature call [`CloudSigningKeypair::sign`].
+/// Deliberately not `Clone`: every copy of the seed is one more place the
+/// secret lives in memory. Callers that need a signature call
+/// [`CloudSigningKeypair::sign`] instead of copying the key out.
 pub struct CloudSigningKeypair {
     signing: SigningKey,
 }

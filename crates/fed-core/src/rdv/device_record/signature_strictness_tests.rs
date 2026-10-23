@@ -57,6 +57,7 @@ fn a_device_record_signature_with_a_small_order_r_is_refused() {
     let crafted = envelope("fed", identity_r_signature(SEED, &digest));
     assert_eq!(
         verify_device_record(&crafted, &key.pin(), IAT_MS),
-        Err(DeviceRecordError::BadSignature)
+        Err(DeviceRecordError::BadSignature),
+        "a device record signature whose R is small-order must be refused"
     );
 }

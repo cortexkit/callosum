@@ -2609,7 +2609,7 @@ impl HealthState {
             (chunk, peer_name).hash(&mut hasher);
             bytes[chunk * 8..(chunk + 1) * 8].copy_from_slice(&hasher.finish().to_le_bytes());
         }
-        PublicKey(bytes)
+        PublicKey::try_from_bytes(bytes).expect("hashed test key is not small-order")
     }
 
     /// The process's serving drain state (see [`crate::forwarder::ServingDrain`]).
@@ -21640,7 +21640,11 @@ mod tests {
             br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[]}},"peers":[]}"#;
         let edited = br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[{"module":"stub","tool":"read"}]}},"peers":[]}"#;
         std::fs::write(&path, boot).unwrap();
-        health.set_profile(path.clone(), boot, PublicKey([0; 32]));
+        health.set_profile(
+            path.clone(),
+            boot,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+        );
         let gauge = Arc::clone(health.profile.lock().unwrap().as_ref().unwrap());
         struct ParkedApplier(StdMutex<Option<Box<dyn FnOnce() + Send>>>);
         impl ExposureApplier for ParkedApplier {
@@ -30703,8 +30707,8 @@ mod tests {
         // handshake-time arbitration: for a genuine double-dial each dialer minted
         // a distinct attempt-id, so the lower attempt-id wins DETERMINISTICALLY and
         // both ends converge on the SAME physical session.
-        let laptop = PublicKey([0x99; 32]);
-        let box_key = PublicKey([0x68; 32]);
+        let laptop = PublicKey::try_from_bytes([0x99; 32]).unwrap();
+        let box_key = PublicKey::try_from_bytes([0x68; 32]).unwrap();
         let a_laptop = "0000000000000000000000000000000a".to_string();
         let a_box = "0000000000000000000000000000000b".to_string(); // a_laptop < a_box
 

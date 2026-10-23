@@ -50,7 +50,7 @@ fn health_reads_answer_while_an_exposure_apply_is_blocked() {
     let gauge = Arc::new(ProfileHealthGauge::new(
         path.clone(),
         BOOT,
-        PublicKey([0; 32]),
+        PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
     ));
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -115,7 +115,7 @@ fn panicking_apply_neither_strands_reconcile_callers_nor_stops_reconciliation() 
     let gauge = Arc::new(ProfileHealthGauge::new(
         path.clone(),
         BOOT,
-        PublicKey([0; 32]),
+        PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
     ));
     gauge.install_applier(Arc::new(PanicOnceApplier(AtomicBool::new(false))));
     std::fs::write(&path, EXPOSURE_EDIT).unwrap();
@@ -155,7 +155,11 @@ impl ExposureApplier for RefusingApplier {
 #[test]
 fn refused_exposure_apply_reports_deferred_not_unreadable() {
     let path = temp_profile("deferred", BOOT);
-    let gauge = ProfileHealthGauge::new(path.clone(), BOOT, PublicKey([0; 32]));
+    let gauge = ProfileHealthGauge::new(
+        path.clone(),
+        BOOT,
+        PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+    );
     gauge.install_applier(Arc::new(RefusingApplier));
     std::fs::write(&path, EXPOSURE_EDIT).unwrap();
     gauge.reconcile_now();
@@ -193,7 +197,8 @@ fn every_captured_setting_change_requires_restart_and_exposure_does_not() {
         r#"{{"device_key_path":"key","listen_addr":"0.0.0.0:7841","audit_retention_ms":3600000,"audit_max_rows":1000,"rendezvous":{{"account":true,"control_url":"wss://rdv.example/v1/ws","relay_base_url":"wss://relay.example","allow_insecure_relay":false,"device_token_path":"token"}},"expose_profiles":{{"mobile":{{"expose":[]}}}},"peers":[{{"name":"phone","public_key_hex":"{peer_key}","address":"10.0.0.2:7841","expose_profile":"mobile","bind_identity":{{"session":"paired"}},"max_body_bytes":5000,"max_in_flight":4,"max_subscriptions":4,"keepalive_interval_ms":10000,"default_deadline_ms":20000,"ledger_retention_grace_ms":30000,"max_ledger_rows_per_peer":50,"max_ledger_bytes_per_peer":60000,"ledger_dispatch_max_ms":40000,"reconnect_grace_ms":8000}}]}}"#
     );
     let parse = |raw: &str| {
-        Profile::parse(raw, PublicKey([0; 32])).unwrap_or_else(|e| panic!("{raw}: {e}"))
+        Profile::parse(raw, PublicKey::try_from_bytes([0x5a; 32]).unwrap())
+            .unwrap_or_else(|e| panic!("{raw}: {e}"))
     };
     let baseline = parse(&base);
     assert!(same_non_exposure(&baseline, &parse(&base)));

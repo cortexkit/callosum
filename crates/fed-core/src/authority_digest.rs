@@ -7,11 +7,10 @@
 //! `test-vectors/authority-digests/` are the shared artifact that holds both
 //! sides to it.
 //!
-//! `F12-*` markers name invariants of the org-authority design note
-//! (`f12-authority-domains.md`), which is kept with the internal design
-//! documents and is not part of this repository. Nothing here depends on
-//! reading it: the byte grammar is fixed by this module and pinned by the
-//! golden vectors above, which are what another implementation must match.
+//! The byte grammar in this module and the golden vectors above are the whole
+//! cross-implementation contract. The `F12-*` markers below are labels from
+//! the org-authority design notes, which are not part of this repository;
+//! each marked comment states the rule it labels.
 
 use std::cmp::Ordering;
 

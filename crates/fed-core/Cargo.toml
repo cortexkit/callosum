@@ -17,7 +17,9 @@ hex = { workspace = true }
 rand = { workspace = true }
 base64 = "0.22"
 curve25519-dalek = "4.1.3"
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+# `zeroize` makes every Ed25519 signing key wipe its secret from memory when
+# it is dropped.
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "zeroize"] }
 hmac = "0.12.1"
 log = "0.4"
 tokio = { workspace = true }

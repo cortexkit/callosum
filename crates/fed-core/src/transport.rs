@@ -511,7 +511,7 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
         let mut hs = builder()
             .local_private_key(local.private_bytes())
             .map_err(TransportError::noise)?
-            .remote_public_key(&responder_static.0)
+            .remote_public_key(responder_static.as_bytes())
             .map_err(TransportError::noise)?
             .build_initiator()
             .map_err(TransportError::noise)?;
@@ -1365,8 +1365,8 @@ mod tests {
             responder.write_message(&[], &mut msg2).unwrap();
             assert_eq!(msg2.as_slice(), hex_bytes(&hs["message2"]));
             initiator.read_message(&msg2, &mut []).unwrap();
-            let remote_key = PublicKey(remote.try_into().unwrap());
-            let phone_key = PublicKey(
+            let remote_key = PublicKey::from_bytes_unchecked(remote.try_into().unwrap());
+            let phone_key = PublicKey::from_bytes_unchecked(
                 hex_bytes(&hs["initiator_static"]["public"])
                     .try_into()
                     .unwrap(),
@@ -1564,7 +1564,7 @@ mod tests {
         let mut hs = builder()
             .local_private_key(unpinned.private_bytes())
             .unwrap()
-            .remote_public_key(&local.public().0)
+            .remote_public_key(local.public().as_bytes())
             .unwrap()
             .build_initiator()
             .unwrap();
@@ -1936,7 +1936,7 @@ mod tests {
                 .unwrap()
                 .local_private_key(alice.private_bytes())
                 .unwrap()
-                .remote_public_key(&bob_static.0)
+                .remote_public_key(bob_static.as_bytes())
                 .unwrap()
                 .build_initiator()
                 .unwrap();

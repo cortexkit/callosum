@@ -19,7 +19,7 @@ fn key(value: &Value) -> [u8; 32] {
     bytes(value).try_into().unwrap()
 }
 fn public(value: &Value) -> PublicKey {
-    PublicKey(key(value))
+    PublicKey::from_bytes_unchecked(key(value))
 }
 
 #[test]
@@ -84,7 +84,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 #[test]
 fn qr_empty_name_and_uncovered_bounds() {
     let mut payload = QrPayload {
-        computer_key: PublicKey([7; 32]),
+        computer_key: PublicKey::from_bytes_unchecked([7; 32]),
         secret: [8; 32],
         expiry_unix: u32::MAX,
         name: String::new(),
@@ -206,7 +206,12 @@ fn handshake_vectors_plain_ik_and_pairing_round_trip() {
         let ei = key(&case["initiator_ephemeral"]["private"]);
         let er = key(&case["responder_ephemeral"]["private"]);
         let remote = key(&case["responder_static"]["public"]);
-        let psk = pairing.then(|| derive_psk(PublicKey(remote), &key(&case["secret"])));
+        let psk = pairing.then(|| {
+            derive_psk(
+                PublicKey::from_bytes_unchecked(remote),
+                &key(&case["secret"]),
+            )
+        });
         let mut initiator = fixed_initiator(&si, &ei, &remote, psk.as_ref());
         let mut message1 = [0; 96];
         assert_eq!(initiator.write_message(&[], &mut message1).unwrap(), 96);
@@ -534,7 +539,7 @@ fn public_trial_with_device_keypair_stays_wire_free() {
     let mut initiator = builder(true)
         .local_private_key(phone.private_bytes())
         .unwrap()
-        .remote_public_key(&local.public().0)
+        .remote_public_key(local.public().as_bytes())
         .unwrap()
         .psk(1, &psk)
         .unwrap()

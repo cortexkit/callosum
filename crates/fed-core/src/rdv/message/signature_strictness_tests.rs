@@ -94,6 +94,7 @@ fn a_signature_with_a_small_order_r_is_refused() {
     let crafted = identity_r_signature(seed, &digest);
     assert_eq!(
         verify_payload_signature(&account.pin(), "pin", &payload(), &crafted),
-        Err(EnvelopeVerificationError::BadSignature)
+        Err(EnvelopeVerificationError::BadSignature),
+        "a signature whose R is small-order must be refused"
     );
 }

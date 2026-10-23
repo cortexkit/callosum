@@ -16,7 +16,8 @@ fn an_uppercase_attempt_id_is_refused() {
     let upper = candidate(&"0A".repeat(16));
     assert_eq!(
         choose_session_winner(&lower, &upper),
-        Err(PolicyError::InvalidAttemptId)
+        Err(PolicyError::InvalidAttemptId),
+        "an uppercase attempt id must be refused"
     );
     assert_eq!(
         choose_session_winner(&upper, &lower),

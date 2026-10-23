@@ -151,7 +151,7 @@ impl QrPayload {
         }
         let mut bytes = Vec::with_capacity(MAX_PAYLOAD_BYTES);
         bytes.push(1);
-        bytes.extend_from_slice(&self.computer_key.0);
+        bytes.extend_from_slice(self.computer_key.as_bytes());
         bytes.extend_from_slice(&self.secret);
         bytes.extend_from_slice(&self.expiry_unix.to_be_bytes());
         bytes.push(self.name.len() as u8);
