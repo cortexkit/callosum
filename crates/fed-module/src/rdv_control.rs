@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::rdv::message::{CandidateKind, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
 use fed_core::{
     identity::{sync_parent_directory, PublicKey},
@@ -4388,14 +4387,11 @@ fn protect_credential_file(path: &Path) -> Result<(), String> {
 }
 
 fn parse_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
-    let (body, _) = token
-        .split_once('.')
-        .ok_or_else(|| ControlError::Protocol("invalid device token shape".to_string()))?;
-    let bytes = URL_SAFE_NO_PAD
-        .decode(body.as_bytes())
-        .map_err(|e| ControlError::Protocol(format!("invalid device token body: {e}")))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| ControlError::Protocol(format!("invalid device token claims: {e}")))
+    // Renewal reads the same token with the same decoder, so the control
+    // session never dials with a token renewal would refuse to read, or the
+    // reverse.
+    crate::rdv_renew::decode_token_claims(token)
+        .map_err(|defect| ControlError::Protocol(format!("invalid device token {defect}")))
 }
 
 /// Decode the account claim with the same schema as rendezvous control. Token
@@ -4720,6 +4716,7 @@ mod tests {
         task::{Context, Poll},
     };
 
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::{
         identity::DeviceKeypair,
