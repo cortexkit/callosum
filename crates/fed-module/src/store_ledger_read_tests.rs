@@ -62,7 +62,7 @@ fn ledger_lookup_does_not_wait_for_a_writer_transaction() {
     let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
     admit(&store, &effect(1));
     store
-        .ledger_record(PEER, &effect(1), "response", b"ok", 0)
+        .ledger_record(PEER, &effect(1), "response", b"ok", false, 0)
         .unwrap();
 
     // Park the next ledger write inside its transaction. While it is parked
@@ -113,6 +113,7 @@ fn ledger_lookup_does_not_wait_for_a_writer_transaction() {
     assert_eq!(
         recorded.unwrap(),
         LedgerAnswer::Recorded {
+            binary: false,
             kind: "response".to_string(),
             body: b"ok".to_vec(),
         }
@@ -183,7 +184,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
                 PEER,
                 &effect(seq),
                 "response",
-                b"ok",
+                b"ok", false,
                 0,
                 &[audit_event(seq, "allowed"), audit_event(seq, "settled")],
             )
@@ -210,7 +211,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
             PEER,
             &effect(4),
             "response",
-            b"ok",
+            b"ok", false,
             0,
             &[audit_event(4, "allowed"), audit_event(4, "settled")],
         )
@@ -235,7 +236,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
                 PEER,
                 &effect(seq),
                 "response",
-                b"ok",
+                b"ok", false,
                 0,
                 &[audit_event(seq, "allowed"), audit_event(seq, "settled")],
             )
@@ -248,7 +249,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
             PEER,
             &effect(349),
             "response",
-            b"ok",
+            b"ok", false,
             0,
             &[audit_event(349, "allowed"), audit_event(349, "settled")],
         )
@@ -273,7 +274,7 @@ fn audited_record_commits_once() {
             PEER,
             &effect(1),
             "response",
-            b"ok",
+            b"ok", false,
             0,
             &[audit_event(1, "allowed"), audit_event(1, "settled")],
         )

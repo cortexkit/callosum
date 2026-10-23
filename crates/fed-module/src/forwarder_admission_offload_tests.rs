@@ -63,8 +63,9 @@ impl EffectAdmission for PureAdmitGate {
         call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
+        binary: bool,
     ) -> Result<(), String> {
-        self.inner.settle(peer_fp, call, outcome_kind, body)
+        self.inner.settle(peer_fp, call, outcome_kind, body, binary)
     }
 
     fn settle_audited(
@@ -73,10 +74,11 @@ impl EffectAdmission for PureAdmitGate {
         call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
+        binary: bool,
         audit: &[AuditEvent],
     ) -> Result<bool, String> {
         self.inner
-            .settle_audited(peer_fp, call, outcome_kind, body, audit)
+            .settle_audited(peer_fp, call, outcome_kind, body, binary, audit)
     }
 }
 
@@ -96,9 +98,7 @@ async fn pure_admission_store_wait_keeps_the_async_worker_running() {
     let (store, dir) = temp_store("pure-admission-off-worker");
     let (park, progress) = crate::runtime::async_progress_probe::probe();
     let admission = Arc::new(PureAdmitGate::new(plain_ledger_admission(&store), park));
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-        b"ok".to_vec(),
-    )));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false }));
     let (forwarder, mut rx) =
         pure_forwarder_with_admission(dispatch, admission, Arc::clone(&store), true);
     // The call runs as a task, as a session's frame loop does, so an inline
@@ -137,9 +137,7 @@ async fn pure_admission_rechecks_a_ledgered_owner_published_during_its_await() {
             .recv_timeout(Duration::from_secs(5))
             .expect("test must release the parked pure admission");
     }));
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-        b"ledgered".to_vec(),
-    )));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ledgered".to_vec(), binary: false }));
     let (tx, mut rx) = mpsc::channel(8);
     let forwarder = Arc::new(Forwarder::new(
         Arc::clone(&dispatch),
@@ -214,9 +212,7 @@ async fn drain_gauge_counts_an_admission_as_soon_as_its_row_commits() {
     let (tx, mut rx) = mpsc::channel(4);
     let forwarder = Arc::new(
         Forwarder::new(
-            Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-                b"ok".to_vec(),
-            ))),
+            Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false })),
             Arc::new(admission),
             Arc::clone(&store),
             "fp".to_string(),
@@ -260,9 +256,7 @@ async fn drain_gauge_counts_an_admission_as_soon_as_its_row_commits() {
 async fn ledgered_admission_completes_before_on_session_call_returns() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
-        b"truth".to_vec(),
-    )));
+    let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response { body: b"truth".to_vec(), binary: false }));
     let (store, dir) = temp_store("admission-before-return");
     let (fwd, mut rx) = ledger_forwarder(
         Arc::clone(&dispatch),
@@ -320,9 +314,7 @@ async fn ledgered_admission_completes_before_on_session_call_returns() {
 async fn ledgered_call_commits_twice_with_its_audit_rows_beside_the_outcome() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-        b"ok".to_vec(),
-    )));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false }));
     let (store, dir) = temp_store("ledgered-commit-count");
     let (fwd, mut rx) = ledger_forwarder(
         Arc::clone(&dispatch),
@@ -358,9 +350,7 @@ async fn ledgered_call_commits_twice_with_its_audit_rows_beside_the_outcome() {
 #[tokio::test]
 async fn failed_settlement_still_audits_the_dispatch_as_allowed() {
     let profile = test_peer();
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-        b"unpersisted".to_vec(),
-    )));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"unpersisted".to_vec(), binary: false }));
     let (store, dir) = temp_store("failed-settlement-audit");
     let (mut fwd, mut rx) = ledger_forwarder(
         Arc::clone(&dispatch),

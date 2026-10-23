@@ -1904,6 +1904,27 @@ fn epoch_push_number_and_string_forms_produce_identical_claims() {
     assert_eq!(from_number.new_epoch, 7);
 }
 
+#[test]
+#[ignore = "prints a production-built header vector"]
+fn print_generated_binary_reply_header_vector() {
+    let header = fed_core::session::call_frame_header(
+        "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+        45,
+        "response",
+        true,
+        true,
+        false,
+    );
+    println!(
+        "BINARY_REPLY_VECTOR={}",
+        json!({
+            "name": "call_frame_binary_reply",
+            "note": "A module-marked binary reply carries raw body bytes and binary:true.",
+            "header": serde_json::from_slice::<serde_json::Value>(&header).unwrap(),
+        })
+    );
+}
+
 /// Every fed-wire header a peer must parse, asserted byte-exact against vectors
 /// generated from the production builders.
 ///
@@ -1942,7 +1963,7 @@ fn fed_wire_header_vectors_pin_every_field_name() {
         .collect();
     assert_eq!(
         vectors.len(),
-        17,
+        18,
         "vector count is pinned so a truncated file fails loudly"
     );
 
@@ -1990,6 +2011,10 @@ fn fed_wire_header_vectors_pin_every_field_name() {
         (
             "call_frame_response",
             call_frame_header(inc, 42, "response", false, true, false),
+        ),
+        (
+            "call_frame_binary_reply",
+            call_frame_header(inc, 45, "response", true, true, false),
         ),
         (
             "call_frame_error",
@@ -2085,8 +2110,8 @@ fn fed_wire_header_vectors_pin_every_field_name() {
         }
     }
     assert_eq!(
-        terminal_kind_vectors, 5,
-        "the k-bearing headers are pinned: 3 call_frame + 2 recorded effect_status_result"
+        terminal_kind_vectors, 6,
+        "the k-bearing headers are pinned: 4 call_frame + 2 recorded effect_status_result"
     );
     // Scan the vector lines only. The file's own header comment names the wrong
     // key in order to warn about it, so scanning the raw text would match that

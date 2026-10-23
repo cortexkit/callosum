@@ -70,6 +70,9 @@ So the fixture has to pin the *names*, not only the shapes.
 
 Add a legacy header to `headers.jsonl` and to the `built` map in
 `fed_wire_header_vectors_pin_every_field_name`, then bump its pinned count.
+The binary-reply row is printed from `call_frame_header` by
+`cargo test -p fed-core --test it print_generated_binary_reply_header_vector -- --ignored --nocapture`;
+copy its `BINARY_REPLY_VECTOR=` output into `headers.jsonl`, without the prefix.
 For an effects-v2 header, update the production-builder cases in
 `effects_v2_vectors`, run the ignored `print_generated_effects_v2_vectors`
 test with `REGENERATE_VECTORS=1` to regenerate `effects-v2.jsonl` (without

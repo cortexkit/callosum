@@ -199,7 +199,7 @@ fn ledger_prune_never_passes_the_confirmed_watermark() {
             .ledger_admit_typed(peer, effect, 4096, 1_000, u64::MAX, 0, None, &mut || true)
             .unwrap();
         store
-            .ledger_record(peer, effect, "response", b"ok", 0)
+            .ledger_record(peer, effect, "response", b"ok", false, 0)
             .unwrap();
     }
     assert_eq!(

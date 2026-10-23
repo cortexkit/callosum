@@ -594,7 +594,7 @@ impl Replay {
             .shared
             .catalog_tx
             .send_replace(Some(Ok(Arc::new(local_catalog(1, true)))));
-        dispatch.set_scripted_outcome(DispatchOutcome::Response(vec![0x00, 0xff]));
+        dispatch.set_scripted_outcome(DispatchOutcome::Response { body: vec![0x00, 0xff], binary: false });
         let routes = ScriptedRoutes::new();
         let hold = spec.setup.hold.then(|| routes.hold());
         if spec.setup.module_refuses {

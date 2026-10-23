@@ -10,9 +10,7 @@ use super::*;
 async fn a_panic_before_a_pure_terminal_settles_releases_its_reservation() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-        b"ok".to_vec(),
-    )));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false }));
     let (store, dir) = temp_store("pure-panic-release");
     let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
@@ -39,7 +37,7 @@ async fn a_panic_before_a_pure_terminal_settles_releases_its_reservation() {
 async fn a_unary_watch_refusal_points_at_subscribe() {
     let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.set" }"#);
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: Vec::new(), binary: false }));
     let (store, dir) = temp_store("unary-watch-message");
     let mut catalog = management_catalog(1, WireOpKind::Query);
     catalog.modules[0]
@@ -78,9 +76,7 @@ async fn a_unary_watch_refusal_points_at_subscribe() {
 async fn the_deadline_runs_from_the_receipt_instant_passed_in() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-        b"ok".to_vec(),
-    )));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false }));
     let (store, dir) = temp_store("receipt-instant");
     let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 

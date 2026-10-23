@@ -1608,6 +1608,7 @@ async fn watch_own_key_record(
 #[cfg(test)]
 mod own_key_watch_tests {
     use super::*;
+
     use crate::subc::{LocalManagementCall, LocalVaultWatch, VaultWatch, VaultWatchEnd};
     use cortexkit_claustrum_client::{WatchAction, WatchNotice, WatchTracker};
     use serde_json::{json, Value};
@@ -18077,6 +18078,7 @@ impl PeerSession {
             effect,
             kind,
             body,
+            binary,
             body_omitted,
             wire_handoff,
         } = out;
@@ -18093,7 +18095,7 @@ impl PeerSession {
             &effect.incarnation,
             effect.seq,
             kind,
-            false,
+            binary,
             true,
             body_omitted,
         );
@@ -21724,6 +21726,65 @@ mod tests {
     }
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+
+    #[tokio::test]
+    async fn binary_reply_reaches_peer_call_frame_with_raw_body() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let (consumer, mut daemon) = crate::subc::scripted_daemon::start("binary-peer-relay").await;
+        let (session, forwarder, _retention, mut outputs) = serving_parts(session, consumer);
+        for (seq, binary, error) in [(123, true, false), (124, false, false), (125, false, true)] {
+            let body = if error {
+                br#"{"code":"executor_failed","message":"failure"}"#.to_vec()
+            } else {
+                vec![255, 0, 128, 42]
+            };
+            let mut call = pure_inbound(
+                EffectRef {
+                    incarnation: INC_B.to_string(),
+                    seq,
+                },
+                session.peer(),
+            );
+            call.mutating = Some(false);
+            forwarder.on_call(session.peer(), call).await;
+            let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+            daemon.send(
+                subc_protocol::Frame::build(
+                    if error {
+                        subc_protocol::FrameType::Error
+                    } else {
+                        subc_protocol::FrameType::Response
+                    },
+                    subc_protocol::Flags::new(binary, subc_protocol::Priority::Interactive, false),
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    body.clone(),
+                )
+                .unwrap(),
+            );
+            let output = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            session.send_forwarder_output(output).await;
+            let frame = harness.next_peer_non_keepalive().await;
+            let expected_kind = if error {
+                CallFrameKind::Error
+            } else {
+                CallFrameKind::Response
+            };
+            assert!(
+                matches!(frame.header, FedHeader::CallFrame {
+                kind, binary: received, ..
+            } if kind == expected_kind && received == binary),
+                "peer must receive the module binary declaration"
+            );
+            assert_eq!(frame.body, body);
+        }
+        harness.cleanup();
+    }
 
     /// A valid X25519 public key that belongs to no real device, so the
     /// committed harness vectors can be reproduced by anyone.
@@ -25637,7 +25698,10 @@ mod tests {
             _body: Vec<u8>,
         ) -> DispatchOutcome {
             self.calls.fetch_add(1, AtomicOrdering::SeqCst);
-            DispatchOutcome::Response(b"ok".to_vec())
+            DispatchOutcome::Response {
+                body: b"ok".to_vec(),
+                binary: false,
+            }
         }
 
         async fn cancel(&self, _effect: &EffectRef) {}
@@ -27174,7 +27238,7 @@ mod tests {
             .unwrap();
         responder
             .store
-            .ledger_record(&responder.peer_fp, &effect, "response", body, 0)
+            .ledger_record(&responder.peer_fp, &effect, "response", body, false, 0)
             .unwrap();
         effect
     }
@@ -27545,6 +27609,7 @@ mod tests {
         assert_eq!(tx.capacity(), FORWARDER_OUTPUT_CHANNEL_CAPACITY);
 
         let terminal = |seq| OutboundCallFrame {
+            binary: false,
             effect: EffectRef {
                 incarnation: INC_B.to_string(),
                 seq,
@@ -27930,7 +27995,7 @@ mod tests {
             .unwrap();
         harness
             .store
-            .ledger_record(&harness.peer_fp, &effect, "response", b"done", 0)
+            .ledger_record(&harness.peer_fp, &effect, "response", b"done", false, 0)
             .unwrap();
         let (barrier_tx, barrier_rx) = oneshot::channel();
         let buffered = Arc::new(Notify::new());
@@ -34464,7 +34529,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record(peer_fp, &recorded, "response", b"recorded-body", 0)
+            .ledger_record(peer_fp, &recorded, "response", b"recorded-body", false, 0)
             .unwrap();
 
         let (header_json, body) = effect_status_answer(&store, peer_fp, &recorded, 100);
@@ -34586,7 +34651,7 @@ mod tests {
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         store
-            .ledger_record(peer_fp, &effect, "response", b"settled", 0)
+            .ledger_record(peer_fp, &effect, "response", b"settled", false, 0)
             .unwrap();
         store
             .ledger_apply_confirmed_ranges(
@@ -34674,7 +34739,7 @@ mod tests {
             .unwrap();
         harness
             .store
-            .ledger_record(&harness.peer_fp, &recorded, "response", &body, 0)
+            .ledger_record(&harness.peer_fp, &recorded, "response", &body, false, 0)
             .unwrap();
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
         let limiter = Arc::clone(&session.effect_status_limiter);
@@ -37513,6 +37578,7 @@ mod tests {
             .expect("inline forwarder output prefill lock poisoned") = (0
             ..FORWARDER_OUTPUT_CHANNEL_CAPACITY)
             .map(|offset| OutboundCallFrame {
+                binary: false,
                 effect: EffectRef {
                     incarnation: INC_B.to_string(),
                     seq: 10_000 + offset as u64,
@@ -37553,7 +37619,10 @@ mod tests {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, dispatch, _link) = harness.peer_session(None, None);
         let response_body = br#"{"completed":true}"#.to_vec();
-        dispatch.set_scripted_outcome(DispatchOutcome::Response(response_body.clone()));
+        dispatch.set_scripted_outcome(DispatchOutcome::Response {
+            body: response_body.clone(),
+            binary: false,
+        });
 
         let (handoff_entered_tx, handoff_entered_rx) = oneshot::channel();
         let (handoff_release_tx, handoff_release_rx) = oneshot::channel();
@@ -37934,6 +38003,7 @@ mod tests {
         let (session, events, _dispatch, _link) = harness.peer_session(None, None);
         let dispatch_guard = hold_test_inbound_dispatch(&harness.admission);
         let refusal = OutboundCallFrame {
+            binary: false,
             effect: EffectRef {
                 incarnation: INC_B.to_string(),
                 seq: 48,
@@ -38008,7 +38078,10 @@ mod tests {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, dispatch, _link) = harness.peer_session(None, None);
         let response_body = br#"{"completed":true}"#.to_vec();
-        dispatch.set_scripted_outcome(DispatchOutcome::Response(response_body.clone()));
+        dispatch.set_scripted_outcome(DispatchOutcome::Response {
+            body: response_body.clone(),
+            binary: false,
+        });
         let dispatch_gate = dispatch.gate_dispatches();
         let dispatch_deadline_ms = session.peer.ledger_dispatch_max_ms;
         let peer = Arc::clone(&session.peer);
@@ -38225,6 +38298,7 @@ mod tests {
                 .unwrap();
             output_tx
                 .try_send(OutboundCallFrame {
+                    binary: false,
                     effect: EffectRef {
                         incarnation: INC_B.to_string(),
                         seq: 20_000 + round,

@@ -68,7 +68,7 @@ fn recorded(store: &FedStore, incarnation: &str, seq: u64) {
         })
         .unwrap();
     store
-        .ledger_record(PEER, &item, "response", b"ok", 0)
+        .ledger_record(PEER, &item, "response", b"ok", false, 0)
         .unwrap();
 }
 
@@ -240,6 +240,7 @@ fn range_only_prune_preserves_orphan_and_floor_and_survives_restart() {
     assert_eq!(
         store.ledger_lookup(PEER, &effect(INC, 8)).unwrap(),
         LedgerAnswer::Recorded {
+            binary: false,
             kind: "response".into(),
             body: b"ok".to_vec()
         }

@@ -108,11 +108,15 @@ fn v46_upgrade_preserves_rows_and_matches_fresh_schema() {
         ]
         .map(|table| rows_and_steps(conn, &format!("SELECT * FROM {table}")).0)
     };
-    let before = old.with_conn(|conn| Ok(snapshot(conn))).unwrap();
+    let mut before = old.with_conn(|conn| Ok(snapshot(conn))).unwrap();
+    // The binary-reply migration appends a false flag without changing old columns.
+    for row in &mut before[3] {
+        row.push(Value::Integer(0));
+    }
     old.migrate("fed", MIGRATIONS).unwrap();
     let upgraded = old
         .with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?, 47);
+            assert_eq!(current_schema_version(conn)?, 48);
             assert_eq!(snapshot(conn), before);
             Ok(index_names(conn))
         })
@@ -142,6 +146,30 @@ fn v46_upgrade_preserves_rows_and_matches_fresh_schema() {
 }
 
 #[test]
+fn v48_upgrade_reads_existing_outcomes_as_non_binary() {
+    let dir = temp_dir("schema-v48-binary");
+    let old = open_sqlite(&descriptor(&dir)).unwrap();
+    old.migrate("fed", &MIGRATIONS[..47]).unwrap();
+    old.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO dedup_ledger
+                (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms)
+             VALUES ('peer', 'origin', 1, 'recorded', 'response', X'00ff', 0),
+                    ('peer', 'origin', 2, 'recorded', 'error', X'7b7d', 0);",
+        )
+    }).unwrap();
+    drop(old);
+    let upgraded = FedStore::open(&descriptor(&dir)).unwrap();
+    for (seq, kind, body) in [(1, "response", vec![0, 255]), (2, "error", b"{}".to_vec())] {
+        assert_eq!(
+            upgraded.ledger_lookup("peer", &EffectRef { incarnation: "origin".into(), seq }).unwrap(),
+            LedgerAnswer::Recorded { kind: kind.into(), body, binary: false },
+            "existing outcomes must default to binary=false"
+        );
+    }
+}
+
+#[test]
 fn v46_failure_rolls_back_indexes_and_can_retry() {
     let (_dir, store) = v45_store("schema-v46-rollback");
     store
@@ -161,7 +189,7 @@ fn v46_failure_rolls_back_indexes_and_can_retry() {
     store.migrate("fed", MIGRATIONS).unwrap();
     store
         .with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?, 47);
+            assert_eq!(current_schema_version(conn)?, 48);
             Ok(())
         })
         .unwrap();
@@ -532,10 +560,10 @@ fn retention_prunes_exactly_eligible_out_of_order_completions() {
                 .unwrap();
         }
         store
-            .ledger_record("peer", &effect(2), "response", b"two", 0)
+            .ledger_record("peer", &effect(2), "response", b"two", false, 0)
             .unwrap();
         store
-            .ledger_record("peer", &effect(1), "response", b"one", 10)
+            .ledger_record("peer", &effect(1), "response", b"one", false, 10)
             .unwrap();
         assert_eq!(
             store
