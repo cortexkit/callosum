@@ -400,11 +400,13 @@ async fn call(
         {
             ("not_run", ShareReply::error("fed_not_exposed", true))
         } else {
+            // A share call carries a JSON body only; share-v1 has no framed form.
             let future = dispatch.call(
                 &effect,
                 &module,
                 CallSurfaceKind::Management,
                 canonical.bytes,
+                false,
             );
             tokio::pin!(future);
             let outcome = tokio::select! {
