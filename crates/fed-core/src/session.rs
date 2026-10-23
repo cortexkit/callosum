@@ -791,14 +791,10 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
             return Err(HelloError::VersionUnsupported { deadline });
         };
-        let peer_session_kind = theirs
-            .session_kind()
-            .map_err(|e| limits(e.to_string()))?;
+        let peer_session_kind = theirs.session_kind().map_err(|e| limits(e.to_string()))?;
         if peer_session_kind == SessionKind::Share && noise.is_initiator() {
             // Only the phone, which dials, opens a share session.
-            return Err(protocol(
-                "share hello from the Noise responder".to_string(),
-            ));
+            return Err(protocol("share hello from the Noise responder".to_string()));
         }
         // A peer may send frames in the same Noise message as its hello, once
         // it has our hello (fed-wire §5, §6). Keep those bytes for the session
