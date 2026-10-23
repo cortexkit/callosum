@@ -66,8 +66,9 @@ fn help_lists_the_commands_and_exits_zero() {
 
 /// Placement on another computer runs `ck-callosum --version` to confirm which
 /// build landed, so it prints exactly one line naming the crate version and the
-/// 12-hex commit the binary was built from, and exits 0. Tests run under a git
-/// checkout, so the commit is always known here.
+/// 12-hex commit the binary was built from, and exits 0. The test expects
+/// `build.rs` to have resolved HEAD to a commit; a build where it could not
+/// prints `unknown` in place of the commit and fails here.
 #[test]
 fn version_prints_the_crate_version_and_build_commit_and_exits_zero() {
     let prefix = format!("ck-callosum {} (", env!("CARGO_PKG_VERSION"));
