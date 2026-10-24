@@ -1,0 +1,929 @@
+use super::*;
+
+/// Read the latest 100 audit rows without opening a writer or migrating a store.
+pub fn audit_cli_rows(path: &Path) -> Result<Vec<AuditEvent>, StoreError> {
+    let conn = open_read_only_store(path)?;
+    (|| -> rusqlite::Result<Vec<AuditEvent>> {
+        let mut query = conn.prepare(
+            "SELECT ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                    decision, outcome, duration_ms, detail FROM fed_audit ORDER BY row_id DESC LIMIT 100"
+        )?;
+        let mut rows = query.query_map([], |row| Ok(AuditEvent {
+            ts_unix_ms: row.get(0)?, peer_fingerprint: row.get(1)?, incarnation: row.get(2)?,
+            seq: row.get(3)?, module: row.get(4)?, tool: row.get(5)?, decision: row.get(6)?,
+            outcome: row.get(7)?, duration_ms: row.get(8)?, detail: row.get(9)?,
+        }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    })().map_err(|error| trust_error(format!("read audit: {error}")))
+}
+
+impl AuditPruneContinuation {
+    fn target_row_id(self) -> Option<i64> {
+        null_tolerant_max(self.age_target_row_id, self.cap_target_row_id)
+    }
+}
+impl FedStore {
+    /// Register the optional process-global wake callback. The callback is
+    /// deliberately separate from audit and relay transactions: a lost signal is
+    /// recovered by the worker's periodic poll, and signaling must never make
+    /// a successful write fail.
+    pub fn register_audit_prune_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *crate::lock_poison::lock(&self.audit_prune_wake) = Some(Arc::new(wake));
+    }
+
+    pub(super) fn notify_audit_prune_wake(&self) {
+        let wake = crate::lock_poison::lock(&self.audit_prune_wake).clone();
+        let Some(wake) = wake else {
+            return;
+        };
+        // The database commit has already succeeded. A faulty optional
+        // notifier must remain observational only, never turn that append into
+        // an application-visible error.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+    }
+
+    pub(super) fn notify_audit_append(&self, rows: u64) {
+        // The timer backstops sparse traffic and audit writers in other
+        // transactions. Bursts need a wake per batch, not per served call.
+        let prior = self
+            .audit_append_wake_rows
+            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        if prior == 0 || prior / 512 != prior.wrapping_add(rows) / 512 {
+            self.notify_audit_prune_wake();
+        }
+    }
+
+    /// Append an audit row, chaining its hash to the previous row's.
+    pub fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
+        let result = with_audit_write_transaction(self, |transaction| {
+            append_audit_rows_tx(transaction, std::slice::from_ref(event))?;
+            Ok(())
+        });
+        if result.is_ok() {
+            self.notify_audit_append(1);
+        }
+        result
+    }
+
+    /// Audit a completed pure call. Only successful responses are folded; every
+    /// other outcome first attempts its unchanged individual append. Failures are
+    /// logged, as before, and its separate summary error count is still queued.
+    pub(crate) async fn audit_pure(self: &Arc<Self>, event: AuditEvent) {
+        let summaries = self
+            .read_summaries
+            .get_or_init(|| read_summary::ReadSummaries::start(Arc::downgrade(self)));
+        if event.outcome.as_deref() != Some("response") {
+            let store = Arc::clone(self);
+            let individual = event.clone();
+            match tokio::task::spawn_blocking(move || store.append_audit_batch(&[individual])).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(target: "store", "pure audit append failed: {error}")
+                }
+                Err(error) => tracing::error!(target: "store", "pure audit task failed: {error}"),
+            }
+        }
+        summaries.record(event).await;
+    }
+
+    /// Barrier for all previously queued reads, including a partial UTC minute.
+    /// Serving owners call this on drain and after their tasks stop on shutdown.
+    pub async fn flush_read_summaries(&self) {
+        if let Some(summaries) = self.read_summaries.get() {
+            summaries.flush().await;
+        }
+    }
+
+    /// Append audit rows in order with one durable commit.
+    pub fn append_audit_batch(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let result = with_write_transaction(self, |transaction| {
+            #[cfg(test)]
+            self.audit_writer_lock_acquisitions
+                .fetch_add(1, Ordering::SeqCst);
+            append_audit_rows_tx(transaction, events)?;
+            #[cfg(feature = "fault-hooks")]
+            if self.fault_hooks.fail(FaultPoint::BeforeAuditBatchCommit) {
+                return Err(fault_error(FaultPoint::BeforeAuditBatchCommit));
+            }
+            Ok(())
+        });
+        if result.is_ok() {
+            self.notify_audit_append(events.len() as u64);
+        }
+        result
+    }
+
+    /// Verify the retained audit chain from one consistent checkpoint snapshot.
+    /// Retention prunes an old prefix; the checkpoint seals that prefix so the
+    /// first retained row can still be verified against its predecessor.
+    ///
+    /// Tests and test harnesses only: nothing in the daemon calls this. It
+    /// walks every retained row in one transaction while holding the store's
+    /// writer connection, which on a full log (hundreds of thousands of rows)
+    /// would stall every other store write. Pruning verifies incrementally
+    /// through `verify_audit_rows_through` instead. Exposing this to
+    /// operators would first need a batched walk.
+    #[cfg(test)]
+    pub fn verify_audit_chain(&self) -> Result<AuditChainState, StoreError> {
+        self.store.with_conn(|conn| {
+            // The store mutex serializes this connection today; the explicit
+            // deferred transaction keeps the seal and retained-row walk on one
+            // snapshot if the store later grows additional connections.
+            let transaction =
+                rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let checkpoint: Option<(i64, String)> = transaction
+                .query_row(
+                    "SELECT sealed_row_id, sealed_row_hash
+                     FROM fed_audit_checkpoint WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?)),
+                )
+                .optional()?;
+
+            let orphan_row_id = if let Some((sealed_row_id, _)) = checkpoint.as_ref() {
+                transaction
+                    .query_row(
+                        "SELECT row_id FROM fed_audit
+                         WHERE row_id <= ?1 ORDER BY row_id ASC LIMIT 1",
+                        rusqlite::params![sealed_row_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+
+            let mut broken_at = orphan_row_id;
+            let mut saw_retained_row = false;
+            if broken_at.is_none() {
+                let (saw_rows, first_broken) = verify_audit_rows_through(
+                    &transaction,
+                    checkpoint.as_ref().map(|(sealed_row_id, _)| *sealed_row_id),
+                    checkpoint
+                        .as_ref()
+                        .map(|(_, sealed_row_hash)| sealed_row_hash.clone())
+                        .unwrap_or_else(|| GENESIS_HASH.to_string()),
+                    None,
+                )?;
+                saw_retained_row = saw_rows;
+                broken_at = first_broken;
+            }
+
+            let state = match broken_at {
+                Some(row_id) => AuditChainState::BrokenAt { row_id },
+                None if checkpoint.is_some() && !saw_retained_row => {
+                    AuditChainState::CheckpointOnly
+                }
+                None if checkpoint.is_none() && !saw_retained_row => AuditChainState::Empty,
+                None => AuditChainState::Intact,
+            };
+            transaction.commit()?;
+            Ok(state)
+        })
+    }
+
+    /// Audit row count (observability/test helper).
+    ///
+    /// This derives an exact count from the row-id endpoints while `row_id`
+    /// remains contiguous: `INTEGER PRIMARY KEY AUTOINCREMENT` makes appends
+    /// strictly monotonic and never reuses values, and the only production
+    /// delete (`fed_audit_prune_batch`) removes `row_id <= K_batch`, a prefix.
+    /// A future non-prefix production delete must change this implementation,
+    /// because it would make the endpoint subtraction over-count.
+    ///
+    /// Keep these as two statements. SQLite optimizes a lone `MIN` or `MAX`
+    /// endpoint lookup, but `MAX(row_id) - MIN(row_id) + 1` in one statement
+    /// scans: on the 495,834-row live store that took 15.3 ms, versus 0.0126 ms
+    /// for these lookups together and 4.953 ms for `COUNT(*)`.
+    pub fn audit_len(&self) -> Result<u64, StoreError> {
+        self.store.with_conn(|conn| {
+            let min_row_id: Option<i64> =
+                conn.query_row("SELECT MIN(row_id) FROM fed_audit", [], |row| row.get(0))?;
+            let max_row_id: Option<i64> =
+                conn.query_row("SELECT MAX(row_id) FROM fed_audit", [], |row| row.get(0))?;
+
+            Ok(match (min_row_id, max_row_id) {
+                (Some(min_row_id), Some(max_row_id)) => (max_row_id - min_row_id + 1) as u64,
+                (None, None) => 0,
+                // A disagreement would mean the table emptied between the two
+                // statements. `with_conn` holds the connection mutex across both
+                // and the store lease admits a single writer, so nothing reaches
+                // this arm today. It falls back to the honest count rather than
+                // panicking: this is an observability helper read by a background
+                // worker, and aborting the retention task to report a row count
+                // would trade a wrong number for a stopped pruner.
+                _ => conn.query_row("SELECT COUNT(*) FROM fed_audit", [], |row| {
+                    row.get::<_, i64>(0).map(|count| count as u64)
+                })?,
+            })
+        })
+    }
+
+    /// Positional age boundary and exact production row count in two B-tree
+    /// endpoint probes. Audit writers only append and retention deletes prefixes;
+    /// no timestamp scan or write transaction is needed for an idle wake.
+    pub(crate) fn audit_retention_snapshot(&self) -> Result<(u64, Option<u64>), StoreError> {
+        self.store.with_conn(|conn| {
+            let first: Option<(i64, i64)> = conn
+                .query_row(
+                    counted_sql("SELECT row_id, ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1"),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let last: Option<i64> = conn.query_row(
+                counted_sql("SELECT MAX(row_id) FROM fed_audit"),
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(match (first, last) {
+                (Some((id, stamp)), Some(last)) => {
+                    ((last - id + 1) as u64, Some(stamp.max(0) as u64))
+                }
+                _ => (0, None),
+            })
+        })
+    }
+
+    /// Reclaim acknowledged notices and terminal QR diagnostics, child rows
+    /// first. Pending notices and active ceremonies are obligations, not garbage.
+    pub(crate) fn prune_pairing_diagnostics_batch(
+        &self,
+        cutoff_ms: i64,
+        batch_rows: u64,
+    ) -> Result<u64, StoreError> {
+        let limit = decimal_sql_value(batch_rows, "pairing retention batch_rows")?;
+        with_maybe_write_transaction(self, |tx| {
+            let notices = tx.execute(
+                "DELETE FROM rdv_join_notices WHERE join_event_id IN (
+                    SELECT join_event_id FROM rdv_join_notices n
+                    WHERE acked_at_ms < ?1 AND NOT EXISTS (
+                        SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)
+                    ORDER BY acked_at_ms, join_event_id LIMIT ?2)",
+                rusqlite::params![cutoff_ms, limit],
+            )?;
+            // Pending confirmation can outlive the advertised open-window
+            // expiry. Use the later of expiry and the pending deadline so a
+            // recently completed ceremony retains its diagnostics for a window.
+            let ids = {
+                let mut select = tx.prepare(
+                    "SELECT id FROM qr_pairing_windows
+                     WHERE state IN ('granted','declined','expired')
+                     AND MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + ?3) < ?1
+                     ORDER BY id LIMIT ?2",
+                )?;
+                let rows = select
+                    .query_map(
+                        rusqlite::params![cutoff_ms, limit, QR_PENDING_MS as i64],
+                        |row| row.get::<_, i64>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for id in &ids {
+                tx.execute("DELETE FROM qr_foreign_attempts WHERE window_id = ?1", [id])?;
+                tx.execute("DELETE FROM qr_pairing_windows WHERE id = ?1", [id])?;
+            }
+            let deleted = notices as u64 + ids.len() as u64;
+            Ok((deleted, deleted > 0))
+        })
+    }
+
+    /// Run ONE bounded retention-prune batch against `fed_audit`.
+    ///
+    /// Retention prunes the oldest audit rows in bounded batches; the
+    /// checkpoint seals the pruned prefix so the retained suffix stays a
+    /// verifiable hash chain. This is the store-level primitive the retention
+    /// worker calls; it is fail-open by construction (a plain store method
+    /// returning `Result`, never joined to a ledger or append transaction).
+    ///
+    /// A new drain cycle passes `None` for `continuation_target`. Its first
+    /// immediate transaction computes two logical prune targets and returns both
+    /// components. Later batches pass them back, avoiding the `COUNT` and
+    /// cap-boundary scan until the target is exhausted. If wall clock moves
+    /// backward, only the age component is selected again against the lower
+    /// cutoff; the positional cap component remains carried:
+    ///
+    /// - `K_age` (age target): the greatest existing row strictly below the
+    ///   earliest within-window row (`ts_unix_ms >= cutoff`). A within-window
+    ///   row is never age-eligible; over-retaining an older-`ts` row that lands
+    ///   after a within-window row by position is safe.
+    /// - `K_cap` (size target): when the table exceeds `max_rows`, the oldest
+    ///   existing row such that pruning `<= K_cap` would leave `low_water` rows.
+    ///   Under cap pressure this MAY prune rows still inside the age window —
+    ///   bounding disk wins over holding the full window.
+    /// - `K_target = max(K_age, K_cap)` (NULL-tolerant: a mixed NULL/non-NULL
+    ///   pair selects the non-NULL; both NULL is a no-op).
+    /// - `K_batch` = the greatest existing `row_id` among the oldest `batch_rows`
+    ///   rows with `row_id <= K_target`. The `DELETE` is bounded to `<=
+    ///   batch_rows` by construction.
+    ///
+    /// The boundary row's `row_hash` is read BEFORE the delete (the boundary
+    /// row itself is removed), then the delete and the checkpoint UPSERT
+    /// co-commit. A stale/duplicate batch whose boundary is not strictly past
+    /// the current seal is a no-op (monotonic-seal guard). Zero rows deleted
+    /// skips the UPSERT entirely.
+    pub fn fed_audit_prune_batch(
+        &self,
+        cutoff_unix_ms: i64,
+        max_rows: u64,
+        low_water: u64,
+        batch_rows: u64,
+        continuation_target: Option<AuditPruneContinuation>,
+    ) -> Result<AuditPruneOutcome, StoreError> {
+        // A zero batch size cannot make progress and would loop forever in a
+        // self-rescheduling worker, so reject it loudly rather than no-op.
+        // debug_assert catches it in tests; the Err guards release builds.
+        debug_assert!(
+            batch_rows > 0,
+            "fed_audit_prune_batch: batch_rows must be > 0"
+        );
+        if batch_rows == 0 {
+            return Err(StoreError::Backend(
+                "fed_audit_prune_batch: batch_rows must be > 0".to_string(),
+            ));
+        }
+        let batch_rows_i64 = decimal_sql_value(batch_rows, "batch_rows")?;
+        let max_rows_i64 = decimal_sql_value(max_rows, "max_rows")?;
+        let low_water_i64 = decimal_sql_value(low_water, "low_water")?;
+
+        if continuation_target.is_none() {
+            let (count, oldest) = self.audit_retention_snapshot()?;
+            if count <= max_rows
+                && !oldest.is_some_and(|stamp| (stamp as i128) < i128::from(cutoff_unix_ms))
+            {
+                return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: None,
+                    target_exhausted: true,
+                });
+            }
+        }
+
+        let mut chain_broken = None;
+        with_audit_write_transaction(self, |transaction| {
+            let mut continuation_target = if let Some(target) = continuation_target {
+                target
+            } else {
+                #[cfg(test)]
+                self.audit_prune_target_selections
+                    .fetch_add(1, Ordering::SeqCst);
+
+                // --- K_age: greatest existing row strictly below the earliest
+                // within-window row. The COALESCE shape covers every case:
+                //   empty table            -> no row -> None
+                //   all within window      -> min_in = first row -> row_id < first empty -> None
+                //   none within window     -> min_in NULL -> row_id < MAX+1 -> newest row
+                //   gap before min_in      -> DESC LIMIT 1 picks the greatest existing
+                //                            row below the gap, never the hole.
+                let k_age: Option<i64> = transaction
+                    .query_row(
+                        AUDIT_K_AGE_QUERY,
+                        rusqlite::params![cutoff_unix_ms],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+
+                // --- K_cap: when the table exceeds max_rows, the oldest
+                // existing row such that pruning <= K_cap leaves low_water
+                // rows. This target-selection COUNT/OFFSET runs only for the
+                // first batch in a drain cycle.
+                let count: i64 =
+                    transaction
+                        .query_row("SELECT COUNT(*) FROM fed_audit", [], |row| row.get(0))?;
+                let k_cap: Option<i64> = if count > max_rows_i64 && count > low_water_i64 {
+                    let offset = count - low_water_i64 - 1;
+                    transaction
+                        .query_row(
+                            "SELECT row_id FROM fed_audit
+                              ORDER BY row_id ASC
+                              LIMIT 1 OFFSET ?1",
+                            rusqlite::params![offset],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                } else {
+                    None
+                };
+
+                AuditPruneContinuation {
+                    age_target_row_id: k_age,
+                    age_cutoff_unix_ms: cutoff_unix_ms,
+                    cap_target_row_id: k_cap,
+                }
+            };
+
+            // An age target is a claim about wall clock. A lower cutoff means
+            // previously old rows can be inside the retention window again, so
+            // select only that component again. The cap target is a row-count
+            // boundary and must keep draining even after the table falls below
+            // max_rows.
+            if cutoff_unix_ms < continuation_target.age_cutoff_unix_ms {
+                #[cfg(test)]
+                self.audit_prune_target_selections
+                    .fetch_add(1, Ordering::SeqCst);
+                continuation_target.age_target_row_id = transaction
+                    .query_row(
+                        AUDIT_K_AGE_QUERY,
+                        rusqlite::params![cutoff_unix_ms],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                continuation_target.age_cutoff_unix_ms = cutoff_unix_ms;
+            }
+
+            // --- K_target = NULL-tolerant max. Both NULL -> no work,
+            // without touching the checkpoint.
+            let Some(k_target) = continuation_target.target_row_id() else {
+                return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: None,
+                    target_exhausted: true,
+                });
+            };
+
+            // --- K_batch: select at most one extra eligible row beyond the
+            // bounded batch. The extra row tells us whether the carried target
+            // remains without a post-delete prefix COUNT. NULL means no
+            // eligible rows remain, including a target row removed by another
+            // pruner between cycles.
+            let selection_rows_i64 = batch_rows_i64.saturating_add(1);
+            let (k_batch, target_has_more): (Option<i64>, bool) = transaction.query_row(
+                "WITH candidates AS MATERIALIZED (
+                    SELECT row_id FROM fed_audit
+                     WHERE row_id <= ?1
+                     ORDER BY row_id ASC
+                     LIMIT ?2
+                 )
+                 SELECT (
+                            SELECT MAX(row_id) FROM (
+                                SELECT row_id FROM candidates
+                                 ORDER BY row_id ASC
+                                 LIMIT ?3
+                            )
+                        ),
+                        EXISTS(
+                            SELECT 1 FROM candidates
+                             ORDER BY row_id ASC
+                             LIMIT 1 OFFSET ?3
+                        )",
+                rusqlite::params![k_target, selection_rows_i64, batch_rows_i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let Some(k_batch) = k_batch else {
+                return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: Some(continuation_target),
+                    target_exhausted: true,
+                });
+            };
+
+            // --- Monotonic-seal guard: a checkpoint already sealed at or past
+            // this batch's boundary means this is a stale duplicate (a racing
+            // pruner already advanced the seal). No-op without deleting.
+            let checkpoint: Option<(i64, String, i64)> = transaction
+                .query_row(
+                    counted_sql("SELECT sealed_row_id, sealed_row_hash, pruned_rows FROM fed_audit_checkpoint WHERE id = 1"),
+                    [],
+                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if checkpoint.as_ref().is_some_and(|(sealed, _, _)| *sealed >= k_batch) {
+                return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: Some(continuation_target),
+                    target_exhausted: true,
+                });
+            }
+
+            // This transaction deletes the oldest audit rows and stores the hash
+            // of the last deleted row as the new checkpoint, so later readers
+            // trust the chain from that hash onward. Verify the rows about to be
+            // deleted first: sealing a checkpoint over a broken prefix would
+            // erase the evidence and make the break invisible.
+            let (_, broken_at) = verify_audit_rows_through(
+                transaction,
+                checkpoint.as_ref().map(|(id, _, _)| *id),
+                checkpoint
+                    .as_ref()
+                    .map(|(_, hash, _)| hash.clone())
+                    .unwrap_or_else(|| GENESIS_HASH.to_string()),
+                Some(k_batch),
+            )?;
+            if let Some(row_id) = broken_at {
+                chain_broken = Some(row_id);
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "audit_chain_broken".into(),
+                ));
+            }
+
+            // --- Read the boundary row's hash BEFORE the delete: the boundary
+            // row itself is deleted, so its hash must be captured now to seal
+            // the checkpoint. K_batch is a real existing row by construction.
+            let k_batch_hash: String = transaction.query_row(
+                "SELECT row_hash FROM fed_audit WHERE row_id = ?1",
+                rusqlite::params![k_batch],
+                |row| row.get(0),
+            )?;
+
+            let cap_pruned_within_window = continuation_target.cap_target_row_id.is_some()
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fed_audit WHERE row_id <= ?1 AND ts_unix_ms >= ?2)",
+                    rusqlite::params![k_batch, cutoff_unix_ms], |row| row.get::<_, bool>(0),
+                )?;
+
+            // --- Bounded prefix delete: <= batch_rows rows by construction.
+            let deleted = transaction.execute(
+                "DELETE FROM fed_audit WHERE row_id <= ?1",
+                rusqlite::params![k_batch],
+            )? as u64;
+
+            // Skip the checkpoint UPSERT entirely when nothing was deleted (a
+            // guard: advancing the seal without a real boundary row would
+            // anchor the chain to a non-existent predecessor).
+            if deleted == 0 {
+                return Ok(AuditPruneOutcome {
+                    chain_broken_at: None,
+                    cap_pruned_within_window: false,
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: Some(continuation_target),
+                    target_exhausted: true,
+                });
+            }
+
+            // Crash-atomicity fault hook: arming this point between the DELETE
+            // and the UPSERT makes the transaction fail, so rollback leaves the
+            // rows and checkpoint exactly as before — the co-commit invariant.
+            #[cfg(feature = "fault-hooks")]
+            if self
+                .fault_hooks
+                .fail(FaultPoint::BeforeAuditPruneCheckpointUpsert)
+            {
+                return Err(fault_error(FaultPoint::BeforeAuditPruneCheckpointUpsert));
+            }
+
+            // --- Checkpoint UPSERT (co-commit with the delete). Read the prior
+            // pruned_rows in this same transaction so the cumulative count
+            // advances atomically with the seal (0 when no prior checkpoint).
+            let prior_pruned = checkpoint.as_ref().map_or(0, |(_, _, count)| *count);
+            let deleted_sql = i64::try_from(deleted).map_err(|_| {
+                rusqlite::Error::ToSqlConversionFailure(
+                    "audit prune batch deleted more rows than SQLite INTEGER".into(),
+                )
+            })?;
+            let new_pruned = prior_pruned.checked_add(deleted_sql).ok_or_else(|| {
+                rusqlite::Error::ToSqlConversionFailure(
+                    "pruned_rows cumulative count overflow".into(),
+                )
+            })?;
+            transaction.execute(
+                "INSERT INTO fed_audit_checkpoint
+                    (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    sealed_row_id = excluded.sealed_row_id,
+                    sealed_row_hash = excluded.sealed_row_hash,
+                    sealed_at_unix_ms = excluded.sealed_at_unix_ms,
+                    pruned_rows = excluded.pruned_rows",
+                rusqlite::params![
+                    k_batch,
+                    k_batch_hash.as_bytes(),
+                    sql_seq(now_unix_ms(), "now_unix_ms")?,
+                    new_pruned,
+                ],
+            )?;
+
+            Ok(AuditPruneOutcome {
+                chain_broken_at: None,
+                cap_pruned_within_window,
+                deleted_rows: deleted,
+                sealed_row_id: Some(k_batch),
+                continuation_target: Some(continuation_target),
+                target_exhausted: !target_has_more,
+            })
+        })
+        .or_else(|error| match chain_broken {
+            Some(row_id) => Ok(AuditPruneOutcome {
+                chain_broken_at: Some(row_id),
+                cap_pruned_within_window: false,
+                deleted_rows: 0,
+                sealed_row_id: None,
+                continuation_target: None,
+                target_exhausted: true,
+            }),
+            None => Err(error),
+        })
+        .inspect_err(|_| {
+            // A failed batch needs a prompt retry after the next committed
+            // append, even when it falls between the usual burst wake marks.
+            self.audit_append_wake_rows.store(0, std::sync::atomic::Ordering::Relaxed);
+        })
+    }
+
+    /// Rowid-B-tree existence check: does any existing row sit older-by-position
+    /// than the age boundary (i.e. is there still an age-eligible prefix to
+    /// drain)? This check reuses the age-boundary query shape (`K_age`) with
+    /// `LIMIT 1`, returning true when a row remains before the boundary so the
+    /// retention worker can schedule another drain. SQLite resolves it from
+    /// `fed_audit`'s rowid B-tree, so it is cheap because the age boundary is
+    /// found by position rather than by a timestamp scan. It measured 0.006 ms
+    /// on a 375,961-row production-shaped table; no timestamp index is warranted.
+    pub fn fed_audit_age_prefix_remains(&self, cutoff_unix_ms: i64) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    AUDIT_AGE_PREFIX_REMAINS_QUERY,
+                    rusqlite::params![cutoff_unix_ms],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+    }
+}
+
+/// The SQLite INTEGER column value for an audit timestamp, sequence or
+/// duration. Audit values come from clocks, counters and callers alike, so a
+/// value past `i64::MAX` is refused; casting it would store a negative number
+/// under a hash chain that recorded the unsigned one.
+pub(super) fn audit_sql_value(value: u64, name: &str) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        domain_error(
+            StoreDomain::Audit,
+            &format!("{name} exceeds SQLite INTEGER"),
+        )
+    })
+}
+
+/// The unsigned value of an audit column read back for verification. A stored
+/// negative number cannot be what an append wrote, so it fails the read here
+/// instead of being cast into a `u64` that the hash would then disagree with.
+pub(super) fn audit_row_value(value: i64, column: usize, name: &str) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Integer,
+            Box::new(domain_error(
+                StoreDomain::Audit,
+                &format!("{name} is negative in a stored audit row"),
+            )),
+        )
+    })
+}
+
+/// Checkpoint hashes are stored as blobs, while accepting text from manually
+/// created databases so a legacy or operator-created seal remains readable.
+pub(super) fn audit_checkpoint_hash(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<String> {
+    match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Blob(hash) | rusqlite::types::ValueRef::Text(hash) => {
+            Ok(String::from_utf8_lossy(hash).into_owned())
+        }
+        value => Err(rusqlite::Error::InvalidColumnType(
+            column,
+            "sealed_row_hash".to_string(),
+            value.data_type(),
+        )),
+    }
+}
+
+/// Read the predecessor while the append transaction owns the serialized write
+/// lock. A full prune leaves no row, so the seal becomes the next chain root.
+pub(super) fn audit_predecessor_hash(
+    transaction: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<String> {
+    let newest_row: Option<String> = transaction
+        .query_row(
+            "SELECT row_hash FROM fed_audit ORDER BY row_id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(row_hash) = newest_row {
+        return Ok(row_hash);
+    }
+
+    let checkpoint_hash: Option<String> = transaction
+        .query_row(
+            "SELECT sealed_row_hash FROM fed_audit_checkpoint WHERE id = 1",
+            [],
+            |row| audit_checkpoint_hash(row, 0),
+        )
+        .optional()?;
+    Ok(checkpoint_hash.unwrap_or_else(|| GENESIS_HASH.to_string()))
+}
+
+/// Append `events` to the audit chain, in order, inside the caller's write
+/// transaction, and return how many rows were appended.
+///
+/// The audit append APIs, the audited ledger record and QR pairing's
+/// ceremony rows (`store_pairing.rs`) insert through here, so each chained
+/// row is hashed against the predecessor read inside the same transaction
+/// that inserts it. The caller commits, and fires the audit prune wake (if
+/// it fires one) only after that commit succeeds.
+pub(super) fn append_audit_rows_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    events: &[AuditEvent],
+) -> rusqlite::Result<usize> {
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let mut prev_hash = audit_predecessor_hash(transaction)?;
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO fed_audit
+         (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+          decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    for event in events {
+        let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
+        // An audit row is evidence: a value that no longer fits the column is
+        // refused here rather than wrapped into a negative number, and
+        // `AuditEvent` is public, so a caller's own large `u64` reaches this
+        // check. The hash above covers the unsigned value, as it did before.
+        let duration_ms = event
+            .duration_ms
+            .map(|duration| audit_sql_value(duration, "duration_ms"))
+            .transpose()?;
+        insert.execute(rusqlite::params![
+            audit_sql_value(event.ts_unix_ms, "ts_unix_ms")?,
+            event.peer_fingerprint,
+            event.incarnation,
+            audit_sql_value(event.seq, "seq")?,
+            event.module,
+            event.tool,
+            event.decision,
+            event.outcome,
+            duration_ms,
+            event.detail,
+            prev_hash,
+            row_hash,
+            AUDIT_HASH_VERSION,
+        ])?;
+        prev_hash = row_hash;
+    }
+    Ok(events.len())
+}
+
+/// NULL-tolerant logical max for the prune targets: a mixed NULL/non-NULL
+/// pair selects the non-NULL value (never becomes NULL); both NULL -> None.
+/// This is `max(K_age, K_cap)` where either target may be absent.
+fn null_tolerant_max(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn verify_audit_rows_through(
+    transaction: &rusqlite::Transaction<'_>,
+    sealed_row_id: Option<i64>,
+    mut expected_prev: String,
+    through_row_id: Option<i64>,
+) -> rusqlite::Result<(bool, Option<i64>)> {
+    let query = "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
+                tool, decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version
+         FROM fed_audit WHERE row_id > ?1 AND row_id <= ?2 ORDER BY row_id ASC";
+    let mut statement = transaction.prepare(query)?;
+    let mut rows = statement.query(rusqlite::params![
+        sealed_row_id.unwrap_or(i64::MIN),
+        through_row_id.unwrap_or(i64::MAX)
+    ])?;
+    let mut saw_row = false;
+    let mut broken_at = None;
+    while let Some(row) = rows.next()? {
+        let row_id: i64 = row.get(0)?;
+        if !saw_row && sealed_row_id.is_none() && row_id != 1 {
+            return Ok((true, Some(row_id)));
+        }
+        saw_row = true;
+        let event = AuditEvent {
+            ts_unix_ms: audit_row_value(row.get(1)?, 1, "ts_unix_ms")?,
+            peer_fingerprint: row.get(2)?,
+            incarnation: row.get(3)?,
+            seq: audit_row_value(row.get(4)?, 4, "seq")?,
+            module: row.get(5)?,
+            tool: row.get(6)?,
+            decision: row.get(7)?,
+            outcome: row.get(8)?,
+            duration_ms: row
+                .get::<_, Option<i64>>(9)?
+                .map(|duration| audit_row_value(duration, 9, "duration_ms"))
+                .transpose()?,
+            detail: row.get(10)?,
+        };
+        let prev_hash: String = row.get(11)?;
+        let row_hash: String = row.get(12)?;
+        let hash_version: i64 = row.get(13)?;
+        let legacy_row_carries_detail = matches!(
+            hash_version,
+            LEGACY_AUDIT_HASH_VERSION | PREVIOUS_AUDIT_HASH_VERSION
+        ) && event.detail.is_some();
+        if !matches!(
+            hash_version,
+            LEGACY_AUDIT_HASH_VERSION | PREVIOUS_AUDIT_HASH_VERSION | AUDIT_HASH_VERSION
+        ) || legacy_row_carries_detail
+            || prev_hash != expected_prev
+            || row_hash != hash_row(&prev_hash, &event, hash_version)
+        {
+            broken_at = Some(row_id);
+            break;
+        }
+        expected_prev = row_hash;
+    }
+    Ok((saw_row, broken_at))
+}
+
+/// [`with_write_transaction`] for audit-only writes (a single appended row,
+/// a retention prune), left out of the test-only durable-commit counter.
+/// Tests use that counter to pin how many state commits a serving path
+/// makes, for example one watermark commit for a refused call; the audit row
+/// the same call appends is a separate write those counts deliberately
+/// exclude.
+fn with_audit_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+{
+    store.store.with_conn(|conn| {
+        #[cfg(test)]
+        store
+            .audit_writer_lock_acquisitions
+            .fetch_add(1, Ordering::SeqCst);
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = f(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    })
+}
+
+/// Deterministic row hash: sha256 over the previous hash and every field in a
+/// length-prefixed encoding (no delimiter-injection ambiguity).
+pub(super) fn hash_row(prev_hash: &str, event: &AuditEvent, hash_version: i64) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn feed(hasher: &mut Sha256, part: &str) {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+
+    fn feed_option(hasher: &mut Sha256, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                feed(hasher, "1");
+                feed(hasher, value);
+            }
+            None => feed(hasher, "0"),
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, prev_hash);
+    feed(&mut hasher, &event.ts_unix_ms.to_string());
+    feed(&mut hasher, &event.peer_fingerprint);
+    feed(&mut hasher, &event.incarnation);
+    feed(&mut hasher, &event.seq.to_string());
+    feed(&mut hasher, &event.module);
+    feed(&mut hasher, &event.tool);
+    feed(&mut hasher, &event.decision);
+    if hash_version == LEGACY_AUDIT_HASH_VERSION {
+        feed(&mut hasher, event.outcome.as_deref().unwrap_or(""));
+        feed(
+            &mut hasher,
+            &event.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
+        );
+    } else if hash_version == PREVIOUS_AUDIT_HASH_VERSION {
+        feed(&mut hasher, &hash_version.to_string());
+        feed_option(&mut hasher, event.outcome.as_deref());
+        let duration = event.duration_ms.map(|duration| duration.to_string());
+        feed_option(&mut hasher, duration.as_deref());
+    } else {
+        feed(&mut hasher, &hash_version.to_string());
+        feed_option(&mut hasher, event.outcome.as_deref());
+        let duration = event.duration_ms.map(|duration| duration.to_string());
+        feed_option(&mut hasher, duration.as_deref());
+        feed_option(&mut hasher, event.detail.as_deref());
+    }
+    hex::encode(hasher.finalize())
+}
