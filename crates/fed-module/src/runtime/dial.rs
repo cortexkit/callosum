@@ -1,0 +1,2713 @@
+use super::*;
+
+impl CandidateSet {
+    async fn refresh_async(shared: &Arc<Shared>, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
+        let shared = Arc::clone(shared);
+        let peer = peer.clone();
+        let live_offers = live_offers.to_vec();
+        tokio::task::spawn_blocking(move || Self::refresh(&shared, &peer, &live_offers))
+            .await
+            .expect("candidate refresh task panicked")
+    }
+    pub(super) fn refresh(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
+        Self::refresh_at(shared, peer, live_offers, unix_now_ms())
+    }
+
+    fn refresh_at(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer], now_ms: u64) -> Self {
+        Self::refresh_with_clocks(
+            shared,
+            peer,
+            live_offers,
+            now_ms,
+            tokio::time::Instant::now(),
+        )
+    }
+
+    pub(super) fn refresh_with_clocks(
+        shared: &Shared,
+        peer: &Peer,
+        live_offers: &[LiveOffer],
+        now_ms: u64,
+        now: tokio::time::Instant,
+    ) -> Self {
+        let mut set = Self::default();
+        if let Some(address) = &peer.address {
+            set.direct.push(DirectCandidate {
+                source: CandidateSource::StaticProfile,
+                kind: DirectCandidateKind::StaticProfile,
+                provenance: None,
+                addr: Some(address.clone()),
+            });
+        }
+
+        // Freshness is judged one candidate at a time, each against its own
+        // receipt anchor. Planning then sees every fresh candidate together, so
+        // an address known both from the store and from a live offer is dialled
+        // once. Stored candidates go first, keeping the order they had when
+        // each source was planned on its own.
+        //
+        // Age is measured on this machine's clock only. A stored candidate is
+        // aged from the wall-clock time it was received; a live offer from 0,
+        // with its monotonic elapsed time as "now". Either way the age is
+        // compared with the lifetime the server granted (`expires_at -
+        // observed_at`), so a constant offset between the server's clock and
+        // ours cannot make a candidate look fresh or stale.
+        let mut fresh = Vec::new();
+        let mut sources = Vec::new();
+        match shared.store.rdv_candidates_with_timing(peer.public_key) {
+            Ok(candidates) => {
+                for (candidate, received_at_ms) in candidates {
+                    if candidate_is_fresh(&candidate, received_at_ms, now_ms) {
+                        fresh.push(candidate);
+                        sources.push(CandidateSource::PersistedDiscovery);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(target: "runtime",
+                "could not load persisted rendezvous candidates for {}: {e}",
+                peer.name
+            ),
+        }
+
+        for offer in live_offers {
+            let age_ms = now
+                .saturating_duration_since(offer.received_at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            if candidate_is_fresh(&offer.candidate, 0, age_ms) {
+                fresh.push(offer.candidate.clone());
+                sources.push(CandidateSource::LiveOffer);
+            }
+        }
+
+        set.direct.extend(plan_rendezvous_candidates(
+            &fresh,
+            &sources,
+            shared.roster.effective_verified(peer.public_key),
+        ));
+        set
+    }
+}
+
+/// Reachability-scoped dial permission (design v2.1 §5.4). A device may dial a
+/// peer's discovered PUBLIC or LAN candidate regardless of pubkey order; only
+/// relay establishment is reserved for the lower-pubkey (preferred) initiator,
+/// because a relay pipe is a paid resource with exactly one opener. Static
+/// profile addresses stay always-dialable (phase-2 behavior). The no-eviction
+/// safety property on a simultaneous double-win is owned entirely by the
+/// handshake-time single-session arbitration (`choose_session_winner`), so
+/// dial-time self-restraint is unnecessary for correctness — the earlier
+/// sole-initiator gate only forced NAT'd-lower + public-higher pairs onto the
+/// relay path when a direct path was physically available.
+pub(super) fn dial_permitted(kind: DirectCandidateKind, may_initiate_relay: bool) -> bool {
+    match kind {
+        DirectCandidateKind::StaticProfile => true,
+        DirectCandidateKind::Rendezvous(CandidateKind::Public | CandidateKind::Lan) => true,
+        DirectCandidateKind::Rendezvous(CandidateKind::Relay) => may_initiate_relay,
+    }
+}
+
+pub(super) fn filter_dialable_candidates(
+    set: &CandidateSet,
+    may_initiate_relay: bool,
+    winning_transport: Option<CandidateSource>,
+) -> Vec<DirectCandidate> {
+    let mut candidates = set
+        .direct
+        .iter()
+        .filter(|candidate| dial_permitted(candidate.kind, may_initiate_relay))
+        .cloned()
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|candidate| {
+        let class_rank = match candidate.kind {
+            DirectCandidateKind::StaticProfile => 0,
+            DirectCandidateKind::Rendezvous(CandidateKind::Lan) => 1,
+            DirectCandidateKind::Rendezvous(CandidateKind::Public) => 2,
+            DirectCandidateKind::Rendezvous(CandidateKind::Relay) => 3,
+        };
+        let provenance_rank = match candidate.provenance {
+            Some(CandidateProvenance::Observed) | None => 0,
+            Some(CandidateProvenance::SelfReported) => 1,
+        };
+        let winner_rank =
+            winning_transport.map_or(0, |preferred| u8::from(candidate.source != preferred));
+        (class_rank, provenance_rank, winner_rank)
+    });
+    candidates
+}
+
+pub(super) fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64, now_ms: u64) -> bool {
+    let Ok(observed_at_ms) = candidate.observed_at_ms.as_str().parse::<u64>() else {
+        return false;
+    };
+    let Ok(expires_at_ms) = candidate.expires_at_ms.as_str().parse::<u64>() else {
+        return false;
+    };
+    let lifetime_ms = expires_at_ms.saturating_sub(observed_at_ms);
+    // A receipt time later than `now_ms` is refused, which catches a clock that jumped
+    // forward and then back. A clock that moved backwards across a restart without
+    // leaving a future receipt time makes a stored candidate look younger than it is,
+    // and nothing here can tell.
+    now_ms
+        .checked_sub(received_at_ms)
+        .is_some_and(|age| age < lifetime_ms)
+}
+
+/// Plan dial attempts over every fresh rendezvous candidate at once.
+/// `sources[i]` says where `fresh[i]` came from.
+///
+/// `DialPlan` drops a candidate whose kind and address an earlier attempt
+/// already covers, so planning both sources together dials such an address
+/// once. The attempt it keeps is the first in input order among the
+/// candidates with its kind, provenance and address, and it takes that
+/// candidate's source.
+fn plan_rendezvous_candidates(
+    fresh: &[Candidate],
+    sources: &[CandidateSource],
+    peer_verified: bool,
+) -> Vec<DirectCandidate> {
+    debug_assert_eq!(fresh.len(), sources.len());
+    #[cfg(test)]
+    count_dial_plan_build();
+    let plan = DialPlan::new(
+        fresh,
+        peer_verified,
+        &crate::rdv_control::own_private_subnets().borrow(),
+        DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
+    );
+    plan.attempts()
+        .iter()
+        .map(|attempt| {
+            let source = planned_attempt_source(attempt, fresh, sources);
+            debug_assert!(
+                source.is_some(),
+                "every planned attempt comes from a fresh candidate"
+            );
+            DirectCandidate {
+                source: source.unwrap_or(CandidateSource::PersistedDiscovery),
+                kind: DirectCandidateKind::Rendezvous(attempt.kind),
+                provenance: Some(attempt.provenance),
+                addr: attempt.addr.map(|addr| addr.to_string()),
+            }
+        })
+        .collect()
+}
+
+/// The source of the first fresh candidate that matches a planned attempt.
+fn planned_attempt_source(
+    attempt: &fed_core::rdv::DialAttempt,
+    fresh: &[Candidate],
+    sources: &[CandidateSource],
+) -> Option<CandidateSource> {
+    fresh
+        .iter()
+        .zip(sources)
+        .find(|(candidate, _)| {
+            let addr = candidate
+                .addr
+                .as_deref()
+                .map(|addr| addr.parse::<std::net::SocketAddr>().ok());
+            candidate.kind == attempt.kind
+                && candidate.provenance == attempt.provenance
+                && addr == attempt.addr.map(Some)
+        })
+        .map(|(_, source)| *source)
+}
+
+#[cfg(test)]
+fn count_dial_plan_build() {
+    DIAL_PLAN_BUILDS.with(|builds| builds.set(builds.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn dial_plan_builds() -> usize {
+    DIAL_PLAN_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Plan the fresh members of one source's candidates, as a candidate refresh
+/// does. Tests use it to check freshness and planning without a store.
+#[cfg(test)]
+pub(super) fn rendezvous_direct_candidates(
+    candidates: &[Candidate],
+    peer_verified: bool,
+    source: CandidateSource,
+    received_at_ms: u64,
+    now_ms: u64,
+) -> Vec<DirectCandidate> {
+    let fresh = candidates
+        .iter()
+        .filter(|candidate| candidate_is_fresh(candidate, received_at_ms, now_ms))
+        .cloned()
+        .collect::<Vec<_>>();
+    let sources = vec![source; fresh.len()];
+    plan_rendezvous_candidates(&fresh, &sources, peer_verified)
+}
+
+impl RawConnection {
+    fn accepted_tcp(
+        stream: BoxedSessionStream,
+        noise: NoiseSession,
+        remote_endpoint: RemoteEndpoint,
+    ) -> Self {
+        Self {
+            stream,
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+            remote_endpoint,
+        }
+    }
+}
+
+#[cfg(test)]
+fn count_manager_blocking_hop() {
+    MANAGER_BLOCKING_HOPS.with(|hops| hops.set(hops.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn manager_blocking_hops() -> usize {
+    MANAGER_BLOCKING_HOPS.with(std::cell::Cell::get)
+}
+
+pub(super) fn classify_dial_control(command: PeerControl) -> DialControlAction {
+    match command {
+        PeerControl::RelayGrant(ticket) => DialControlAction::ConnectRelay(ticket),
+        command => DialControlAction::Retry(command),
+    }
+}
+
+fn relay_attempt_failure(error: &RelayDialError) -> RelayAttemptOutcome {
+    match error {
+        RelayDialError::BadGrant(_) => RelayAttemptOutcome::Failure {
+            class: "bad_grant".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::WebSocket(_) => RelayAttemptOutcome::Failure {
+            class: "websocket".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::Protocol(_) => RelayAttemptOutcome::Failure {
+            class: "protocol".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::RelayClosed {
+            code,
+            reason,
+            stage,
+        } => RelayAttemptOutcome::Failure {
+            class: "relay_closed".to_string(),
+            relay_close_code: *code,
+            relay_refusal_site: reason.clone(),
+            relay_close_stage: Some((*stage).to_string()),
+        },
+        RelayDialError::ReadyTimeout => RelayAttemptOutcome::Failure {
+            class: "ready_timeout".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: Some("ready".to_string()),
+        },
+        RelayDialError::Pop(_) => RelayAttemptOutcome::Failure {
+            class: "pop".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::Noise(_) => RelayAttemptOutcome::Failure {
+            class: "noise".to_string(),
+            relay_close_code: None,
+            // `TransportError::WsClosed` retains only the close code after the
+            // relay is ready, so there is no site to fabricate for this stage.
+            relay_refusal_site: None,
+            relay_close_stage: Some("noise".to_string()),
+        },
+    }
+}
+
+pub(super) fn link_has_live_session_without_manager_owner(
+    active: &Option<ActivePeerSession>,
+    link: &PeerLinkHandle,
+) -> bool {
+    active.is_none() && link.current().is_some()
+}
+
+impl ConnectionManager {
+    pub(super) fn preparation_context(&self) -> SessionPreparation {
+        SessionPreparation {
+            shared: Arc::clone(&self.runtime.shared),
+            peer: Arc::clone(&self.runtime.peer),
+            admission: Arc::clone(&self.runtime.admission),
+            execution_budget: Arc::clone(&self.link.execution_budget),
+            share_slot: Arc::clone(&self.link.share_slot),
+            #[cfg(test)]
+            before_hello: Arc::clone(&self.before_hello),
+        }
+    }
+
+    pub(super) fn start_preparation(&mut self, raw: RawConnection) {
+        if self.preparations.len() >= MAX_PENDING_PREPARATIONS {
+            tracing::warn!(target: "runtime", peer = %self.peer().name,
+                carrier = ?raw.carrier, "refusing connection: per-peer pending hello limit reached");
+            return;
+        }
+        let context = self.preparation_context();
+        let shutdown = context.shared.shutdown.clone();
+        let membership = context.admission.membership_token();
+        let tombstone = context.admission.tombstone_token();
+        let is_outbound = raw.noise.is_initiator();
+        let task = self.preparations.spawn(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => None,
+                () = membership.cancelled() => None,
+                () = tombstone.cancelled() => None,
+                prepared = context.prepare_session(raw) => prepared,
+            }
+        });
+        if is_outbound {
+            self.outbound_preparations.insert(task.id());
+        }
+    }
+
+    pub(super) fn finish_preparation(
+        &mut self,
+        joined: PreparationResult,
+    ) -> Option<PreparedSession> {
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        self.outbound_preparations.remove(&id);
+        match joined {
+            Ok((_, prepared))
+                if !self.runtime.shared.shutdown.is_cancelled() && !self.withdrawn =>
+            {
+                prepared
+            }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(target: "runtime", peer = %self.peer().name,
+                    "hello preparation task failed: {error}");
+                None
+            }
+        }
+    }
+
+    pub(super) async fn cancel_preparations(&mut self) {
+        // Abort and drain also discard completed results. A removed or
+        // partitioned peer must not inherit a hello from its previous lifetime.
+        self.preparations.shutdown().await;
+        self.outbound_preparations.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) async fn prepare_session(&self, raw: RawConnection) -> Option<PreparedSession> {
+        self.preparation_context().prepare_session(raw).await
+    }
+
+    pub(super) async fn start_relay_dial(&mut self, ticket: RelayGrantTicket) {
+        let pipe = ticket.grant.pipe_id.clone();
+        let refusal = if self.relay_pipes.values().any(|pending| pending == &pipe) {
+            Some("pipe already has an in-flight redemption")
+        } else if self.relay_pipes.len() >= MAX_PENDING_RELAY_DIALS {
+            Some("per-peer pending relay dial limit reached")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            tracing::warn!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
+                "refusing relay grant: {reason}");
+            Self::record_relay_cancelled(&self.runtime.shared.store, &ticket, reason).await;
+            return;
+        }
+        if !Self::dial_admitted_async(
+            &self.runtime.shared.store,
+            self.peer().public_key,
+            &self.runtime.admission,
+        )
+        .await
+        {
+            // An account device this computer doesn't trust (unpaired, revoked
+            // or tombstoned) still gets relay grants from the rendezvous when
+            // it asks for a pipe. Record the refusal so the attempt row doesn't
+            // read as abandoned mid-dial, and say so once per peer: the device
+            // keeps asking every minute or two until it drops this computer.
+            if !self.relay_refusal_logged {
+                self.relay_refusal_logged = true;
+                tracing::warn!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
+                    "refusing relay grant: this device isn't paired here, or is revoked; later grants from it are refused quietly");
+            } else {
+                tracing::debug!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
+                    "refusing relay grant: device not admitted");
+            }
+            Self::record_relay_cancelled(&self.runtime.shared.store, &ticket, "not_admitted").await;
+            return;
+        }
+        // A grant describes the other side's need to connect, not proof that
+        // our existing session is dead. Redemption must not hold up accepts,
+        // controls or activation; completed transports arbitrate in the manager.
+        let dial = self.relay_grant_to_raw(ticket.clone(), None, CandidateSource::LiveOffer);
+        let shutdown = self.runtime.shared.shutdown.clone();
+        let membership = self.runtime.admission.membership_token();
+        let tombstone = self.runtime.admission.tombstone_token();
+        let cancel = self.relay_cancel.clone();
+        let store = Arc::clone(&self.runtime.shared.store);
+        let task = self.relay_dials.spawn(async move {
+            tokio::select! {
+                biased;
+                () = async {
+                    tokio::select! {
+                        () = shutdown.cancelled() => {},
+                        () = membership.cancelled() => {},
+                        () = tombstone.cancelled() => {},
+                        () = cancel.cancelled() => {},
+                    }
+                } => {
+                    Self::record_relay_cancelled(&store, &ticket, "cancelled").await;
+                    None
+                }
+                raw = dial => raw,
+            }
+        });
+        self.relay_pipes.insert(task.id(), pipe);
+    }
+
+    async fn record_relay_cancelled(
+        store: &Arc<FedStore>,
+        ticket: &RelayGrantTicket,
+        reason: &str,
+    ) {
+        if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+            let store = Arc::clone(store);
+            let class = reason.to_string();
+            let result = tokio::task::spawn_blocking(move || {
+                store.rdv_finish_relay_attempt(
+                    row_id,
+                    RelayAttemptOutcome::Failure {
+                        class,
+                        relay_close_code: None,
+                        relay_refusal_site: None,
+                        relay_close_stage: None,
+                    },
+                )
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!(target: "runtime", pipe_id = %ticket.grant.pipe_id,
+                    "could not record cancelled or refused relay attempt: {result:?}");
+            }
+        }
+    }
+
+    fn finish_relay_dial(&mut self, joined: RelayDialResult) -> Option<RawConnection> {
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        self.relay_pipes.remove(&id);
+        match joined {
+            Ok((_, raw)) => {
+                if self.runtime.shared.shutdown.is_cancelled()
+                    || self.withdrawn
+                    || !self.runtime.admission.new_session_allowed()
+                {
+                    None
+                } else {
+                    raw
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "runtime", peer = %self.peer().name,
+                    "relay dial task failed: {error}");
+                None
+            }
+        }
+    }
+
+    pub(super) async fn cancel_pending_connections(&mut self) {
+        self.cancel_preparations().await;
+        self.relay_cancel.cancel();
+        while let Some(joined) = self.relay_dials.join_next_with_id().await {
+            self.finish_relay_dial(joined);
+        }
+        self.relay_cancel = CancellationToken::new();
+    }
+
+    pub(super) fn new(runtime: PeerRuntime) -> Self {
+        let link = Arc::new(PeerLink::new(&runtime));
+        Self {
+            runtime,
+            link,
+            backoff: DIAL_BACKOFF_INITIAL,
+            live_offers: Vec::new(),
+            winning_transport: None,
+            has_connected_before: false,
+            withdrawn: false,
+            relay_dials: tokio::task::JoinSet::new(),
+            relay_pipes: HashMap::new(),
+            relay_cancel: CancellationToken::new(),
+            relay_refusal_logged: false,
+            preparations: tokio::task::JoinSet::new(),
+            outbound_preparations: HashSet::new(),
+            #[cfg(test)]
+            before_hello: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            before_recovery: StdMutex::new(None),
+            #[cfg(test)]
+            before_final_activation_scan: StdMutex::new(None),
+            #[cfg(test)]
+            activation_buffered: None,
+            #[cfg(test)]
+            activation_session_closed: None,
+            #[cfg(test)]
+            relay_grant_attempt: StdMutex::new(None),
+            #[cfg(test)]
+            enter_dormant_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            dormant_dial_attempts: StdMutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_hello_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        *self
+            .before_hello
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestStageWait { entered, release });
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_recovery_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        *self
+            .before_recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestStageWait { entered, release });
+    }
+
+    #[cfg(test)]
+    async fn wait_before_recovery(&self) {
+        let wait = self
+            .before_recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_relay_grant_attempt(
+        &self,
+        entered: oneshot::Sender<()>,
+        result: oneshot::Receiver<Option<RawConnection>>,
+    ) {
+        *self
+            .relay_grant_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestRelayGrantAttempt { entered, result });
+    }
+
+    /// Replace every dormant-loop dial with a fake: each attempt hands the test
+    /// a result sender and waits on it, so the test decides when (and whether)
+    /// the attempt completes and can count how many attempts were started.
+    #[cfg(test)]
+    pub(super) fn set_dormant_dial_attempts(&self, attempts: TestDormantDialAttempts) {
+        *self
+            .dormant_dial_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(attempts);
+    }
+
+    #[cfg(test)]
+    fn test_dormant_dial_attempts(&self) -> Option<TestDormantDialAttempts> {
+        self.dormant_dial_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn take_test_relay_grant_attempt(&self) -> Option<TestRelayGrantAttempt> {
+        self.relay_grant_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub(super) async fn run(mut self) {
+        let mut active: Option<ActivePeerSession> = None;
+        let mut dormant: Option<DormantPeerState> = None;
+        let mut drain_deadline = None;
+        loop {
+            self.drain_control(&mut active, &mut dormant).await;
+            if self.runtime.shared.shutdown.is_cancelled() {
+                self.close_active_for_shutdown(active, dormant).await;
+                return;
+            }
+            if self.withdrawn {
+                return;
+            }
+
+            let peer = self.peer();
+            let peer_name = peer.name.clone();
+            let membership_status = match self.turn_gate_async().await {
+                TurnGate::Tombstoned => {
+                    self.cancel_pending_connections().await;
+                    self.close_active_for_tombstone(&mut active, &mut dormant)
+                        .await;
+                    self.runtime.shared.health.set_for_peer(
+                        self.peer().public_key,
+                        &peer_name,
+                        "closed:tombstoned",
+                    );
+                    tokio::select! {
+                        () = sleep(TOMBSTONED_BACKOFF) => {},
+                        Some(command) = self.runtime.control_rx.recv() => {
+                            self.apply_control(command, &mut active, &mut dormant).await;
+                        }
+                        () = self.runtime.shared.shutdown.cancelled() => {
+                            self.close_active_for_shutdown(active, dormant).await;
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                TurnGate::Membership(status) => status,
+            };
+            if membership_status != PeerMembershipStatus::Allowed {
+                self.cancel_pending_connections().await;
+                self.close_active_for_roster(&mut active, &mut dormant)
+                    .await;
+                let tunnel = match membership_status {
+                    PeerMembershipStatus::Allowed => unreachable!("allowed status handled above"),
+                    PeerMembershipStatus::Unpaired => "unpaired",
+                    PeerMembershipStatus::Refused => FED_SUSPENDED_BYE,
+                };
+                self.runtime
+                    .shared
+                    .health
+                    .set_for_peer(self.peer().public_key, &peer_name, tunnel);
+                tokio::select! {
+                    () = sleep(TOMBSTONED_BACKOFF) => {}
+                    Some(command) = self.runtime.control_rx.recv() => {
+                        self.apply_control(command, &mut active, &mut dormant).await;
+                    }
+                    () = self.runtime.shared.shutdown.cancelled() => {
+                        self.close_active_for_shutdown(active, dormant).await;
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            if let Some(state) = dormant.take() {
+                match self.run_dormant_turn(state).await {
+                    DormantTransition::Remain(state) => dormant = Some(state),
+                    DormantTransition::Promoted(session) => {
+                        self.install_active_session(&mut active, session)
+                    }
+                    DormantTransition::Cleared => {}
+                    DormantTransition::Shutdown => {
+                        self.cancel_pending_connections().await;
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            if active.is_none() {
+                // If `active` is still `None` here, the earlier code did not
+                // reuse a dormant session. When the retry/backoff logic below
+                // later grants relay access, this path will create a fresh
+                // active session instead of reactivating the old one.
+                debug_assert!(
+                    dormant.is_none(),
+                    "dormant state must be handled before active acquisition"
+                );
+                // After activation, the manager must either continue holding
+                // the active session or explicitly move it into the dormant slot
+                // before proceeding. If `PeerLink` still has a live session
+                // handle while the manager has no owner, the old session was not
+                // released correctly, which can lead to opening the same relay
+                // path twice.
+                if link_has_live_session_without_manager_owner(&active, &self.link.session) {
+                    tracing::error!(target: "runtime",
+                        "ConnectionManager active slot is empty for peer {} but PeerLink still holds a live session handle; manager/session ownership is inconsistent and can cause duplicate relay dials",
+                        peer_name
+                    );
+                }
+                let candidates =
+                    CandidateSet::refresh_async(&self.runtime.shared, peer, &self.live_offers)
+                        .await;
+                let raw = match self.next_connection(&candidates).await {
+                    DialAttempt::Prepared(prepared) => {
+                        self.admit_prepared(&mut active, &mut dormant, *prepared)
+                            .await;
+                        continue;
+                    }
+                    DialAttempt::Connected(raw) => *raw,
+                    DialAttempt::Retry | DialAttempt::Shutdown => continue,
+                    DialAttempt::Backoff => {
+                        let Some(raw) = self.sleep_after_failed_dial().await else {
+                            continue;
+                        };
+                        raw
+                    }
+                };
+                self.start_preparation(raw);
+                continue;
+            }
+
+            let current = active.as_mut().expect("active checked above");
+            let current_carrier = current.carrier;
+            let current_negotiated = current.negotiated.clone();
+            let event = tokio::select! {
+                joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                    ActiveEvent::Prepared(Box::new(joined.expect("preparation task set was nonempty")))
+                }
+                joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                    ActiveEvent::RelayDialFinished(joined.expect("relay task set was nonempty"))
+                }
+                event = wait_active_event(
+                current,
+                &mut self.runtime.accepted_rx,
+                &mut self.runtime.control_rx,
+                &self.runtime.shared.shutdown,
+                drain_deadline,
+                &self.link.admission,
+                ) => event,
+            };
+            match event {
+                ActiveEvent::Prepared(joined) => {
+                    if let Some(prepared) = self.finish_preparation(*joined) {
+                        self.admit_prepared(&mut active, &mut dormant, prepared)
+                            .await;
+                        if !self.link.session.is_draining() {
+                            drain_deadline = None;
+                        }
+                    }
+                }
+                ActiveEvent::RelayDialFinished(joined) => {
+                    if let Some(raw) = self.finish_relay_dial(joined) {
+                        self.start_preparation(raw);
+                    }
+                }
+                ActiveEvent::RekeyDue(at) => {
+                    self.link.admission.set_rotating(
+                        &self.link.session,
+                        usize::try_from(current_negotiated.peer_max_in_flight)
+                            .unwrap_or(usize::MAX)
+                            .max(1),
+                    );
+                    drain_deadline = Some(
+                        at + Duration::from_millis(self.peer().ledger_dispatch_max_ms)
+                            + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS),
+                    );
+                }
+                ActiveEvent::DrainReady => {
+                    drain_deadline = None;
+                    let code = if current.candidate.initiator_pubkey
+                        == self.runtime.shared.keypair.public()
+                    {
+                        FED_REKEY_BYE
+                    } else {
+                        FED_REKEY_NEEDED_BYE
+                    };
+                    let _ = current.handle.bye(code).await;
+                }
+                ActiveEvent::SessionClosed(reason) => {
+                    drain_deadline = None;
+                    tracing::info!(target: "runtime",
+                        "session with {} ({:?}) closed: {reason:?}",
+                        self.peer().name,
+                        current_carrier
+                    );
+                    self.take_active_session(&mut active);
+                    let class = self.after_session_close(&reason, current_carrier).await;
+                    if matches!(
+                        class,
+                        SessionCloseClass::Dormant | SessionCloseClass::Rotation
+                    ) {
+                        if class == SessionCloseClass::Rotation {
+                            self.backoff = DIAL_BACKOFF_INITIAL;
+                        }
+                        dormant = Some(self.enter_dormant(current_negotiated));
+                    }
+                }
+                ActiveEvent::Accepted((stream, noise, remote_endpoint)) => {
+                    self.start_preparation(RawConnection::accepted_tcp(
+                        stream,
+                        noise,
+                        remote_endpoint,
+                    ));
+                }
+                ActiveEvent::AcceptedClosed => {
+                    self.cancel_preparations().await;
+                    self.link
+                        .admission
+                        .close("accepted connection channel closed");
+                    if let Some(active_session) = self.take_active_session(&mut active) {
+                        let carrier = active_session.carrier;
+                        let _ = active_session.handle.bye(SHUTDOWN_BYE).await;
+                        let reason = active_session.task.await.unwrap_or_else(|error| {
+                            CloseReason::Transport {
+                                what: format!("session task failed: {error}"),
+                            }
+                        });
+                        self.after_session_close(&reason, carrier).await;
+                    }
+                }
+                ActiveEvent::Control(command) => {
+                    self.apply_control(command, &mut active, &mut dormant).await;
+                }
+                ActiveEvent::ControlClosed | ActiveEvent::NoticesClosed => {}
+                ActiveEvent::Shutdown => {
+                    self.close_active_for_shutdown(active, dormant).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn peer(&self) -> &Peer {
+        &self.runtime.peer
+    }
+
+    pub(super) fn is_tombstoned(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> bool {
+        if admission.is_tombstoned() {
+            return true;
+        }
+        match store.rdv_is_tombstoned(peer.public_key) {
+            Ok(tombstoned) => tombstoned,
+            Err(e) => {
+                tracing::error!(target: "runtime", "tombstone lookup for {} failed: {e}", peer.name);
+                // Fail closed: a lookup error must never admit a possibly-revoked peer.
+                true
+            }
+        }
+    }
+
+    pub(super) async fn is_tombstoned_async(
+        store: &Arc<FedStore>,
+        peer: &Peer,
+        admission: &Arc<PeerAdmission>,
+    ) -> bool {
+        let store = Arc::clone(store);
+        let peer = peer.clone();
+        let admission = Arc::clone(admission);
+        #[cfg(test)]
+        count_manager_blocking_hop();
+        // A failed lookup refuses, exactly as a store error does inside it.
+        run_blocking("manager tombstone lookup", move || {
+            Self::is_tombstoned(&store, &peer, &admission)
+        })
+        .await
+        .unwrap_or(true)
+    }
+
+    /// The tombstone and membership checks that open every `run` turn, read in
+    /// one blocking-pool hop instead of one hop each. A tombstoned peer skips
+    /// the membership read, as it did when the two were separate.
+    pub(super) async fn turn_gate_async(&self) -> TurnGate {
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer = self.peer().clone();
+        let admission = Arc::clone(&self.runtime.admission);
+        let origin = self.runtime.origin;
+        #[cfg(test)]
+        count_manager_blocking_hop();
+        // A failed lookup answers Tombstoned, the same fail-closed answer a
+        // tombstone-read store error gives inside it.
+        run_blocking("manager turn gate lookup", move || {
+            if Self::is_tombstoned(&store, &peer, &admission) {
+                TurnGate::Tombstoned
+            } else {
+                TurnGate::Membership(PeerAdmission::membership_status_with_store(
+                    &store, &peer, &admission, origin,
+                ))
+            }
+        })
+        .await
+        .unwrap_or(TurnGate::Tombstoned)
+    }
+
+    pub(super) async fn dial_admitted_async(
+        store: &Arc<FedStore>,
+        peer: PublicKey,
+        admission: &Arc<PeerAdmission>,
+    ) -> bool {
+        let store = Arc::clone(store);
+        let admission = Arc::clone(admission);
+        #[cfg(test)]
+        count_manager_blocking_hop();
+        // A failed lookup refuses the dial, as a store error inside it does.
+        run_blocking("dial admission lookup", move || {
+            Self::dial_admitted(&store, peer, &admission)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    fn dial_admitted(store: &FedStore, peer: PublicKey, admission: &PeerAdmission) -> bool {
+        if !admission.new_session_allowed() || admission.is_tombstoned() {
+            return false;
+        }
+        match store.rdv_is_tombstoned(peer) {
+            Ok(false) => {}
+            Ok(true) => return false,
+            Err(error) => {
+                tracing::error!(target: "runtime",
+                    "tombstone lookup before dial for {} failed: {error}",
+                    peer.fingerprint()
+                );
+                return false;
+            }
+        }
+        // The in-memory admission authority is the roster effective_verified
+        // check used by every peer-loop boundary. The durable read above adds
+        // the second, independent tombstone axis without holding a lock across
+        // the subsequent network await.
+        true
+    }
+
+    pub(super) fn enter_dormant(&self, negotiated: NegotiatedSession) -> DormantPeerState {
+        #[cfg(test)]
+        self.enter_dormant_count.fetch_add(1, Ordering::SeqCst);
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(self.peer().reconnect_grace_ms);
+        let queue_capacity = usize::try_from(negotiated.peer_max_in_flight)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let demand_gate = self.link.enter_dormant(deadline, queue_capacity);
+        self.runtime.shared.health.set_dormant_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            deadline,
+        );
+        DormantPeerState {
+            since: now,
+            deadline,
+            negotiated,
+            demand_gate,
+        }
+    }
+
+    pub(super) async fn run_dormant_turn(
+        &mut self,
+        dormant: DormantPeerState,
+    ) -> DormantTransition {
+        // Cleared, not Remain: `partition_dormant` has already torn the link
+        // down, so remaining dormant would re-enter a state whose link is gone.
+        //
+        // It is also the only disposition here that reaches a wait.
+        // `new_session_allowed` is strictly stronger than the caller loop's
+        // `membership_status_with_store` -- it additionally requires assertion
+        // freshness and determinate exposure -- so a peer refused here can pass
+        // that outer check. Returning Remain handed the same state back to a
+        // loop that would call this again with nothing to wait on, and this
+        // refusal sits above the deadline check below, so the state could not
+        // age out of the loop either. Clearing drops to the dial path, which
+        // parks on `accepted_rx` or backs off.
+        if !self.runtime.admission.new_session_allowed() {
+            self.partition_dormant("membership or assertion freshness refused promotion")
+                .await;
+            return DormantTransition::Cleared;
+        }
+        tracing::trace!(target: "runtime",
+            "peer {} has been dormant for {:?} on incarnation {}",
+            self.peer().name,
+            dormant.since.elapsed(),
+            dormant.negotiated.peer_incarnation
+        );
+        self.runtime.shared.health.set_dormant_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            dormant.deadline,
+        );
+        if Instant::now() >= dormant.deadline {
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+
+        let candidates =
+            CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
+        let dialable = self.dialable_candidates(&candidates);
+        if dialable.is_empty() {
+            return self.wait_dormant_without_candidates(dormant).await;
+        }
+
+        let peer = self.peer();
+        let peer_name = peer.name.clone();
+        let peer_key = peer.public_key;
+        let keypair = Arc::clone(&self.runtime.shared.keypair);
+        let relay_control = self.runtime.shared.relay_control.clone();
+        let store = Arc::clone(&self.runtime.shared.store);
+        let admission = Arc::clone(&self.runtime.admission);
+        let dialable = &dialable;
+        #[cfg(test)]
+        let test_dial = self.test_dormant_dial_attempts();
+        let dial = async move {
+            #[cfg(test)]
+            if let Some(attempts) = test_dial {
+                let (result_tx, result_rx) = oneshot::channel();
+                if attempts.send(result_tx).is_err() {
+                    return None;
+                }
+                return result_rx.await.unwrap_or(None);
+            }
+            Self::dial_candidates_with(
+                keypair,
+                store,
+                peer_key,
+                peer_name,
+                dialable,
+                relay_control,
+                admission,
+            )
+            .await
+        };
+        enum DialWait {
+            Prepared(Box<PreparationResult>),
+            RelayDialFinished(RelayDialResult),
+            Dialed(Option<RawConnection>),
+            Accepted(Option<AcceptedConnection>),
+            Control(Option<PeerControl>),
+            GraceElapsed,
+            Shutdown,
+        }
+        // The dial is created once and polled across loop iterations so that
+        // demand cannot abandon it. A parked call notifies demand, and parked
+        // calls re-notify on every link-state wake; over a slow path, where one
+        // dial takes seconds, restarting on each notification would keep the
+        // reconnect from ever completing. A dial already in flight is the
+        // answer to that demand, so the demand arm only resets the backoff
+        // (shortening the wait if this dial fails) and keeps waiting. Every
+        // other outcome leaves the block, which drops an unfinished dial
+        // before the outcome is acted on.
+        let outcome = {
+            tokio::pin!(dial);
+            loop {
+                tokio::select! {
+                    joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                        break DialWait::Prepared(Box::new(joined.expect("preparation task set was nonempty")));
+                    }
+                    joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                        break DialWait::RelayDialFinished(joined.expect("relay task set was nonempty"));
+                    }
+                    dialed = &mut dial => break DialWait::Dialed(dialed),
+                    accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                        break DialWait::Accepted(accepted);
+                    }
+                    command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                        break DialWait::Control(command);
+                    }
+                    () = dormant.demand_gate.notified() => {
+                        self.backoff = DIAL_BACKOFF_INITIAL;
+                    }
+                    () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
+                        break DialWait::GraceElapsed;
+                    }
+                    () = self.runtime.shared.shutdown.cancelled() => break DialWait::Shutdown,
+                }
+            }
+        };
+        let raw = match outcome {
+            DialWait::Prepared(joined) => {
+                return self.finish_dormant_preparation(dormant, *joined).await
+            }
+            DialWait::RelayDialFinished(joined) => match self.finish_relay_dial(joined) {
+                Some(raw) => raw,
+                None => return DormantTransition::Remain(dormant),
+            },
+            DialWait::Dialed(Some(raw)) => raw,
+            DialWait::Dialed(None) => return self.sleep_dormant_after_failed_dial(dormant).await,
+            DialWait::Accepted(Some((stream, noise, remote_endpoint))) => {
+                RawConnection::accepted_tcp(stream, noise, remote_endpoint)
+            }
+            DialWait::Accepted(None) | DialWait::Control(None) => {
+                return DormantTransition::Remain(dormant)
+            }
+            DialWait::Control(Some(command)) => {
+                return self.apply_control_to_dormant(command, dormant).await
+            }
+            DialWait::GraceElapsed => {
+                self.partition_dormant("dormant reconnect grace elapsed")
+                    .await;
+                return DormantTransition::Cleared;
+            }
+            DialWait::Shutdown => {
+                self.link.teardown_reachable_close().await;
+                return DormantTransition::Shutdown;
+            }
+        };
+
+        self.start_dormant_preparation(dormant, raw).await
+    }
+
+    pub(super) async fn wait_dormant_without_candidates(
+        &mut self,
+        dormant: DormantPeerState,
+    ) -> DormantTransition {
+        tokio::select! {
+            joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                self.finish_dormant_preparation(dormant, joined.expect("preparation task set was nonempty")).await
+            }
+            joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                    Some(raw) => self.start_dormant_preparation(dormant, raw).await,
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                match accepted {
+                    Some((stream, noise, remote_endpoint)) => {
+                        let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
+                        self.start_dormant_preparation(dormant, raw).await
+                    }
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                match command {
+                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            () = dormant.demand_gate.notified() => {
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                DormantTransition::Remain(dormant)
+            }
+            () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
+                self.partition_dormant("dormant reconnect grace elapsed").await;
+                DormantTransition::Cleared
+            }
+            () = self.runtime.shared.shutdown.cancelled() => {
+                self.link.teardown_reachable_close().await;
+                DormantTransition::Shutdown
+            }
+        }
+    }
+
+    async fn sleep_dormant_after_failed_dial(
+        &mut self,
+        dormant: DormantPeerState,
+    ) -> DormantTransition {
+        let wait = crate::backoff::PEER_DIAL.delay(self.backoff);
+        self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
+        let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
+        tokio::select! {
+            joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                self.finish_dormant_preparation(dormant, joined.expect("preparation task set was nonempty")).await
+            }
+            joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                    Some(raw) => self.start_dormant_preparation(dormant, raw).await,
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            () = sleep(wait) => DormantTransition::Remain(dormant),
+            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                match accepted {
+                    Some((stream, noise, remote_endpoint)) => {
+                        let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
+                        self.start_dormant_preparation(dormant, raw).await
+                    }
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                match command {
+                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            () = dormant.demand_gate.notified() => {
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                DormantTransition::Remain(dormant)
+            }
+            () = self.runtime.shared.shutdown.cancelled() => {
+                self.link.teardown_reachable_close().await;
+                DormantTransition::Shutdown
+            }
+        }
+    }
+
+    pub(super) async fn start_dormant_preparation(
+        &mut self,
+        dormant: DormantPeerState,
+        raw: RawConnection,
+    ) -> DormantTransition {
+        // A refusal partitions the retained link; returning Remain would hand
+        // the manager a dormant state whose link has already been torn down.
+        if !self.runtime.admission.new_session_allowed() {
+            self.partition_dormant("membership or assertion freshness refused promotion")
+                .await;
+            return DormantTransition::Cleared;
+        }
+        if Instant::now() >= dormant.deadline {
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+        self.start_preparation(raw);
+        DormantTransition::Remain(dormant)
+    }
+
+    async fn finish_dormant_preparation(
+        &mut self,
+        dormant: DormantPeerState,
+        joined: PreparationResult,
+    ) -> DormantTransition {
+        match self.finish_preparation(joined) {
+            Some(prepared) => self.promote_dormant(dormant, prepared).await,
+            None => DormantTransition::Remain(dormant),
+        }
+    }
+
+    pub(super) async fn promote_dormant(
+        &mut self,
+        dormant: DormantPeerState,
+        mut prepared: PreparedSession,
+    ) -> DormantTransition {
+        if Instant::now() >= dormant.deadline {
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+        if !self.prepared_admitted(&mut prepared).await {
+            self.partition_dormant("session admission refused promotion")
+                .await;
+            return DormantTransition::Cleared;
+        }
+
+        match dormant_reconnect_recovery_mode(
+            &dormant.negotiated.peer_ledger_epoch,
+            &prepared.negotiated,
+        ) {
+            ActivationRecovery::SynchronousDormant => {
+                let active = self
+                    .activate_prepared_with_recovery(
+                        prepared,
+                        ActivationRecovery::SynchronousDormant,
+                        Some(dormant.deadline),
+                    )
+                    .await;
+                if Instant::now() >= dormant.deadline {
+                    if let Some(active) = active {
+                        active.task.abort();
+                        let _ = active.task.await;
+                    }
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    DormantTransition::Cleared
+                } else {
+                    match active {
+                        Some(active) => DormantTransition::Promoted(active),
+                        None => DormantTransition::Remain(dormant),
+                    }
+                }
+            }
+            ActivationRecovery::SynchronousReconnect => {
+                tracing::warn!(target: "runtime",
+                    "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
+                    self.peer().name
+                );
+                self.link.teardown_reachable_close().await;
+                let active = self
+                    .activate_prepared_with_recovery(
+                        prepared,
+                        ActivationRecovery::SynchronousReconnect,
+                        Some(dormant.deadline),
+                    )
+                    .await;
+                if Instant::now() >= dormant.deadline {
+                    if let Some(active) = active {
+                        active.task.abort();
+                        let _ = active.task.await;
+                    }
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    DormantTransition::Cleared
+                } else {
+                    match active {
+                        Some(active) => DormantTransition::Promoted(active),
+                        None => DormantTransition::Cleared,
+                    }
+                }
+            }
+            ActivationRecovery::Background => {
+                unreachable!("dormant reconnects always use synchronous recovery")
+            }
+        }
+    }
+
+    pub(super) async fn apply_control_to_dormant(
+        &mut self,
+        command: PeerControl,
+        dormant: DormantPeerState,
+    ) -> DormantTransition {
+        let mut active = None;
+        let mut dormant = Some(dormant);
+        self.apply_control(command, &mut active, &mut dormant).await;
+        if let Some(active) = active {
+            DormantTransition::Promoted(active)
+        } else if let Some(dormant) = dormant {
+            DormantTransition::Remain(dormant)
+        } else {
+            DormantTransition::Cleared
+        }
+    }
+
+    pub(super) async fn partition_dormant(&mut self, detail: &str) {
+        self.cancel_pending_connections().await;
+        tracing::warn!(target: "runtime", "peer {} left dormant: {detail}", self.peer().name);
+        self.link.teardown_reachable_close().await;
+        self.runtime.shared.health.set_for_peer(
+            self.peer().public_key,
+            &self.peer().name,
+            "closed:dormant_grace_elapsed",
+        );
+    }
+
+    /// True when this device is the lower-pubkey (preferred) initiator, which is
+    /// the only side allowed to OPEN a relay pipe (design v2.1 §5.4). Direct
+    /// public/LAN dialing is not gated by this — see `dial_permitted`.
+    pub(super) fn may_initiate_relay(&self, peer: &Peer) -> bool {
+        lower_pubkey_initiates(self.runtime.shared.keypair.public(), peer.public_key)
+    }
+
+    pub(super) fn dialable_candidates(&self, set: &CandidateSet) -> Vec<DirectCandidate> {
+        // An outbound hello answers the dial demand until the manager consumes
+        // its result, even if the task has already finished. Inbound hellos must
+        // not suppress outgoing attempts while a slot remains, since a stalled
+        // inbound leg cannot prove reachability.
+        if self.preparations.len() >= MAX_PENDING_PREPARATIONS
+            || !self.outbound_preparations.is_empty()
+        {
+            return Vec::new();
+        }
+        filter_dialable_candidates(
+            set,
+            self.may_initiate_relay(self.peer())
+                && self.relay_pipes.len() < MAX_PENDING_RELAY_DIALS,
+            self.winning_transport,
+        )
+    }
+
+    pub(super) async fn next_connection(&mut self, set: &CandidateSet) -> DialAttempt {
+        let candidates = self.dialable_candidates(set);
+        let peer = self.peer();
+        let peer_name = peer.name.clone();
+        let peer_key = peer.public_key;
+        if candidates.is_empty() {
+            self.runtime.shared.health.set_for_peer(
+                self.peer().public_key,
+                &peer_name,
+                "awaiting_dial",
+            );
+            loop {
+                tokio::select! {
+                    joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                        if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                            return DialAttempt::Prepared(Box::new(prepared));
+                        }
+                        return DialAttempt::Retry;
+                    }
+                    joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                        if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                            return DialAttempt::Connected(Box::new(raw));
+                        }
+                    }
+                    accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                        let Some((stream, noise, remote_endpoint)) = accepted else {
+                            continue;
+                        };
+                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(
+                            stream,
+                            noise,
+                            remote_endpoint,
+                        )));
+                    }
+                    command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                        let Some(command) = command else {
+                            continue;
+                        };
+                        // A relay grant only starts a task in `relay_dials`, which
+                        // this loop already polls, so it is handled in place. Every
+                        // other command can change what may be dialled (new live
+                        // offers, refreshed stored candidates, a cleared tombstone)
+                        // or whether dialling is allowed at all, and `candidates`
+                        // above was computed before it arrived. Return to `run` so
+                        // it re-checks tombstone and membership and re-reads the
+                        // candidates; staying here would leave a peer that started
+                        // with no dialable address parked forever.
+                        let wakes_dial_plan = !matches!(command, PeerControl::RelayGrant(_));
+                        match self.handle_dial_control(command).await {
+                            DialAttempt::Retry => {
+                                if self.withdrawn || wakes_dial_plan {
+                                    return DialAttempt::Retry;
+                                }
+                                continue;
+                            }
+                            outcome => return outcome,
+                        }
+                    }
+                    () = self.runtime.shared.shutdown.cancelled() => {
+                        return DialAttempt::Shutdown;
+                    }
+                }
+            }
+        }
+
+        self.runtime
+            .shared
+            .health
+            .set_for_peer(self.peer().public_key, &peer_name, "dialing");
+        let keypair = Arc::clone(&self.runtime.shared.keypair);
+        let relay_control = self.runtime.shared.relay_control.clone();
+        let dial = Self::dial_candidates_with(
+            keypair,
+            Arc::clone(&self.runtime.shared.store),
+            peer_key,
+            peer_name.clone(),
+            &candidates,
+            relay_control,
+            Arc::clone(&self.runtime.admission),
+        );
+        // The dial is created once and polled across loop iterations, as in
+        // the dormant turn. A dial can be seconds into a TCP connect, a Noise
+        // handshake or a relay redemption whose pipe the rendezvous has already
+        // granted; dropping it abandons that work and the next turn starts
+        // again from the first candidate. Events that produce nothing to act
+        // on (an inbound hello that failed, a relay dial that yielded no
+        // connection, a closed channel, a relay grant, which only adds a task
+        // to `relay_dials`) therefore keep the dial running. An event that
+        // yields a connection, or a command that may change what is dialled or
+        // whether dialling is allowed, leaves the loop and drops the dial.
+        tokio::pin!(dial);
+        loop {
+            tokio::select! {
+                joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                    if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                        return DialAttempt::Prepared(Box::new(prepared));
+                    }
+                }
+                joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                    if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                        return DialAttempt::Connected(Box::new(raw));
+                    }
+                }
+                dialed = &mut dial => {
+                    return match dialed {
+                        Some(raw) => DialAttempt::Connected(Box::new(raw)),
+                        None => DialAttempt::Backoff,
+                    };
+                }
+                accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                    if let Some((stream, noise, remote_endpoint)) = accepted {
+                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(
+                            stream,
+                            noise,
+                            remote_endpoint,
+                        )));
+                    }
+                }
+                command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                    let Some(command) = command else {
+                        continue;
+                    };
+                    let relay_grant = matches!(command, PeerControl::RelayGrant(_));
+                    let outcome = self.handle_dial_control(command).await;
+                    if !relay_grant || self.withdrawn || !matches!(outcome, DialAttempt::Retry) {
+                        return outcome;
+                    }
+                }
+                () = self.runtime.shared.shutdown.cancelled() => return DialAttempt::Shutdown,
+            }
+        }
+    }
+
+    async fn handle_dial_control(&mut self, command: PeerControl) -> DialAttempt {
+        let command = match classify_dial_control(command) {
+            DialControlAction::ConnectRelay(ticket) => PeerControl::RelayGrant(ticket),
+            DialControlAction::Retry(command) => command,
+        };
+        let mut active = None;
+        let mut dormant = None;
+        self.apply_control(command, &mut active, &mut dormant).await;
+        DialAttempt::Retry
+    }
+
+    pub(super) async fn dial_candidates_with(
+        keypair: Arc<DeviceKeypair>,
+        store: Arc<FedStore>,
+        peer_key: PublicKey,
+        peer_name: String,
+        candidates: &[DirectCandidate],
+        relay_control: Option<RelayControlHandle>,
+        admission: Arc<PeerAdmission>,
+    ) -> Option<RawConnection> {
+        for candidate in candidates {
+            // Re-read immediately before either relay-grant request or socket
+            // creation; a wake from a parked select must not outrun a drain.
+            // Only synchronous work separates this check from the grant
+            // request or the connect below. A second read there could catch a
+            // revocation landing in those microseconds, but the race stays
+            // open just after it either way, so it is not worth another
+            // blocking-pool hop and SQLite read. The grant request does await,
+            // so a relay dial reads again once the grant arrives.
+            if !Self::dial_admitted_async(&store, peer_key, &admission).await {
+                return None;
+            }
+            let attempt_id = mint_connection_attempt_id();
+            if matches!(
+                candidate.kind,
+                DirectCandidateKind::Rendezvous(CandidateKind::Relay)
+            ) {
+                let Some(control) = relay_control.as_ref() else {
+                    tracing::warn!(target: "runtime",
+                        "relay candidate for {peer_name} cannot dial without rendezvous control"
+                    );
+                    continue;
+                };
+                let grant =
+                    tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
+                let ticket = match grant {
+                    Ok(Ok(ticket)) => ticket,
+                    Ok(Err(e)) => {
+                        tracing::warn!(target: "runtime", "relay grant for {peer_name} failed: {e}");
+                        return None;
+                    }
+                    Err(_) => {
+                        tracing::warn!(target: "runtime", "relay grant for {peer_name} timed out");
+                        return None;
+                    }
+                };
+                if !Self::dial_admitted_async(&store, peer_key, &admission).await {
+                    return None;
+                }
+                let pipe_id = ticket.grant.pipe_id.clone();
+                match Self::relay_ticket_to_raw(
+                    &keypair,
+                    &store,
+                    peer_key,
+                    ticket,
+                    Some(attempt_id),
+                    candidate.source,
+                )
+                .await
+                {
+                    Some(raw) => {
+                        tracing::info!(target: "runtime", "connected to {peer_name} via relay websocket (pipe {pipe_id})");
+                        return Some(raw);
+                    }
+                    None => return None,
+                }
+            }
+            let Some(addr) = candidate.addr.as_deref() else {
+                continue;
+            };
+            let connect =
+                tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(addr)).await;
+            let Ok(Ok(mut stream)) = connect else {
+                // Log the skip so the direct->relay fallover ordering is visible:
+                // without this, a blocked or unreachable direct candidate is
+                // dropped silently and the log jumps straight to the relay dial.
+                tracing::debug!(target: "runtime",
+                    "direct dial to {} via {:?} candidate {} failed (connect timeout/refused); trying next candidate",
+                    peer_name,
+                    candidate.kind,
+                    addr
+                );
+                continue;
+            };
+            let _ = stream.set_nodelay(true);
+            let handshake = tokio::time::timeout(
+                DIRECT_CANDIDATE_BUDGET,
+                initiate(&mut stream, &keypair, peer_key),
+            )
+            .await;
+            match handshake {
+                Ok(Ok(noise)) => {
+                    tracing::info!(target: "runtime",
+                        "connected to {} via {:?} candidate {}",
+                        peer_name,
+                        candidate.kind,
+                        addr
+                    );
+                    let remote_endpoint = stream
+                        .peer_addr()
+                        .map(RemoteEndpoint::Outbound)
+                        .unwrap_or(RemoteEndpoint::Unknown);
+                    return Some(RawConnection {
+                        stream: Box::new(stream),
+                        noise,
+                        local_attempt_id: Some(attempt_id),
+                        source: candidate.source,
+                        carrier: CarrierKind::Tcp,
+                        remote_endpoint,
+                    });
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "runtime",
+                        "Noise handshake to {} via {} failed: {e}; trying next candidate",
+                        peer_name,
+                        addr
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    tracing::debug!(target: "runtime",
+                        "Noise handshake to {} via {} timed out; trying next candidate",
+                        peer_name,
+                        addr
+                    );
+                    continue;
+                }
+            }
+        }
+        None
+    }
+
+    fn relay_grant_to_raw(
+        &self,
+        ticket: RelayGrantTicket,
+        local_attempt_id: Option<String>,
+        source: CandidateSource,
+    ) -> impl std::future::Future<Output = Option<RawConnection>> + Send + 'static {
+        // Owning the future owns its half-open transport. Cancelling its task
+        // closes the socket before it can become a candidate session.
+        let keypair = Arc::clone(&self.runtime.shared.keypair);
+        let peer_key = self.peer().public_key;
+        let store = Arc::clone(&self.runtime.shared.store);
+        #[cfg(test)]
+        let test_attempt = self.take_test_relay_grant_attempt();
+        async move {
+            #[cfg(test)]
+            if let Some(attempt) = test_attempt {
+                let _ = attempt.entered.send(());
+                return attempt.result.await.unwrap_or(None);
+            }
+            Self::relay_ticket_to_raw(&keypair, &store, peer_key, ticket, local_attempt_id, source)
+                .await
+        }
+    }
+
+    pub(super) async fn relay_ticket_to_raw(
+        keypair: &DeviceKeypair,
+        store: &Arc<FedStore>,
+        peer_key: PublicKey,
+        ticket: RelayGrantTicket,
+        local_attempt_id: Option<String>,
+        source: CandidateSource,
+    ) -> Option<RawConnection> {
+        let dial_started_monotonic = Instant::now();
+        if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+            let durable_store = Arc::clone(store);
+            let receipt_ms = ticket
+                .receipt
+                .receipt_to_dial_monotonic_ms(dial_started_monotonic.into());
+            // A panicked stamp task was already logged by `run_blocking`; either
+            // way the stamp is dropped and the dial goes on.
+            if let Ok(Err(error)) = run_blocking("relay dial stamp", move || {
+                durable_store.rdv_mark_relay_attempt_dial_started(row_id, unix_now_ms(), receipt_ms)
+            })
+            .await
+            {
+                // The dial remains authoritative; this row is diagnostic only.
+                tracing::warn!(target: "runtime",
+                    "dropping relay-attempt dial-start stamp for pipe {}: {error}",
+                    ticket.grant.pipe_id
+                );
+            }
+        }
+
+        let role = RelayNoiseRole::for_side(ticket.grant.side);
+        match connect_relay_noise_with_store(keypair, peer_key, &ticket, role, Some(store)).await {
+            Ok((stream, noise)) => {
+                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                    let durable_store = Arc::clone(store);
+                    if let Ok(Err(error)) = run_blocking("relay success stamp", move || {
+                        durable_store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
+                    })
+                    .await
+                    {
+                        tracing::warn!(target: "runtime",
+                            "dropping relay-attempt success stamp for pipe {}: {error}",
+                            ticket.grant.pipe_id
+                        );
+                    }
+                }
+                Some(RawConnection {
+                    stream: Box::new(stream),
+                    noise,
+                    local_attempt_id,
+                    source,
+                    carrier: CarrierKind::RelayWs,
+                    remote_endpoint: RemoteEndpoint::Relay,
+                })
+            }
+            Err(error) => {
+                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                    let durable_store = Arc::clone(store);
+                    let outcome = relay_attempt_failure(&error);
+                    if let Ok(Err(record_error)) = run_blocking("relay failure stamp", move || {
+                        durable_store.rdv_finish_relay_attempt(row_id, outcome)
+                    })
+                    .await
+                    {
+                        tracing::warn!(target: "runtime",
+                            "dropping relay-attempt failure stamp for pipe {}: {record_error}",
+                            ticket.grant.pipe_id
+                        );
+                    }
+                }
+                tracing::warn!(target: "runtime",
+                    "relay websocket dial to {} for pipe {} failed: {error}",
+                    ticket.grant.peer,
+                    ticket.grant.pipe_id
+                );
+                None
+            }
+        }
+    }
+}
+
+impl ConnectionManager {
+    /// Install the manager's authoritative active slot and update hub cadence in
+    /// the same non-awaiting operation. Every activation path funnels through here.
+    pub(super) fn install_active_session(
+        &self,
+        active: &mut Option<ActivePeerSession>,
+        session: ActivePeerSession,
+    ) {
+        assert!(
+            active.is_none(),
+            "active session slot must be empty before install"
+        );
+        *active = Some(session);
+        self.runtime.shared.register_active_peer(self.peer());
+    }
+
+    /// Remove the manager's authoritative active slot and active-set entry
+    /// together. Every close, dormancy, shutdown, and replacement path uses this.
+    pub(super) fn take_active_session(
+        &self,
+        active: &mut Option<ActivePeerSession>,
+    ) -> Option<ActivePeerSession> {
+        let session = active.take();
+        if session.is_some() {
+            self.runtime.shared.unregister_active_peer(self.peer());
+        }
+        session
+    }
+
+    async fn prepared_admitted(&self, prepared: &mut PreparedSession) -> bool {
+        // Hello runs outside the manager, so durable and live authority can
+        // change while it is in flight. Re-read both before arbitration, even
+        // when the candidate would only receive a duplicate-session bye.
+        if self.runtime.shared.shutdown.is_cancelled() || self.withdrawn {
+            return false;
+        }
+        let refusal = if Self::is_tombstoned_async(
+            &self.runtime.shared.store,
+            self.peer(),
+            &self.runtime.admission,
+        )
+        .await
+        {
+            Some((RECIPIENT_TOMBSTONED_BYE, "recipient is tombstoned"))
+        } else if !self.runtime.admission.new_session_allowed() {
+            Some((
+                FED_SUSPENDED_BYE,
+                "membership or assertion freshness refused session",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = refusal {
+            log_undelivered_bye(
+                &self.peer().name,
+                send_bye_bounded(&mut prepared.stream, &mut prepared.noise, code, reason).await,
+            );
+            return false;
+        }
+        true
+    }
+
+    pub(super) async fn admit_prepared(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+        mut prepared: PreparedSession,
+    ) {
+        if !self.prepared_admitted(&mut prepared).await {
+            return;
+        }
+        // The slot is cleared only when this loop observes the session task's
+        // end, but the peer sees the close earlier: the driver has already
+        // written its bye or dropped the socket. A peer that redials the moment
+        // it sees that close can therefore arrive while the dead session still
+        // occupies the slot. A session whose driver has stopped can never carry
+        // another frame, so it does not take part in arbitration: retire it
+        // through the ordinary close path and admit the new session.
+        let mut retired_retained = None;
+        if active
+            .as_ref()
+            .is_some_and(|session| session.handle.is_closed())
+        {
+            let closed = self
+                .take_active_session(active)
+                .expect("closed session was checked above");
+            let carrier = closed.carrier;
+            let reason = closed
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            tracing::info!(target: "runtime",
+                "session with {} ({carrier:?}) closed before a new session was admitted: {reason:?}",
+                self.peer().name
+            );
+            let class = self.after_session_close(&reason, carrier).await;
+            if matches!(
+                class,
+                SessionCloseClass::Rotation | SessionCloseClass::Dormant
+            ) {
+                retired_retained = Some((class, closed.negotiated));
+            }
+        }
+        let Some(active_session) = active.as_ref() else {
+            if let Some(session) = self.activate_prepared(prepared).await {
+                self.install_active_session(active, session);
+            } else if let Some((class, negotiated)) = retired_retained {
+                if class == SessionCloseClass::Rotation {
+                    self.link.admission.set_rotating(
+                        &self.link.session,
+                        usize::try_from(negotiated.peer_max_in_flight)
+                            .unwrap_or(usize::MAX)
+                            .max(1),
+                    );
+                }
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                *dormant = Some(self.enter_dormant(negotiated));
+            }
+            return;
+        };
+
+        let winner = choose_session_winner(&active_session.candidate, &prepared.candidate)
+            .unwrap_or(SessionWinner::First);
+        match winner {
+            SessionWinner::First => {
+                log_undelivered_bye(
+                    &self.peer().name,
+                    send_bye_bounded(
+                        &mut prepared.stream,
+                        &mut prepared.noise,
+                        DUPLICATE_SESSION_BYE,
+                        "duplicate session lost deterministic arbitration",
+                    )
+                    .await,
+                );
+            }
+            SessionWinner::Second => {
+                let active_session = self
+                    .take_active_session(active)
+                    .expect("replacement winner requires an active session");
+                self.link
+                    .admission
+                    .close("active session lost duplicate arbitration");
+                let _ = active_session.handle.bye(DUPLICATE_SESSION_BYE).await;
+                let carrier = active_session.carrier;
+                let reason = active_session
+                    .task
+                    .await
+                    .unwrap_or_else(|e| CloseReason::Transport {
+                        what: format!("session task failed: {e}"),
+                    });
+                self.after_session_close(&reason, carrier).await;
+                if let Some(session) = self.activate_prepared(prepared).await {
+                    self.install_active_session(active, session);
+                }
+            }
+        }
+    }
+
+    async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
+        let peer_fp = self.peer().public_key.fingerprint();
+        let durable_unsettled = match self.has_unsettled_for_peer(&peer_fp).await {
+            Ok(has_rows) => has_rows,
+            Err(error) => {
+                tracing::error!(target: "runtime", "send-log activation scan failed for peer {peer_fp}: {error}");
+                true
+            }
+        };
+        let sentinel_present = self
+            .recorded_sentinel_present_for_activation_async(
+                &peer_fp,
+                &prepared.negotiated.peer_ledger_epoch,
+            )
+            .await;
+        let recovery = activation_recovery_for_state(
+            self.has_connected_before,
+            durable_unsettled,
+            sentinel_present,
+            self.link.admission.obligations_clear(),
+        );
+        self.activate_prepared_with_recovery(prepared, recovery, None)
+            .await
+    }
+
+    pub(super) async fn has_unsettled_for_peer(&self, peer_fp: &str) -> Result<bool, StoreError> {
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer_fp = peer_fp.to_owned();
+        // A failed read counts as unsettled, which is what activation
+        // substitutes for a store error; `run_blocking` has logged it.
+        run_blocking("unsettled send-log read", move || {
+            store.send_log_has_unsettled_for_peer(&peer_fp)
+        })
+        .await
+        .unwrap_or(Ok(true))
+    }
+
+    pub(super) async fn recorded_sentinel_present_for_activation_async(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+    ) -> bool {
+        if self.has_connected_before {
+            return false;
+        }
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer_fp = peer_fp.to_owned();
+        let epoch = peer_ledger_epoch.to_owned();
+        // A failed read assumes the sentinel is present, as a store error does.
+        run_blocking("sentinel send-log read", move || {
+            match store.send_log_has_recorded_for_epoch(&peer_fp, &epoch) {
+                Ok(present) => present,
+                Err(error) => { tracing::error!(target: "runtime", "send-log sentinel activation scan failed for peer {peer_fp}: {error}"); true }
+            }
+        }).await.unwrap_or(true)
+    }
+
+    pub(super) async fn activate_prepared_with_recovery(
+        &mut self,
+        prepared: PreparedSession,
+        recovery: ActivationRecovery,
+        activation_deadline: Option<Instant>,
+    ) -> Option<ActivePeerSession> {
+        let peer = self.peer();
+        let peer_fp = peer.public_key.fingerprint();
+        let negotiated = prepared.negotiated.clone();
+        let local_max_in_flight = prepared.ours.max_in_flight as usize;
+        let carrier = prepared.carrier;
+        let candidate = prepared.candidate.clone();
+        let source = prepared.source;
+        if !self.link.admission.transport_gate_ready() {
+            tracing::warn!(target: "runtime",
+                "refusing org transport session for {} before session-driver creation",
+                peer.name
+            );
+            return None;
+        }
+        let (mut driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
+            prepared.stream,
+            prepared.noise,
+            negotiated.clone(),
+            prepared.ours,
+            self.runtime.shared.catalog_credit_pool.clone(),
+        );
+        driver.observe_last_seen(
+            self.runtime
+                .shared
+                .health
+                .last_seen_observer_for_peer(peer.public_key, &peer.name),
+        );
+        let driver_task = tokio::spawn(driver.run());
+        let poisoned = self
+            .runtime
+            .shared
+            .store
+            .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
+        self.runtime.shared.health.set_poisoned_epoch_for_peer(
+            peer.public_key,
+            &peer.name,
+            poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
+        );
+        let Some((admission_generation, authority_generation, session_fence)) = self
+            .link
+            .admission
+            .bind_session(handle.clone(), &negotiated, poisoned)
+        else {
+            driver_task.abort();
+            return None;
+        };
+        let local_membership_generation = self.runtime.shared.local_membership.generation();
+        let store = Arc::clone(&self.runtime.shared.store);
+        let watermark_peer = peer_fp.clone();
+        // A failed read task sets no watermark, like a store error.
+        match run_blocking("session watermark read", move || {
+            store.send_log_settled_watermark(&watermark_peer)
+        })
+        .await
+        {
+            Ok(Ok(Some(watermark))) => {
+                let _ = handle.set_watermark(watermark).await;
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(e)) => {
+                tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
+            }
+        }
+
+        let pending_status = Arc::clone(&self.link.pending_status);
+        let (barrier_tx, startup_barrier) = activation_startup_barrier(pending_status);
+
+        let driver_abort = driver_task.abort_handle();
+        let session = PeerSession {
+            shared: Arc::clone(&self.runtime.shared),
+            peer: Arc::clone(&self.runtime.peer),
+            negotiated: negotiated.clone(),
+            handle: handle.clone(),
+            link: Arc::clone(&self.link),
+            startup_barrier: Some(startup_barrier),
+            admission_generation,
+            authority_generation,
+            local_membership_generation,
+            session_fence,
+            tombstone_token: self.link.admission.tombstone_token(),
+            membership_token: self.link.admission.membership_token(),
+            effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
+            pending_list_ids: Arc::new(Mutex::new(HashSet::new())),
+            startup_buffer_policy: StartupBufferPolicy::default(),
+            subscriptions: session_subscription_relay(
+                &self.runtime.shared,
+                &self.runtime.peer,
+                &negotiated,
+                &handle,
+                &self.link.admission,
+                admission_generation,
+            ),
+            #[cfg(test)]
+            test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            before_confirmation_store: StdMutex::new(None),
+            #[cfg(test)]
+            before_snapshot_mint: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            startup_buffered: self.activation_buffered.clone(),
+            #[cfg(test)]
+            snapshot_send_failures: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            snapshot_build_attempts: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            snapshot_passes_completed: Arc::new(watch::channel(0).0),
+            #[cfg(test)]
+            session_loop_task_id: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            forwarder_output_wait: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            inline_forwarder_output_wait: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            rotation_refusal_wait: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            inline_forwarder_output_prefill: Arc::new(StdMutex::new(Vec::new())),
+            #[cfg(test)]
+            forwarder_output_attempt_order: Arc::new(StdMutex::new(Vec::new())),
+            #[cfg(test)]
+            terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            session_close_task_id: Arc::new(StdMutex::new(None)),
+        };
+        let (notice_tx, notices) = mpsc::channel(1);
+        #[cfg(test)]
+        let activation_session_closed = self.activation_session_closed.clone();
+        let task = tokio::spawn(async move {
+            let reason = session.run_with_notice(events, notice_tx).await;
+            driver_task.abort();
+            #[cfg(test)]
+            if let Some(closed) = activation_session_closed {
+                closed.notify_waiters();
+            }
+            reason
+        });
+
+        let reconciliation = match recovery {
+            ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
+                let recovery =
+                    self.synchronous_recovery_barrier(&peer_fp, &negotiated, handle.clone());
+                match activation_deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(deadline.into(), recovery).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                self.finish_failed_activation(
+                                    task,
+                                    &handle,
+                                    "fed_recovery_incomplete",
+                                    "session recovery deadline elapsed",
+                                )
+                                .await;
+                                driver_abort.abort();
+                                return None;
+                            }
+                        }
+                    }
+                    None => recovery.await,
+                }
+            }
+            // Background is selected only for a fresh authority with no durable
+            // unsettled rows, recorded sentinel, or generation obligations. This
+            // final scan preserves that clean-start invariant; wire reconciliation
+            // and owner delivery must remain synchronous and finish before admission opens.
+            ActivationRecovery::Background => {
+                self.recovery_barrier(&peer_fp, &negotiated, None).await
+            }
+        };
+        if reconciliation != ReconcileResult::Complete {
+            let poisoned = self
+                .runtime
+                .shared
+                .store
+                .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
+            self.runtime.shared.health.set_poisoned_epoch_for_peer(
+                peer.public_key,
+                &peer.name,
+                poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
+            );
+            self.finish_failed_activation(
+                task,
+                &handle,
+                "fed_recovery_incomplete",
+                "session recovery incomplete",
+            )
+            .await;
+            driver_abort.abort();
+            return None;
+        }
+        if negotiated.peer_supports_effects() {
+            let store = Arc::clone(&self.runtime.shared.store);
+            let attested_peer = peer.public_key;
+            let attested_fp = peer_fp.clone();
+            let incarnation = negotiated.peer_incarnation.clone();
+            // A failed task leaves the incarnation unmapped too; `run_blocking`
+            // has logged it.
+            if let Ok(Err(error)) = run_blocking("serving attestation", move || {
+                store.ledger_note_attested_incarnation(&attested_fp, attested_peer, &incarnation)
+            })
+            .await
+            {
+                // A failed attestation read leaves this incarnation unmapped, so
+                // quota remains fail-closed while the otherwise healthy session runs.
+                tracing::error!(target: "runtime",
+                    "serving quota supersession observation failed for {}:{}: {error}",
+                    peer_fp,
+                    negotiated.peer_incarnation
+                );
+            }
+        }
+        if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.finish_failed_activation(
+                task,
+                &handle,
+                "fed_recovery_incomplete",
+                "session activation deadline elapsed",
+            )
+            .await;
+            driver_abort.abort();
+            return None;
+        }
+        if !self
+            .link
+            .activate_session(admission_generation, local_max_in_flight)
+            .await
+        {
+            self.finish_failed_activation(
+                task,
+                &handle,
+                "fed_admission_fenced",
+                "session activation was fenced",
+            )
+            .await;
+            driver_abort.abort();
+            return None;
+        }
+        let _ = barrier_tx.send(());
+        self.runtime
+            .shared
+            .health
+            .set_established_for_peer(peer.public_key, &peer.name, carrier);
+
+        self.backoff = DIAL_BACKOFF_INITIAL;
+        self.winning_transport = Some(source);
+        self.has_connected_before = true;
+        Some(ActivePeerSession {
+            candidate,
+            handle,
+            task,
+            notices,
+            carrier,
+            negotiated,
+        })
+    }
+
+    async fn finish_failed_activation(
+        &self,
+        task: tokio::task::JoinHandle<CloseReason>,
+        handle: &SessionHandle,
+        code: &str,
+        reason: &str,
+    ) {
+        // Serving admission stays closed behind the startup barrier. The BYE
+        // tells the peer why activation failed. Wait for the driver's close
+        // event before fencing the transport, or the queued BYE could be lost
+        // and buffered callers would see EOF without an explicit refusal.
+        let _ = handle.bye(code).await;
+        let _ = task.await;
+        self.link.admission.close(reason);
+    }
+
+    async fn synchronous_recovery_barrier(
+        &self,
+        peer_fp: &str,
+        negotiated: &NegotiatedSession,
+        handle: SessionHandle,
+    ) -> ReconcileResult {
+        #[cfg(test)]
+        self.wait_before_recovery().await;
+        self.recovery_barrier(peer_fp, negotiated, Some(handle))
+            .await
+    }
+
+    pub(super) async fn recovery_barrier(
+        &self,
+        peer_fp: &str,
+        negotiated: &NegotiatedSession,
+        handle: Option<SessionHandle>,
+    ) -> ReconcileResult {
+        let permit = RecoveryPermit::acquire(Arc::clone(&self.link.recovery_lock)).await;
+        let result = if negotiated.peer_supports_effects() {
+            match handle {
+                Some(handle) => {
+                    reconcile_peer(
+                        Arc::clone(&self.runtime.shared.store),
+                        peer_fp.to_string(),
+                        negotiated.peer_ledger_epoch.clone(),
+                        handle,
+                        Arc::clone(&self.link.pending_status),
+                        RecoveryContext {
+                            owner: Some(self.link.recovery_owner()),
+                            admission: Arc::clone(&self.link.admission),
+                        },
+                        &permit,
+                    )
+                    .await
+                }
+                None => ReconcileResult::Complete,
+            }
+        } else {
+            ReconcileResult::Complete
+        };
+        if result != ReconcileResult::Complete {
+            return result;
+        }
+        // The final scan is protected by the recovery lock, so activation cannot
+        // observe Complete while a durable row or generation obligation remains.
+        let store = Arc::clone(&self.runtime.shared.store);
+        let peer_fp = peer_fp.to_owned();
+        let admission = Arc::clone(&self.link.admission);
+        #[cfg(test)]
+        let before_scan = self.before_final_activation_scan.lock().unwrap().take();
+        let scan_peer_fp = peer_fp.clone();
+        let scan = run_blocking("recovery activation scan", move || {
+            #[cfg(test)]
+            if let Some(hook) = before_scan {
+                hook();
+            }
+            let _permit = permit;
+            store
+                .send_log_unsettled_for_peer(&scan_peer_fp)
+                .map(|rows| rows.is_empty() && admission.obligations_clear())
+        })
+        .await;
+        match scan {
+            Ok(Ok(true)) => ReconcileResult::Complete,
+            // A failed scan task (logged by `run_blocking`) proves nothing, so
+            // activation stays refused.
+            Ok(Ok(false)) | Err(_) => ReconcileResult::Incomplete,
+            Ok(Err(error)) => {
+                // Activation reports only `fed_recovery_incomplete` to the
+                // peer, so the store error is logged here or nowhere. It is
+                // logged on the calling task, not the blocking thread, so it
+                // keeps the caller's tracing context.
+                tracing::error!(target: "runtime",
+                    "final unsettled send-log scan before activation failed for {peer_fp}: {error}"
+                );
+                ReconcileResult::Incomplete
+            }
+        }
+    }
+
+    pub(super) async fn after_session_close(
+        &self,
+        reason: &CloseReason,
+        carrier: CarrierKind,
+    ) -> SessionCloseClass {
+        let class = classify_close(reason, carrier);
+        match class {
+            SessionCloseClass::Partition | SessionCloseClass::Graceful => {
+                self.link.teardown_reachable_close().await;
+            }
+            SessionCloseClass::Dormant => {}
+            SessionCloseClass::Rotation => {
+                let capacity = self.link.admission.lock_state().demand_limit;
+                self.link
+                    .admission
+                    .set_rotating(&self.link.session, capacity);
+                self.link.complete_rotation().await;
+            }
+        }
+        class
+    }
+
+    async fn drain_control(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        while !self.withdrawn {
+            let Ok(command) = self.runtime.control_rx.try_recv() else {
+                break;
+            };
+            self.apply_control(command, active, dormant).await;
+        }
+    }
+
+    pub(super) async fn apply_control(
+        &mut self,
+        command: PeerControl,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        match command {
+            PeerControl::LiveCandidates(candidates) => {
+                self.live_offers = candidates
+                    .into_iter()
+                    .map(|candidate| LiveOffer {
+                        candidate,
+                        received_at: tokio::time::Instant::now(),
+                    })
+                    .collect();
+                self.backoff = DIAL_BACKOFF_INITIAL;
+            }
+            PeerControl::CandidatesRefreshed => {
+                // Persisted candidates changed; reset backoff so the next loop
+                // turn re-reads them and dials without waiting out the backoff.
+                self.backoff = DIAL_BACKOFF_INITIAL;
+            }
+            PeerControl::SnapshotWithdrawn => {
+                if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
+                    self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
+                }
+                self.cancel_pending_connections().await;
+                self.live_offers.clear();
+                self.close_active_for_snapshot_withdrawal(active, dormant)
+                    .await;
+                if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
+                    self.withdrawn = true;
+                }
+            }
+            PeerControl::ProfileWithdrawn(done) => {
+                self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
+                self.cancel_preparations().await;
+                self.cancel_pending_connections().await;
+                self.close_active_for_snapshot_withdrawal(active, dormant)
+                    .await;
+                self.link.teardown_reachable_close().await;
+                self.withdrawn = true;
+                let _ = done.send(());
+            }
+            PeerControl::RosterChanged(entry) => {
+                if !entry.effective_verified() {
+                    self.cancel_pending_connections().await;
+                    if self.link.admission.hard_fenced() {
+                        self.close_active_for_tombstone(active, dormant).await;
+                    } else {
+                        self.close_active_for_roster(active, dormant).await;
+                    }
+                    // Providers are withdrawn only after the session drain has
+                    // completed, so no provider task can cancel a ledgered effect.
+                    self.link.invalidate_roster(entry).await;
+                } else {
+                    self.link.invalidate_roster(entry).await;
+                }
+            }
+            PeerControl::LocalMembershipChanged { hard_fence } => {
+                self.cancel_pending_connections().await;
+                if hard_fence {
+                    self.close_active_for_local_hard_fence(active, dormant)
+                        .await;
+                } else {
+                    self.close_active_for_roster(active, dormant).await;
+                }
+                self.link.teardown_providers().await;
+            }
+            PeerControl::RelayGrant(ticket) => {
+                if dormant
+                    .as_ref()
+                    .is_some_and(|state| Instant::now() >= state.deadline)
+                {
+                    let _ = dormant.take();
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    return;
+                }
+                self.start_relay_dial(*ticket).await;
+            }
+            PeerControl::Tombstone => {
+                self.cancel_pending_connections().await;
+                self.close_active_for_tombstone(active, dormant).await;
+                let name = self.peer().name.clone();
+                self.runtime.shared.health.set_for_peer(
+                    self.peer().public_key,
+                    &name,
+                    "closed:tombstoned",
+                );
+            }
+            PeerControl::TombstoneCleared => {
+                self.link.admission.clear_tombstone();
+                self.backoff = DIAL_BACKOFF_INITIAL;
+            }
+        }
+    }
+
+    pub(super) async fn close_active_for_snapshot_withdrawal(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        self.link
+            .admission
+            .close_session_admission(SNAPSHOT_ABSENT_BYE);
+        if let Some(active) = self.take_active_session(active) {
+            let carrier = active.carrier;
+            let _ = active.handle.bye(SNAPSHOT_ABSENT_BYE).await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.after_session_close(&reason, carrier).await;
+        }
+    }
+
+    pub(super) async fn close_active_for_roster(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        self.link.share_slot.close(FED_SUSPENDED_BYE);
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        // Origin-side armed/handed-off MutationGuards are waited through the
+        // authority obligation count. Serving-side admitted-unsettled dispatches
+        // remain live and settle under ledger_dispatch_max; no provider
+        // force-cancel is permitted on either ownership path.
+        let drain_budget = Duration::from_millis(self.peer().ledger_dispatch_max_ms)
+            + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
+        // The budget is ten minutes plus one second by default, and the manager
+        // processes no peer-control message while it waits. Shutdown must not
+        // wait that long, so it ends the wait: fence the session as the
+        // expired-deadline path does (ledgered work is still not cancelled) and
+        // leave `active` in place, so the run loop's next shutdown check closes
+        // it with `close_active_for_shutdown`.
+        let settled = tokio::select! {
+            settled = self
+                .link
+                .admission
+                .wait_for_drain(tokio::time::Instant::now() + drain_budget) => settled,
+            () = self.runtime.shared.shutdown.cancelled() => {
+                tracing::info!(target: "runtime",
+                    "peer {} roster drain interrupted by shutdown; fencing without cancelling ledgered work",
+                    self.peer().name
+                );
+                self.link.admission.fence_session(FED_SUSPENDED_BYE);
+                return;
+            }
+        };
+        if !settled {
+            tracing::warn!(target: "runtime",
+                "peer {} drain deadline expired; fencing without cancelling ledgered work",
+                self.peer().name
+            );
+        }
+        if let Some(active) = self.take_active_session(active) {
+            let carrier = active.carrier;
+            // Put the terminal bye on the wire before fencing the session task;
+            // the fence is the authority safeguard, not the user-visible code.
+            let _ = active.handle.bye(FED_SUSPENDED_BYE).await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.link.admission.fence_session(FED_SUSPENDED_BYE);
+            self.after_session_close(&reason, carrier).await;
+        } else {
+            self.link.admission.fence_session(FED_SUSPENDED_BYE);
+        }
+    }
+
+    pub(super) async fn close_active_for_tombstone(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        self.link.share_slot.close(RECIPIENT_TOMBSTONED_BYE);
+        self.link
+            .admission
+            .close_session_admission(RECIPIENT_TOMBSTONED_BYE);
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        if let Some(active) = self.take_active_session(active) {
+            let carrier = active.carrier;
+            let _ = active.handle.bye(RECIPIENT_TOMBSTONED_BYE).await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            // The session task observes the driver's Closed event only after
+            // send_bye has finished writing, so token cancellation cannot abort
+            // a queued terminal once this await completes.
+            self.link.admission.publish_tombstone();
+            self.after_session_close(&reason, carrier).await;
+        } else {
+            self.link.admission.publish_tombstone();
+        }
+    }
+
+    async fn close_active_for_local_hard_fence(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        self.link.share_slot.close(SENDER_MEMBERSHIP_FENCED_BYE);
+        self.link
+            .admission
+            .close_session_admission(SENDER_MEMBERSHIP_FENCED_BYE);
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        if let Some(active) = self.take_active_session(active) {
+            let carrier = active.carrier;
+            let _ = active.handle.bye(SENDER_MEMBERSHIP_FENCED_BYE).await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.link
+                .admission
+                .fence_session(SENDER_MEMBERSHIP_FENCED_BYE);
+            self.after_session_close(&reason, carrier).await;
+        } else {
+            self.link
+                .admission
+                .fence_session(SENDER_MEMBERSHIP_FENCED_BYE);
+        }
+    }
+
+    pub(super) async fn close_active_for_shutdown(
+        mut self,
+        mut active: Option<ActivePeerSession>,
+        dormant: Option<DormantPeerState>,
+    ) {
+        self.link.share_slot.close(SHUTDOWN_BYE);
+        self.cancel_pending_connections().await;
+        self.link.admission.close("peer runtime shutting down");
+        if dormant.is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        if let Some(active) = self.take_active_session(&mut active) {
+            let carrier = active.carrier;
+            let _ = active.handle.bye(SHUTDOWN_BYE).await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.after_session_close(&reason, carrier).await;
+        }
+    }
+
+    pub(super) async fn sleep_after_failed_dial(&mut self) -> Option<RawConnection> {
+        let wait = crate::backoff::PEER_DIAL.delay(self.backoff);
+        self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => return None,
+                joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                    if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                        return Some(raw);
+                    }
+                }
+                accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                    if let Some((stream, noise, remote_endpoint)) = accepted {
+                        return Some(RawConnection::accepted_tcp(stream, noise, remote_endpoint));
+                    }
+                }
+                command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                    if let Some(command) = command {
+                        // A relay grant only starts a task in `relay_dials`, which
+                        // this loop already polls, so the wait goes on. Any other
+                        // command ends the wait: candidate updates reset `backoff`,
+                        // but `deadline` above was fixed before they arrived, so
+                        // only a return to `run` lets fresh addresses (including a
+                        // live offer with a short lifetime) be dialled now rather
+                        // than after the stale backoff, up to 72 s with jitter.
+                        let wakes_dial_plan = !matches!(command, PeerControl::RelayGrant(_));
+                        let mut active = None;
+                        let mut dormant = None;
+                        self.apply_control(command, &mut active, &mut dormant).await;
+                        if self.withdrawn || wakes_dial_plan { return None; }
+                    }
+                }
+                () = self.runtime.shared.shutdown.cancelled() => return None,
+            }
+        }
+    }
+}
