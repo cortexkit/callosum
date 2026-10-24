@@ -3017,13 +3017,9 @@ pub fn import_trust_document(
         Ok((reapplied, retired_keys))
     })?;
 
-    // Fault injection, compiled in only by the `fault-hooks` feature: the only
-    // way to prove the post-commit verification below is load-bearing is to
-    // hand it a store that is inconsistent AFTER commit, and there is no public
-    // seam between commit and verify. The integration test sets this to a peer
-    // key and expects the import to exit non-zero naming that peer.
-    // The window between the commit and the verification below has no public
-    // seam, so a test arms one here and checks that the verification refuses.
+    // The window between the commit below and the verification that follows
+    // has no public seam, so a test arms one here: whatever it changes in the
+    // committed store must make the verification refuse the import.
     #[cfg(test)]
     if let Some(fault) = run_trust_import_fault(&TRUST_IMPORT_AFTER_COMMIT_HOOK, store_directory) {
         return Err(fault);
