@@ -136,7 +136,7 @@ impl OwnKeyWatchFallback {
         }
     }
 
-    pub(super) fn transient(reason: String) -> Self {
+    fn transient(reason: String) -> Self {
         Self::from_action(cortexkit_claustrum_client::WatchAction::RetryLater, reason)
     }
 }

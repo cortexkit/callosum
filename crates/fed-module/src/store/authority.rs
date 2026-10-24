@@ -1,7 +1,7 @@
 use super::*;
 
 impl AuthoritySeverity {
-    pub(super) fn as_sql(self) -> &'static str {
+    fn as_sql(self) -> &'static str {
         match self {
             Self::Member => "member",
             Self::Suspended => "suspended",
@@ -10,7 +10,7 @@ impl AuthoritySeverity {
         }
     }
 
-    pub(super) fn from_sql(value: &str) -> rusqlite::Result<Self> {
+    fn from_sql(value: &str) -> rusqlite::Result<Self> {
         match value {
             "member" => Ok(Self::Member),
             "suspended" => Ok(Self::Suspended),
@@ -70,7 +70,7 @@ pub fn classify_legacy_orggrant(entry: &RosterEntry) -> LegacyOrgGrantClassifica
 }
 
 impl AuthorityCeiling {
-    pub(super) fn as_sql(self) -> &'static str {
+    fn as_sql(self) -> &'static str {
         match self {
             Self::Ask => "ask",
             Self::Allowed => "allowed",
@@ -84,7 +84,7 @@ impl AuthorityCeiling {
         }
     }
 
-    pub(super) fn from_sql(value: &str, column: &'static str) -> rusqlite::Result<Self> {
+    fn from_sql(value: &str, column: &'static str) -> rusqlite::Result<Self> {
         match value {
             "ask" => Ok(Self::Ask),
             "allowed" => Ok(Self::Allowed),
@@ -1694,7 +1694,7 @@ fn write_authority_account_standing_tx(
     Ok(())
 }
 
-pub(super) fn row_to_authority_device_binding(
+fn row_to_authority_device_binding(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<AuthorityDeviceBinding> {
     Ok(AuthorityDeviceBinding {
@@ -1910,12 +1910,12 @@ pub(super) fn probe_authority_row_budget(store: &SqliteStore) -> Result<(), Stor
 }
 
 #[cfg(test)]
-pub(super) fn authority_byte_limit(store: &FedStore) -> u64 {
+fn authority_byte_limit(store: &FedStore) -> u64 {
     store.authority_byte_limit.load(Ordering::SeqCst)
 }
 
 #[cfg(not(test))]
-pub(super) fn authority_byte_limit(_store: &FedStore) -> u64 {
+fn authority_byte_limit(_store: &FedStore) -> u64 {
     MAX_AUTHORITY_BYTES
 }
 

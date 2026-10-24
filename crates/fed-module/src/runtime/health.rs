@@ -635,7 +635,7 @@ impl HealthState {
             .current()
     }
 
-    pub(super) fn identity_alerts(&self) -> std::sync::MutexGuard<'_, IdentityAlerts> {
+    fn identity_alerts(&self) -> std::sync::MutexGuard<'_, IdentityAlerts> {
         self.identity_alerts
             .lock()
             .unwrap_or_else(|p| p.into_inner())

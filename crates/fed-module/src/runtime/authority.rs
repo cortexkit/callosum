@@ -3,7 +3,7 @@ use super::*;
 impl RuntimeAuthorityAxis {
     /// Whether this axis admits: the tier admits and the axis has been
     /// refreshed since it was booted.
-    pub(super) fn usable(self) -> bool {
+    fn usable(self) -> bool {
         self.admits && self.fresh
     }
 }
@@ -22,7 +22,7 @@ impl RuntimeAuthorityAxis {
 
     // org plane deliberately unwired; boot read kept per owner ruling
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn status(self) -> AuthorityAxisStatus {
+    fn status(self) -> AuthorityAxisStatus {
         if !self.admits {
             AuthorityAxisStatus::Fenced
         } else if !self.fresh {

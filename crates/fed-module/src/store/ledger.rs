@@ -1344,7 +1344,7 @@ impl FedStore {
 }
 
 impl PrunedLedgerRows {
-    pub(super) fn merge(&mut self, other: Self) -> rusqlite::Result<()> {
+    fn merge(&mut self, other: Self) -> rusqlite::Result<()> {
         if let Some(high_seq) = other.high_seq {
             self.high_seq = Some(self.high_seq.map_or(high_seq, |high| high.max(high_seq)));
         }

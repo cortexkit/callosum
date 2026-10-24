@@ -9,7 +9,7 @@ impl CandidateSet {
             .await
             .expect("candidate refresh task panicked")
     }
-    pub(super) fn refresh(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
+    fn refresh(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
         Self::refresh_at(shared, peer, live_offers, unix_now_ms())
     }
 
@@ -1391,7 +1391,7 @@ impl ConnectionManager {
     /// True when this device is the lower-pubkey (preferred) initiator, which is
     /// the only side allowed to OPEN a relay pipe (design v2.1 §5.4). Direct
     /// public/LAN dialing is not gated by this — see `dial_permitted`.
-    pub(super) fn may_initiate_relay(&self, peer: &Peer) -> bool {
+    fn may_initiate_relay(&self, peer: &Peer) -> bool {
         lower_pubkey_initiates(self.runtime.shared.keypair.public(), peer.public_key)
     }
 
@@ -2301,7 +2301,7 @@ impl ConnectionManager {
             .await
     }
 
-    pub(super) async fn recovery_barrier(
+    async fn recovery_barrier(
         &self,
         peer_fp: &str,
         negotiated: &NegotiatedSession,

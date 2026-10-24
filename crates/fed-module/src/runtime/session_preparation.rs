@@ -1,7 +1,7 @@
 use super::*;
 
 impl SessionPreparation {
-    pub(super) fn peer(&self) -> &Peer {
+    fn peer(&self) -> &Peer {
         &self.peer
     }
 

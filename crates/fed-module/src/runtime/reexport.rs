@@ -927,7 +927,7 @@ impl ReexportHandler {
         }
     }
 
-    pub(super) async fn settle_terminal(
+    async fn settle_terminal(
         &self,
         effect: &EffectRef,
         terminal: &OutboundTerminal,

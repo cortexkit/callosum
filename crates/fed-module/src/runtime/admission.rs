@@ -27,7 +27,7 @@ impl std::fmt::Display for GateCloseReason {
 }
 
 impl OriginSendLogCapacity {
-    pub(super) fn new(reservation_bytes: u64, ready: bool) -> Self {
+    fn new(reservation_bytes: u64, ready: bool) -> Self {
         Self {
             recorded_body_bytes: 0,
             restarted_reservations: RestartedReservations::default(),
@@ -49,7 +49,7 @@ impl RestartedReservations {
         }
     }
 
-    pub(super) fn remove(&mut self, effect: &EffectRef) -> Option<u64> {
+    fn remove(&mut self, effect: &EffectRef) -> Option<u64> {
         let bytes = self.by_effect.remove(effect)?;
         self.total_bytes -= u128::from(bytes);
         #[cfg(test)]
@@ -70,7 +70,7 @@ impl RestartedReservations {
         self.by_effect.contains_key(effect)
     }
 
-    pub(super) fn total_bytes(&self) -> u128 {
+    fn total_bytes(&self) -> u128 {
         self.total_bytes
     }
 }
@@ -302,7 +302,7 @@ impl PeerAdmission {
         authority
     }
 
-    pub(super) fn new_for_peer_with_exposure(
+    fn new_for_peer_with_exposure(
         store: Arc<FedStore>,
         peer: PublicKey,
         health: Arc<HealthState>,
@@ -2896,7 +2896,7 @@ impl Drop for CompactionFence {
 
 /// Bytes an entry counts against origin send-log capacity: a disarmed guard
 /// no longer holds a reservation, whatever its stored byte count says.
-pub(super) fn counted_reservation_bytes(entry: &GuardEntry) -> u64 {
+fn counted_reservation_bytes(entry: &GuardEntry) -> u64 {
     if entry.state == MutationGuardState::Disarmed {
         0
     } else {
@@ -2919,7 +2919,7 @@ impl GuardTable {
         })
     }
 
-    pub(super) fn insert(&mut self, id: u64, entry: GuardEntry) {
+    fn insert(&mut self, id: u64, entry: GuardEntry) {
         self.remove(&id);
         self.live_reservation_bytes += u128::from(counted_reservation_bytes(&entry));
         if let Some(effect) = &entry.effect {
@@ -2929,7 +2929,7 @@ impl GuardTable {
         self.check_derived_views();
     }
 
-    pub(super) fn remove(&mut self, id: &u64) -> Option<GuardEntry> {
+    fn remove(&mut self, id: &u64) -> Option<GuardEntry> {
         let entry = self.entries.remove(id)?;
         self.live_reservation_bytes -= u128::from(counted_reservation_bytes(&entry));
         if let Some(effect) = &entry.effect {
@@ -2944,19 +2944,19 @@ impl GuardTable {
         Some(entry)
     }
 
-    pub(super) fn iter(&self) -> std::collections::btree_map::Iter<'_, u64, GuardEntry> {
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, u64, GuardEntry> {
         #[cfg(test)]
         self.full_scans.fetch_add(1, Ordering::Relaxed);
         self.entries.iter()
     }
 
-    pub(super) fn values(&self) -> std::collections::btree_map::Values<'_, u64, GuardEntry> {
+    fn values(&self) -> std::collections::btree_map::Values<'_, u64, GuardEntry> {
         #[cfg(test)]
         self.full_scans.fetch_add(1, Ordering::Relaxed);
         self.entries.values()
     }
 
-    pub(super) fn live_reservation_bytes(&self) -> u128 {
+    fn live_reservation_bytes(&self) -> u128 {
         self.live_reservation_bytes
     }
 
@@ -3552,7 +3552,7 @@ impl<'a> ProviderSetLease<'a> {
         self.restore();
     }
 
-    pub(super) fn restore(&mut self) {
+    fn restore(&mut self) {
         let Some(providers) = self.providers.take() else {
             return;
         };

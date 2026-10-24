@@ -2076,7 +2076,6 @@ mod health;
 use health::*;
 
 mod listener;
-#[cfg(test)]
 pub(crate) use listener::inspect_listener_stream;
 pub use listener::run_listener;
 #[cfg(test)]
@@ -2092,7 +2091,6 @@ use peer_link::*;
 
 mod peer_session;
 pub(crate) use peer_session::device_class_identity;
-#[cfg(test)]
 pub(crate) use peer_session::stamped_peer_harness;
 use peer_session::*;
 

@@ -300,11 +300,7 @@ impl FedStore {
         self.mint(&self.generation, "catalog_generation")
     }
 
-    pub(super) fn mint(
-        &self,
-        counter: &Mutex<CounterState>,
-        name: &str,
-    ) -> Result<u64, StoreError> {
+    fn mint(&self, counter: &Mutex<CounterState>, name: &str) -> Result<u64, StoreError> {
         let mut state = crate::lock_poison::lock(counter);
         if state.next > MAX_SAFE_INT {
             return Err(StoreError::Backend(format!(

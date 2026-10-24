@@ -159,7 +159,7 @@ impl PeerControlHandle {
     /// Terminal controls cannot be dropped after their synchronous admission
     /// barrier, because the manager must write the peer-visible reason before
     /// publishing the authority fence that stops the session driver.
-    pub(super) fn send_terminal(&self, command: PeerControl) {
+    fn send_terminal(&self, command: PeerControl) {
         match self.tx.try_send(command) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {

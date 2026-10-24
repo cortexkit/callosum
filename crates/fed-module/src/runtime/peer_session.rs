@@ -286,7 +286,7 @@ impl StartupEventQueue {
         Some(event)
     }
 
-    pub(super) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.events.clear();
         let retained_body_bytes = std::mem::take(&mut self.retained_body_bytes);
         self.aggregate.release(retained_body_bytes);
@@ -464,7 +464,7 @@ pub(super) fn peer_bind_identity(
         // admission cache. Calls never open SQLite to choose their identity.
         subc_protocol::BindIdentity::new(
             data_dir.clone(),
-            stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
+            super::stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
             peer.bind_identity.session.clone(),
         )
     })
@@ -811,7 +811,7 @@ impl PeerSession {
         close_reason
     }
 
-    pub(super) async fn enqueue_inline_forwarder_output(
+    async fn enqueue_inline_forwarder_output(
         &self,
         forwarder: &Forwarder<PeerDispatch>,
         outputs: &mut mpsc::Receiver<OutboundCallFrame>,
@@ -1574,7 +1574,7 @@ impl PeerSession {
             .await
     }
 
-    pub(super) async fn on_frame_inner(
+    async fn on_frame_inner(
         &self,
         catalog_credit: Option<CatalogCredit>,
         frame: FedFrame,

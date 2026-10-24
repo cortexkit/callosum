@@ -183,7 +183,7 @@ pub(super) async fn run_listener_with_pairing_limits(
             }
             let result = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
-                inspect_listener_stream(
+                super::inspect_listener_stream(
                     stream,
                     &keypair,
                     &all_pins,

@@ -1,7 +1,7 @@
 use super::*;
 
 impl RemovedProviderGuard {
-    pub(super) fn new(admission: Arc<PeerAdmission>, generation: u64) -> Self {
+    fn new(admission: Arc<PeerAdmission>, generation: u64) -> Self {
         Self {
             admission,
             generation,
@@ -9,7 +9,7 @@ impl RemovedProviderGuard {
         }
     }
 
-    pub(super) fn commit(mut self) {
+    fn commit(mut self) {
         self.armed = false;
     }
 }
@@ -24,7 +24,7 @@ impl Drop for RemovedProviderGuard {
 }
 
 impl ProviderRegistrationGuard {
-    pub(super) fn new(admission: Arc<PeerAdmission>, generation: u64) -> Self {
+    fn new(admission: Arc<PeerAdmission>, generation: u64) -> Self {
         Self {
             admission,
             generation,
@@ -37,11 +37,11 @@ impl ProviderRegistrationGuard {
         self.task_abort = Some(task.abort_handle());
     }
 
-    pub(super) fn commit(mut self) {
+    fn commit(mut self) {
         self.committed = true;
     }
 
-    pub(super) fn abandon_after_session_replacement(mut self) {
+    fn abandon_after_session_replacement(mut self) {
         if let Some(task_abort) = self.task_abort.take() {
             self.admission.freeze_provider(self.generation);
             self.admission.force_cancel_provider(self.generation);

@@ -8,7 +8,7 @@ impl WanReachabilityVerdict {
         }
     }
 
-    pub(super) fn from_sql(value: &str) -> rusqlite::Result<Self> {
+    fn from_sql(value: &str) -> rusqlite::Result<Self> {
         match value {
             "reachable" => Ok(Self::Reachable),
             "unreachable_from_probe_vantage" => Ok(Self::UnreachableFromProbeVantage),

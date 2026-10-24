@@ -2183,7 +2183,7 @@ fn upsert_supersession_tx(
 /// its address. The kind is spelled out here rather than taken from `Debug`,
 /// so renaming a Rust variant cannot change stored keys; the spellings match
 /// the lowercase wire names that migration v10 also used.
-pub(super) fn candidate_key(candidate: &Candidate) -> String {
+fn candidate_key(candidate: &Candidate) -> String {
     use fed_core::rdv::CandidateKind;
     let kind = match candidate.kind {
         CandidateKind::Lan => "lan",

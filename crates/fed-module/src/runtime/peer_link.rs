@@ -55,7 +55,7 @@ impl CarrierKind {
 }
 
 impl DormantDemandGate {
-    pub(super) fn new(deadline: Option<Instant>, capacity: usize) -> Self {
+    fn new(deadline: Option<Instant>, capacity: usize) -> Self {
         Self {
             deadline: StdMutex::new(deadline),
             permits: Arc::new(Semaphore::new(capacity)),
