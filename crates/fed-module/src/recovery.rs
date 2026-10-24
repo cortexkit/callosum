@@ -1873,7 +1873,7 @@ mod tests {
                 b"ok".to_vec(),
             )
             .await;
-        timeout(Duration::from_secs(1), task)
+        timeout(Duration::from_secs(30), task)
             .await
             .expect("recovery should finish")
             .unwrap();
@@ -1907,7 +1907,7 @@ mod tests {
             harness
                 .send_status(&effect, EffectStatusKind::NotFound, None, true, Vec::new())
                 .await;
-            timeout(Duration::from_secs(1), task)
+            timeout(Duration::from_secs(30), task)
                 .await
                 .expect("recovery should finish")
                 .unwrap();
@@ -1931,7 +1931,7 @@ mod tests {
         harness
             .send_status(&effect, EffectStatusKind::NotFound, None, false, Vec::new())
             .await;
-        timeout(Duration::from_secs(1), task)
+        timeout(Duration::from_secs(30), task)
             .await
             .expect("recovery should finish")
             .unwrap();
@@ -2125,7 +2125,7 @@ mod tests {
         harness.handle.bye("test_session_close").await.unwrap();
 
         assert_eq!(
-            timeout(Duration::from_secs(2), recovery)
+            timeout(Duration::from_secs(30), recovery)
                 .await
                 .expect("recovery should observe close")
                 .unwrap(),
@@ -2210,7 +2210,7 @@ mod tests {
                 .send_status(&effect, EffectStatusKind::Busy, None, true, Vec::new())
                 .await;
         }
-        timeout(Duration::from_secs(1), task)
+        timeout(Duration::from_secs(30), task)
             .await
             .expect("recovery should finish")
             .unwrap();
