@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_count_overflow_closes_clears_recovery_and_never_dispatches() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -72,7 +71,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_byte_overflow_closes_after_exact_quota_body() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -113,7 +111,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn startup_catalog_buffer_handoff_remains_session_byte_bounded() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -158,7 +155,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_recovery_result_bypasses_full_queue_then_calls_replay_fifo() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -243,7 +239,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn forwarder_output_channel_remains_bounded_at_64() {
         let (tx, mut rx) = forwarder_output_channel();
@@ -271,7 +266,6 @@
         assert_eq!(rx.try_recv().unwrap().effect.seq, 0);
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn startup_replay_over_capacity_delivers_every_refusal_in_order_and_activates() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -373,7 +367,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn active_call_drains_full_terminal_queue_before_inline_refusal() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -487,7 +480,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_bilateral_recoveries_complete_and_activate_both_sessions() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -616,7 +608,6 @@
         second.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_barrier_failure_flushes_elapsed_reachable_time() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -675,7 +666,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_ordinary_call_frames_remain_buffered_until_barrier_opens() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -711,7 +701,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn background_activation_buffers_calls_until_admission_opens() {
         for phase in 0..3 {
@@ -867,7 +856,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn startup_effect_status_requests_use_the_active_session_rate_limiter() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -963,7 +951,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_one_sided_recovery_still_completes_and_activates() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1027,7 +1014,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn startup_recovery_with_two_buffered_catalogs_completes_and_activates() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1109,7 +1095,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn startup_buffered_catalog_reacquires_credit_before_parse() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1180,7 +1165,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn apply_tombstone_returns_durable_disposition_when_control_channel_is_full() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1270,7 +1254,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     async fn run_peer_insert_tombstone_race(fail_append: bool) {
         let root = temp_dir("peer-insert-tombstone-race");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
@@ -1340,19 +1323,16 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn peer_insert_rechecks_transient_tombstone_after_failed_append() {
         run_peer_insert_tombstone_race(true).await;
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn peer_insert_rechecks_durable_tombstone_after_successful_append() {
         run_peer_insert_tombstone_race(false).await;
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn tombstone_append_failure_refuses_immediately_and_retry_persists_the_row() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1439,7 +1419,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn supersession_tombstone_for_retry_test(
         peer: PublicKey,
         enrollment_id: &str,
@@ -1457,7 +1436,6 @@
         }
     }
     #[cfg(test)]
-
     #[test]
     fn tombstone_retry_queue_coalesces_identical_records_and_releases_after_drain() {
         let root = temp_dir("tombstone-retry-queue-shape");
@@ -1512,7 +1490,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn queued_re_revocation_survives_reenrollment_and_restart() {
         let root = temp_dir("tombstone-retry-rerevocation");
@@ -1616,7 +1593,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn tombstone_retry_shutdown_releases_queued_ownership() {
         let root = temp_dir("tombstone-retry-shutdown");
@@ -1672,7 +1648,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn connection_manager_malformed_tombstone_summary_fails_closed() {
         let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
@@ -1692,7 +1667,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn transient_tombstones_reconcile_by_generation_not_pubkey_membership() {
         let root = temp_dir("transient-generation-accounting");
@@ -1716,7 +1690,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     fn accept_queue_router_for_test(
         tag: &str,
     ) -> (
@@ -1746,7 +1719,6 @@
         (root, store, peer_key, router, accepted_rx)
     }
     #[cfg(test)]
-
     async fn route_authenticated_connection_for_test(
         router: &AcceptRouter,
         peer_key: &DeviceKeypair,
@@ -1772,7 +1744,6 @@
         tokio::join!(accept, dial);
     }
     #[cfg(test)]
-
     #[test]
     fn accept_drop_log_decision_logs_once_per_interval_per_peer() {
         let peer = DeviceKeypair::generate().unwrap().public();
@@ -1805,12 +1776,11 @@
             "the interval restarts from the last logged drop"
         );
     }
-    #[cfg(test)]
-
     // Real time on purpose: these connections do real socket I/O, and a paused
     // tokio clock auto-advances while the runtime waits on it, which can make
     // the ten-second interval appear to pass between two immediate drops. The
     // interval itself is covered with exact instants in the test above.
+    #[cfg(test)]
     #[tokio::test]
     async fn full_accept_queue_warns_once_per_peer_and_reports_suppressed_drops() {
         crate::rdv_control::install_test_logger();

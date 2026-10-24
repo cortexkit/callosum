@@ -1,10 +1,9 @@
 
-    #[cfg(test)]
-
     /// The trust import skips its OWN lease when taking shared handles on
     /// co-located leases (the store open takes it exclusively). That skip
     /// keys on a copied filename derivation; this pins the copy to the file
     /// cortexkit-store actually creates.
+    #[cfg(test)]
     #[test]
     fn trust_store_lease_filename_matches_cortexkit_store() {
         let dir = temp_dir("lease-name");
@@ -32,22 +31,18 @@
     #[cfg(test)]
     use std::sync::{Arc, Barrier};
     #[cfg(test)]
-
     mod tombstone_append {
         include!("store_tombstone_tests.rs");
     }
     #[cfg(test)]
-
     mod trust_import_regressions {
         include!("store_trust_tests.rs");
     }
     #[cfg(test)]
-
     mod device_class_computer {
         include!("store_device_class_tests.rs");
     }
     #[cfg(test)]
-
     mod schema_indexes {
         include!("store_schema_index_tests.rs");
     }
@@ -72,7 +67,6 @@
         include!("store_typed_error_tests.rs");
     }
     #[cfg(test)]
-
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
             module_id: "callosum".to_string(),
@@ -84,7 +78,6 @@
         }
     }
     #[cfg(test)]
-
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "fed-store-{tag}-{}-{}",
@@ -98,7 +91,6 @@
         dir
     }
     #[cfg(test)]
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct StoredAuditRow {
         row_id: i64,
@@ -117,7 +109,6 @@
         hash_version: i64,
     }
     #[cfg(test)]
-
     fn stored_audit_rows(dir: &std::path::Path) -> Vec<StoredAuditRow> {
         let connection = rusqlite::Connection::open(dir.join("store.db")).unwrap();
         let mut statement = connection
@@ -152,7 +143,6 @@
             .unwrap()
     }
     #[cfg(test)]
-
     fn rdv_candidate(addr: &str, generation: u64, observed_at_ms: u64) -> Candidate {
         Candidate {
             kind: fed_core::rdv::CandidateKind::Public,
@@ -164,7 +154,6 @@
         }
     }
     #[cfg(test)]
-
     fn age_ledger_wall_clock(store: &FedStore, peer_fp: &str, effect: &EffectRef, age_ms: u64) {
         let old_ms = now_unix_ms().saturating_sub(age_ms) as i64;
         store
@@ -186,7 +175,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     fn closed_retention(
         store: Arc<FedStore>,
         peer_fp: &str,
@@ -205,7 +193,6 @@
         )
     }
     #[cfg(test)]
-
     #[test]
     fn incarnation_persists_across_reopen_and_changes_on_recreate() {
         let dir = temp_dir("incarnation");
@@ -236,7 +223,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn seq_is_monotonic_within_a_run() {
         let dir = temp_dir("seq-mono");
@@ -253,12 +239,11 @@
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
-    #[cfg(test)]
-
     /// The crash-safety property (fed-wire §8.2 block reservation): a restart
     /// that loses in-memory counter state must never re-mint a seq. Dropping
     /// the store mid-block IS the crash simulation — the in-memory `next` is
     /// lost while the durable reservation survives.
+    #[cfg(test)]
     #[test]
     fn seq_never_regresses_across_a_mid_block_crash() {
         let dir = temp_dir("seq-crash");
@@ -283,7 +268,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn catalog_generation_survives_restart_independently_of_seq() {
         let dir = temp_dir("generation");
@@ -306,7 +290,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn counters_stop_at_the_fed_wire_safe_integer_ceiling() {
         let dir = temp_dir("counter-safe-int");
@@ -341,7 +324,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_batch_matches_sequential_chain_and_commits_once() {
         let batch_dir = temp_dir("audit-batch");
@@ -401,7 +383,6 @@
         std::fs::remove_dir_all(sequential_dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_chain_appends_and_verifies() {
         let dir = temp_dir("audit");
@@ -433,7 +414,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_prune_preserves_evidence_of_corrupt_prefix() {
         let dir = temp_dir("audit-corrupt-prefix");
@@ -465,7 +445,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_prune_refuses_out_of_band_deletion() {
         let dir = temp_dir("audit-deleted-prefix");
@@ -492,7 +471,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     #[ignore = "measures actual local audit verification cost on 400k rows"]
     fn measure_audit_verification_cost() {
@@ -524,11 +502,10 @@
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
-    #[cfg(test)]
-
     /// Non-vacuous tamper check: mutate a middle row directly in sqlite and
     /// assert the verifier pinpoints it — a verifier that never fails would
     /// pass the intact-chain test too.
+    #[cfg(test)]
     #[test]
     fn audit_chain_detects_tampering() {
         let dir = temp_dir("audit-tamper");
@@ -570,7 +547,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_checkpoint_verifies_retained_suffix_and_rejects_corrupt_seal() {
         let dir = temp_dir("audit-checkpoint-verify");
@@ -645,7 +621,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_checkpoint_anchors_partial_and_full_prune_appends() {
         let dir = temp_dir("audit-checkpoint-append");
@@ -775,7 +750,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_chain_reports_empty_without_checkpoint_and_checkpoint_only() {
         let dir = temp_dir("audit-checkpoint-empty");
@@ -823,7 +797,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_chain_distinguishes_null_from_empty_outcome() {
         let dir = temp_dir("audit-null-outcome");
@@ -857,12 +830,11 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// A binary rolled back behind the store's schema must refuse to open it.
     /// The migrator itself skips unknown versions and returns Ok, so without
     /// this check a rollback would serve a schema it cannot query; the refusal
     /// names both versions so the repair (a newer binary) is unambiguous.
+    #[cfg(test)]
     #[test]
     fn open_refuses_a_store_whose_schema_is_ahead_of_the_binary() {
         let dir = temp_dir("store-ahead-refusal");
@@ -909,7 +881,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_hash_migration_keeps_legacy_rows_verifiable() {
         // This frozen v1 hash is the regression anchor for the legacy encoding.
@@ -967,7 +938,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_hash_v2_encoding_remains_frozen() {
         const V2_ROW_HASH: &str =
@@ -990,7 +960,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn audit_hash_chain_accepts_mixed_hash_versions() {
         let dir = temp_dir("audit-mixed-hash-versions");
@@ -1010,7 +979,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_hash_v2_rejects_detail_added_after_hashing() {
         let dir = temp_dir("audit-v2-forged-detail");
@@ -1037,7 +1005,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_hash_v3_allows_detail() {
         let dir = temp_dir("audit-v3-detail");
@@ -1052,7 +1019,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_hash_v2_without_detail_remains_verifiable() {
         let dir = temp_dir("audit-v2-no-detail");
@@ -1065,7 +1031,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_hash_v3_distinguishes_absent_and_empty_detail() {
         let dir = temp_dir("audit-detail-null-empty");
@@ -1091,7 +1056,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn pruned_mixed_audit_hash_versions_verify_from_the_seal() {
         let dir = temp_dir("audit-pruned-mixed-hash-versions");
@@ -1119,7 +1083,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn recorded_sentinel_queries_return_only_existence_and_highest_identity() {
         const LEGACY_FULL_ROW_QUERY: &str =
@@ -1283,7 +1246,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn epoch_poison_survives_reopen_and_does_not_poison_a_fresh_epoch() {
         let dir = temp_dir("epoch-poison-reopen");
@@ -1305,7 +1267,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_settlement_preserves_the_first_terminal_winner() {
         let dir = temp_dir("send-log-transitions");
@@ -1349,7 +1310,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_intent_survives_reopen() {
         let dir = temp_dir("send-log-reopen");
@@ -1383,7 +1343,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_unsettled_returns_only_intent_and_sent() {
         let dir = temp_dir("send-log-unsettled");
@@ -1449,7 +1408,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_capacity_snapshot_uses_recorded_body_index() {
         let dir = temp_dir("send-log-capacity-plan");
@@ -1485,7 +1443,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_capacity_snapshot_sums_only_present_recorded_bodies() {
         let dir = temp_dir("send-log-capacity-value");
@@ -1560,7 +1517,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_recovery_states_are_terminal_for_peer_watermarks() {
         let dir = temp_dir("send-log-recovery-state-watermark");
@@ -1629,7 +1585,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_watermark_ignores_gaps_for_other_peers() {
         let dir = temp_dir("send-log-watermark");
@@ -1673,7 +1628,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn watermark_uses_indexed_predecessor_of_first_unsettled_row() {
         let dir = temp_dir("send-log-watermark-predecessor");
@@ -1748,7 +1702,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_epoch_persists_across_reopen_and_changes_on_recreate() {
         let dir = temp_dir("ledger-epoch");
@@ -1777,7 +1730,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_lookup_moves_recorded_body_and_preserves_fallthrough_semantics() {
         let dir = temp_dir("ledger-lookup-owned-row");

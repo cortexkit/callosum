@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     fn insert_unsettled_effect(harness: &Harness, seq: u64) -> EffectRef {
         let effect = EffectRef {
             incarnation: harness.store.incarnation().to_string(),
@@ -20,7 +19,6 @@
         effect
     }
     #[cfg(test)]
-
     fn spawn_test_reconciliation(
         store: Arc<FedStore>,
         peer_fp: String,
@@ -48,7 +46,6 @@
         })
     }
     #[cfg(test)]
-
     fn spawn_status_result_pump(
         mut events: mpsc::Receiver<SessionEvent>,
         pending: PendingStatusQueries,
@@ -83,7 +80,6 @@
         })
     }
     #[cfg(test)]
-
     async fn send_not_found_status(
         harness: &mut Harness,
         effect: &EffectRef,
@@ -92,7 +88,6 @@
         send_not_found_status_at_epoch(harness, effect, "peer-ledger-epoch", ledger_complete).await;
     }
     #[cfg(test)]
-
     async fn send_not_found_status_at_epoch(
         harness: &mut Harness,
         effect: &EffectRef,
@@ -116,7 +111,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn profile_drift_is_degraded_not_failing() {
         let root =
@@ -159,7 +153,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn dormant_health_is_degraded_not_failing() {
         let health = HealthState::default();
@@ -171,7 +164,6 @@
         assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
     }
     #[cfg(test)]
-
     #[test]
     fn cannot_enumerate_candidate_publication_is_degraded_not_ok() {
         let health = HealthState::default();
@@ -185,7 +177,6 @@
         assert_eq!(health.status(), (false, true));
     }
     #[cfg(test)]
-
     #[test]
     fn unreachable_and_never_worked_loss_are_informational_but_reachable_loss_is_degraded() {
         let health = HealthState::default();
@@ -224,7 +215,6 @@
         assert_eq!(health.status(), (false, true));
     }
     #[cfg(test)]
-
     #[test]
     fn candidate_publication_recovery_restores_prior_status() {
         let health = HealthState::default();
@@ -238,7 +228,6 @@
         assert_eq!(health.status(), prior_status);
     }
     #[cfg(test)]
-
     #[test]
     fn healthy_candidate_publication_and_rendezvous_are_ok() {
         let health = HealthState::default();
@@ -250,7 +239,6 @@
         assert_eq!(health.status(), (false, false));
     }
     #[cfg(test)]
-
     #[test]
     fn health_snapshot_distinguishes_rendezvous_and_candidate_publication() {
         let health = HealthState::default();
@@ -262,7 +250,6 @@
         assert_eq!(snapshot["candidate_publication"], "cannot_enumerate");
     }
     #[cfg(test)]
-
     #[test]
     fn idle_listener_awaiting_dial_is_ok_not_failing() {
         // An accept-only peer (e.g. a phone that dials in) parks in
@@ -285,7 +272,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn unpaired_discovered_peer_is_neutral_when_alone() {
         let health = HealthState::default();
@@ -302,7 +288,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn established_and_unpaired_discovered_peers_are_ok() {
         let health = HealthState::default();
@@ -316,7 +301,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn roster_suspended_paired_peer_still_degrades_health() {
         let suspended = RosterEntry {
@@ -345,7 +329,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn only_discovered_pending_or_missing_roster_is_unpaired() {
         let pending = RosterEntry::local(LocalTrust::Pending, 1);
@@ -373,7 +356,6 @@
         ));
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn discovered_unpaired_membership_is_neutral_but_suspension_is_refused() {
         let (root, shared) = catalog_test_shared("unpaired-membership-health", Vec::new());
@@ -416,8 +398,6 @@
 
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     /// A configured peer must appear in the health map from the moment its
     /// runtime is DECLARED, not from its first report.
     ///
@@ -430,6 +410,7 @@
     /// peer whose runtime had not reached it was absent from the map and
     /// `status()` aggregated over whoever had reported: a vacuous universal,
     /// "all peers are fine" computed over the peers that showed up.
+    #[cfg(test)]
     #[tokio::test]
     async fn health_enumerates_declared_peers_not_reporting_ones() {
         let (root, shared) = catalog_test_shared("health-declared", Vec::new());
@@ -467,7 +448,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn awaiting_dial_plus_established_is_ok() {
         // A working tunnel plus a parked listener is a fully healthy module: the
@@ -480,7 +460,6 @@
         assert_eq!(health.status(), (false, false));
     }
     #[cfg(test)]
-
     #[test]
     fn closed_peer_still_fails_when_alone() {
         // A genuine tunnel failure with no working tunnel is still Failing: the
@@ -490,7 +469,6 @@
         assert_eq!(health.status(), (true, true));
     }
     #[cfg(test)]
-
     #[test]
     fn closed_plus_awaiting_dial_is_still_failing() {
         // A closed peer alongside a parked listener is STILL Failing, not
@@ -507,7 +485,6 @@
         assert_eq!(health.status(), (true, true));
     }
     #[cfg(test)]
-
     #[test]
     fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
         let health = Arc::new(HealthState::default());
@@ -535,7 +512,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_capacity_health_is_informational_and_warns_only_for_defined_conditions() {
         let health = HealthState::default();
@@ -567,7 +543,6 @@
         assert_eq!(health.status(), (false, false));
     }
     #[cfg(test)]
-
     #[test]
     fn body_cap_above_quota_warns_without_closing_health_gate() {
         let health = HealthState::default();
@@ -585,7 +560,6 @@
         assert_eq!(health.status(), (false, false));
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sentinel_poison_immediately_fences_live_authority_and_health() {
         let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
@@ -652,7 +626,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn health_snapshot_tracks_active_carrier_only() {
         let health = HealthState::default();
@@ -670,7 +643,6 @@
         assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn r1_dormant_close_retains_mutating_intent_for_recovery() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -721,7 +693,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn non_dormant_reconnect_recovery_is_synchronous_after_first_session() {
         assert_eq!(
@@ -776,7 +747,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn reconnect_classification_skips_the_redundant_sentinel_existence_read() {
         let (root, shared) = catalog_test_shared("reconnect-sentinel-skip", Vec::new());
@@ -830,7 +800,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     async fn first_clean_activation_fixture() -> (
         PathBuf,
         Arc<FedStore>,
@@ -947,7 +916,6 @@
         (root, store, manager, prepared, peer_wire, health)
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn devices_read_roster_trust_and_live_health_have_one_source() {
         let (root, _store, manager, _prepared, _wire, health) =
@@ -1080,7 +1048,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn devices_read_profiles_follow_successful_live_reload_without_restart() {
         let (root, _store, manager, _prepared, _wire, health) =
@@ -1143,7 +1110,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn devices_read_last_seen_is_wired_to_the_authenticated_driver() {
         let (root, _store, mut manager, prepared, mut wire, health) =
@@ -1186,7 +1152,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_clean_activation_does_not_reconcile_a_live_armed_intent() {
         let (root, store, mut manager, prepared, mut peer_wire, health) =
@@ -1277,14 +1242,13 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     // This unit test drives reconcile_peer directly: it proves that recovery
     // emits an effect_status query for an unsettled row and settles from
     // the answer. It does NOT prove that PeerSession::run holds catalog/call
     // traffic behind the SynchronousReconnect startup barrier; that ordering
     // path needs Shared plus a live daemon and is covered by the
     // integration-level settle-on-reconnect test suite.
+    #[cfg(test)]
     #[tokio::test]
     async fn peer_session_close_event_cancels_pending_status_query() {
         async fn assert_close_cancels(startup: bool) {
@@ -1335,7 +1299,6 @@
         assert_close_cancels(false).await;
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn reconcile_peer_emits_effect_status_query_for_unsettled_rows() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1378,8 +1341,6 @@
         pump.abort();
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // R2 (double-reconnect racing recovery must not double-run reconcile).
     // Unit-reachable proof is STRUCTURAL: recovery_barrier holds the per-peer
     // recovery_lock across reconcile_peer, so a second concurrent barrier for
@@ -1388,6 +1349,7 @@
     // that can re-emit a 4000 close — E/H-tier, exercised for real by the H
     // idle-teardown-mid-effect drill. Here we assert the ordering invariant the
     // lock guarantees: the lock is taken BEFORE reconciliation begins.
+    #[cfg(test)]
     #[tokio::test]
     async fn r2_recovery_barrier_takes_lock_before_reconcile() {
         let lock = Arc::new(Mutex::new(()));
@@ -1409,8 +1371,6 @@
             .unwrap();
         contender.await.unwrap();
     }
-    #[cfg(test)]
-
     // R3 (grace-expiry racing a successful reconnect resolves to ONE outcome).
     // The real transition owner is ConnectionManager::run_dormant_turn, whose
     // single tokio::select! makes the race structurally single-owner — but it is
@@ -1420,6 +1380,7 @@
     // never a half-installed slot. The EXHAUSTIVE post-transition proof over ALL
     // dimensions (slot + retained providers + reconnect timer) against a real
     // relay 4000 is a named H-drill acceptance item (see .cortexkit/internal-docs/designs/phase-3-plan.md H).
+    #[cfg(test)]
     #[tokio::test]
     async fn r3_dormant_resolution_has_single_visible_slot_outcome() {
         for promote_wins in [true, false] {
@@ -1459,7 +1420,6 @@
         }
     }
     #[cfg(test)]
-
     struct RelayManagerFixture {
         root: PathBuf,
         shared: Arc<Shared>,
@@ -1469,7 +1429,6 @@
         control_tx: mpsc::Sender<PeerControl>,
     }
     #[cfg(test)]
-
     fn dormant_relay_test_manager(label: &str) -> RelayManagerFixture {
         let (root, shared) = catalog_test_shared(label, Vec::new());
         let peer_key = DeviceKeypair::generate().unwrap();
@@ -1502,7 +1461,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accepted_hello_logs_remote_peer_address() {
         let mut fixture = dormant_relay_test_manager("hello-remote-endpoint");
@@ -1595,7 +1553,6 @@
         std::fs::remove_dir_all(fixture.root).ok();
     }
     #[cfg(test)]
-
     fn dormant_relay_state(manager: &ConnectionManager, deadline: Instant) -> DormantPeerState {
         manager.runtime.shared.health.set_dormant_for_peer(
             manager.peer().public_key,
@@ -1610,7 +1567,6 @@
         }
     }
     #[cfg(test)]
-
     fn dormant_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
         RelayGrantTicket::received_now(
             "test-account".to_string(),
@@ -1630,7 +1586,6 @@
         )
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn relay_receipt_wait_does_not_block_async_heartbeat() {
         let (root, shared) = catalog_test_shared("relay-receipt-progress", Vec::new());
@@ -1665,7 +1620,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn relay_attempt_stamp_write_failure_does_not_fail_dial() {
         let root = temp_dir("relay-attempt-stamp-failure");
@@ -1731,7 +1685,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     fn peer_link_is(link: &PeerLink, expected: &str) -> bool {
         matches!(
             (
@@ -1748,7 +1701,6 @@
         )
     }
     #[cfg(test)]
-
     async fn relay_target_raw_connection(
         manager: &ConnectionManager,
         peer_key: DeviceKeypair,
@@ -1787,7 +1739,6 @@
         )
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn shutdown_interrupts_inflight_relay_redemption() {
         for backoff in [false, true] {
@@ -1840,7 +1791,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inbound_during_dial_control_relay_wait_is_served() {
         let RelayManagerFixture {

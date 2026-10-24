@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn wan_reachability_verdict_round_trip_preserves_distinct_columns() {
         let dir = temp_dir("wan-reachability-verdict-round-trip");
@@ -42,7 +41,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authority_store_refuses_an_over_limit_boot_population_without_truncating() {
         let (dir, raw_store) = v26_schema_store("authority-boot-row-bound");

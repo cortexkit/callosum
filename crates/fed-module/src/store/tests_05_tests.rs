@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn typed_refusal_rolls_back_orphan_drain_and_retains_queue() {
         let dir = temp_dir("typed-refusal-orphan-drain");
@@ -68,7 +67,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn typed_admission_faults_rollback_row_counter_and_committed_bit() {
         let dir = temp_dir("typed-admission-faults");
@@ -109,12 +107,11 @@
         }
         std::fs::remove_dir_all(&dir).ok();
     }
-    #[cfg(test)]
-
     /// Every production function in `production` that forces
     /// `Local(Verified)`, by name, sorted and de-duplicated. The schema's CHECK
     /// list, comments and functions gated by their own `#[cfg(test)]` are
     /// skipped.
+    #[cfg(test)]
     fn verified_trust_mint_sites(production: &str) -> Vec<String> {
         let code = crate::source_scan::code(production);
         let uncommented = crate::source_scan::without_comments(production);
@@ -165,7 +162,6 @@
         sites.sort();
         sites
     }
-    #[cfg(test)]
     /// Enumerate every place that FORCES `Local(Verified)` -- writes it
     /// regardless of what the caller supplied -- and assert the set is closed.
     ///
@@ -180,6 +176,7 @@
     /// TO BE PAPERED OVER BY EXTENDING THE LIST: it means a new way to mint
     /// trust exists, and the question to answer before touching this test is
     /// what stops it from running without a live pairing window.
+    #[cfg(test)]
     #[test]
     fn every_verified_trust_mint_is_enumerated() {
         // Planted control, checked before the real file: the scanner must find
@@ -228,7 +225,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn attested_lower_generation_releases_serving_quota() {
         let dir = temp_dir("t4-quota-release");
@@ -285,7 +281,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn equal_generation_keeps_serving_quota_charged() {
         let dir = temp_dir("t4-equal-generation");
@@ -331,7 +326,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn unmapped_incarnation_keeps_serving_quota_charged() {
         let dir = temp_dir("t4-unmapped-incarnation");
@@ -375,7 +369,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn exempted_incarnation_replays_recorded_outcome_byte_for_byte() {
         let dir = temp_dir("t4-exempted-dedup");
@@ -426,7 +419,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn incarnation_generation_mapping_is_first_admission_wins() {
         let dir = temp_dir("t4-first-generation");
@@ -450,7 +442,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn supersession_read_error_keeps_serving_quota_charged() {
         let dir = temp_dir("t4-supersession-read-error");
@@ -501,9 +492,8 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// The aggregate SQL scans that appear in `ledger_admit_typed`'s source.
+    #[cfg(test)]
     fn aggregate_scans_in_typed_admission(source: &str) -> Vec<&'static str> {
         let code = crate::source_scan::code(source);
         let source = crate::source_scan::without_comments(source);
@@ -519,7 +509,6 @@
             .collect()
     }
     #[cfg(test)]
-
     #[test]
     fn typed_admission_source_has_no_aggregate_scan() {
         // Planted control, checked before the real file: an empty result is
@@ -536,7 +525,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn second_live_writer_is_rejected_by_the_lease() {
         let dir = temp_dir("lease");
@@ -549,8 +537,6 @@
         );
         std::fs::remove_dir_all(&dir).ok();
     }
-    #[cfg(test)]
-
     // Per-commit fsync-cost diagnostic for the serving ledger path. Measures the
     // real cost of each durable commit the serving mutating path takes, under the
     // store's actual WAL + synchronous=FULL config, by driving the real production
@@ -563,6 +549,7 @@
     // macOS number for the previous six-commit path (~0.6ms) would falsely say
     // "the ledger is free"; the Linux number (~8.8ms p50 / 11.6ms p90) matches the
     // observed ~9-11ms mutating premium over pure reads. Measure where the code runs.
+    #[cfg(test)]
     #[test]
     #[ignore]
     fn measure_commit_fsync_cost() {
@@ -776,7 +763,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn pairing_a_peer_that_holds_an_org_grant_clears_its_org_columns() {
         let dir = temp_dir("pairing-clears-org-columns");
@@ -840,7 +826,6 @@
         assert_eq!(granted.grant_ref, None);
     }
     #[cfg(test)]
-
     #[test]
     fn roster_retry_cas_requires_exact_predecessor_and_carries_exposure() {
         let dir = temp_dir("roster-retry-cas");
@@ -928,7 +913,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_resync_bulk_transitions_are_atomic_single_commit_and_idempotent() {
         let dir = temp_dir("roster-resync-bulk");
@@ -1101,7 +1085,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_entries_round_trip_and_versions_are_monotone() {
         let dir = temp_dir("roster-round-trip");
@@ -1124,7 +1107,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn profile_verified_migration_is_idempotent_and_only_mints_true_rows() {
         let dir = temp_dir("roster-profile-migration");
@@ -1147,7 +1129,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     fn intent_effect(store: &FedStore, seq: u64) -> EffectRef {
         let effect = EffectRef {
             incarnation: store.incarnation().to_string(),
@@ -1166,7 +1147,6 @@
         effect
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_settle_records_blake3_digest_and_is_idempotent_on_same_body() {
         let dir = temp_dir("send-log-digest-idempotent");
@@ -1199,7 +1179,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_settle_lazy_backfills_null_digest_and_persists() {
         let dir = temp_dir("send-log-digest-backfill");
@@ -1240,7 +1219,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_settle_refuses_compacted_row_with_bad_digest() {
         let dir = temp_dir("send-log-digest-fail-closed");
@@ -1296,7 +1274,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_settle_accepts_compacted_row_with_matching_digest() {
         let dir = temp_dir("send-log-digest-compacted-ok");
@@ -1332,7 +1309,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_epoch_discovery_plan_is_an_explicit_indexed_skip_scan() {
         const OLD_DISTINCT_QUERY: &str = "SELECT DISTINCT peer_ledger_epoch FROM send_log
@@ -1448,7 +1424,6 @@
         std::fs::remove_dir_all(legacy_dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_epoch_discovery_vm_steps_scale_with_epochs_not_body_rows() {
         const OLD_DISTINCT_QUERY: &str = "SELECT DISTINCT peer_ledger_epoch FROM send_log
@@ -1605,7 +1580,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_candidate_selection_uses_ordered_eligibility_index() {
         let dir = temp_dir("send-log-compaction-candidate-plan");
@@ -1639,7 +1613,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_candidate_steps_do_not_scale_with_compacted_history() {
         let dir = temp_dir("send-log-compaction-candidate-scaling");
@@ -1715,7 +1688,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_compaction_nulls_bounded_old_bodies_and_preserves_row_identity() {
         let dir = temp_dir("send-log-compaction");
@@ -1805,7 +1777,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_compaction_reads_only_legacy_bodies_and_accounts_metadata_lengths() {
         let dir = temp_dir("send-log-compaction-metadata-only");

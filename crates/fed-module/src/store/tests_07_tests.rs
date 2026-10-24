@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn audit_len_is_zero_for_empty_table_before_and_after_full_prune() {
         let dir = temp_dir("audit-len-empty");
@@ -28,13 +27,12 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// T2 (bounded batch): 5×batch_rows age-eligible rows -> each call deletes
     /// exactly batch_rows, the seal advances monotonically, the chain is Intact
     /// after every batch, and target_exhausted flips true only on the last.
     /// Mutation anchor: a `DELETE WHERE row_id <= K_target` (the unbounded bug)
     /// would delete everything on the first call.
+    #[cfg(test)]
     #[test]
     fn audit_prune_batch_is_bounded_and_advances_the_seal() {
         let dir = temp_dir("audit-prune-bounded");
@@ -93,13 +91,12 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// T3 (crash-atomicity): arm the fault between DELETE and UPSERT -> the
     /// transaction rolls back, so all rows stay intact, the checkpoint is
     /// unchanged, and the chain is still Intact.
     /// Mutation anchor: moving the UPSERT out of the transaction would orphan
     /// the delete (rows gone, seal stale) -> BrokenAt.
+    #[cfg(test)]
     #[test]
     fn audit_prune_batch_crash_between_delete_and_upsert_rolls_back() {
         let dir = temp_dir("audit-prune-crash");
@@ -130,13 +127,12 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// T6 (out-of-order ts): a later row_id with an OLDER ts, and an earlier
     /// row_id inside the retention window. Age pruning must never delete the
     /// within-window row; it over-retains the newer-positioned older-ts row.
     /// Mutation anchor: r1's `max(row_id where ts<cutoff)` rule would delete
     /// the within-window row.
+    #[cfg(test)]
     #[test]
     fn audit_prune_age_never_deletes_a_within_window_row() {
         let dir = temp_dir("audit-prune-out-of-order-ts");
@@ -164,14 +160,13 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// A mutating call writes TWO rows (pre-dispatch `allowed`, then `settled`)
     /// while pruning deletes a pair-unaware row_id prefix, so an age boundary
     /// can land strictly between the halves of one call. That split must be
     /// safe: the settled half survives with the chain verifiable from the seal.
     /// No production reader assumes the pair is co-retained; this test is the
     /// fence that keeps the split HONEST rather than preventing it.
+    #[cfg(test)]
     #[test]
     fn audit_prune_boundary_may_split_a_mutating_pair_and_the_chain_stays_honest() {
         let dir = temp_dir("audit-prune-split-pair");
@@ -208,11 +203,10 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// T9 (large backlog): a big pre-existing chain drains to exhaustion across
     /// repeated bounded batches, every batch <= batch_rows, no single giant
     /// DELETE.
+    #[cfg(test)]
     #[test]
     fn audit_prune_drains_a_large_backlog_in_bounded_batches() {
         let dir = temp_dir("audit-prune-large-backlog");
@@ -248,13 +242,12 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// T10 (gappy row_ids): a prior prune left a gap before the earliest
     /// within-window row. K_age must be the greatest EXISTING row below the
     /// gap, and its row_hash read must always find a row.
     /// Mutation anchor: a `MIN(row_id)-1` rule would name the hole and the
     /// row_hash read would find nothing.
+    #[cfg(test)]
     #[test]
     fn audit_prune_age_boundary_picks_an_existing_row_below_a_gap() {
         let dir = temp_dir("audit-prune-gappy-ids");
@@ -288,11 +281,10 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// T12 (cap into window): max_rows below the within-window count -> cap
     /// pressure prunes within-window rows, the seal advances, and the chain is
     /// Intact. Storage-safety wins over holding the age window.
+    #[cfg(test)]
     #[test]
     fn audit_prune_cap_pressure_prunes_into_the_age_window() {
         let dir = temp_dir("audit-prune-cap-into-window");
@@ -321,13 +313,12 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// T14 (age bounded, cap untripped): cap NOT tripped, a large age prefix ->
     /// every transaction <= batch_rows, repeated calls exhaust the prefix, and
     /// the chain is Intact throughout with intermediate seals on real rows.
     /// This is the r4 blocker regression: feeding K_target directly into one
     /// DELETE would delete the whole age prefix in one transaction.
+    #[cfg(test)]
     #[test]
     fn audit_prune_age_backlog_drains_in_bounded_batches_with_cap_untripped() {
         let dir = temp_dir("audit-prune-age-bounded");
@@ -370,10 +361,9 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Monotonic-seal guard: a checkpoint already sealed at or past the computed
     /// K_batch makes the batch a stale duplicate -> no-op, nothing deleted.
+    #[cfg(test)]
     #[test]
     fn audit_prune_skips_a_stale_duplicate_batch_past_the_seal() {
         let dir = temp_dir("audit-prune-monotonic-seal");
@@ -404,11 +394,10 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Full prune + append chains from the seal: age target covers everything ->
     /// drain to CheckpointOnly, then append_audit chains from the seal (Slice-1
     /// behavior stays green).
+    #[cfg(test)]
     #[test]
     fn audit_prune_full_then_append_chains_from_the_seal() {
         let dir = temp_dir("audit-prune-full-then-append");
@@ -438,10 +427,9 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// NULL-tolerant max: age-only (cap none) and cap-only (age none) each prune
     /// correctly. With only one target present, K_target selects the non-NULL.
+    #[cfg(test)]
     #[test]
     fn audit_prune_null_tolerant_max_handles_age_only_and_cap_only() {
         // Age-only: all rows old, cap not tripped -> K_age set, K_cap None.
@@ -474,10 +462,9 @@
         }
         std::fs::remove_dir_all(cap_dir).ok();
     }
-    #[cfg(test)]
-
     /// fed_audit_age_prefix_remains: the self-reschedule predicate reports an
     /// age-eligible prefix while one exists and false once the prefix is drained.
+    #[cfg(test)]
     #[test]
     fn audit_age_prefix_remains_predicate_tracks_the_age_prefix() {
         let dir = temp_dir("audit-prune-age-prefix-remains");
@@ -517,11 +504,10 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// A zero batch_rows is rejected loudly rather than no-op'ing forever. In
     /// debug builds the debug_assert panics; in release the validated Err
     /// fires. Both paths reject the bad input.
+    #[cfg(test)]
     #[test]
     fn audit_prune_batch_rejects_zero_batch_rows() {
         let dir = temp_dir("audit-prune-zero-batch");
@@ -543,7 +529,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     fn audit_event(seq: u64, ts: u64) -> AuditEvent {
         AuditEvent {
             ts_unix_ms: ts,
@@ -559,12 +544,10 @@
         }
     }
     #[cfg(test)]
-
     fn legacy_test_peer() -> PublicKey {
         DeviceKeypair::generate().unwrap().public()
     }
     #[cfg(test)]
-
     fn legacy_org_grant(
         membership: OrgMembership,
         org: Option<&str>,
@@ -588,7 +571,6 @@
         }
     }
     #[cfg(test)]
-
     fn migratable_legacy_org_grant() -> RosterEntry {
         legacy_org_grant(
             OrgMembership::Suspended,
@@ -600,7 +582,6 @@
         )
     }
     #[cfg(test)]
-
     fn assert_classifier_refusal_with_control(entry: RosterEntry, reason: LegacyOrgGrantBlock) {
         assert_eq!(
             classify_legacy_orggrant(&migratable_legacy_org_grant()),
@@ -615,7 +596,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_admits_only_the_migratable_shape() {
         assert_eq!(
@@ -652,7 +632,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_member_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -668,7 +647,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_missing_org_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -684,7 +662,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_missing_account_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -700,7 +677,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_missing_epoch_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -716,7 +692,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_missing_grant_ref_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -732,7 +707,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_foreign_grant_ref_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -748,7 +722,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_invalid_identity_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -764,7 +737,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_invalid_account_with_a_restrictive_control() {
         assert_classifier_refusal_with_control(
@@ -780,7 +752,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_orggrant_classifier_blocks_out_of_range_epoch_with_a_restrictive_control() {
         let epoch = MAX_SAFE_INT + 1;
@@ -797,7 +768,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn migration_blocks_an_out_of_range_device_epoch_with_a_restrictive_control() {
         let (control_dir, control_store) = authority_store("authority-legacy-device-control");
@@ -841,7 +811,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn migration_merges_consistent_rows_and_fails_conflicting_ones() {
         let (dir, store) = authority_store("authority-legacy-merge");
@@ -967,9 +936,8 @@
         drop(conflict_store);
         std::fs::remove_dir_all(conflict_dir).ok();
     }
-    #[cfg(test)]
-
     /// See `F12-RETENTION-ANCHORS` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    #[cfg(test)]
     #[test]
     fn retention_anchors_hold_for_every_severity() {
         let (dir, store) = authority_store("authority-legacy-retention-anchors");
@@ -1027,10 +995,9 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// F12-CLASS-RETENTION: positive controls prove each reclaimable class is
     /// swept; negative controls prove each permanent class remains.
+    #[cfg(test)]
     #[test]
     fn authority_retention_sweep_covers_every_class() {
         let (dir, store) = authority_store("authority-retention-sweep-classes");
@@ -1181,7 +1148,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authority_retention_sweep_retains_on_clock_rollback() {
         let (dir, store) = authority_store("authority-retention-clock-rollback");
@@ -1236,9 +1202,8 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// The deadline is a consistency field, not the permanent-row marker.
+    #[cfg(test)]
     #[test]
     fn retention_disposition_reads_severity_not_null() {
         let (dir, store) = authority_store("authority-retention-corruption");
@@ -1283,10 +1248,9 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// F12-GC-SAFE: a referenced set remains protected by the foreign key, while
     /// dropping its last reference collects it in that same write transaction.
+    #[cfg(test)]
     #[test]
     fn exposure_set_gc_never_drops_a_referenced_set() {
         let (dir, store) = authority_store("authority-exposure-gc");
@@ -1333,7 +1297,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authority_byte_budget_rolls_back_over_limit() {
         let (dir, store) = authority_store("authority-byte-budget");
@@ -1379,7 +1342,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn budget_measurement_unavailable_fails_closed() {
         let (dir, store) = authority_store("authority-budget-probe");
@@ -1394,7 +1356,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn a_local_trust_row_never_becomes_org_authority() {
         let (dir, store) = authority_store("authority-legacy-local-trust");
@@ -1451,7 +1412,6 @@
         std::fs::remove_dir_all(member_dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn legacy_tombstoned_local_row_records_the_unattributed_fence() {
         let (dir, store) = authority_store("authority-legacy-sentinel");
@@ -1488,7 +1448,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     fn write_legacy_exposure_for_test(store: &FedStore, peer: PublicKey, exposure_json: &str) {
         store
             .store
@@ -1505,7 +1464,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn exposure_preflight_rejects_invalid_entry_shape_with_a_clean_control() {
         let (control_dir, control_store) = authority_store("authority-legacy-exposure-control");
@@ -1546,7 +1504,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn exposure_preflight_rejects_duplicates_with_a_clean_control() {
         let (control_dir, control_store) = authority_store("authority-legacy-duplicate-control");
@@ -1587,7 +1544,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn exposure_preflight_rejects_over_limit_entries_with_a_clean_control() {
         let (control_dir, control_store) =
@@ -1625,7 +1581,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn migration_reconstruction_checks_only_policy_bearing_rows() {
         let (dir, store) = authority_store("authority-migration-reconstruction");
@@ -1671,7 +1626,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn migration_reconstruction_rejects_exposure_hash_and_floor_mismatches() {
         let (dir, store) = authority_store("authority-migration-reconstruction-corruption");
@@ -1728,7 +1682,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authority_boot_snapshot_reads_every_runtime_axis_and_boot_guard() {
         let (dir, store) = authority_store("authority-boot-snapshot");
@@ -1800,7 +1753,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authority_boot_snapshot_rejects_each_invalid_runtime_key_with_positive_control() {
         let (dir, store) = authority_store("authority-boot-invalid-keys");

@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn roster_retry_recovers_when_predecessor_is_unchanged() {
         let (root, shared) = catalog_test_shared("roster-retry-liveness", Vec::new());
@@ -38,7 +37,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn newer_failed_roster_transition_runs_after_active_retry() {
         let (root, shared) = catalog_test_shared("roster-retry-follow-up", Vec::new());
@@ -98,7 +96,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn roster_retry_coalesces_the_transitions_of_one_write_outage() {
         let (root, shared) = catalog_test_shared("roster-retry-three-transition-chain", Vec::new());
@@ -169,7 +166,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn roster_retry_does_not_chain_a_different_durable_predecessor() {
         let (root, shared) = catalog_test_shared("roster-retry-unrelated-predecessor", Vec::new());
@@ -263,7 +259,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn epoch_push_reason_mapping_and_epoch_fence_are_exhaustive() {
         let (root, shared) = catalog_test_shared("epoch-push-reasons", Vec::new());
@@ -406,7 +401,6 @@
         let _ = std::fs::remove_dir_all(root);
     }
     #[cfg(test)]
-
     async fn apply_epoch_push_for(
         runtime: &RendezvousRuntime,
         peer: PublicKey,
@@ -427,13 +421,11 @@
             .await
     }
     #[cfg(test)]
-
     fn stored_membership(shared: &Arc<Shared>, peer: PublicKey) -> (Option<u64>, Provenance) {
         let entry = shared.store.roster_entry(peer).unwrap().unwrap();
         (entry.membership_epoch, entry.provenance)
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn epoch_push_severity_is_a_monotone_high_water_mark() {
         let (root, shared) = catalog_test_shared("epoch-push-severity", Vec::new());
@@ -561,8 +553,6 @@
         shared.shutdown.cancel();
         let _ = std::fs::remove_dir_all(root);
     }
-    #[cfg(test)]
-
     /// An org grant may only act WITHIN its own recorded authority domain.
     ///
     /// Fences the authority-domain guard, hardened while no inbound message can
@@ -576,6 +566,7 @@
     /// an implementation that refuses every grant -- which is a total inability
     /// to admit org membership, i.e. an outage wearing the shape of a correct
     /// fence.
+    #[cfg(test)]
     #[tokio::test]
     async fn an_org_grant_acts_only_within_its_recorded_authority_domain() {
         let (root, shared) = catalog_test_shared("org-grant-authority-domain", Vec::new());
@@ -664,8 +655,6 @@
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     /// NO epoch push reason mints a device-global tombstone -- `compromised`
     /// lands on the org membership, and its whole effect is that hard fence.
     ///
@@ -689,6 +678,7 @@
     /// owning account's device lifecycle (`/v1/device/revoke` -> worker-signed
     /// tombstone -> the `rdv_control.rs` mint site), which this test deliberately
     /// does not touch.
+    #[cfg(test)]
     #[tokio::test]
     async fn no_epoch_push_reason_mints_a_device_global_tombstone() {
         let (root, shared) = catalog_test_shared("epoch-push-no-device-tombstone", Vec::new());
@@ -742,7 +732,6 @@
         let _ = std::fs::remove_dir_all(root);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn epoch_push_equal_epoch_conflict_keeps_the_stronger_remediation() {
         let (root, shared) = catalog_test_shared("epoch-push-equal-epoch", Vec::new());
@@ -787,7 +776,6 @@
         let _ = std::fs::remove_dir_all(root);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn epoch_push_does_not_touch_a_local_trust_entry() {
         let (root, shared) = catalog_test_shared("epoch-push-local-trust", Vec::new());
@@ -830,7 +818,6 @@
         let _ = std::fs::remove_dir_all(root);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn roster_invalidation_withdraws_cached_providers() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -858,7 +845,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn class_a_rejects_the_whole_catalog_before_provider_mutation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -915,7 +901,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     async fn assert_terminal_fence_reaches_wire_and_refuses_queued_call(
         command: PeerControl,
         expected_bye: &'static str,
@@ -980,7 +965,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn remote_tombstone_bye_reaches_wire_before_fence_and_refuses_queued_call() {
         assert_terminal_fence_reaches_wire_and_refuses_queued_call(
@@ -991,7 +975,6 @@
         .await;
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn local_membership_fence_bye_reaches_wire_and_refuses_queued_call() {
         assert_terminal_fence_reaches_wire_and_refuses_queued_call(
@@ -1002,7 +985,6 @@
         .await;
     }
     #[cfg(test)]
-
     fn hold_test_inbound_dispatch(admission: &Arc<PeerAdmission>) -> InboundDispatchGuard {
         let (generation, authority_generation) = {
             let state = admission
@@ -1018,7 +1000,6 @@
             .expect("active test session must admit a dispatch")
     }
     #[cfg(test)]
-
     fn latch_test_local_membership(harness: &Harness, hard_fence: bool) {
         let trust = if hard_fence {
             LocalTrust::Revoked
@@ -1041,7 +1022,6 @@
         );
     }
     #[cfg(test)]
-
     fn install_inline_refusal_pressure(session: &PeerSession) {
         *session
             .inline_forwarder_output_prefill
@@ -1062,7 +1042,6 @@
             .collect();
     }
     #[cfg(test)]
-
     fn install_mutating_test_catalog(session: &PeerSession) {
         let catalog = LocalCatalog {
             generation: 1,
@@ -1088,7 +1067,6 @@
             .send_replace(Some(Ok(Arc::new(catalog))));
     }
     #[cfg(test)]
-
     async fn observed_soft_membership_terminal_and_bye() -> (FedFrame, FedFrame) {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, dispatch, _link) = harness.peer_session(None, None);
@@ -1165,7 +1143,6 @@
         (terminal, bye)
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn full_output_refusal_reaches_wire_before_soft_membership_bye() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1291,23 +1268,21 @@
         );
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// Raw network writes: calls that put bytes on the wire with no deadline
     /// of their own. Each production call must sit in a function that bounds
     /// it. The same rule, with its own list, guards `fed_core::session`.
+    #[cfg(test)]
     const RAW_WRITE_CALLS: &[&str] = &[
         "write_preframed_outer_record(",
         "send_plaintext(",
         ".send_all(",
     ];
-    #[cfg(test)]
-
     /// Byte ranges of the top-level items gated by `#[cfg(test)]` (a test
     /// module, a test-only helper or import). They never run in a production
     /// build. A top-level item ends at its first line ending in `;` or `}`
     /// when that is its own first line, else at the next line opening with
     /// `}` in column 0.
+    #[cfg(test)]
     fn top_level_test_gated_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
         let mut lines = source.split_inclusive('\n').scan(0usize, |offset, line| {
             let start = *offset;
@@ -1344,11 +1319,10 @@
         }
         ranges
     }
-    #[cfg(test)]
-
     /// Every production call of a [`RAW_WRITE_CALLS`] entry in `source`, as
     /// `"function: call"`, sorted. Top-level test-gated items are skipped by
     /// extent, and a nested function by its own `#[cfg(test)]` attribute.
+    #[cfg(test)]
     fn production_raw_write_sites(source: &str) -> Vec<String> {
         let gated = top_level_test_gated_ranges(source);
         let mut sites = Vec::new();
@@ -1385,12 +1359,11 @@
         sites.sort();
         sites
     }
-    #[cfg(test)]
-
     /// The runtime writes to a peer only through bounded writers in
     /// `fed_core::session`: a driven session's outbound queue, the deadlined
     /// hello exchange, and `send_bye_bounded` for a closing bye. A raw write
     /// here lets a peer that stops reading hold its caller forever.
+    #[cfg(test)]
     #[test]
     fn runtime_makes_no_raw_network_write() {
         // Planted control, checked before the real file. The expected set below
@@ -1417,10 +1390,9 @@
              deliberately extend this list."
         );
     }
-    #[cfg(test)]
-
     /// Whether `on_frame_inner` in `source` releases the execution permit,
     /// then attaches the wire handoff, then enters the bounded enqueue.
+    #[cfg(test)]
     fn refusal_permit_released_before_enqueue(source: &str) -> bool {
         let source = crate::source_scan::code(source);
         let (_, on_frame_and_after) = source
@@ -1439,7 +1411,6 @@
         permit_drop < handoff && handoff < enqueue
     }
     #[cfg(test)]
-
     #[test]
     fn refusal_structure_guard_does_not_accept_comment_only_drop() {
         for decoy in [
@@ -1457,7 +1428,6 @@
         assert!(refusal_permit_released_before_enqueue(correct));
     }
     #[cfg(test)]
-
     #[test]
     fn refusal_releases_permit_before_bounded_enqueue() {
         // Planted control, checked before the real file: the permit released
@@ -1479,7 +1449,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn refusal_handoff_dropped_before_wire_does_not_leak_drain() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1530,7 +1499,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn soft_membership_drain_hands_terminal_to_wire_before_bye() {
         let (terminal, bye) = observed_soft_membership_terminal_and_bye().await;
@@ -1547,7 +1515,6 @@
         ));
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn soft_membership_drain_sends_bye_after_terminal() {
         let (terminal, bye) = observed_soft_membership_terminal_and_bye().await;
@@ -1558,7 +1525,6 @@
         ));
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn soft_membership_drain_keeps_event_channel_flowing_until_terminal_and_bye() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1670,7 +1636,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn forwarder_drain_deadline_survives_continuously_ready_events() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1742,7 +1707,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn forwarder_drain_prioritizes_ready_terminals_over_events() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1827,7 +1791,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn forwarder_drain_surfaces_closed_reason_unchanged() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;

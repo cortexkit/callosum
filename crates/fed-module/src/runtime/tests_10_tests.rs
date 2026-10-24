@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn soft_membership_drain_deadline_bounds_a_missing_terminal() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -47,7 +46,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn hard_membership_fence_closes_without_waiting_for_dispatch_drain() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -98,7 +96,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn snapshot_withdrawal_drops_queued_mutation_without_ledger_row() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -165,7 +162,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn authoritative_snapshot_withdrawal_sends_bye_and_closes_session() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -208,7 +204,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn authoritative_snapshot_present_peer_keeps_serving_and_ledgers_mutation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -302,13 +297,12 @@
         forwarder.shutdown();
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// The forwarder's early checks read the authority snapshot taken when the
     /// call arrived; the final-start fence re-reads the live authority just
     /// before a ledgered call is admitted. A peer tombstoned after the snapshot
     /// (the snapshot carries no tombstone bit, so every early check passes)
     /// must be refused by that fence, and nothing may be admitted or run.
+    #[cfg(test)]
     #[tokio::test]
     async fn forwarder_refuses_a_ledgered_call_when_the_final_start_fence_fails() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -395,8 +389,6 @@
         forwarder.shutdown();
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// fed-wire §8.3 makes `mutating` REQUIRED on every call once effects-v1 is
     /// negotiated, and §10.5 classes a header-schema violation as fail-loud:
     /// `fed_protocol_violation` and close, never a per-call refusal.
@@ -414,6 +406,7 @@
     /// The check must live here rather than in the forwarder: only the session
     /// owns the handle that can send `bye` and close. A forwarder-layer refusal
     /// would be the wrong code AND structurally unable to close the session.
+    #[cfg(test)]
     #[tokio::test]
     async fn effects_violation_drops_queued_call_but_sends_bye_and_closes() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -478,7 +471,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn back_to_back_valid_calls_both_execute() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -546,7 +538,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn class_a_catalog_cap_sends_protocol_violation_bye() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -576,7 +567,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn class_b_refusal_preserves_incumbent_providers() {
         let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
@@ -635,7 +625,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn session_delivers_terminal_while_replacement_provider_drains() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -780,7 +769,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn queued_catalog_is_cleared_before_provider_teardown() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -819,7 +807,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn catalog_queued_before_rebind_is_refused_without_provider_mutation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -869,7 +856,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn rebind_during_reconcile_refuses_commit_without_fencing_new_session() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -981,7 +967,6 @@
         positive.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn malformed_catalog_byes_while_reconcile_worker_is_draining() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1027,7 +1012,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn local_provider_registration_failure_does_not_send_bye() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1056,7 +1040,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn queued_catalog_burst_coalesces_without_generation_regression() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1115,7 +1098,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn replacement_session_catalog_supersedes_older_epoch_queue() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1165,7 +1147,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn catalog_worker_rejects_a_cancelled_session_fence() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1198,7 +1179,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provider_commit_holds_epoch_lock_through_provider_set_publication() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1274,7 +1254,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn class_b_total_cap_preflight_never_evicts_incumbents() {
         let health = Arc::new(HealthState::default());
@@ -1304,7 +1283,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn catalog_reconcile_shares_one_drain_window_and_freezes_batch_before_waiting() {
         // The production deadlines use std::time::Instant, so Tokio's paused clock
@@ -1388,7 +1366,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn cancelled_removed_provider_hands_generation_to_retirement() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1439,7 +1416,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn cancelled_staged_registration_retires_before_same_generation_replay() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1516,7 +1492,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn handled_spawn_failure_does_not_consume_catalog_generation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1543,7 +1518,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     async fn advance_provider_reconcile_retry(link: &PeerLink, attempt: usize) {
         for _ in 0..64 {
             if link.provider_retry_sleeps() > attempt {
@@ -1561,7 +1535,6 @@
         link.wait_for_provider_reconcile_attempts(attempt + 2).await;
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn provider_registration_retry_converges_after_transient_failure() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1597,7 +1570,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn newer_catalog_drops_stale_provider_registration_retry() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1658,7 +1630,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn provider_registration_retry_rereads_revoked_authority() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1697,7 +1668,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn provider_registration_retry_is_bounded_and_success_never_schedules() {
         let mut failing_harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1782,7 +1752,6 @@
         successful_harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn version_only_upgrade_re_registers_provider_with_new_manifest_version() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1822,7 +1791,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn description_only_update_stays_in_place_without_provider_drain() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;

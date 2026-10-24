@@ -2,7 +2,6 @@
     #[cfg(test)]
     use super::*;
     #[cfg(test)]
-
     #[test]
     fn catalog_is_written_once_owner_only_and_rewritten_when_changed() {
         let dir = std::env::temp_dir().join(format!("engram-catalog-{}", uuid::Uuid::new_v4()));
@@ -41,7 +40,6 @@
         fs::remove_dir_all(&dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn catalog_names_every_portable_file_the_store_creates() {
         let catalog: serde_json::Value = serde_json::from_str(ENGRAM_CATALOG_BYTES).unwrap();
@@ -56,12 +54,11 @@
         // each one must be a file the store guarantees to exist.
         assert_eq!(paths, ["store.db", ROSTER_RETIREMENTS_JOURNAL]);
     }
-    #[cfg(test)]
-
     /// Trust import replays the retirement journal over a restored store. A
     /// journal copied before the store can end on a retirement that a re-pair
     /// recorded in the store has since superseded, and replay would retire
     /// that peer again. Engram must copy the journal after the database.
+    #[cfg(test)]
     #[test]
     fn catalog_captures_the_retirement_journal_after_the_store() {
         let catalog: serde_json::Value = serde_json::from_str(ENGRAM_CATALOG_BYTES).unwrap();

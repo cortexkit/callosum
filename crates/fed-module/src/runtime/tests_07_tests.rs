@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inbound_during_failed_dial_relay_wait_is_served() {
         let RelayManagerFixture {
@@ -59,7 +58,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn relay_redemption_without_inbound_still_completes_normally() {
         let RelayManagerFixture {
@@ -105,7 +103,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dormant_relay_grant_cannot_overrun_the_grace_deadline() {
         let RelayManagerFixture {
@@ -156,7 +153,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn expired_dormant_relay_grant_partitions_before_dialing() {
         let RelayManagerFixture {
@@ -195,7 +191,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn failed_dormant_relay_grant_within_grace_restores_dormant() {
         let RelayManagerFixture {
@@ -235,7 +230,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dormant_relay_grant_within_grace_still_promotes() {
         let RelayManagerFixture {
@@ -289,13 +283,12 @@
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     // A call that parks on a dormant peer notifies demand, and parked calls
     // re-notify on every link-state wake. Over a slow path a dial can take
     // seconds, so if demand abandoned the dial in flight and started over, a
     // steady stream of calls would keep the reconnect from ever finishing and
     // every parked call would run out its deadline.
+    #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn dormant_demand_does_not_restart_an_in_flight_dial() {
         let RelayManagerFixture {
@@ -401,7 +394,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dormant_deadline_cancels_a_blocked_hello_and_partitions_promptly() {
         let root = temp_dir("dormant-hello-deadline");
@@ -541,7 +533,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dormant_deadline_covers_recovery_and_prevents_late_install() {
         let root = temp_dir("dormant-recovery-deadline");
@@ -695,7 +686,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn dormant_send_registers_waiter_before_observing_the_link_state() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -718,7 +708,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn draining_link_retains_handle_and_reuses_one_gate_for_origin_calls() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -774,7 +763,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn origin_send_wait_consumes_outcome_backstop_budget() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -806,7 +794,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_receiver_window_pure_call_stays_unstamped_until_successor() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -874,7 +861,6 @@
         successor.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_mutation_waits_for_notifying_bind_and_deadline_has_no_intent() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -979,7 +965,6 @@
         successor.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_bind_clears_before_final_install_notifies_waiter() {
         let first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1021,13 +1006,12 @@
         first.cleanup();
         successor.cleanup();
     }
-    #[cfg(test)]
-
     /// After the peer sends `bye {code:"fed_rekey_needed"}`, the dialer marks
     /// the rotation and enters the dormant slot, which fences the retiring
     /// session before the successor is dialled. The re-export provider is
     /// retained across that gap, so a mutating call reaching the provider in
     /// it must park and be written on the successor instead of being refused.
+    #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn peer_rekey_window_provider_call_parks_and_mints_on_successor() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1139,7 +1123,6 @@
         successor.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_refusal_holds_quiescence_until_busy_is_on_wire() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1222,7 +1205,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_close_class_and_completion_preserve_terminal_and_unwritten_work() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1320,7 +1302,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn dormant_peer_link_parks_demand_and_caps_queue() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1365,8 +1346,6 @@
         assert_eq!(generations, vec![101, 102]);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // R4 (revoke/tombstone during dormant tears the peer down and refuses
     // reconnect). The real path is close_active_for_tombstone's dormant arm,
     // which calls teardown_reachable_close and takes the dormant state — behind
@@ -1377,6 +1356,7 @@
     // cleared, reconnect refused" path is a named H-drill acceptance item
     // (.cortexkit/internal-docs/designs/phase-3-plan.md H). This test is named for the slot semantics it
     // actually drives, not the tombstone control path it does not.
+    #[cfg(test)]
     #[tokio::test]
     async fn dormant_slot_clear_fails_parked_demand_and_leaves_no_handle() {
         let link = PeerLinkHandle::new();
@@ -1397,7 +1377,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn recovery_owner_rejects_same_effect_waiter_from_another_peer() {
         let admission_a = PeerAdmission::new();
@@ -1439,7 +1418,6 @@
         admission_a.resolve_recovery(&effect);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn recovery_vacuously_resolves_prewrite_guard_without_wire_query() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1479,7 +1457,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn recovery_settles_retained_waiter_without_a_second_store_write() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1573,7 +1550,6 @@
         recovery_session.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn different_epoch_reconnect_settles_prior_rows_ambiguous_before_activation() {
         let same = negotiated_for_incarnation(INC_B);
@@ -1625,17 +1601,14 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn call_body(name: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({ "name": name, "arguments": {} })).unwrap()
     }
     #[cfg(test)]
-
     fn management_call_body(method: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({ "method": method, "params": {} })).unwrap()
     }
     #[cfg(test)]
-
     fn take_call_surface(
         frame: FedFrame,
     ) -> (EffectRef, CallSurface, Option<bool>, Option<EffectRef>) {
@@ -1651,14 +1624,12 @@
         }
     }
     #[cfg(test)]
-
     fn take_call(frame: FedFrame) -> (EffectRef, Option<bool>, Option<EffectRef>) {
         let (effect, surface, mutating, confirmed_watermark) = take_call_surface(frame);
         assert_eq!(surface, CallSurface::Tool);
         (effect, mutating, confirmed_watermark)
     }
     #[cfg(test)]
-
     async fn run_ledgered_error_terminal(
         code: &str,
     ) -> (Harness, EffectRef, subc_client_rs::HandlerOutcome, Vec<u8>) {
@@ -1686,7 +1657,6 @@
         (harness, effect, outcome, body)
     }
     #[cfg(test)]
-
     #[test]
     fn effect_status_answer_maps_ledger_outcomes_and_body_caps() {
         let dir = temp_dir("effect-status-answer");
@@ -1809,7 +1779,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn effect_status_answer_substitutes_expired_for_confirmed_on_legacy_sessions() {
         let dir = temp_dir("effect-status-confirmed-legacy");

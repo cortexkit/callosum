@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test]
     async fn failed_version_replacement_does_not_cache_upgraded_snapshot() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -45,7 +44,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn mixed_module_hash_covers_both_surfaces() {
         fn mixed_module(kind: WireOpKind) -> RemoteModule {
@@ -97,7 +95,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provider_task_termination_and_deferred_replay_are_bounded() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -203,7 +200,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn provider_drain_force_cancels_accepted_future_before_fresh_activation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -261,7 +257,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutating_provider_force_cancel_hands_intent_to_recovery() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -324,7 +319,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn ledgered_call_force_cancelled_by_provider_drain_reports_effect_id() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -374,7 +368,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn force_cancelled_pure_provider_request_releases_outbound_entry() {
         for mutating in [false, true] {
@@ -411,7 +404,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn origin_call_metadata_preserves_legacy_name_and_mutability_classification() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -526,7 +518,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn origin_call_metadata_skips_multi_megabyte_arguments_without_owning_tree() {
         use serde::de::{
@@ -615,7 +606,6 @@
         assert_eq!(probed.ignored_top_level_values, 1);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn over_cap_origin_body_is_rejected_before_metadata_decode() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -640,7 +630,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn pure_effects_call_skips_send_log_and_marks_wire_non_mutating() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -672,7 +661,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mixed_provider_demuxes_each_bound_channel_to_its_surface() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -755,7 +743,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn vault_reexport_requires_attested_vault_on_bind_and_every_call() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -829,7 +816,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn poisoned_vault_caller_authorization_refuses_binds_and_requests() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -899,7 +885,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mixed_provider_ledgers_mutations_on_both_bound_surfaces() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -997,7 +982,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn management_query_call_skips_send_log_and_uses_management_surface() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1030,7 +1014,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn management_mutation_without_effects_is_local_error_with_zero_wire_and_zero_rows() {
         let mut harness = Harness::new(&[]).await;
@@ -1050,7 +1033,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutating_without_effects_is_local_error_with_zero_wire_and_zero_rows() {
         let mut harness = Harness::new(&[]).await;
@@ -1066,12 +1048,11 @@
         assert!(harness.store.send_log_unsettled().unwrap().is_empty());
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// A panic in the intent unit after the intent is durable: the call must
     /// not reach the wire, the row stays `intent` for recovery, and the local
     /// caller gets the ambiguous answer naming the effect (the handler used to
     /// panic here instead of answering).
+    #[cfg(test)]
     #[tokio::test]
     async fn mutating_intent_hook_panic_answers_ambiguous_before_wire_bytes() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1103,7 +1084,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn ledger_full_terminal_settles_not_sent_and_advances_watermark() {
         let mut origin = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1236,7 +1216,6 @@
         origin.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn proof_of_nonexecution_terminals_settle_not_sent() {
         for code in [
@@ -1260,7 +1239,6 @@
         }
     }
     #[cfg(test)]
-
     #[test]
     fn reserved_module_error_vector_stays_recorded_at_origin() {
         let raw = std::fs::read_to_string(
@@ -1302,8 +1280,6 @@
             subc_client_rs::HandlerOutcome::Error { code, .. } if code == "executor_error"
         ));
     }
-    #[cfg(test)]
-
     /// The suspended terminal is ambiguous BY BOTH ROUTES.
     ///
     /// Effect-collapse found this arm surviving: rewriting it to `NotSent` left
@@ -1316,6 +1292,7 @@
     ///
     /// So this pins BOTH: the advisory list still claims it, and the classifier
     /// still answers Ambiguous if it ever stops claiming it.
+    #[cfg(test)]
     #[test]
     fn suspended_terminal_is_ambiguous_by_both_routes() {
         let effect = EffectRef {
@@ -1366,7 +1343,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn duplicate_effect_terminal_is_proven_not_sent() {
         let effect = EffectRef {
@@ -1389,7 +1365,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn fenced_and_expired_terminals_settle_ambiguous() {
         for code in ["fed_seq_fenced", "fed_outcome_expired"] {
@@ -1408,7 +1383,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn unknown_federation_error_terminal_fails_toward_ambiguous() {
         let (harness, effect, outcome, _) = run_ledgered_error_terminal("fed_future_code").await;
@@ -1424,7 +1398,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn body_cap_substitution_and_module_errors_stay_recorded() {
         for code in ["fed_body_too_large", "tool_failed"] {
@@ -1443,7 +1416,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn control_advisories_remain_unsettled_for_reconciliation() {
         // Both spellings are exercised. They are distinct conditions rather
@@ -1482,7 +1454,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutating_size_admission_refusal_settles_not_sent_and_keeps_session_up() {
         let mut harness = Harness::new_with_peer_body_cap(&[FEATURE_EFFECTS_V1], false, 4096).await;
@@ -1549,7 +1520,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn pure_size_admission_refusal_is_immediate_and_keeps_session_up() {
         let mut harness = Harness::new_with_peer_body_cap(&[FEATURE_EFFECTS_V1], false, 4096).await;
@@ -1585,7 +1555,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn closed_send_after_intent_still_hands_off_to_recovery() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1615,7 +1584,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn no_swap_mutation_transmits_once_and_settles() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1661,7 +1629,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutating_origin_call_uses_two_send_log_commits() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1690,7 +1657,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn external_close_then_late_terminal_disarms_real_settlement_path() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1726,7 +1692,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn control_terminal_fences_generation_without_settling_the_intent() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1770,12 +1735,11 @@
         pump.abort();
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// A panic in the terminal settlement unit: the peer's response is not
     /// relayed as a success, the row stays `intent` for recovery, and the local
     /// caller gets the ambiguous answer naming the effect (the handler used to
     /// panic here instead of answering).
+    #[cfg(test)]
     #[tokio::test]
     async fn terminal_before_settle_hook_panic_answers_ambiguous() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1816,7 +1780,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutating_lane_holds_second_send_until_first_terminal() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;

@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test]
     async fn closed_accept_queue_warns_that_peer_runtime_is_gone() {
         crate::rdv_control::install_test_logger();
@@ -26,8 +25,6 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     /// Fence each refusal in the PRE-SESSION accept gate individually.
     ///
     /// `AcceptRouter::route` runs before any peer session exists, so it is
@@ -44,6 +41,7 @@
     /// guard except the one under test, and the RE-ADMIT between cases is what
     /// proves it -- if some other guard were still refusing, the peer would not
     /// arrive and the refusal above would have proved nothing.
+    #[cfg(test)]
     #[tokio::test]
     async fn accept_router_fences_each_refusal_in_the_pre_session_gate() {
         let peer_key = DeviceKeypair::generate().unwrap();
@@ -194,10 +192,9 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     /// Drive one REAL accepted connection from `peer_key` through the router's
     /// production path, and report whether it reached the registered peer.
+    #[cfg(test)]
     async fn accept_router_admits(
         router: &AcceptRouter,
         rx: &mut mpsc::Receiver<AcceptedConnection>,
@@ -223,10 +220,9 @@
         tokio::join!(accept, dial);
         timeout(Duration::from_millis(200), rx.recv()).await.is_ok()
     }
-    #[cfg(test)]
-
     /// A store in which `peer` was tombstoned and then re-enrolled past that
     /// tombstone, so its tombstone lookup reads cleanly and admits it.
+    #[cfg(test)]
     fn store_with_reenrolled_peer(tag: &str, peer: PublicKey) -> (PathBuf, Arc<FedStore>) {
         let root = temp_dir(tag);
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
@@ -248,11 +244,10 @@
         );
         (root, store)
     }
-    #[cfg(test)]
-
     /// Make every later tombstone lookup for `peer` FAIL, as opposed to
     /// finding malformed history (which reads as tombstoned): the supersession
     /// generation the lookup parses is no longer a number.
+    #[cfg(test)]
     fn break_tombstone_lookup(root: &std::path::Path, peer: PublicKey) {
         let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
         conn.execute(
@@ -262,10 +257,9 @@
         )
         .unwrap();
     }
-    #[cfg(test)]
-
     /// A tombstone lookup error says nothing about whether the peer was
     /// revoked, so the connection manager must treat it as tombstoned.
+    #[cfg(test)]
     #[test]
     fn connection_manager_tombstone_lookup_error_fails_closed() {
         let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
@@ -288,11 +282,10 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     /// The accept-time tombstone check fails closed: a lookup error refuses the
     /// accepted connection, where the same peer with a readable history is
     /// admitted.
+    #[cfg(test)]
     #[tokio::test]
     async fn accept_router_tombstone_lookup_error_refuses_accepted_connection() {
         let peer_key = DeviceKeypair::generate().unwrap();
@@ -332,7 +325,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn accept_router_malformed_tombstone_summary_refuses_accepted_connection() {
         let peer_key = DeviceKeypair::generate().unwrap();
@@ -377,13 +369,12 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
-    #[cfg(test)]
-
     // This test stays in this in-crate module because it must construct the
     // private ActivePeerSession and close the private PeerControlHandle channel
     // that ConnectionManager selects on. Moving it to tests/ would lose access
     // to that real control_rx edge and would risk replacing it with an unrelated
     // task-abort stand-in.
+    #[cfg(test)]
     #[tokio::test]
     async fn closed_peer_control_channel_does_not_trip_active_session_reaper() {
         const KEEPALIVE_MS: u64 = 1_000;
@@ -472,7 +463,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn split_brain_guard_detects_live_link_without_active_owner() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -490,7 +480,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     async fn active_tcp_session(
         keepalive_ms: u64,
     ) -> (ActivePeerSession, tokio::task::JoinHandle<CloseReason>) {
@@ -548,7 +537,6 @@
         (left, right)
     }
     #[cfg(test)]
-
     async fn established_session(
         carrier: ArbitrationCarrier,
         keepalive_ms: u64,
@@ -654,7 +642,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn tcp_and_ws_double_win_keeps_one_survivor_and_never_byes_it() {
         let (
@@ -718,8 +705,6 @@
         active.handle.bye(SHUTDOWN_BYE).await.unwrap();
         let _ = active.task.await.unwrap();
     }
-    #[cfg(test)]
-
     /// A peer that closes its session and redials at once must get its new
     /// session. The old session's driver has stopped and its socket is closed,
     /// but the old session task is held open by a barrier, standing in for the
@@ -727,12 +712,12 @@
     /// clears its active slot. Both candidates carry no attempt id and the
     /// same initiator key, so ordinary arbitration keeps the incumbent; a
     /// session that can no longer carry frames must not be that incumbent.
+    #[cfg(test)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redial_after_visible_close_is_not_refused_as_duplicate() {
         redial_after_visible_close_case(SHUTDOWN_BYE, false).await;
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_bye_enqueued_contender_obeys_ordinary_arbitration() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -812,7 +797,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn relay_dormant_retirement_failed_activation_restores_grace_owner() {
         use futures_util::SinkExt;
@@ -913,19 +897,16 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_retirement_installs_successor_without_dormancy_or_duplicate_bye() {
         redial_after_visible_close_case(FED_REKEY_NEEDED_BYE, false).await;
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn rotation_failed_activation_arms_retained_gate_and_resets_backoff() {
         redial_after_visible_close_case(FED_REKEY_NEEDED_BYE, true).await;
     }
     #[cfg(test)]
-
     async fn redial_after_visible_close_case(close_code: &str, fail_activation: bool) {
         const INC_REDIAL: &str = "7c1e5b0a-3f2d-4e8a-9b6c-1d2e3f4a5b6c";
         let root = temp_dir("redial-after-visible-close");
@@ -1205,7 +1186,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     fn active_from_driver(
         stream: BoxedSessionStream,
         noise: NoiseSession,
@@ -1229,7 +1209,6 @@
         }
     }
     #[cfg(test)]
-
     fn close_task_from_driver(
         stream: BoxedSessionStream,
         noise: NoiseSession,
@@ -1240,7 +1219,6 @@
         close_task_holding_handle(driver, events, handle)
     }
     #[cfg(test)]
-
     fn close_task<S: SessionStream + 'static>(
         driver: SessionDriver<S>,
         events: mpsc::Receiver<SessionEvent>,
@@ -1248,7 +1226,6 @@
         close_task_inner(driver, events, None)
     }
     #[cfg(test)]
-
     fn close_task_holding_handle<S: SessionStream + 'static>(
         driver: SessionDriver<S>,
         events: mpsc::Receiver<SessionEvent>,
@@ -1257,7 +1234,6 @@
         close_task_inner(driver, events, Some(handle))
     }
     #[cfg(test)]
-
     fn close_task_inner<S: SessionStream + 'static>(
         driver: SessionDriver<S>,
         mut events: mpsc::Receiver<SessionEvent>,
@@ -1287,7 +1263,6 @@
         })
     }
     #[cfg(test)]
-
     #[test]
     fn e_topology_higher_pubkey_dials_public_but_not_relay() {
         // The slice-E deadlock: the NAT'd device has the LOWER pubkey and the
@@ -1328,7 +1303,6 @@
         assert!(dial_permitted(DirectCandidateKind::StaticProfile, false));
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn remote_noise_error_falls_through_to_later_valid_candidate() {
         let local = Arc::new(DeviceKeypair::generate().unwrap());
@@ -1393,7 +1367,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn candidate_refresh_wake_retries_without_failed_dial_backoff() {
         let refreshed = classify_dial_control(PeerControl::CandidatesRefreshed);
@@ -1412,7 +1385,6 @@
         // wake-to-dial latency because ConnectionManager requires a daemon connection.
     }
     #[cfg(test)]
-
     #[test]
     fn dormant_candidate_filter_keeps_public_and_gates_relay_by_pubkey_order() {
         let candidates = CandidateSet {
@@ -1456,7 +1428,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn rendezvous_candidates_accept_verified_same_lan_and_reject_other_lans() {
         let subnets = crate::rdv_control::own_private_subnets();
@@ -1497,7 +1468,6 @@
         subnets.send_replace(previous);
     }
     #[cfg(test)]
-
     #[test]
     fn expired_rendezvous_candidate_is_excluded_from_dial_plan() {
         let now = unix_now_ms();
@@ -1519,7 +1489,6 @@
         assert!(planned.is_empty());
     }
     #[cfg(test)]
-
     #[test]
     fn live_candidate_clock_rollback_does_not_extend_ttl() {
         let (root, shared) = catalog_test_shared("live-clock-rollback", vec![]);
@@ -1555,7 +1524,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn live_offer_expiry_survives_repeated_candidate_refreshes() {
         let (root, shared) = catalog_test_shared("live-offer-expiry", vec![]);
@@ -1602,7 +1570,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn relay_candidate_without_addr_survives_plan_and_order_gate() {
         let now = unix_now_ms();
@@ -1626,7 +1593,6 @@
         assert!(!dial_permitted(planned[0].kind, false));
     }
     #[cfg(test)]
-
     #[test]
     fn double_dial_arbitration_picks_one_survivor_on_both_ends() {
         // Under the reachability-scoped rule both sides may dial each other's
@@ -1673,7 +1639,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn close_classification_keeps_dormant_fail_loud_separate() {
         assert_eq!(
@@ -1738,7 +1703,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn local_receiver_overload_is_explicit_but_keeps_unknown_outcomes() {
         for carrier in [CarrierKind::Tcp, CarrierKind::RelayWs] {
@@ -1766,7 +1730,6 @@
         assert!(classifier.contains("local receiver overload: queue={queue}"));
     }
     #[cfg(test)]
-
     fn negotiated_for_incarnation(incarnation: &str) -> NegotiatedSession {
         NegotiatedSession {
             version: 1,
@@ -1782,7 +1745,6 @@
         }
     }
     #[cfg(test)]
-
     #[test]
     fn remote_endpoint_displays_direction_and_relay() {
         let address = "192.168.1.44:52311".parse().unwrap();
@@ -1798,7 +1760,6 @@
         assert_eq!(RemoteEndpoint::Unknown.to_string(), "from unknown");
     }
     #[cfg(test)]
-
     #[test]
     fn settled_features_lists_v2_only_alongside_v1() {
         let with = |features: &[&str]| {
@@ -1822,7 +1783,6 @@
         assert_eq!(with(&[subscribe]), Vec::<&str>::new());
     }
     #[cfg(test)]
-
     fn outbound_catalog(generation: u64) -> OutboundFrame {
         OutboundFrame {
             header_json: catalog_header(generation),
@@ -1830,7 +1790,6 @@
         }
     }
     #[cfg(test)]
-
     async fn wait_for_parked(gate: &DormantDemandGate, expected: usize) {
         timeout(Duration::from_secs(1), async {
             loop {

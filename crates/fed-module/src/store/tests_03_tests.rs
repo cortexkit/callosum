@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn ledger_lookup_capped_omits_over_cap_blob_and_preserves_in_cap_bytes() {
         let dir = temp_dir("ledger-lookup-capped");
@@ -64,7 +63,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn capped_lookup_keeps_range_pruned_rows_confirmed_and_orphans_incomplete() {
         let dir = temp_dir("ledger-capped-confirmed");
@@ -140,7 +138,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn commit_failure_rolls_back_and_leaves_connection_in_autocommit() {
         let dir = temp_dir("ledger-commit-rollback");
@@ -189,7 +186,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn admitted_rows_reopen_as_orphans_and_lookup_is_incomplete() {
         let dir = temp_dir("ledger-orphan");
@@ -231,7 +227,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_writes_stamp_post_accrual_reachable_time() {
         let dir = temp_dir("ledger-reachable-stamps");
@@ -314,7 +309,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_admit_accrues_reachable_time_for_every_incarnation() {
         let dir = temp_dir("ledger-all-incarnations-accrual");
@@ -382,7 +376,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_admit_folds_same_incarnation_watermark_without_clobbering_metadata() {
         let dir = temp_dir("ledger-admit-watermark-merge");
@@ -440,7 +433,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_admit_ignores_a_regressed_confirmed_watermark() {
         let dir = temp_dir("ledger-admit-watermark-regression");
@@ -492,7 +484,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn admit_reachability_and_row_write_share_one_transaction() {
         let dir = temp_dir("ledger-admit-transaction");
@@ -574,7 +565,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn watermark_pruning_advances_the_floor_and_regressions_are_ignored_per_incarnation() {
         let dir = temp_dir("ledger-watermark");
@@ -652,7 +642,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn reachable_time_pruning_ignores_wall_clock_outage_until_reachable_grace_accrues() {
         let dir = temp_dir("ledger-reachable-retention");
@@ -741,7 +730,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn rdv_candidates_and_tombstones_survive_reopen() {
         let dir = temp_dir("rdv-overlay");
@@ -781,7 +769,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     fn supersession_tombstone(
         peer: PublicKey,
         revoke_generation: u64,
@@ -798,7 +785,6 @@
         }
     }
     #[cfg(test)]
-
     #[test]
     fn v21_migration_backfills_validated_tombstone_summaries_with_parity() {
         let dir = temp_dir("rdv-tombstone-summary-migration");
@@ -1069,7 +1055,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn tombstone_append_and_summary_commit_atomically() {
         let dir = temp_dir("rdv-tombstone-summary-atomic");
@@ -1134,7 +1119,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn missing_or_corrupt_tombstone_summary_fails_closed_and_is_not_cached() {
         let dir = temp_dir("rdv-tombstone-summary-corrupt");
@@ -1269,7 +1253,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn tombstone_predicate_and_reconciliation_vm_steps_do_not_scale_with_history_depth() {
         let dir = temp_dir("rdv-tombstone-summary-scaling");
@@ -1357,7 +1340,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn rdv_supersession_predicate_is_numeric_and_fail_closed() {
         let dir = temp_dir("rdv-supersession-predicate");
@@ -1443,7 +1425,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn reenrollment_reset_requirement_preserves_only_safe_same_lineage_advances() {
         let dir = temp_dir("rdv-lineage-reset-requirement");
@@ -1585,7 +1566,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authoritative_commit_revalidates_lineage_after_preflight() {
         let dir = temp_dir("rdv-lineage-commit-revalidation");
@@ -1633,7 +1613,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn sticky_empty_history_commit_revalidates_durable_roster_lineage() {
         let dir = temp_dir("rdv-sticky-empty-history-revalidation");
@@ -1694,8 +1673,6 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// A tombstone carrying no supersession generation is PERMANENT: no later
     /// re-enrollment may lift it.
     ///
@@ -1711,6 +1688,7 @@
     /// supersedable form, so the permanent arm was unexercised and could be
     /// removed with the suite green. The failure direction is the bad one --
     /// a compromised key silently regains admission by re-enrolling.
+    #[cfg(test)]
     #[test]
     fn a_permanent_tombstone_is_never_lifted_by_re_enrollment() {
         let dir = temp_dir("permanent-tombstone");
@@ -1760,7 +1738,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn clear_tombstone_is_versioned_and_append_only() {
         let dir = temp_dir("rdv-clear-tombstone");
@@ -1789,7 +1766,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authoritative_snapshot_isolates_invalid_tombstone_history_in_one_commit() {
         let dir = temp_dir("rdv-authoritative-snapshot-isolation");

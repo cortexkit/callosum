@@ -2,7 +2,6 @@
     #[cfg(test)]
     use super::*;
     #[cfg(test)]
-
     use crate::subc::{LocalManagementCall, LocalVaultWatch, VaultWatch, VaultWatchEnd};
     #[cfg(test)]
     use cortexkit_claustrum_client::{WatchAction, WatchNotice, WatchTracker};
@@ -17,10 +16,8 @@
     #[cfg(test)]
     use tokio_util::sync::CancellationToken;
     #[cfg(test)]
-
     type Reply = (String, Result<Value, String>);
     #[cfg(test)]
-
     #[derive(Default)]
     struct ScriptVault {
         replies: Mutex<VecDeque<Reply>>,
@@ -30,7 +27,6 @@
         subscribe_reads: Mutex<Vec<usize>>,
     }
     #[cfg(test)]
-
     struct ScriptWatch {
         events: mpsc::Receiver<Vec<u8>>,
         end: Option<VaultWatchEnd>,
@@ -38,14 +34,12 @@
         delivered: Arc<AtomicUsize>,
     }
     #[cfg(test)]
-
     impl Drop for ScriptWatch {
         fn drop(&mut self) {
             self.dropped.fetch_add(1, Ordering::SeqCst);
         }
     }
     #[cfg(test)]
-
     #[async_trait::async_trait]
     impl VaultWatch for ScriptWatch {
         async fn next(&mut self) -> Option<Vec<u8>> {
@@ -61,7 +55,6 @@
         }
     }
     #[cfg(test)]
-
     #[async_trait::async_trait]
     impl LocalManagementCall for ScriptVault {
         async fn call_management(
@@ -96,7 +89,6 @@
         }
     }
     #[cfg(test)]
-
     #[async_trait::async_trait]
     impl LocalVaultWatch for ScriptVault {
         async fn subscribe_own_key_watch(&self) -> Result<Box<dyn VaultWatch>, String> {
@@ -114,7 +106,6 @@
         }
     }
     #[cfg(test)]
-
     impl ScriptVault {
         fn reply(&self, method: &str, reply: Result<Value, String>) {
             self.replies
@@ -158,7 +149,6 @@
         }
     }
     #[cfg(test)]
-
     fn bytes(seq: u64, epoch: &str, view: &str, keys: &str) -> Vec<u8> {
         serde_json::to_vec(
             &json!({"kind":"changed", "epoch":epoch, "seq":seq, "view":view, "keys":keys}),
@@ -166,7 +156,6 @@
         .unwrap()
     }
     #[cfg(test)]
-
     fn record(public: &str, version: u64) -> KeyRecord {
         KeyRecord::new([(
             MSGSIG_KIND.to_string(),
@@ -175,7 +164,6 @@
         .unwrap()
     }
     #[cfg(test)]
-
     async fn settle() {
         // Each scripted operation is immediately ready; yielding lets the single
         // background task drain its inputs without advancing the paused clock.
@@ -184,7 +172,6 @@
         }
     }
     #[cfg(test)]
-
     fn start(
         vault: Arc<ScriptVault>,
     ) -> (
@@ -202,7 +189,6 @@
         (source, shutdown, task)
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn moved_held_keys_view_reads_once_and_announces_new_key() {
         let vault = Arc::new(ScriptVault::default());
@@ -248,7 +234,6 @@
         assert_eq!(vault.count("credential.public_key"), 3);
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn unchanged_held_keys_view_does_not_read_the_vault() {
         let vault = Arc::new(ScriptVault::default());
@@ -289,7 +274,6 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn zero_notice_close_reads_once_without_resubscribing() {
         for accepted in [false, true] {
@@ -324,7 +308,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn close_after_notices_resubscribes_exactly_once() {
         let vault = Arc::new(ScriptVault::default());
@@ -352,7 +335,6 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn unknown_method_keeps_sixty_second_reads_and_shutdown_stops_them() {
         let vault = Arc::new(ScriptVault::default());
@@ -384,7 +366,6 @@
         assert_eq!(vault.count("credential.public_key"), 3);
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn failed_watch_read_clears_record_and_logs_warn_once_then_recovers() {
         let mark = crate::rdv_control::install_test_logger();
@@ -426,7 +407,6 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn route_loss_recovers_once_then_falls_back_without_a_notice() {
         let vault = Arc::new(ScriptVault::default());
@@ -445,7 +425,6 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn failed_open_and_visible_refusal_and_invalid_notice_use_polling() {
         for mode in 0..3 {
@@ -479,7 +458,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn confirming_list_transport_loss_gets_one_recovery_attempt() {
         let vault = Arc::new(ScriptVault::default());
@@ -503,13 +481,11 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     async fn tick() {
         tokio::time::advance(OWN_KEY_RECORD_REFRESH).await;
         settle().await;
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn route_loss_failed_reconnect_recovers_on_tick_and_stops_polling() {
         let vault = Arc::new(ScriptVault::default());
@@ -557,7 +533,6 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn retry_later_reopens_on_the_next_read_tick() {
         let vault = Arc::new(ScriptVault::default());
@@ -585,7 +560,6 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn unsupported_and_refused_watches_reopen_only_after_fifteen_minutes() {
         for end in [
@@ -633,7 +607,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn fallback_makes_at_most_one_subscribe_after_each_ticks_read() {
         let vault = Arc::new(ScriptVault::default());
@@ -667,7 +640,6 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn fallback_logs_only_transitions_and_waits_for_a_notice_to_log_recovery() {
         const REASON: &str = "own-key-watch-log-transition-817399";
@@ -723,12 +695,10 @@
         task.await.unwrap();
     }
     #[cfg(test)]
-
     fn notice(seq: u64, epoch: &str, view: &str, keys: &str) -> WatchNotice {
         WatchNotice::decode(&bytes(seq, epoch, view, keys)).unwrap()
     }
     #[cfg(test)]
-
     fn tracked() -> WatchTracker {
         let mut tracker = WatchTracker::default();
         tracker.notice(&notice(1, "epoch", "view", "keys"));
@@ -737,7 +707,6 @@
         tracker
     }
     #[cfg(test)]
-
     #[test]
     fn tracker_decision_table_matches_published_rows() {
         use WatchAction::*;

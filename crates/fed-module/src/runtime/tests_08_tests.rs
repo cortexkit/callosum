@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn effect_status_answer_stamps_the_serving_store_epoch() {
         let dir = temp_dir("effect-status-ledger-epoch");
@@ -22,7 +21,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn effect_status_blocking_lookup_preserves_frames_and_releases_join_failure_permit() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -114,7 +112,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     mod serving_effects_v2 {
         use super::*;
         include!(concat!(
@@ -124,7 +121,6 @@
         serving_effects_v2_tests!();
     }
     #[cfg(test)]
-
     #[test]
     fn effect_status_limiter_busy_then_drops_over_rate_queries() {
         let mut limiter = EffectStatusLimiter::new();
@@ -139,7 +135,6 @@
         assert!(matches!(limiter.admit(1), EffectStatusAdmission::Busy));
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn peer_link_handle_dispatch_swaps_live_session() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -199,7 +194,6 @@
         second.cleanup();
     }
     #[cfg(test)]
-
     fn provider_reconcile_test_module() -> RemoteModule {
         RemoteModule {
             module_id: "registration-race".to_string(),
@@ -215,12 +209,10 @@
         }
     }
     #[cfg(test)]
-
     fn provider_catalog_body(modules: Vec<serde_json::Value>) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({ "modules": modules })).unwrap()
     }
     #[cfg(test)]
-
     fn provider_catalog_module(module_id: String, schema: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "module_id": module_id,
@@ -234,7 +226,6 @@
         })
     }
     #[cfg(test)]
-
     fn sender_local_module(
         module_id: String,
         tool_names: Vec<String>,
@@ -272,7 +263,6 @@
         }
     }
     #[cfg(test)]
-
     fn sender_local_catalog(
         generation: u64,
         modules: Vec<fed_core::catalog::LocalModule>,
@@ -283,7 +273,6 @@
         }
     }
     #[cfg(test)]
-
     fn catalog_frame(frame: FedFrame) -> (u64, serde_json::Value) {
         let generation = match frame.header {
             FedHeader::Catalog { generation } => generation,
@@ -293,7 +282,6 @@
         (generation, body)
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_watch_visibility_follows_negotiated_subscribe() {
         for features in [
@@ -333,7 +321,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn subscribe_and_unsubscribe_frames_reach_the_subscription_relay() {
         let mut harness =
@@ -373,7 +360,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn watch_route_identity_keeps_the_call_harness_with_its_own_session() {
         let mut harness = Harness::new(&[]).await;
@@ -407,12 +393,11 @@
         drop(session);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // After the module accepts, the subscription's authority is rechecked
     // against the live peer admission. An org grant that withdraws the watch
     // while the module decides makes that recheck fail, so the subscription is
     // refused instead of opened.
+    #[cfg(test)]
     #[tokio::test]
     async fn withdrawn_admission_authority_during_acceptance_refuses_not_exposed() {
         use crate::subscription::test_support::ScriptedRoutes;
@@ -479,10 +464,9 @@
         drop(session);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // Two sessions of one peer draw on the same process-wide limits, so the
     // second session cannot open past the peer's max_subscriptions.
+    #[cfg(test)]
     #[tokio::test]
     async fn a_peers_sessions_share_its_subscription_limits() {
         use crate::subscription::test_support::ScriptedRoutes;
@@ -541,10 +525,9 @@
         drop(session);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// A session that exposes the `quota` module's `usage.watch` and sends
     /// its subscriptions to a scripted module.
+    #[cfg(test)]
     fn watch_session(
         harness: &mut Harness,
     ) -> (
@@ -581,9 +564,8 @@
         );
         (session, events, dispatch, routes)
     }
-    #[cfg(test)]
-
     /// The next frame about subscriptions, skipping keepalives and catalogs.
+    #[cfg(test)]
     async fn next_subscription_frame(harness: &mut Harness) -> FedFrame {
         loop {
             let frame = harness.next_peer_catalog_frame().await;
@@ -593,7 +575,6 @@
         }
     }
     #[cfg(test)]
-
     async fn open_watch(harness: &mut Harness, session: &PeerSession, id: u64) {
         session
             .subscriptions
@@ -605,7 +586,6 @@
         );
     }
     #[cfg(test)]
-
     fn subscription_rows(harness: &Harness, id: u64) -> Vec<(String, Option<String>)> {
         let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
         let mut statement = conn
@@ -623,18 +603,16 @@
             .unwrap()
     }
     #[cfg(test)]
-
     fn end_frame(id: u64, reason: &str) -> FedHeader {
         FedHeader::End {
             id,
             reason: reason.to_string(),
         }
     }
-    #[cfg(test)]
-
     // A live profile reload that removes the watch from the peer's exposure
     // ends its subscription `not_exposed`, through the peer admission's
     // authority-change notification.
+    #[cfg(test)]
     #[tokio::test]
     async fn profile_reload_ends_a_withdrawn_subscription_not_exposed() {
         let mut harness =
@@ -664,10 +642,9 @@
         drop(session);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // An org-grant reconcile that narrows the peer's exposure away from the
     // watch ends its subscription `not_exposed`.
+    #[cfg(test)]
     #[tokio::test]
     async fn org_grant_reconcile_ends_a_withdrawn_subscription_not_exposed() {
         let mut harness = Harness::new_with_exposure_context(
@@ -699,10 +676,9 @@
         drop(session);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // A soft membership downgrade closes the gate but keeps the session, so
     // its subscriptions end `revoked` on the wire.
+    #[cfg(test)]
     #[tokio::test]
     async fn soft_membership_downgrade_ends_subscriptions_revoked() {
         let mut harness =
@@ -722,11 +698,10 @@
         drop(session);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // RekeyDue ends every subscription `rotating` before the rotation is
     // told to start: the notice to the connection manager waits behind the
     // ends, so the rotation drain never waits on a subscription.
+    #[cfg(test)]
     #[tokio::test]
     async fn rekey_due_ends_subscriptions_rotating_before_the_rotation_starts() {
         let mut harness =
@@ -784,11 +759,10 @@
         drop(session);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // A tombstone tears the session down without a terminal: the session's
     // subscriptions get no `end`, but their module sides are released and
     // each gets a `session_closed` row when the session closes.
+    #[cfg(test)]
     #[tokio::test]
     async fn tombstone_closes_subscriptions_without_frames() {
         let mut harness =
@@ -841,16 +815,14 @@
         drop(relay);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// The peer's `subscriptions_live` gauge in the health snapshot.
+    #[cfg(test)]
     fn health_subscriptions_live(shared: &Shared) -> Option<u64> {
         shared.health.snapshot()["peers"]["peer"]["subscriptions_live"].as_u64()
     }
-    #[cfg(test)]
-
     /// Every frame the phone receives up to and including the `bye` with
     /// `code`. A closing session writes nothing after its `bye`.
+    #[cfg(test)]
     async fn frames_until_bye(harness: &mut Harness, code: &str) -> Vec<FedFrame> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut frames = Vec::new();
@@ -865,8 +837,6 @@
             }
         }
     }
-    #[cfg(test)]
-
     /// Apply a profile reload made by `edit` while the peer's running session
     /// holds two live subscriptions, the way a profile edit reaches a running
     /// daemon: `RendezvousRuntime::apply` on a blocking thread, with the
@@ -875,6 +845,7 @@
     /// slot and health count given back, and a `session_closed` row written,
     /// and the phone must receive no `end`. `after_reload` then inspects the
     /// runtime's peer map once the reload has returned.
+    #[cfg(test)]
     async fn profile_reload_closes_subscriptions_without_frames(
         edit: impl FnOnce(&mut Profile) + Send + 'static,
         after_reload: impl FnOnce(&RendezvousRuntime, PublicKey),
@@ -987,11 +958,10 @@
         drop(relay);
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // A reload that changes the peer's pinned key revokes the old key at
     // once: its session closes, and its subscriptions are released on the
     // module side and recorded `session_closed` without any `end`.
+    #[cfg(test)]
     #[tokio::test]
     async fn pinned_key_change_closes_subscriptions_without_frames() {
         let replacement = DeviceKeypair::generate().unwrap().public();
@@ -1008,11 +978,10 @@
         )
         .await;
     }
-    #[cfg(test)]
-
     // A reload that removes the peer from the profile closes its session the
     // same way: subscriptions released and recorded `session_closed`, no
     // `end` on the wire.
+    #[cfg(test)]
     #[tokio::test]
     async fn peer_removal_closes_subscriptions_without_frames() {
         profile_reload_closes_subscriptions_without_frames(
@@ -1027,14 +996,13 @@
         )
         .await;
     }
-    #[cfg(test)]
-
     // The relay's authority watcher wakes on the admission gate's `changed`
     // as well as on `catalog_authority_changed`. The gate also wakes for
     // every dispatch guard, so a gate wake counts only when membership
     // refusal flipped: a guard's release ends nothing, while a local soft
     // membership downgrade, which is announced on the gate alone, ends every
     // subscription `revoked`.
+    #[cfg(test)]
     #[tokio::test]
     async fn gate_wake_ends_subscriptions_only_when_membership_refusal_flips() {
         let mut harness =
@@ -1125,7 +1093,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_suppresses_module_cap() {
         let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
@@ -1170,7 +1137,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_suppresses_tools_per_module_cap() {
         let tool_names: Vec<_> = (0..=crate::reexport::CLASS_A_TOOLS_PER_MODULE)
@@ -1216,7 +1182,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_suppresses_operations_per_module_cap() {
         let operation_names: Vec<_> = (0..=crate::reexport::CLASS_A_OPERATIONS_PER_MODULE)
@@ -1265,7 +1230,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_resumes_with_a_fresh_full_snapshot_after_suppression() {
         let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
@@ -1340,7 +1304,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_under_cap_is_transmitted_unchanged() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1371,7 +1334,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_skips_rebuild_when_dedup_key_is_unchanged() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1398,7 +1360,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_changed_key_rebuilds_and_sends() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1424,7 +1385,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn sender_catalog_suppression_logs_only_enter_and_leave_edges() {
         let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
@@ -1478,7 +1438,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn catalog_credit_is_released_after_translation_and_validation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1520,7 +1479,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn catalog_parse_waits_for_a_process_wide_permit() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1573,7 +1531,6 @@
         assert_eq!(link.provider_registration_attempts(), 1);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn roster_version_exhaustion_refuses_without_panicking() {
         let (root, shared) = catalog_test_shared("roster-exhaustion", Vec::new());
@@ -1597,7 +1554,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn local_epoch_push_fans_out_one_membership_transition() {
         let (root, shared) = catalog_test_shared("local-push-fanout", Vec::new());
@@ -1638,7 +1594,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn roster_downgrade_latches_before_durable_commit() {
         let (root, shared) = catalog_test_shared("roster-order", Vec::new());
@@ -1670,7 +1625,6 @@
         let _ = std::fs::remove_dir_all(root);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn periodic_roster_refresh_withdraws_retired_active_peer_and_refuses_next_call() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1738,7 +1692,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn periodic_roster_refresh_preserves_present_peer_admission() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1780,7 +1733,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     async fn advance_one_roster_retry(router: &AcceptRouter) {
         let before = router.inner.retry_passes.load(Ordering::SeqCst);
         // Arm the retry's timer before advancing time, then wait for its actual
@@ -1793,7 +1745,6 @@
         .await;
     }
     #[cfg(test)]
-
     fn seed_org_member(shared: &Arc<Shared>, peer: PublicKey, epoch: u64) -> RosterEntry {
         let entry = shared
             .store
@@ -1804,7 +1755,6 @@
         entry
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn stale_roster_retry_cannot_rollback_newer_dissolution_or_publish_side_effects() {
         let (root, shared) = catalog_test_shared("roster-retry-superseded", Vec::new());

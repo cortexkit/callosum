@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     fn mark_domain_fixture_fresh(authority: &AuthorityDomains, device_present: bool) {
         assert!(authority.mark_local_fresh(DOMAIN_TEST_ORG, DOMAIN_TEST_LOCAL_GENERATION));
         assert!(authority.mark_account_fresh(
@@ -17,7 +16,6 @@
         }
     }
     #[cfg(test)]
-
     fn runtime_authority_policy() -> AuthorityPolicyInput {
         AuthorityPolicyInput {
             role: "member".to_string(),
@@ -27,8 +25,6 @@
             exposure: Vec::new(),
         }
     }
-    #[cfg(test)]
-
     /// The hello's display name must come from the OS, not from `$HOSTNAME`.
     /// Under launchd and systemd that variable is unset, so an env-based read
     /// announces the sentinel on every real session while every developer
@@ -39,6 +35,7 @@
     /// whose environment is set up at spawn: once with HOSTNAME removed (the
     /// supervised condition) and once with HOSTNAME naming a decoy that no
     /// OS hostname matches, which an environment read would announce.
+    #[cfg(test)]
     #[test]
     fn hello_device_name_is_read_from_the_os_not_the_shell_environment() {
         const DECOY: &str = "callosum-test-decoy-not-the-os-hostname";
@@ -86,10 +83,9 @@
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
-    #[cfg(test)]
-
     /// The prose generation counts in `source`: a count word directly before
     /// the word generation, compared case-insensitively.
+    #[cfg(test)]
     fn prose_generation_counts(source: &str) -> Vec<String> {
         let lowercase = source.to_ascii_lowercase();
         ["both", "two", "three", "2", "3"]
@@ -99,7 +95,6 @@
             .collect()
     }
     #[cfg(test)]
-
     #[test]
     fn domain_generation_vocabulary_is_defined_once_without_a_prose_count() {
         // Self-test before scanning the real files, so a blind scanner fails
@@ -134,7 +129,6 @@
         }
     }
     #[cfg(test)]
-
     #[test]
     fn f12_dispatch_own_generations_and_axis_fences_remain_independent() {
         let clean = authority_domain_fixture(
@@ -350,7 +344,6 @@
             .is_none());
     }
     #[cfg(test)]
-
     #[test]
     fn boot_guards_refuse_individually_and_jointly_with_a_positive_control() {
         let clean = authority_domain_fixture(
@@ -396,7 +389,6 @@
         }
     }
     #[cfg(test)]
-
     #[test]
     fn an_orphan_fence_survives_restart_before_admission_opens() {
         let root = temp_dir("authority-orphan-restart");
@@ -500,7 +492,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     fn local_catalog(generation: u64) -> LocalCatalog {
         LocalCatalog {
             generation,
@@ -508,7 +499,6 @@
         }
     }
     #[cfg(test)]
-
     impl Shared {
         /// A `Shared` for unit tests: no daemon connection or relay, a catalog
         /// client whose connection file does not exist, and fresh health,
@@ -546,7 +536,6 @@
         }
     }
     #[cfg(test)]
-
     fn catalog_test_shared(
         label: &str,
         results: Vec<ScriptedCatalogResult>,
@@ -573,7 +562,6 @@
         )
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn startup_catalog_seed_exhausts_transient_retries_without_fabricating_catalog() {
         let (root, shared) = catalog_test_shared(
@@ -602,7 +590,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn incompatible_catalog_seed_fails_startup_without_retry() {
         let (root, shared) = catalog_test_shared(
@@ -620,7 +607,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn catalog_hub_short_join_retimes_one_poll_and_fans_out_one_generation() {
         let (root, shared) = catalog_test_shared(
@@ -691,7 +677,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn unchanged_success_refreshes_health_and_transient_poll_retains_catalog() {
         let (root, shared) = catalog_test_shared(
@@ -753,7 +738,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn seeded_catalog_is_force_sent_and_failed_entry_send_retries_on_prune_tick() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -781,7 +765,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn hub_terminal_reaches_peer_wire_before_process_shutdown() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -847,7 +830,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn registry_test_manager(shared: Arc<Shared>) -> ConnectionManager {
         let peer = Arc::new(peer_for_tombstone_test(
             DeviceKeypair::generate().unwrap().public(),
@@ -865,7 +847,6 @@
         })
     }
     #[cfg(test)]
-
     fn registry_test_manager_with_reconnect_authority(shared: Arc<Shared>) -> ConnectionManager {
         let peer = Arc::new(peer_for_tombstone_test(
             DeviceKeypair::generate().unwrap().public(),
@@ -894,7 +875,6 @@
         })
     }
     #[cfg(test)]
-
     fn active_registry_len(shared: &Shared) -> usize {
         shared
             .active_peers
@@ -903,7 +883,6 @@
             .len()
     }
     #[cfg(test)]
-
     async fn finish_test_active(
         active: ActivePeerSession,
         peer: tokio::task::JoinHandle<CloseReason>,
@@ -914,7 +893,6 @@
         let _ = peer.await.unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn active_registry_tracks_ordinary_dormant_tombstone_replacement_and_shutdown_teardown() {
         let (root, shared) = catalog_test_shared("active-registry-audit", Vec::new());
@@ -976,7 +954,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutation_guard_state_is_authority_owned_across_external_close() {
         fn effect(seq: u64) -> EffectRef {
@@ -1039,7 +1016,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pre_mint_session_swap_refuses_stale_generation_without_wire() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1095,7 +1071,6 @@
         second.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn minted_token_stays_bound_to_the_fenced_original_session() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1160,7 +1135,6 @@
         second.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutating_cancel_stays_on_the_transmitted_session_after_slot_swap() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1207,7 +1181,6 @@
         second.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn tombstone_revokes_existing_and_future_inbound_permits() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1238,7 +1211,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn local_hard_fence_closes_admission_without_remote_tombstone_before_terminal() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1280,7 +1252,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn serving_replay_header_marks_an_omitted_body() {
         let header = call_frame_header(INC_B, 7, "response", false, true, true);
@@ -1291,14 +1262,12 @@
         assert_eq!(value["k"], "response");
     }
     #[cfg(test)]
-
     #[derive(Debug, Clone, Copy)]
     enum ArbitrationCarrier {
         Tcp,
         Ws,
     }
     #[cfg(test)]
-
     struct ActivationPeer {
         stream: DuplexStream,
         noise: NoiseSession,
@@ -1309,7 +1278,6 @@
         pending: VecDeque<FedFrame>,
     }
     #[cfg(test)]
-
     impl ActivationPeer {
         async fn next_frame(&mut self, within: Duration) -> FedFrame {
             self.next_frame_with_message(within, "activation peer frame timed out or closed")
@@ -1413,9 +1381,8 @@
                 .unwrap();
         }
     }
-    #[cfg(test)]
-
     /// What the test phone says as its hello.
+    #[cfg(test)]
     enum PhoneHello {
         /// A hello built from these parameters, negotiated as usual.
         Params(HelloParams),
@@ -1424,7 +1391,6 @@
         Raw(Vec<u8>),
     }
     #[cfg(test)]
-
     impl PhoneHello {
         /// Exchange hellos from the phone's side. Returns the body cap the
         /// phone advertised, which bounds every frame callosum sends it.
@@ -1463,7 +1429,6 @@
         }
     }
     #[cfg(test)]
-
     struct Harness {
         root: PathBuf,
         store: Arc<FedStore>,
@@ -1489,7 +1454,6 @@
         driver_task: tokio::task::JoinHandle<()>,
     }
     #[cfg(test)]
-
     impl Harness {
         async fn new(peer_features: &[&str]) -> Self {
             Self::new_with_exposure_context(peer_features, false).await

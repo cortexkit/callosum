@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn authoritative_disposition_uses_resulting_watermark_and_preserves_permanent_bans() {
         let dir = temp_dir("rdv-authoritative-dispositions");
@@ -78,7 +77,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn cli_pairing_confirmation_requires_live_window_and_preserves_coordinates() {
         let dir = temp_dir("cli-pairing-confirmation");
@@ -184,7 +182,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn pairing_confirmation_uses_transaction_time_after_replacement() {
         let dir = temp_dir("cli-pairing-transaction-time");
@@ -212,7 +209,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn cli_pairing_grant_handles_modern_legacy_moved_and_present_coordinates() {
         let dir = temp_dir("cli-pairing-grant-coordinates");
@@ -336,7 +332,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_compare_and_grant_refuses_stale_enrollment_or_version() {
         let dir = temp_dir("roster-compare-grant");
@@ -406,7 +401,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_retirement_removes_roster_and_supersession_and_supports_list_cycle() {
         let dir = temp_dir("roster-retirement-cycle");
@@ -441,7 +435,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_retirement_version_mismatch_preserves_row() {
         let dir = temp_dir("roster-retirement-version");
@@ -466,7 +459,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_retirement_still_configured_preserves_row() {
         let dir = temp_dir("roster-retirement-configured");
@@ -492,7 +484,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_retirement_reports_no_such_row() {
         let dir = temp_dir("roster-retirement-missing");
@@ -510,7 +501,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn roster_retirement_preserves_tombstone() {
         let dir = temp_dir("roster-retirement-tombstone");
@@ -536,7 +526,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn pairing_window_is_per_peer_replaceable_and_expires_strictly() {
         let dir = temp_dir("pairing-window");
@@ -559,7 +548,6 @@
         let _ = std::fs::remove_dir_all(dir);
     }
     #[cfg(test)]
-
     #[test]
     fn rdv_candidate_updates_replace_the_previous_set_and_keep_newest_generation() {
         let dir = temp_dir("rdv-replace");
@@ -592,7 +580,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn rdv_bulk_snapshot_matches_serial_replacement_and_authoritative_purge() {
         let serial_dir = temp_dir("rdv-snapshot-serial");
@@ -664,7 +651,6 @@
         std::fs::remove_dir_all(bulk_dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn rdv_bulk_snapshot_uses_one_durable_transaction() {
         let dir = temp_dir("rdv-snapshot-one-commit");
@@ -706,7 +692,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn rdv_snapshot_purge_removes_absent_candidates_without_tombstoning() {
         let dir = temp_dir("rdv-purge");
@@ -739,7 +724,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn rdv_join_ack_outbox_clears_only_after_receipt() {
         let dir = temp_dir("rdv-ack-outbox");
@@ -767,7 +751,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn successful_relay_attempt_records_service_and_local_clock_stamps() {
         let dir = temp_dir("relay-attempt-success");
@@ -797,7 +780,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn relay_attempt_pipe_stamps_round_trip_and_remain_null_when_unset() {
         let dir = temp_dir("relay-attempt-pipe-stamps");
@@ -833,7 +815,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn refused_relay_attempt_records_4004_site_not_only_code() {
         let dir = temp_dir("relay-attempt-refusal");
@@ -863,7 +844,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn two_relay_attempts_in_one_session_append_two_rows() {
         let dir = temp_dir("relay-attempt-per-attempt");
@@ -896,7 +876,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn relay_attempt_retention_evicts_oldest_terminal_rows_and_keeps_live_attempts() {
         let dir = temp_dir("relay-attempt-retention");
@@ -950,7 +929,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     fn assert_usage_matches_rows(store: &FedStore, peer_fp: &str) {
         let expected = store
             .store
@@ -974,7 +952,6 @@
         assert_eq!(store.ledger_usage(peer_fp).unwrap(), expected);
     }
     #[cfg(test)]
-
     #[test]
     fn ledger_counter_reserves_converts_and_prunes_exactly_once() {
         let dir = temp_dir("ledger-counter-lifecycle");
@@ -1040,7 +1017,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn abandonment_releases_reservation_but_retains_unrecordable_row() {
         let dir = temp_dir("ledger-counter-abandon");
@@ -1099,7 +1075,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn queued_orphan_existence_uses_the_peer_contiguous_range() {
         let dir = temp_dir("queued-orphan-existence");
@@ -1119,7 +1094,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn pending_release_keys_returns_only_one_peers_contiguous_range() {
         let dir = temp_dir("pending-release-range");
@@ -1201,7 +1175,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn reopen_rebuilds_orphan_release_queue_and_next_transaction_drains_it() {
         let dir = temp_dir("ledger-counter-rebuild");
@@ -1247,7 +1220,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn migration_backfills_actual_settled_bytes_and_zero_legacy_reservations() {
         let dir = temp_dir("ledger-counter-migration");
@@ -1305,7 +1277,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn v29_maps_incarnations_without_touching_dedup_rows() {
         let dir = temp_dir("ledger-incarnation-generation-v29");
@@ -1355,13 +1326,12 @@
         drop(legacy);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// A store an older daemon migrated may already hold the ceremony table the
     /// CLI used to create, with or without the pinned machine-id column. The
     /// v34 migration must apply on either and leave the shape the ceremony
     /// writes; before it, the ceremony refuses by name instead of creating the
     /// table itself.
+    #[cfg(test)]
     #[test]
     fn v34_owns_the_pairing_ceremony_table_whatever_an_older_cli_left() {
         for (tag, cli_created) in [
@@ -1419,11 +1389,10 @@
             std::fs::remove_dir_all(dir).ok();
         }
     }
-    #[cfg(test)]
-
     /// v36 keeps a withheld name and drops a record in the replaced
     /// single-generation shape, which cannot be split into per-kind versions
     /// without inventing them; a row left with nothing to hold goes.
+    #[cfg(test)]
     #[test]
     fn v36_keeps_withheld_names_and_drops_single_generation_records() {
         let dir = temp_dir("v36-migration");
@@ -1476,7 +1445,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn record_rejects_oversize_and_counter_underflow_without_mutation() {
         let dir = temp_dir("ledger-counter-invariants");
@@ -1531,7 +1499,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn intra_transaction_faults_leave_rows_and_counters_equal_after_reopen() {
         let dir = temp_dir("ledger-counter-atomicity");
@@ -1619,7 +1586,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn typed_admission_makes_reserved_bytes_a_real_quota() {
         let dir = temp_dir("typed-byte-quota");
@@ -1683,7 +1649,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn typed_quota_check_is_serialized_across_distinct_origin_incarnations() {
         let dir = temp_dir("typed-byte-quota-race");
@@ -1742,7 +1707,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn typed_admission_moves_replayed_body_and_fences_exact_admitted_row() {
         let dir = temp_dir("typed-admission-owned-row");
@@ -1834,7 +1798,6 @@
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn typed_admission_orders_dedup_quota_and_slot_before_insert() {
         let dir = temp_dir("typed-admission-order");

@@ -6,7 +6,6 @@
     #[cfg(test)]
     include!("relay_manager_progress_tests.rs");
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn accept_store_wait_does_not_block_async_heartbeat() {
         let key = DeviceKeypair::generate().unwrap();
@@ -68,7 +67,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn exposure_commit_wait_does_not_block_async_heartbeat() {
         let (root, store, admission, _) = exposure_test_authority();
@@ -98,7 +96,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn origin_intent_and_terminal_waits_do_not_block_async_heartbeat() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -193,7 +190,6 @@
     #[cfg(test)]
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     #[cfg(test)]
-
     #[tokio::test]
     async fn binary_reply_reaches_peer_call_frame_with_raw_body() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -252,14 +248,12 @@
         }
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// A valid X25519 public key that belongs to no real device, so the
     /// committed harness vectors can be reproduced by anyone.
+    #[cfg(test)]
     const HARNESS_VECTOR_KEY_HEX: &str =
         "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
     #[cfg(test)]
-
     fn generated_device_class_harness_vectors() -> Vec<serde_json::Value> {
         let key = PublicKey::from_hex(HARNESS_VECTOR_KEY_HEX).unwrap();
         [
@@ -279,7 +273,6 @@
         .collect()
     }
     #[cfg(test)]
-
     #[test]
     fn device_class_harness_vectors_match_the_production_builder() {
         let raw = std::fs::read_to_string(
@@ -308,7 +301,6 @@
         assert_eq!(phone[0]["class"], "phone");
     }
     #[cfg(test)]
-
     #[test]
     #[ignore = "fixture generator for committed device-class harness vectors"]
     fn print_generated_device_class_harness_vectors() {
@@ -328,7 +320,6 @@
     #[cfg(test)]
     use serde_json::json;
     #[cfg(test)]
-
     use crate::{
         forwarder::{DispatchOutcome, InboundCall, LocalDispatch, OutboundCallFrame},
         store::{
@@ -339,7 +330,6 @@
         subc::ScriptedCatalogResult,
     };
     #[cfg(test)]
-
     mod exposure_conformance {
         include!("exposure_conformance.rs");
     }
@@ -486,10 +476,8 @@
     #[cfg(test)]
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
     #[cfg(test)]
-
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
     #[cfg(test)]
-
     #[test]
     fn terminal_usage_is_computed_once() {
         let admission = PeerAdmission::new();
@@ -513,7 +501,6 @@
         assert_eq!(state.origin_send_log.recorded_body_bytes, 8);
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn guard_only_notifications_do_not_take_catalog_authority_snapshot() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -607,7 +594,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn mutation_guard_drop_after_poison_permanently_fences_admission() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -634,7 +620,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn noncall_link_send_needs_no_header_deserialization() {
         let link = PeerLinkHandle::new();
@@ -648,7 +633,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn exposure_persistent_error_schedules_retry_without_three_immediate_writes() {
         let (root, store, admission, _peer) = exposure_test_authority();
@@ -701,7 +685,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn provider_preflight_and_registration_build_one_manifest_per_module() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -722,7 +705,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn independent_provider_registrations_overlap_with_bounded_parallelism() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -768,7 +750,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn retry_worker_owner_drop_preserves_replacement() {
         let authority = PeerAdmission::new();
@@ -814,7 +795,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn retry_worker_panic_releases_owner() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -845,7 +825,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn exposure_retry_worker_panic_releases_owner() {
         let (root, store, authority, peer) = exposure_test_authority();
@@ -905,7 +884,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn poisoned_authority_drop_does_not_abort_process() {
         if let Ok(kind) = std::env::var("CALLOSUM_TEST_POISON_DROP") {
@@ -992,7 +970,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn snapshot_withdrawal_removes_discovered_health_and_router_rows() {
         for tunnel in ["established", "DOWN"] {
@@ -1052,7 +1029,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn registry_readd_waits_for_withdrawal_owner() {
         let (root, shared) = catalog_test_shared("withdrawal-readd", vec![]);
@@ -1133,7 +1109,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn active_registry_retirement_cannot_remove_a_replacement_owner() {
         let (root, shared) = catalog_test_shared("active-owner", vec![]);
@@ -1156,7 +1131,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn listener_accept_errors_are_backed_off() {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -1196,7 +1170,6 @@
         assert!(task.await.unwrap().is_none());
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn failed_registry_snapshot_has_no_partial_withdrawal() {
         let (root, shared) = catalog_test_shared("snapshot-no-partial", vec![]);
@@ -1277,7 +1250,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     async fn unpolled_session() -> (SessionDriver<DuplexStream>, SessionHandle, DuplexStream) {
         let alice = DeviceKeypair::generate().unwrap();
         let bob = DeviceKeypair::generate().unwrap();
@@ -1296,7 +1268,6 @@
         (driver, handle, remote)
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn pure_call_stamp_is_unset_while_session_queue_is_full() {
         let (driver, handle, _remote) = unpolled_session().await;
@@ -1372,7 +1343,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn local_and_peer_initiated_rotation_use_same_parking_bound() {
         for locally_initiated in [true, false] {
@@ -1435,7 +1405,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn unchanged_byte_over_cap_catalog_is_suppressed_once() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1488,7 +1457,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn health_established_update_preserves_authority_closure() {
         let (health, authority) = open_health_authority();
@@ -1515,7 +1483,6 @@
         assert_eq!(fresh.snapshot()["peers"]["fresh"]["gate_closed"], false);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn poisoned_gate_reopen_is_independent_of_display_text() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1578,7 +1545,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn catalog_hub_churn_does_not_postpone_poll() {
         let (root, shared) = catalog_test_shared(
@@ -1622,7 +1588,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn exposure_equality_distinguishes_different_distinct_sets() {
         let a = exposure_entry("module", "a");
@@ -1650,7 +1615,6 @@
         assert!(!exposure_entries_equal(&[b], &[op]));
     }
     #[cfg(test)]
-
     async fn start_guard_drain(authority: &Arc<PeerAdmission>) -> tokio::task::JoinHandle<bool> {
         let entered = Arc::clone(authority);
         let authority = Arc::clone(authority);
@@ -1662,7 +1626,6 @@
         task
     }
     #[cfg(test)]
-
     async fn expect_prompt_guard_drain(
         authority: &PeerAdmission,
         task: tokio::task::JoinHandle<bool>,
@@ -1677,7 +1640,6 @@
         assert!(prompt && result, "quiescent drain slept to its deadline");
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn commit_failed_wakes_drain() {
         let authority = PeerAdmission::new();
@@ -1687,7 +1649,6 @@
         expect_prompt_guard_drain(&authority, drain).await;
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn effectless_handoff_wakes_drain() {
         let authority = PeerAdmission::new();
@@ -1697,7 +1658,6 @@
         expect_prompt_guard_drain(&authority, drain).await;
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn disarm_wakes_drain() {
         let authority = PeerAdmission::new();
@@ -1715,7 +1675,6 @@
         expect_prompt_guard_drain(&authority, drain).await;
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn effectless_guard_drop_wakes_drain() {
         let authority = PeerAdmission::new();
@@ -1725,7 +1684,6 @@
         expect_prompt_guard_drain(&authority, drain).await;
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn handler_permit_drop_wakes_drain_control() {
         let authority = PeerAdmission::new();
@@ -1747,7 +1705,6 @@
         expect_prompt_guard_drain(&authority, drain).await;
     }
     #[cfg(test)]
-
     fn open_health_authority() -> (Arc<HealthState>, Arc<PeerAdmission>) {
         let health = Arc::new(HealthState::default());
         let peer_key = DeviceKeypair::generate().unwrap().public();
@@ -1763,7 +1720,6 @@
         (health, authority)
     }
     #[cfg(test)]
-
     fn expect_published_gate_closure(
         health: &HealthState,
         authority: &PeerAdmission,
@@ -1783,7 +1739,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn stale_commit_publishes_gate_closure() {
         let (health, authority) = open_health_authority();
@@ -1799,7 +1754,6 @@
         expect_published_gate_closure(&health, &authority, notified.as_mut());
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn exposure_overflow_publishes_gate_closure() {
         for authority_overflow in [true, false] {
@@ -1822,7 +1776,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn exposure_cas_winner_overflow_publishes_gate_closure() {
         let (root, store, authority, peer) = exposure_test_authority();
@@ -1874,7 +1827,6 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     const DOMAIN_TEST_ORG: &str = "org";
     #[cfg(test)]
     const DOMAIN_TEST_ACCOUNT: &str = "account";
@@ -1887,7 +1839,6 @@
     #[cfg(test)]
     const DOMAIN_TEST_DEVICE_GENERATION: u64 = 13;
     #[cfg(test)]
-
     fn authority_domain_fixture(
         local_severity: AuthoritySeverity,
         account_severity: AuthoritySeverity,

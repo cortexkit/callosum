@@ -4,14 +4,12 @@
         pub(super) static ISSUED_SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     #[cfg(test)]
-
     fn capture_sql(_store: &FedStore, operation: impl FnOnce()) -> Vec<String> {
         ISSUED_SQL.with(|trace| trace.borrow_mut().clear());
         operation();
         ISSUED_SQL.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
     }
     #[cfg(test)]
-
     fn issued_query_plan(conn: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
         let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let mut rows = statement.raw_query();
@@ -22,14 +20,12 @@
         Ok(plans)
     }
     #[cfg(test)]
-
     fn roster_selects(sql: &[String]) -> usize {
         sql.iter()
             .filter(|sql| sql.contains("FROM roster") && sql.trim_start().starts_with("SELECT"))
             .count()
     }
     #[cfg(test)]
-
     fn prepared_actions(
         store: &FedStore,
         predicate: fn(rusqlite::hooks::AuthAction<'_>) -> bool,
@@ -62,7 +58,6 @@
         prepares.load(Ordering::SeqCst)
     }
     #[cfg(test)]
-
     #[test]
     fn qr_registry_name_migration_preserves_absence() {
         let dir = temp_dir("qr-registry-null-name-migration");
@@ -121,7 +116,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn maintenance_batches_prepare_repeated_statements_once() {
         use rusqlite::hooks::AuthAction;
@@ -288,7 +282,6 @@
         assert_eq!(count, 1, "authority batch must prepare delete once");
     }
     #[cfg(test)]
-
     #[test]
     fn bulk_bundle_freshness_uses_one_roster_select_for_all_subjects() {
         let dir = temp_dir("bulk-projection-selects");
@@ -342,7 +335,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn learned_facts_projects_machine_id_in_one_roster_select() {
         let dir = temp_dir("facts-projection-selects");
@@ -371,7 +363,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn audit_only_wakes_do_not_scan_unchanged_relay_attempts() {
         let dir = temp_dir("relay-independent-schedule");
@@ -429,7 +420,6 @@
         assert_eq!(store.rdv_relay_attempts().unwrap()[0].row_id, live);
     }
     #[cfg(test)]
-
     #[test]
     fn relay_retention_candidates_use_limited_receipt_index() {
         let dir = temp_dir("relay-indexed-candidates");
@@ -488,7 +478,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn retention_commit_enumerates_candidates_once_and_reads_usage_constant_times() {
         let dir = temp_dir("retention-select-counts");
@@ -546,7 +535,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn retention_rechecks_a_concurrent_change_without_committing_accrual() {
         let dir = temp_dir("retention-preflight-race");
@@ -593,7 +581,6 @@
         assert_usage_matches_rows(&store, "peer");
     }
     #[cfg(test)]
-
     #[test]
     fn retention_preflight_is_an_indexed_existence_probe() {
         let dir = temp_dir("retention-preflight-plan");
@@ -643,7 +630,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn relay_cap_batches_count_once_and_preserve_live_rows() {
         let dir = temp_dir("relay-cap-counts");
@@ -683,7 +669,6 @@
         assert_eq!(reopened.rdv_relay_attempts().unwrap()[0].row_id, live);
     }
     #[cfg(test)]
-
     #[test]
     fn audit_batch_prepares_insert_once() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -729,7 +714,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn production_unsettled_queries_use_unsettled_partial_index() {
         let dir = temp_dir("unsettled-production-plans");
@@ -791,7 +775,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn empty_authority_sweep_has_zero_commits() {
         let dir = temp_dir("authority-empty-sweep");
@@ -820,7 +803,6 @@
         assert_eq!(store.durable_transaction_commit_count(), before + 1);
     }
     #[cfg(test)]
-
     #[test]
     fn exposure_reference_lookup_is_indexed() {
         let dir = temp_dir("authority-reference-plan");
@@ -873,7 +855,6 @@
             .is_some());
     }
     #[cfg(test)]
-
     #[test]
     fn v41_adds_exposure_reference_index_without_changing_v40_rows() {
         let dir = temp_dir("exposure-index-upgrade");
@@ -897,10 +878,9 @@
             Ok(())
         }).unwrap();
     }
-    #[cfg(test)]
-
     /// A schema-44 store, built by the release that recorded a vault push key,
     /// carrying such a record.
+    #[cfg(test)]
     fn v44_store_with_vault_push_key(tag: &str) -> std::path::PathBuf {
         let dir = temp_dir(tag);
         let old = open_sqlite(&descriptor(&dir)).unwrap();
@@ -920,12 +900,10 @@
         dir
     }
     #[cfg(test)]
-
     fn vault_push_seal_key_table_exists(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
         table_exists(conn, "vault_push_seal_key")
     }
     #[cfg(test)]
-
     #[test]
     fn v45_drops_the_vault_push_key_table_from_a_v44_store_with_a_row() {
         let dir = v44_store_with_vault_push_key("vault-push-key-drop");
@@ -944,12 +922,11 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// A trust export taken from a schema-44 store, which still holds the
     /// vault push key table, imports into a store at the current schema: the
     /// table was never part of the trust document, and the import's target
     /// no longer has it.
+    #[cfg(test)]
     #[test]
     fn v44_trust_export_imports_after_the_vault_push_key_table_is_dropped() {
         // The source must look like a store a schema-44 daemon served, with
@@ -997,7 +974,6 @@
         std::fs::remove_dir_all(target).ok();
     }
     #[cfg(test)]
-
     use super::*;
     #[cfg(test)]
     #[test]
@@ -1066,7 +1042,6 @@
         }
     }
     #[cfg(test)]
-
     #[test]
     fn durable_numeric_readers_reject_negative_values() {
         let dir = temp_dir("negative-numeric");
@@ -1239,7 +1214,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn retirement_removes_the_peer_exposure_projection() {
         let dir = temp_dir("retire-exposure");
@@ -1281,7 +1255,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn equal_generation_cannot_report_tombstone_cleared() {
         let dir = temp_dir("clear-equal");
@@ -1301,7 +1274,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn clear_without_lineage_does_not_fabricate_an_enrollment() {
         let dir = temp_dir("clear-lineage");
@@ -1334,7 +1306,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn join_notice_order_is_numeric_across_decimal_widths() {
         let dir = temp_dir("notices-numeric");
@@ -1367,7 +1338,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn join_ack_request_is_all_or_nothing() {
         let dir = temp_dir("ack-atomic");
@@ -1400,7 +1370,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_conflict_does_not_count_a_durable_write() {
         let dir = temp_dir("settlement-count");
@@ -1448,7 +1417,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn recovery_state_api_rejects_bad_state_without_panicking() {
         let dir = temp_dir("settlement-validation");
@@ -1466,12 +1434,11 @@
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    #[cfg(test)]
-
     /// The epoch cache decides admission, so it is tier 2 in `lock_poison`: a
     /// poisoned cache refuses to change, reports every epoch as poisoned and
     /// refuses the listing. Nothing panics, and the durable alarms survive a
     /// restart, where the cache is rebuilt from the table.
+    #[cfg(test)]
     #[test]
     fn poisoned_epoch_cache_fails_closed_without_panicking() {
         let dir = temp_dir("poisoned-cache");
@@ -1503,7 +1470,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn registry_snapshot_prunes_orphan_platform_hints() {
         let dir = temp_dir("platform-prune");
@@ -1527,7 +1493,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn registry_snapshot_retains_rostered_offline_platform_hints() {
         let dir = temp_dir("platform-retain-rostered");
@@ -1551,7 +1516,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn stale_candidate_set_cannot_replace_newer_durable_candidates() {
         let dir = temp_dir("candidate-stale");
@@ -1588,7 +1552,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn typed_admit_cannot_reinsert_an_expired_effect() {
         let dir = temp_dir("compat-expired");
@@ -1679,11 +1642,10 @@
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    #[cfg(test)]
-
     /// The backup planner declares the journal as a portable file, and an
     /// absent portable path fails the fleet capture; so a store open must
     /// leave the journal present even when nothing has been retired.
+    #[cfg(test)]
     #[test]
     fn opening_a_store_creates_an_empty_retirement_journal() {
         let dir = temp_dir("journal-ensure");
@@ -1693,13 +1655,12 @@
         assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
         drop(store);
     }
-    #[cfg(test)]
-
     /// The hello announces this machine's id from the stored `MachineId`
     /// (subc-protocol's parser), and every receiver checks it with fed-core's
     /// `valid_machine_id`, refusing the whole hello on a mismatch. If the
     /// parser ever accepted something the receiver refuses, callosum would
     /// emit hellos its own peers drop. This pins the two rules together.
+    #[cfg(test)]
     #[test]
     fn every_storable_machine_id_passes_the_hello_receiver_check() {
         let candidates = [
@@ -1726,7 +1687,6 @@
         assert_eq!(accepted, 2);
     }
     #[cfg(test)]
-
     #[test]
     fn windows_journal_append_handle_supports_locking_without_overwriting() {
         use std::io::{Read, Seek, SeekFrom};
@@ -1763,7 +1723,6 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn journal_read_then_append_uses_the_same_locked_handle() {
         let dir = temp_dir("journal-lock-owner-read");
@@ -1813,8 +1772,6 @@
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
-    #[cfg(test)]
-
     /// Concurrent appenders must never tear a line. Each append is one
     /// O_APPEND write of the whole line, so writers interleave only BETWEEN
     /// lines; writing the body and the newline separately lets two writers
@@ -1826,6 +1783,7 @@
     /// MUTATION: write the body and `\n` as two `write_all` calls. Whether
     /// that reddens depends on scheduling, so the thread and append counts are
     /// sized to make an interleave near-certain rather than possible.
+    #[cfg(test)]
     #[test]
     fn concurrent_journal_appends_never_tear_a_line() {
         const THREADS: usize = 8;

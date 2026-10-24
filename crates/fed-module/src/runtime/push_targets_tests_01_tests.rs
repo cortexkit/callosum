@@ -4,12 +4,10 @@
     #[cfg(test)]
     use crate::roster::{DeviceClass, LocalTrust, OrgMembership, Provenance};
     #[cfg(test)]
-
     fn key(byte: u8) -> PublicKey {
         PublicKey::from_hex(&hex::encode([byte; 32])).unwrap()
     }
     #[cfg(test)]
-
     #[test]
     fn push_targets_population_uses_roster_trust_and_phone_class() {
         let profile = Profile::parse(

@@ -1,10 +1,9 @@
 
-    #[cfg(test)]
-
     /// Teardown runs on drop so that a test which forgets to call `cleanup`
     /// (or returns early) still stops the session driver and removes its
     /// store directory. A panicking test keeps the directory so the store
     /// can be inspected after the failure.
+    #[cfg(test)]
     impl Drop for Harness {
         fn drop(&mut self) {
             self.driver_task.abort();
@@ -13,9 +12,8 @@
             }
         }
     }
-    #[cfg(test)]
-
     /// A test that never calls `cleanup` must not leak its store directory.
+    #[cfg(test)]
     #[tokio::test]
     async fn dropped_harness_removes_its_store_directory() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -32,7 +30,6 @@
         );
     }
     #[cfg(test)]
-
     fn hold_first_call_event(
         mut driver_events: mpsc::Receiver<SessionEvent>,
     ) -> (
@@ -68,7 +65,6 @@
         (session_events_rx, queued_rx, release_tx, bridge)
     }
     #[cfg(test)]
-
     fn snapshot_runtime_for_test(
         shared: Arc<Shared>,
         peer: &Arc<Peer>,
@@ -96,7 +92,6 @@
         runtime
     }
     #[cfg(test)]
-
     fn snapshot_manager_for_test(
         runtime: PeerRuntime,
         handle: SessionHandle,
@@ -120,7 +115,6 @@
         (manager, active)
     }
     #[cfg(test)]
-
     fn snapshot_registry_row(peer: PublicKey) -> RegistryRow {
         RegistryRow {
             x25519_pubkey_hex: peer.to_hex(),
@@ -137,7 +131,6 @@
         }
     }
     #[cfg(test)]
-
     async fn apply_one_snapshot_control(
         mut manager: ConnectionManager,
         mut active: Option<ActivePeerSession>,
@@ -152,12 +145,10 @@
         active.is_none()
     }
     #[cfg(test)]
-
     struct CountingPureDispatch {
         calls: AtomicUsize,
     }
     #[cfg(test)]
-
     #[async_trait::async_trait]
     impl LocalDispatch for CountingPureDispatch {
         async fn call(
@@ -178,7 +169,6 @@
         async fn cancel(&self, _effect: &EffectRef) {}
     }
     #[cfg(test)]
-
     fn pure_inbound(effect: EffectRef, peer: &Peer) -> InboundCall {
         InboundCall {
             effect,
@@ -205,7 +195,6 @@
         }
     }
     #[cfg(test)]
-
     fn frame_error_code(frame: &OutboundCallFrame) -> String {
         serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["code"]
             .as_str()
@@ -213,7 +202,6 @@
             .to_string()
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn winning_replacement_uses_peer_link_pure_authority() {
         let mut harness = Harness::new(&[]).await;
@@ -294,7 +282,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn serving_path(
         harness: &mut Harness,
     ) -> (
@@ -309,7 +296,6 @@
         serving_parts(session, dispatch)
     }
     #[cfg(test)]
-
     fn serving_parts(
         session: PeerSession,
         dispatch: Arc<ConsumerDispatchShared>,
@@ -376,7 +362,6 @@
         (session, forwarder, retention, incoming)
     }
     #[cfg(test)]
-
     fn inbound_call_frame(
         effect: EffectRef,
         module: &str,
@@ -398,7 +383,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admitted_call_folds_accrual_and_watermark_in_one_durable_transaction() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -484,7 +468,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn keepalive_watermark_still_advances_without_a_call() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -528,7 +511,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn confirmation_store_wait_does_not_block_async_heartbeat() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]).await;
@@ -599,7 +581,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn pure_call_watermark_keeps_the_standalone_durable_path() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -653,7 +634,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn admission_fenced_call_enters_closing_and_ignores_buffered_catalog() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -710,7 +690,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn refused_mutating_call_persists_its_watermark_via_fallback() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -766,7 +745,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn params(
         name: &str,
         incarnation: &str,
@@ -789,7 +767,6 @@
         }
     }
     #[cfg(test)]
-
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
             module_id: "subc-federation-runtime-test".to_string(),
@@ -801,7 +778,6 @@
         }
     }
     #[cfg(test)]
-
     fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -817,7 +793,6 @@
         dir
     }
     #[cfg(test)]
-
     fn audit_retention_event(seq: u64, ts_unix_ms: u64) -> AuditEvent {
         AuditEvent {
             ts_unix_ms,
@@ -833,15 +808,12 @@
         }
     }
     #[cfg(test)]
-
     fn append_audit_retention_rows(store: &FedStore, count: usize, ts_unix_ms: u64) {
         let events = (0..count as u64)
             .map(|seq| audit_retention_event(seq, ts_unix_ms + seq))
             .collect::<Vec<_>>();
         store.append_audit_batch(&events).unwrap();
     }
-    #[cfg(test)]
-
     /// Wait on the REAL clock while yielding, because neither obvious wait
     /// works here.
     ///
@@ -860,6 +832,7 @@
     /// So the deadline comes from `std::time::Instant`, which no test clock
     /// virtualizes, and progress comes from yielding, which does not advance
     /// the paused clock.
+    #[cfg(test)]
     async fn wait_for_audit_count(store: &FedStore, expected_max: u64) {
         const DEADLINE: Duration = Duration::from_secs(30);
         let started = std::time::Instant::now();
@@ -876,7 +849,6 @@
         }
     }
     #[cfg(test)]
-
     fn spawn_test_audit_retention_worker(
         store: Arc<FedStore>,
         retention_ms: u64,
@@ -898,7 +870,6 @@
         ))
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_chain_fault_latches_pruning_and_degrades_without_fencing_federation() {
         let root = temp_dir("audit-corruption-latch");
@@ -986,14 +957,12 @@
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_low_water_preserves_normal_caps() {
         assert_eq!(audit_low_water(DEFAULT_AUDIT_MAX_ROWS), 375_000);
         assert_eq!(audit_low_water(4_000), 3_000);
     }
     #[cfg(test)]
-
     #[test]
     fn audit_low_water_at_sqlite_row_limit_is_finite() {
         let max_rows = i64::MAX as u64;
@@ -1004,7 +973,6 @@
         assert!(low_water < max_rows);
     }
     #[cfg(test)]
-
     async fn run_audit_retention_to_quiescence(
         store: &Arc<FedStore>,
         retention_ms: u64,
@@ -1035,7 +1003,6 @@
         panic!("audit retention did not quiesce within 100 wakes");
     }
     #[cfg(test)]
-
     fn audit_row_span(root: &Path) -> (Option<i64>, Option<i64>, u64) {
         let connection = rusqlite::Connection::open(root.join("store.db")).unwrap();
         connection
@@ -1047,7 +1014,6 @@
             .unwrap()
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_cap_cycle_carries_target_to_low_water_without_new_appends() {
         const MAX_ROWS: u64 = 4_000;
@@ -1085,7 +1051,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_continuation_keeps_age_target_below_cap() {
         const TOTAL_ROWS: usize = 1_025;
@@ -1113,7 +1078,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_backward_clock_reselects_age_target() {
         const ROWS_AFTER_FIRST_WAKE: u64 = 903;
@@ -1176,7 +1140,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_steady_clock_age_drain_reuses_target_to_low_water() {
         const MAX_ROWS: u64 = 1_000;
@@ -1230,7 +1193,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_backward_clock_preserves_cap_target() {
         const MAX_ROWS: u64 = 1_000;
@@ -1282,7 +1244,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_forward_clock_reuses_age_target() {
         const ROWS_AFTER_FIRST_WAKE: u64 = 903;
@@ -1333,7 +1294,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_below_low_water_is_idle_without_self_reschedule() {
         let root = temp_dir("audit-retention-idle-positive-control");
@@ -1353,7 +1313,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_wake_never_exceeds_eight_batches() {
         const MAX_ROWS: u64 = 4_000;
@@ -1401,7 +1360,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_worker_failure_is_fail_open_and_recovers() {
         let root = temp_dir("audit-retention-fail-open");
@@ -1453,7 +1411,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn audit_retention_worker_converges_across_bounded_wakes() {
         let root = temp_dir("audit-retention-convergence");
@@ -1480,7 +1437,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn audit_retention_worker_self_reschedules_without_new_appends() {
         const MAX_ROWS: u64 = 4_000;
@@ -1509,7 +1465,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn audit_retention_worker_poll_recovers_a_lost_append_signal() {
         let root = temp_dir("audit-retention-poll-recovery");
@@ -1532,7 +1487,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn audit_retention_worker_age_backlog_stays_bounded_and_drains() {
         let root = temp_dir("audit-retention-age-backlog");
@@ -1560,7 +1514,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     fn peer_for_tombstone_test(public_key: PublicKey) -> Peer {
         Peer {
             name: "tombstone-test-peer".to_string(),
@@ -1585,7 +1538,6 @@
         }
     }
     #[cfg(test)]
-
     fn store_with_malformed_tombstone(peer: PublicKey) -> (PathBuf, Arc<FedStore>) {
         let root = temp_dir("tombstone-lookup-error");
         let store_descriptor = descriptor(&root);
@@ -1601,7 +1553,6 @@
         (root, Arc::new(FedStore::open(&store_descriptor).unwrap()))
     }
     #[cfg(test)]
-
     fn startup_call_event(seq: u64, body_len: usize) -> SessionEvent {
         SessionEvent::Frame(FedFrame {
             header: FedHeader::Call {
@@ -1621,7 +1572,6 @@
         })
     }
     #[cfg(test)]
-
     fn startup_event_seq(event: SessionEvent) -> u64 {
         match event {
             SessionEvent::Frame(FedFrame {
@@ -1632,7 +1582,6 @@
         }
     }
     #[cfg(test)]
-
     async fn send_peer_wire_frame(harness: &mut Harness, header: Vec<u8>, body: &[u8]) {
         harness
             .peer_noise
@@ -1644,7 +1593,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     async fn send_peer_effect_status(harness: &mut Harness, effect: &EffectRef) {
         send_peer_wire_frame(
             harness,
@@ -1654,7 +1602,6 @@
         .await;
     }
     #[cfg(test)]
-
     async fn send_peer_effect_status_result(harness: &mut Harness, frame: FedFrame) {
         let FedFrame {
             header:
@@ -1687,7 +1634,6 @@
         .await;
     }
     #[cfg(test)]
-
     async fn next_effect_status_frame(harness: &mut Harness, within: Duration) -> FedFrame {
         let deadline = Instant::now() + within;
         loop {
@@ -1703,7 +1649,6 @@
         }
     }
     #[cfg(test)]
-
     async fn wait_for_dispatched_calls(
         dispatch: &ConsumerDispatchShared,
         expected: usize,
@@ -1718,7 +1663,6 @@
         .expect(message);
     }
     #[cfg(test)]
-
     fn insert_recovery_effect_for_responder(
         origin: &Harness,
         responder: &Harness,
@@ -1765,7 +1709,6 @@
         effect
     }
     #[cfg(test)]
-
     #[test]
     fn startup_watermarks_consume_the_event_count_budget() {
         let aggregate = Arc::new(StartupBufferBudget::new(1024));
@@ -1802,7 +1745,6 @@
         assert_eq!(queue.retained_body_bytes, 0);
     }
     #[cfg(test)]
-
     #[test]
     fn startup_process_byte_quota_is_shared_and_released() {
         let aggregate = Arc::new(StartupBufferBudget::new(6));
@@ -1831,7 +1773,6 @@
         assert_eq!(aggregate.retained_body_bytes(), 0);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn startup_process_quota_exhaustion_closes_the_second_session() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;

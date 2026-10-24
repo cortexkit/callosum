@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test]
     async fn reconcile_reassertion_after_static_widen_keeps_live_authority_untouched() {
         let (root, _store, admission, _peer) = exposure_test_authority();
@@ -26,7 +25,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn pure_widening_after_roster_downgrade_persists_max_live_and_durable_plus_one() {
         let (root, store, _initial, peer) = exposure_test_authority();
@@ -71,7 +69,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn durable_install_never_rolls_back_live_generation_and_bumps_changed_authority() {
         let peer_key = DeviceKeypair::generate().unwrap().public();
@@ -103,7 +100,6 @@
         assert_eq!(state.authority_generation, 12);
     }
     #[cfg(test)]
-
     #[test]
     fn live_exposure_apply_is_atomic_when_second_peer_is_latched() {
         let (root, mut shared) = catalog_test_shared("atomic-exposure-apply", Vec::new());
@@ -174,7 +170,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn live_static_widening_republishes_connected_catalog_without_local_generation_change() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -250,14 +245,13 @@
         let _ = task.await.unwrap();
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // Authority changes reach the session loop through `notify_waiters`, which
     // only wakes a waiter registered at that moment. Here the loop is parked in
     // the blocking-pool store step that records a keepalive's confirmed
     // watermark while the peer's exposure widens. The loop must still send the
     // widened catalog once that store step returns, without relying on the
     // periodic maintenance tick to notice the change.
+    #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn exposure_change_during_session_store_step_republishes_without_maintenance_tick() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -354,11 +348,10 @@
         let _ = task.await.unwrap();
         harness.cleanup();
     }
-    #[cfg(test)]
-
     // The compare-and-swap hook controls the race. SQLite runs on real blocking
     // threads, so frame reads use a wall-clock anti-hang bound rather than
     // auto-advancing paused time while a store task is still pending.
+    #[cfg(test)]
     #[tokio::test]
     async fn lower_generation_cas_winner_after_static_catalog_bump_republishes_winner() {
         let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
@@ -455,7 +448,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn snapshot_store_wait_rechecks_authority_before_publication() {
         let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
@@ -508,7 +500,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn live_static_narrowing_fences_parked_call_but_keeps_control_surface() {
         let mut harness = Harness::new(&[]).await;
@@ -581,7 +572,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn final_start_rechecks_current_exposure_and_allows_running_calls_to_finish() {
         let mut harness = Harness::new(&[]).await;
@@ -638,8 +628,6 @@
         );
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// A suspended node loses EVERY capability at once.
     ///
     /// This is the invariant behind the F7 fence, and it is deliberately ONE test
@@ -654,6 +642,7 @@
     /// rechecking one window. A partial fence is not a narrower fence -- it is a
     /// node that has lost some powers and kept others, which is a state the
     /// design never describes and nothing else would notice.
+    #[cfg(test)]
     #[tokio::test]
     async fn a_suspended_node_loses_every_capability_at_once() {
         let mut harness = Harness::new(&[]).await;
@@ -801,8 +790,6 @@
 
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// Fence every term of the PURE-FACTS conjunction individually.
     ///
     /// Fourth of the sibling conjunctions, and the one on the ORIGIN side: it
@@ -815,6 +802,7 @@
     /// peer has been tombstoned, is a request sent under authority that no longer
     /// holds -- the outbound twin of admitting an inbound call, and unlike the
     /// inbound gates there is no second checkpoint behind it.
+    #[cfg(test)]
     #[tokio::test]
     async fn pure_facts_fences_each_term_of_its_conjunction() {
         let mut harness = Harness::new(&[]).await;
@@ -938,8 +926,6 @@
 
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// Fence every term of the EXACT-SESSION conjunction individually.
     ///
     /// Third of the three sibling conjunctions found by the same effect-deletion
@@ -952,6 +938,7 @@
     /// appears in no other conjunction, so nothing else can shadow-cover it, and
     /// a watermark published on a session whose gate has closed is a frame sent
     /// under authority that no longer holds.
+    #[cfg(test)]
     #[tokio::test]
     async fn current_exact_session_fences_each_term_of_its_conjunction() {
         let mut harness = Harness::new(&[]).await;
@@ -1108,8 +1095,6 @@
 
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// Fence every term of the INBOUND PERMIT conjunction individually.
     ///
     /// This is the sibling of the final-start fence below, and the same
@@ -1122,6 +1107,7 @@
     /// `membership_latched` is independently fenceable here, unlike in
     /// final-start where `effective_verified_locked` implies it -- this
     /// conjunction does not consult effective-verified at all.
+    #[cfg(test)]
     #[tokio::test]
     async fn inbound_permit_fences_each_term_of_its_conjunction() {
         let mut harness = Harness::new(&[]).await;
@@ -1309,8 +1295,6 @@
 
         harness.cleanup();
     }
-    #[cfg(test)]
-
     /// Fence EVERY term of the final-start conjunction individually.
     ///
     /// This is the admission gate: the last point at which a peer's call is
@@ -1326,6 +1310,7 @@
     /// that refuses. The restore-and-readmit assertion after each case is what
     /// proves that: if the rest of the conjunction were not satisfied, the
     /// readmit would fail and the refusal above it would have proved nothing.
+    #[cfg(test)]
     #[tokio::test]
     async fn final_start_fences_each_term_of_the_admission_conjunction() {
         let mut harness = Harness::new(&[]).await;
@@ -1530,7 +1515,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn final_start_full_conjunction_rejects_current_capability_with_matching_generation() {
         let mut harness = Harness::new(&[]).await;
@@ -1564,7 +1548,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn inbound_permit_fences_a_stale_authority_generation() {
         let harness = Harness::new(&[]).await;
@@ -1583,7 +1566,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn org_grant_only_module_is_admitted_by_the_production_forwarder() {
         let harness = Harness::new(&[]).await;
@@ -1663,7 +1645,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn hard_capacity_stays_drained_when_no_body_is_compactable() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1694,7 +1675,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn send_log_capacity_snapshot_uses_logical_body_bytes() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;

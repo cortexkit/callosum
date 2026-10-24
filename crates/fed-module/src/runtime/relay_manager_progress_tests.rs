@@ -1,7 +1,7 @@
 
-#[cfg(test)]
 // Included in runtime's unit tests so the fixture drives the real manager and
 // admission machinery without exposing test-only runtime APIs to consumers.
+#[cfg(test)]
 mod relay_manager_progress {
     use super::*;
     use futures_util::{SinkExt, StreamExt};

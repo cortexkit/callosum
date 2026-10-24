@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[tokio::test]
     async fn pure_calls_bypass_mutating_lane_and_can_both_be_in_flight() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -51,7 +50,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn ambiguity_deadline_returns_effect_suffix_and_leaves_row_unsettled() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -110,7 +108,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn test_org_member_entry(epoch: u64, anchor_ms: u64) -> RosterEntry {
         RosterEntry {
             provenance: Provenance::OrgGrant(OrgMembership::Member),
@@ -127,7 +124,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn dial_initiation_refuses_suspended_peer_before_socket_open() {
         let store =
@@ -157,7 +153,6 @@
         assert!(result.is_none(), "suspended dial must not open a socket");
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn org_capability_probe_transient_failure_is_not_incompatible() {
         let RelayManagerFixture {
@@ -222,7 +217,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn stale_org_assertion_refuses_new_session_at_boundary_six() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -240,7 +234,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn final_install_rechecks_suspended_membership_under_authority_lock() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -259,7 +252,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn final_install_refuses_org_grant_without_transport_predicate() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -282,7 +274,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn seed_durable_test_org_member(manager: &ConnectionManager) {
         let entry = test_org_member_entry(1, unix_now_ms());
         let peer = manager.peer().public_key;
@@ -305,7 +296,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn dormant_reconnect_freshness_refusal_clears_partitioned_state() {
         let (root, shared) = catalog_test_shared("dormant-reconnect-freshness", Vec::new());
@@ -323,7 +313,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn dormant_exposure_indeterminate_refusal_clears_partitioned_state() {
         let (root, shared) = catalog_test_shared("dormant-exposure-indeterminate", Vec::new());
@@ -341,7 +330,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn dormant_promotion_rechecks_suspended_membership_before_prepare() {
         let (root, shared) = catalog_test_shared("dormant-suspended-boundary", Vec::new());
@@ -383,7 +371,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn failed_dial_relay_grant_rechecks_durable_tombstone_before_redemption() {
         for backoff in [true, false] {
@@ -426,7 +413,6 @@
         }
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn refused_relay_grant_records_not_admitted_outcome() {
         // A grant for a device this computer won't dial (here tombstoned) must
@@ -470,7 +456,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn relay_redemption_gate_refuses_ticket_after_suspension() {
         let (root, shared) = catalog_test_shared("relay-suspended-boundary", Vec::new());
@@ -493,7 +478,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn grace_sweep_drains_expired_org_grant_but_keeps_fresh_anchor() {
         let (root, shared) = catalog_test_shared("grace-sweep", Vec::new());
@@ -538,7 +522,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn grace_sweep_cas_does_not_rollback_newer_epoch_push() {
         let (root, shared) = catalog_test_shared("grace-cas-epoch-push", Vec::new());
@@ -594,7 +577,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn grace_sweep_cas_does_not_suspend_a_concurrent_assertion_refresh() {
         let (root, shared) = catalog_test_shared("grace-cas-refresh", Vec::new());
@@ -634,7 +616,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn grace_suspension_wins_before_a_revalidated_newer_epoch_push() {
         let (root, shared) = catalog_test_shared("grace-cas-wins-first", Vec::new());
@@ -695,7 +676,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn grace_cas_loss_replaces_an_equal_version_speculative_latch() {
         let (root, shared) = catalog_test_shared("grace-cas-equal-version", Vec::new());
@@ -734,7 +714,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn repeated_failed_grace_sweeps_keep_one_retry_owner_and_refusal_latch() {
         let (root, shared) = catalog_test_shared("grace-cas-coalesce", Vec::new());
@@ -766,7 +745,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn grace_cas_retry_keeps_the_latch_and_original_predecessor() {
         let (root, shared) = catalog_test_shared("grace-cas-retry", Vec::new());
@@ -825,7 +803,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn grace_retry_owner_picks_up_a_newer_exact_predecessor() {
         let (root, shared) = catalog_test_shared("grace-cas-newer", Vec::new());
@@ -892,7 +869,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn grace_retry_shutdown_releases_per_peer_ownership() {
         let (root, shared) = catalog_test_shared("grace-cas-shutdown", Vec::new());
@@ -914,7 +890,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn suspended_member_reentry_restores_same_pubkey_and_reach() {
         let (root, shared) = catalog_test_shared("suspended-reentry", Vec::new());
@@ -959,7 +934,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     fn origin_recorded_body_bytes(admission: &PeerAdmission) -> u64 {
         admission
             .state
@@ -969,7 +943,6 @@
             .recorded_body_bytes
     }
     #[cfg(test)]
-
     fn compaction_epoch_active(admission: &PeerAdmission, epoch: &str) -> bool {
         admission
             .state
@@ -978,8 +951,6 @@
             .compaction_active
             .contains(epoch)
     }
-    #[cfg(test)]
-
     /// Mutation-test coverage for origin send-log compaction:
     /// - sentinel/watermark row retention: `send_log_compaction_nulls_bounded_old_bodies_and_preserves_row_identity`
     /// - epoch quiescence: `compaction_fence_requires_epoch_specific_guard_quiescence`
@@ -993,6 +964,7 @@
     ///   `send_log_settle_records_blake3_digest_and_is_idempotent_on_same_body`,
     ///   `send_log_settle_lazy_backfills_null_digest_and_persists`, and
     ///   `send_log_settle_refuses_compacted_row_with_bad_digest`
+    #[cfg(test)]
     #[tokio::test]
     async fn retained_recovery_owner_blocks_compaction_until_delivery() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1135,7 +1107,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn aborted_compaction_awaiter_cannot_split_durable_bytes_from_capacity_mirror() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1229,7 +1200,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn partial_compaction_failure_preserves_successful_release_and_recovers_capacity() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1316,7 +1286,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn compaction_error_drops_fence_without_releasing_capacity() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1371,7 +1340,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_fence_refuses_matching_and_null_epoch_mints() {
         let admission = PeerAdmission::new();
@@ -1399,7 +1367,6 @@
         drop(fence);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn compaction_fence_surfaces_busy_from_begin_mutation() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1418,7 +1385,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_fence_requires_epoch_specific_guard_quiescence() {
         for blocking_state in [
@@ -1473,7 +1439,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_fence_raii_clears_on_drop_panic_and_poison() {
         let admission = PeerAdmission::new();
@@ -1523,7 +1488,6 @@
             .contains("epoch-a"));
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn origin_compaction_task_polls_and_wakes_on_epoch_quiescence() {
         async fn wait_compacted(store: &FedStore, effect: &EffectRef) {
@@ -1650,7 +1614,6 @@
         event_harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn quiescence_pass_skips_fresh_body_write_but_compacts_when_age_eligible() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1739,7 +1702,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn null_epoch_guard_matches_every_epoch_check() {
         // Fail-closed: unstamped guards participate in every epoch quiescence scan.
@@ -1749,7 +1711,6 @@
         assert!(!guard_matches_epoch(Some("epoch-a"), "epoch-b"));
     }
     #[cfg(test)]
-
     #[test]
     fn mint_guard_locked_stamps_epoch_and_busy_is_fed_busy() {
         let admission = PeerAdmission::new();
@@ -1791,7 +1752,6 @@
         assert_eq!(fed_code, "fed_busy");
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn hard_capacity_pre_admission_refuses_over_cap_and_maps_to_fed_busy() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -1824,7 +1784,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[test]
     fn hard_capacity_counts_committing_guards_converts_terminals_and_releases_compaction() {
         let admission = PeerAdmission::new();

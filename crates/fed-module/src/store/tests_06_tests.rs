@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn send_log_compaction_oversized_first_row_makes_forward_progress() {
         let dir = temp_dir("send-log-compaction-forward-progress");
@@ -49,7 +48,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn send_log_compaction_rejects_non_32_byte_digest_without_nulling_body() {
         let dir = temp_dir("send-log-compaction-invalid-digest");
@@ -87,7 +85,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn compaction_partial_restart_preserves_watermark_and_digest_identity() {
         let dir = temp_dir("send-log-compaction-restart");
@@ -164,7 +161,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn v15_migration_adds_body_columns_with_safe_defaults() {
         let dir = temp_dir("send-log-v15-migration");
@@ -270,7 +266,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn registry_platform_is_ephemeral_and_not_trust_restore_state() {
         assert!(EPHEMERAL_TABLES.contains(&"rdv_candidates"));
@@ -289,7 +284,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     fn fed_audit_index_names(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
         let mut statement = conn.prepare(
             "SELECT name FROM sqlite_master
@@ -302,7 +296,6 @@
         Ok(names)
     }
     #[cfg(test)]
-
     fn explain_query_plan(
         conn: &rusqlite::Connection,
         query: &str,
@@ -315,7 +308,6 @@
         Ok(details)
     }
     #[cfg(test)]
-
     fn v26_schema_store(tag: &str) -> (std::path::PathBuf, SqliteStore) {
         let dir = temp_dir(tag);
         let store = open_sqlite(&descriptor(&dir)).unwrap();
@@ -323,7 +315,6 @@
         (dir, store)
     }
     #[cfg(test)]
-
     fn insert_empty_exposure(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO exposure_set (id, content_hash, entry_count, payload)
@@ -333,7 +324,6 @@
         Ok(())
     }
     #[cfg(test)]
-
     fn insert_account_standing(
         conn: &rusqlite::Connection,
         account: &str,
@@ -373,7 +363,6 @@
         )
     }
     #[cfg(test)]
-
     #[test]
     fn v26_migration_installs_authority_schema_without_losing_v25_data() {
         let dir = temp_dir("authority-v26-migration");
@@ -431,7 +420,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn v26_migration_runner_rolls_back_partway_failure_to_v25() {
         let dir = temp_dir("authority-v26-migration-atomic");
@@ -499,7 +487,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn v28_drops_audit_timestamp_index_for_fresh_and_v27_stores() {
         let fresh_dir = temp_dir("audit-index-v28-fresh");
@@ -533,7 +520,6 @@
         std::fs::remove_dir_all(migrated_dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_retention_query_plans_do_not_use_a_fed_audit_index() {
         let dir = temp_dir("audit-index-query-plans");
@@ -570,9 +556,8 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Enforces invariant `F12-POLICY-COMPLETE`.
+    #[cfg(test)]
     #[test]
     fn a_member_row_cannot_exist_without_a_complete_policy() {
         let (dir, store) = v26_schema_store("authority-policy-complete");
@@ -639,9 +624,8 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Enforces invariant `F12-SEVERITY-DERIVED`.
+    #[cfg(test)]
     #[test]
     fn schema_rejects_contradictory_severity_and_fence() {
         let (dir, store) = v26_schema_store("authority-severity-derived");
@@ -768,9 +752,8 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Enforces invariant `F12-EMPTY-NOT-NULL`.
+    #[cfg(test)]
     #[test]
     fn empty_exposure_is_not_null_exposure() {
         let (dir, store) = v26_schema_store("authority-empty-exposure");
@@ -826,14 +809,12 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     fn authority_store(tag: &str) -> (std::path::PathBuf, FedStore) {
         let dir = temp_dir(tag);
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         (dir, store)
     }
     #[cfg(test)]
-
     fn authority_policy(role: &str) -> AuthorityPolicyInput {
         AuthorityPolicyInput {
             role: role.to_string(),
@@ -847,7 +828,6 @@
         }
     }
     #[cfg(test)]
-
     fn authority_policy_with_tool(role: &str, module: &str, tool: &str) -> AuthorityPolicyInput {
         AuthorityPolicyInput {
             role: role.to_string(),
@@ -861,7 +841,6 @@
         }
     }
     #[cfg(test)]
-
     fn authority_member_write(
         org: &str,
         account: &str,
@@ -886,8 +865,6 @@
             retain_until_ms: Some(520),
         }
     }
-    #[cfg(test)]
-
     /// A row selected by content hash must be re-verified against the
     /// candidate's canonical bytes before it is reused.
     ///
@@ -899,6 +876,7 @@
     /// verification is unobservable: the write path cannot produce a row that
     /// fails it, so the check can only be reached by corrupting the table
     /// directly, which is exactly what a tampered store looks like.
+    #[cfg(test)]
     #[test]
     fn a_hash_hit_whose_payload_disagrees_is_refused_rather_than_reused() {
         let (dir, store) = authority_store("authority-hash-hit-verify");
@@ -983,7 +961,6 @@
         let _ = std::fs::remove_dir_all(dir_ok);
     }
     #[cfg(test)]
-
     #[test]
     fn authority_accessors_round_trip_every_v26_authority_row() {
         let (dir, store) = authority_store("authority-accessors");
@@ -1091,7 +1068,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authority_version_comparison_checks_lineage_then_version_then_payload() {
         let policy = authority_policy("operator");
@@ -1209,7 +1185,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn authority_account_write_enforces_the_version_generation_matrix() {
         let (dir, store) = authority_store("authority-write-matrix");
@@ -1289,10 +1264,9 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Enforces invariant `F12-CONFLICT-DURABLE`, defined in
     /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    #[cfg(test)]
     #[test]
     fn an_authority_version_conflict_survives_restart() {
         let (dir, store) = authority_store("authority-conflict-durable");
@@ -1378,10 +1352,9 @@
         drop(reopened);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Enforces invariant `F12-CLASS-FLOOR`, defined in
     /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    #[cfg(test)]
     #[test]
     fn concurrent_account_floor_advances_keep_the_org_max_consistent() {
         let (dir, store) = authority_store("authority-floor-concurrent");
@@ -1451,10 +1424,9 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Enforces invariant `F12-CLASS-FLOOR`, defined in
     /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    #[cfg(test)]
     #[test]
     fn a_lower_account_floor_arriving_last_cannot_reduce_the_org_max() {
         let (dir, store) = authority_store("authority-floor-monotone");
@@ -1502,10 +1474,9 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     /// Enforces invariant `F12-CLASS-FLOOR`, defined in
     /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    #[cfg(test)]
     #[test]
     fn lower_per_axis_floor_writes_cannot_regress_receive_watermarks() {
         let (dir, store) = authority_store("authority-per-axis-floor-monotone");
@@ -1583,7 +1554,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn a_lower_fence_cannot_regress_durable_authority_fields() {
         let (dir, store) = authority_store("authority-fence-monotone");
@@ -1637,7 +1607,6 @@
         std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn authority_crash_windows_leave_no_partial_authority_state() {
         let (dir, store) = authority_store("authority-crash-windows");
@@ -1729,15 +1698,13 @@
         drop(reopened);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[cfg(test)]
-
     // ---- T3 Slice 2: bounded-batch prune engine ----
 
     /// Sentinel for "no cap pressure" in tests: large enough that COUNT never
     /// exceeds it, while fitting in the i64 SQL bound.
+    #[cfg(test)]
     const NO_CAP: u64 = i64::MAX as u64;
     #[cfg(test)]
-
     fn audit_checkpoint(dir: &std::path::Path) -> Option<(i64, String, i64)> {
         let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
         conn.query_row(
@@ -1753,7 +1720,6 @@
         .unwrap()
     }
     #[cfg(test)]
-
     fn append_audit_rows(store: &FedStore, count: usize, base_ts: u64) {
         for i in 0..count as u64 {
             store
@@ -1773,7 +1739,6 @@
         }
     }
     #[cfg(test)]
-
     fn honest_audit_len(store: &FedStore) -> u64 {
         store
             .store
@@ -1785,7 +1750,6 @@
             .unwrap()
     }
     #[cfg(test)]
-
     fn append_audit_with_hash_version(store: &FedStore, event: &AuditEvent, hash_version: i64) {
         store
             .store
@@ -1823,7 +1787,6 @@
             .unwrap();
     }
     #[cfg(test)]
-
     #[test]
     fn audit_len_matches_count_after_prefix_prune() {
         let dir = temp_dir("audit-len-prefix-prune");

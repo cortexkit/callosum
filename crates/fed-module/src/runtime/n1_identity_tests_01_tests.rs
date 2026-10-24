@@ -15,7 +15,6 @@
     #[cfg(test)]
     use subc_protocol::MachineId;
     #[cfg(test)]
-
     const ID_LOCAL: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
     #[cfg(test)]
     const ID_X: &str = "11111111111111111111111111111111";
@@ -28,18 +27,15 @@
     #[cfg(test)]
     const REMOTE_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
     #[cfg(test)]
-
     struct FixedRecord(Option<KeyRecord>);
     #[cfg(test)]
-
     impl OwnKeyRecordSource for FixedRecord {
         fn current(&self) -> Option<KeyRecord> {
             self.0.clone()
         }
     }
-    #[cfg(test)]
-
     /// Two kinds, both at `version`.
+    #[cfg(test)]
     fn record(version: u64, seal: &str) -> KeyRecord {
         KeyRecord::new([
             ("seal_x25519".to_string(), VersionedKey::new(seal, version)),
@@ -51,7 +47,6 @@
         .unwrap()
     }
     #[cfg(test)]
-
     fn seen(versions: &[(&str, u64)]) -> KeyRecordSeen {
         KeyRecordSeen::new(
             versions
@@ -61,7 +56,6 @@
         .unwrap()
     }
     #[cfg(test)]
-
     fn temp_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "fed-n1-identity-{tag}-{}-{}",
@@ -72,12 +66,10 @@
         root
     }
     #[cfg(test)]
-
     fn store_path(root: &Path) -> PathBuf {
         root.join("store.db")
     }
     #[cfg(test)]
-
     fn open_store(root: &Path) -> Arc<FedStore> {
         Arc::new(
             FedStore::open(&cortexkit_store::StorageDescriptor {
@@ -91,9 +83,8 @@
             .unwrap(),
         )
     }
-    #[cfg(test)]
-
     /// Pair `peer` through the real ceremony, binding `bound` when given.
+    #[cfg(test)]
     fn pair(root: &Path, peer: PublicKey, bound: Option<&str>) {
         let bound = bound.map(|id| MachineId::parse(id).unwrap());
         rdv_cli_begin_pairing_ceremony_for_machine(
@@ -109,10 +100,9 @@
             RdvPairingConfirmationOutcome::Granted
         );
     }
-    #[cfg(test)]
-
     /// One fed-module process: its store, its peer runtimes and the runtime
     /// that owns the one accessor.
+    #[cfg(test)]
     struct Node {
         root: PathBuf,
         keypair: Arc<DeviceKeypair>,
@@ -121,7 +111,6 @@
         peers: Vec<PeerRuntime>,
     }
     #[cfg(test)]
-
     impl Node {
         /// Build the process over `root`, whose store already holds its rows.
         fn start(root: &Path, keypair: Arc<DeviceKeypair>, peers: &[PublicKey]) -> Self {
@@ -213,10 +202,9 @@
             self.shared.shutdown.cancel();
         }
     }
-    #[cfg(test)]
-
     /// A node whose store records `own_id` and pairs each peer with its bound
     /// id, if any.
+    #[cfg(test)]
     fn node(tag: &str, own_id: Option<&str>, peers: &[(PublicKey, Option<&str>)]) -> Node {
         let root = temp_root(tag);
         let store = open_store(&root);
@@ -233,7 +221,6 @@
         Node::start(&root, Arc::new(DeviceKeypair::generate().unwrap()), &keys)
     }
     #[cfg(test)]
-
     fn platform_row(peer: PublicKey, platform: &str) -> RegistryRow {
         serde_json::from_value(serde_json::json!({
             "x25519_pubkey_hex": peer.to_hex(),
@@ -245,7 +232,6 @@
         .unwrap()
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn registry_platform_apply_persists_offline_and_rejects_self_and_invalid() {
         let peer = DeviceKeypair::generate().unwrap().public();
@@ -314,7 +300,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn registry_platform_only_peer_is_listed_but_unverified_and_tombstoned_are_not() {
         let peer = DeviceKeypair::generate().unwrap().public();
@@ -341,7 +326,6 @@
         node.stop();
     }
     #[cfg(test)]
-
     fn remote_params() -> HelloParams {
         HelloParams {
             max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
@@ -358,19 +342,17 @@
             connection_attempt_id: None,
         }
     }
-    #[cfg(test)]
-
     /// What the hand-driven remote sends as its hello.
+    #[cfg(test)]
     enum RemoteHello {
         Announce(HelloAnnouncement),
         /// A raw header, sent as is: how an out-of-bounds value reaches us.
         Raw(Vec<u8>),
     }
-    #[cfg(test)]
-
     /// Run one real `prepare_session` on `manager` against `remote`. Returns
     /// whether the local side prepared the session, and what the remote read
     /// from our hello (when it ran a hello exchange at all).
+    #[cfg(test)]
     async fn session(
         manager: &ConnectionManager,
         local: &DeviceKeypair,
@@ -429,7 +411,6 @@
         (prepared.is_some(), remote_view)
     }
     #[cfg(test)]
-
     fn announce(
         machine_id: Option<&str>,
         key_record: Option<KeyRecord>,
@@ -441,14 +422,13 @@
             key_record_seen: seen,
         }
     }
-    #[cfg(test)]
-
     // -----------------------------------------------------------------------
     // Emission
     // -----------------------------------------------------------------------
 
     /// The hello carries `machine_id` exactly when `fed_identity.machine_id`
     /// is recorded, and omits it otherwise: never an empty or invented value.
+    #[cfg(test)]
     #[tokio::test]
     async fn emitted_hello_carries_machine_id_exactly_when_recorded() {
         let remote = DeviceKeypair::generate().unwrap();
@@ -491,19 +471,17 @@
         );
         node.stop();
     }
-    #[cfg(test)]
-
     /// An r6.6 record with five kinds, one more than a record may carry.
+    #[cfg(test)]
     fn five_kind_record() -> serde_json::Value {
         let entry = serde_json::json!({"pub": "00", "version": "1"});
         serde_json::json!({
             "keys": { "a": entry, "b": entry, "c": entry, "d": entry, "e": entry },
         })
     }
-    #[cfg(test)]
-
     /// A record over its bound fails the hello with `fed_limits_unsupported`
     /// and stores nothing, not even the in-bounds part of the hello.
+    #[cfg(test)]
     #[tokio::test]
     async fn out_of_bounds_record_fails_the_hello_and_stores_nothing() {
         let remote = DeviceKeypair::generate().unwrap();
@@ -535,14 +513,13 @@
         );
         node.stop();
     }
-    #[cfg(test)]
-
     // -----------------------------------------------------------------------
     // Typed bye on a refused hello (fed-wire §6)
     // -----------------------------------------------------------------------
 
     /// A remote whose hello carries a key record with five kinds, one more
     /// than the record allows.
+    #[cfg(test)]
     fn over_bound_hello() -> Vec<u8> {
         let mut header: serde_json::Value = serde_json::from_slice(
             &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
@@ -551,10 +528,9 @@
         header["key_record"] = five_kind_record();
         serde_json::to_vec(&header).unwrap()
     }
-    #[cfg(test)]
-
     /// Noise-connect a pipe of `capacity` bytes per direction: the local end
     /// as a `RawConnection`, the remote end as a stream and its session.
+    #[cfg(test)]
     async fn connect(
         local: &DeviceKeypair,
         remote: &DeviceKeypair,
@@ -576,10 +552,9 @@
         };
         (raw, b, remote_noise.unwrap())
     }
-    #[cfg(test)]
-
     /// Read frames from the local side until it closes the pipe, returning
     /// their headers in order. A read error ends the list: it is the close.
+    #[cfg(test)]
     async fn headers_until_close(
         stream: &mut tokio::io::DuplexStream,
         noise: &mut NoiseSession,
@@ -597,11 +572,10 @@
             headers.extend(frames.into_iter().map(|frame| frame.header));
         }
     }
-    #[cfg(test)]
-
     /// Run the real `prepare_session` against a remote whose first frame is
     /// `first_frame_header`, and return whether the session was prepared and
     /// every frame header the remote read after our hello until the close.
+    #[cfg(test)]
     async fn frames_after_hello(
         manager: &ConnectionManager,
         local: &DeviceKeypair,
@@ -630,7 +604,6 @@
         (prepared.is_some(), headers)
     }
     #[cfg(test)]
-
     fn assert_single_bye(headers: &[fed_core::frame::FedHeader], expected_code: &str) {
         match headers {
             [fed_core::frame::FedHeader::Bye { code, .. }] => assert_eq!(code, expected_code),
@@ -639,10 +612,9 @@
             }
         }
     }
-    #[cfg(test)]
-
     /// A hello over a bound is refused with `bye {code:"fed_limits_unsupported"}`
     /// before the close, so the remote learns why rather than seeing a drop.
+    #[cfg(test)]
     #[tokio::test]
     async fn over_bound_hello_is_refused_with_a_limits_bye() {
         let remote = DeviceKeypair::generate().unwrap();
@@ -654,10 +626,9 @@
         assert_single_bye(&headers, "fed_limits_unsupported");
         node.stop();
     }
-    #[cfg(test)]
-
     /// A hello sharing no version with us is refused with
     /// `bye {code:"fed_version_unsupported"}` before the close.
+    #[cfg(test)]
     #[tokio::test]
     async fn hello_without_a_common_version_is_refused_with_a_version_bye() {
         let remote = DeviceKeypair::generate().unwrap();
@@ -679,11 +650,10 @@
         assert_single_bye(&headers, "fed_version_unsupported");
         node.stop();
     }
-    #[cfg(test)]
-
     /// An empty `ledger_epoch` is one of fed-wire section 6's range checks, so
     /// it is refused with `bye {code:"fed_limits_unsupported"}` like the others,
     /// rather than closing as a malformed header with no reason.
+    #[cfg(test)]
     #[tokio::test]
     async fn hello_with_an_empty_ledger_epoch_is_refused_with_a_limits_bye() {
         let remote = DeviceKeypair::generate().unwrap();
@@ -705,10 +675,9 @@
         assert_single_bye(&headers, "fed_limits_unsupported");
         node.stop();
     }
-    #[cfg(test)]
-
     /// An authenticated non-hello first frame gets the protocol-violation bye
     /// before close; it cannot establish a session or authorize any data traffic.
+    #[cfg(test)]
     #[tokio::test]
     async fn non_hello_first_frame_gets_a_protocol_violation_bye() {
         let remote = DeviceKeypair::generate().unwrap();
@@ -725,10 +694,9 @@
         assert_single_bye(&headers, "fed_protocol_violation");
         node.stop();
     }
-    #[cfg(test)]
-
     /// A remote that stops reading cannot hold a refusal open: the bye write
     /// is cut off at its bound and `prepare_session` returns.
+    #[cfg(test)]
     #[tokio::test]
     async fn refusal_bye_to_a_peer_that_never_reads_is_bounded() {
         let remote = DeviceKeypair::generate().unwrap();
@@ -775,12 +743,11 @@
         );
         node.stop();
     }
-    #[cfg(test)]
-
     // -----------------------------------------------------------------------
     // T4: a session never binds
     // -----------------------------------------------------------------------
 
+    #[cfg(test)]
     #[tokio::test]
     async fn t4_session_never_binds_a_machine_id() {
         let unbound = DeviceKeypair::generate().unwrap();
@@ -881,17 +848,15 @@
         assert_eq!(served, vec![owner.public()]);
         node.stop();
     }
-    #[cfg(test)]
-
     // -----------------------------------------------------------------------
     // T11: the echo is scoped to the echoing peer and to the echoed kind
     // -----------------------------------------------------------------------
 
+    #[cfg(test)]
     fn echo_entry(fingerprint: String, peer: &str, kind: &str, n: &str) -> serde_json::Value {
         serde_json::json!({"peer": peer, "fingerprint": fingerprint, "kind": kind, "n": n})
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn t11_echo_withholds_from_that_peer_only_and_lists_each_n() {
         let first = DeviceKeypair::generate().unwrap();
@@ -982,11 +947,10 @@
         );
         node.stop();
     }
-    #[cfg(test)]
-
     /// An echo above the served version for ONE kind withholds that kind
     /// only: the other kind, echoed at the version served, is still
     /// announced to the same peer, and health lists only the echoed kind.
+    #[cfg(test)]
     #[tokio::test]
     async fn echo_above_one_kind_withholds_that_kind_only() {
         let peer = DeviceKeypair::generate().unwrap();
@@ -1035,12 +999,11 @@
         );
         node.stop();
     }
-    #[cfg(test)]
-
     /// While this machine serves nothing of a kind (the vault is down, or it
     /// serves only other kinds), a peer's echo of that kind is not compared:
     /// health stays healthy and lists no echo, because rotating above it is
     /// not the fix and nothing is being announced to withhold.
+    #[cfg(test)]
     #[tokio::test]
     async fn echo_of_a_kind_this_machine_serves_nothing_of_raises_no_alarm() {
         let peer = DeviceKeypair::generate().unwrap();
@@ -1071,8 +1034,6 @@
         }
         node.stop();
     }
-    #[cfg(test)]
-
     // -----------------------------------------------------------------------
     // This machine's own record, read from the vault
     // -----------------------------------------------------------------------
@@ -1081,12 +1042,12 @@
     /// `credential.status` and `credential.public_key` for `signing:msgsig`
     /// in the vault's reply shapes while `key` is set, and fails every call
     /// while it is not, as an absent vault does.
+    #[cfg(test)]
     struct FakeVault {
         key: std::sync::Mutex<Option<(String, serde_json::Value)>>,
         transfer: std::sync::Mutex<Option<(String, serde_json::Value)>>,
     }
     #[cfg(test)]
-
     impl FakeVault {
         fn serving(public: &str, version: serde_json::Value) -> Self {
             Self {
@@ -1100,7 +1061,6 @@
         }
     }
     #[cfg(test)]
-
     #[async_trait::async_trait]
     impl crate::subc::LocalManagementCall for FakeVault {
         async fn call_management(
@@ -1140,7 +1100,6 @@
         }
     }
     #[cfg(test)]
-
     fn msgsig_only(public: &str, version: u64) -> KeyRecord {
         KeyRecord::new([(
             "msgsig_ed25519".to_string(),
@@ -1149,7 +1108,6 @@
         .unwrap()
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn own_transfer_key_is_announced_rotated_and_omitted_independently() {
         let peer = DeviceKeypair::generate().unwrap();
@@ -1193,12 +1151,11 @@
         assert_eq!(source.current(), None);
         node.stop();
     }
-    #[cfg(test)]
-
     /// With the vault answering, the hello announces `msgsig_ed25519` at the
     /// vault's `record_version`, and follows a rotation on the next read.
     /// With the vault failing, the hello announces no record at all, never
     /// the value read before the failure, and the session still establishes.
+    #[cfg(test)]
     #[tokio::test]
     async fn own_record_follows_the_vault_and_announces_nothing_after_a_failed_read() {
         let peer = DeviceKeypair::generate().unwrap();
@@ -1258,10 +1215,9 @@
         );
         node.stop();
     }
-    #[cfg(test)]
-
     /// A `record_version` that is not an unsigned integer within 2^63-1 is
     /// refused: nothing is announced for it.
+    #[cfg(test)]
     #[tokio::test]
     async fn a_vault_version_that_is_not_an_unsigned_integer_is_not_announced() {
         let source = VaultOwnKeyRecord::default();
@@ -1290,12 +1246,11 @@
         source.refresh(&vault).await;
         assert_eq!(source.current(), None);
     }
-    #[cfg(test)]
-
     /// A successful read is logged once when the record starts being
     /// announced, and again only after a failure; a periodic re-read of the
     /// same record is silent. The start line is what shows, on a live daemon,
     /// that the vault read worked at all.
+    #[cfg(test)]
     #[tokio::test]
     async fn announcing_the_own_key_record_is_logged_once_per_start() {
         // Use the binary's shared global log sink. A thread-scoped subscriber
@@ -1328,14 +1283,13 @@
         assert_eq!(count(first_start), 1, "{ours:?}");
         assert_eq!(count(recovery), 1, "{ours:?}");
     }
-    #[cfg(test)]
-
     // -----------------------------------------------------------------------
     // T8: the read-time gate hides stale facts across every transition
     // -----------------------------------------------------------------------
 
     /// A node with one verified peer bound to X whose record is stored, and
     /// the accessor serving both before any transition.
+    #[cfg(test)]
     fn node_with_served_facts(tag: &str) -> (Node, PublicKey) {
         let peer = DeviceKeypair::generate().unwrap().public();
         let node = node(tag, Some(ID_LOCAL), &[(peer, Some(ID_X))]);
@@ -1367,7 +1321,6 @@
         (node, peer)
     }
     #[cfg(test)]
-
     fn org_entry(membership: OrgMembership, anchor_ms: Option<u64>) -> RosterEntry {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 0);
         entry.provenance = Provenance::OrgGrant(membership);
@@ -1378,16 +1331,14 @@
         entry.session_assertion_anchor_ms = anchor_ms;
         entry
     }
-    #[cfg(test)]
-
     /// Commit `entry` durably and publish it to the running admission, as a
     /// roster transition does.
+    #[cfg(test)]
     fn transition(node: &Node, peer: PublicKey, entry: RosterEntry) {
         let committed = node.shared.store.roster_commit(peer, entry).unwrap();
         node.runtime.publish_roster_entry_startup(peer, committed);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn t8_gate_hides_facts_across_every_transition_and_keeps_the_row() {
         type Transition = (&'static str, fn(&Node, PublicKey));
@@ -1453,12 +1404,11 @@
         }
         assert!(served.is_empty(), "stale facts served after: {served:?}");
     }
-    #[cfg(test)]
-
     // -----------------------------------------------------------------------
     // T10: two nodes exchange ids and records over a real session
     // -----------------------------------------------------------------------
 
+    #[cfg(test)]
     #[tokio::test]
     async fn t10_ids_and_records_survive_a_restart_with_the_peer_offline() {
         const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1533,7 +1483,6 @@
         std::fs::remove_dir_all(root_b).ok();
     }
     #[cfg(test)]
-
     mod peer_key_reads {
         include!("peer_key_reads_tests.rs");
     }

@@ -1,6 +1,5 @@
 
     #[cfg(test)]
-
     #[test]
     fn hard_capacity_reconstructs_unsettled_reservations_after_restart() {
         let root = temp_dir("origin-capacity-restart");
@@ -51,7 +50,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn hard_capacity_drain_latch_has_deterministic_hysteresis_recovery() {
         let admission = PeerAdmission::new();
@@ -80,7 +78,6 @@
         );
     }
     #[cfg(test)]
-
     #[test]
     fn authority_generation_changes_only_when_exposure_authority_changes() {
         let admission = PeerAdmission::new();
@@ -105,7 +102,6 @@
         assert_eq!(admission.authority_snapshot().authority_generation, 2);
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn inbound_admission_gate_does_not_clone_the_local_roster_entry() {
         let mut harness = Harness::new(&[]).await;
@@ -165,7 +161,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn inbound_exposure_snapshots_share_one_arc_allocation() {
         let harness = Harness::new(&[]).await;
@@ -214,7 +209,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     fn exposure_entry(module: &str, tool: &str) -> ExposeEntry {
         ExposeEntry::Tool {
             module: module.to_string(),
@@ -222,7 +216,6 @@
         }
     }
     #[cfg(test)]
-
     fn exposure_test_authority() -> (PathBuf, Arc<FedStore>, Arc<PeerAdmission>, PublicKey) {
         let root = temp_dir("exposure-reconcile");
         let store = Arc::new(FedStore::open(&descriptor(&root)).expect("open exposure store"));
@@ -239,7 +232,6 @@
         (root, store, admission, peer)
     }
     #[cfg(test)]
-
     fn exposure_catalog_module() -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
@@ -258,7 +250,6 @@
         }
     }
     #[cfg(test)]
-
     fn catalog_module_count(frame: FedFrame) -> usize {
         serde_json::from_slice::<serde_json::Value>(&frame.body).expect("catalog body is JSON")
             ["modules"]
@@ -267,7 +258,6 @@
             .len()
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn restart_exposure_read_failure_stays_denied_until_periodic_recovery() {
         let (root, mut shared) = catalog_test_shared("exposure-restart-error", Vec::new());
@@ -346,7 +336,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn indeterminate_exposure_denies_every_surface_and_catalog_recovers_same_generation() {
         let mut harness = Harness::new(&[]).await;
@@ -462,7 +451,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn absent_member_recovers_existing_record_and_repeated_errors_never_fallback() {
         let (root, store, _admission, peer) = exposure_test_authority();
@@ -523,7 +511,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn live_a2_claim_wiring_reconciles_carriage_tri_state_and_fails_closed() {
         let (root, mut shared) = catalog_test_shared("a2-exposure-carriage", Vec::new());
@@ -722,7 +709,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn exposure_reconcile_covers_discriminants_transitions_and_d0() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -871,7 +857,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn exposure_reconcile_cas_exhaustion_retains_accepted_narrowing() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -896,7 +881,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn exposure_retry_eventually_commits_the_retained_narrowing() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -954,7 +938,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn newer_exhausted_reconcile_supersedes_stale_retry_without_second_worker() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -1007,7 +990,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn newer_successful_reconcile_invalidates_the_sleeping_stale_worker() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -1054,7 +1036,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(start_paused = true)]
     async fn restart_reconstructs_roster_narrowing_before_local_trust_is_reachable() {
         let (root, store, _admission, peer) = exposure_test_authority();
@@ -1143,7 +1124,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn exposure_lost_cas_with_unreadable_winner_becomes_indeterminate() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -1180,7 +1160,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn exposure_reconcile_cas_failure_restores_full_winning_snapshot() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -1221,7 +1200,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exposure_reconcile_lock_prevents_overlapping_latches() {
         let (root, store, admission, peer) = exposure_test_authority();
@@ -1284,7 +1262,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn restart_reload_reconstructs_exposure_from_durable_record() {
         // Write a durable exposure record, then create a fresh PeerAdmission
@@ -1328,7 +1305,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn restart_with_no_durable_record_uses_initial_state() {
         // A fresh peer with no durable record starts with the initial exposure
@@ -1357,7 +1333,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn restart_reload_does_not_widen_narrow_exposure_to_static() {
         // A peer with a durable NARROW org-grant exposure restarts with the
@@ -1422,7 +1397,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn restart_reload_mutation_leaving_in_memory_at_none_widens_to_static() {
         // Mutation test (spec §9): if the restart reload is removed, a peer
@@ -1464,7 +1438,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn atomic_durability_crash_between_roster_and_exposure_is_fail_closed() {
         // Atomic durability (spec §6, round-2 C5/F-03): a crash between a
@@ -1534,7 +1507,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn co_commit_seeds_initial_exposure_row_with_roster_transition() {
         // When a roster transition occurs and NO exposure row exists yet, the
@@ -1558,7 +1530,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn exposure_only_update_bumps_both_generations_in_one_cas() {
         // Exposure-only atomicity (spec §6): an in-org Some→Some change where
@@ -1643,7 +1614,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn restart_after_exposure_only_change_uses_bumped_generations_as_cas_base() {
         // After an exposure-only change bumps the generation values, a restart
@@ -1712,7 +1682,6 @@
         std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
-
     #[test]
     fn checked_generation_increment_refuses_the_terminal_value() {
         assert_eq!(
@@ -1725,7 +1694,6 @@
         );
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn session_generation_overflow_fences_the_peer_instead_of_wrapping() {
         let harness = Harness::new(&[]).await;
@@ -1755,7 +1723,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn final_start_denies_removed_capability_through_cas_exhaustion_window() {
         let harness = Harness::new(&[]).await;
@@ -1823,7 +1790,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-
     #[tokio::test]
     async fn reconcile_phase2_recomputes_static_widen_after_phase1_barrier() {
         let (root, store, admission, peer) = exposure_test_authority();
