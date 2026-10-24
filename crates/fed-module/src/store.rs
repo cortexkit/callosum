@@ -2809,7 +2809,9 @@ pub(crate) fn arm_trust_import_fault(
         TrustImportFaultPoint::AfterLease => &TRUST_IMPORT_AFTER_LEASE_HOOK,
         TrustImportFaultPoint::AfterCommit => &TRUST_IMPORT_AFTER_COMMIT_HOOK,
     };
-    let mut pending = slot.lock().expect("trust-import fault hook mutex poisoned");
+    let mut pending = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(
         pending.is_none(),
         "an import fault is already armed for {}",
@@ -2827,7 +2829,7 @@ fn run_trust_import_fault(
     let hook = {
         let mut pending = slot
             .lock()
-            .expect("trust-import fault hook mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if pending
             .as_ref()
             .is_some_and(|(directory, _)| directory == store_directory)
@@ -2851,7 +2853,7 @@ static ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS: Mutex<Vec<String>> = Mutex::new(Ve
 pub(crate) fn arm_roster_retirement_before_commit_fault(peer_pubkey_hex: &str) {
     ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS
         .lock()
-        .expect("roster-retirement fault hook mutex poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(peer_pubkey_hex.to_owned());
 }
 
@@ -2861,7 +2863,7 @@ fn run_roster_retirement_before_commit_hook(peer_pubkey_hex: &str) -> Result<(),
     let armed = {
         let mut peers = ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS
             .lock()
-            .expect("roster-retirement fault hook mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         peers
             .iter()
             .position(|peer| peer == peer_pubkey_hex)

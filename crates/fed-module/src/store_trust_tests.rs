@@ -301,46 +301,6 @@ fn an_import_holds_its_lease_while_it_writes() {
     );
 }
 
-/// The post-commit verification counts each imported table, so a row planted
-/// between the commit and that read must refuse the import rather than report
-/// it as verified.
-#[test]
-fn an_import_refuses_a_store_that_changed_after_its_commit() {
-    let (target, document) = import_target("trust-import-changed-after-commit");
-    let store_path = target.join("store.db");
-    let changed = Arc::new(std::sync::Mutex::new(false));
-    let changed_for_hook = Arc::clone(&changed);
-    arm_trust_import_fault(&target, TrustImportFaultPoint::AfterCommit, move || {
-        // The import has released the store by now, so this is an ordinary
-        // writer arriving one moment too late.
-        let connection = rusqlite::Connection::open(&store_path).unwrap();
-        connection
-            .execute(
-                "INSERT INTO roster
-                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
-                 VALUES (?1, 'local_pending', 1, '0')",
-                ["ff".repeat(32)],
-            )
-            .unwrap();
-        *changed_for_hook.lock().unwrap() = true;
-        None
-    });
-
-    let refused = import_trust_document(&document, &target, None);
-    assert!(
-        matches!(&refused, Err(error) if error.to_string().contains("post-import verification failed")),
-        "a store that changed after the commit must fail the verification: {refused:?}"
-    );
-    assert!(
-        *changed.lock().unwrap(),
-        "the hook must have changed the store before the verification ran"
-    );
-    assert!(
-        !target.join("trust-import.json").exists(),
-        "a refused verification must not leave the verified sidecar behind"
-    );
-}
-
 /// A retirement whose commit fails must still leave its journal entry, so a
 /// later import retires the peer again.
 #[test]
@@ -476,4 +436,82 @@ fn failed_repair_does_not_unretire_an_old_trust_document() {
             "a failed Repair must not suppress retirement in the {name} document"
         );
     }
+}
+
+/// Trust already in the target must be refused in the lease window, and that
+/// refusal must come from the re-check under the write handle rather than from
+/// the preflight read: a row written after the preflight passes is only seen
+/// by the re-check, so this asserts the refusal's reason, not just its exit.
+#[test]
+fn trust_import_rechecks_emptiness_under_its_lease() {
+    let (target, document) = import_target("trust-import-lease-window");
+    let store_path = target.join("store.db");
+    // A key no document row carries, so the raced row can only be refused by
+    // the emptiness gate.
+    let raced_peer = format!("5a{}", "5a".repeat(31));
+    let raced_for_hook = raced_peer.clone();
+    let store_path_for_hook = store_path.clone();
+    arm_trust_import_fault(&target, TrustImportFaultPoint::AfterLease, move || {
+        let connection = rusqlite::Connection::open(&store_path_for_hook).unwrap();
+        connection
+            .execute(
+                "INSERT INTO roster
+                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
+                 VALUES (?1, 'local_pending', 1, '0')",
+                [raced_for_hook.as_str()],
+            )
+            .unwrap();
+        None
+    });
+
+    let refused = import_trust_document(&document, &target, None).unwrap_err();
+    let message = refused.to_string();
+    assert!(
+        message.contains("roster") && message.contains("not empty"),
+        "the re-check under the write handle must be what refuses the import: {message}"
+    );
+    let connection = rusqlite::Connection::open(&store_path).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM roster", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        rows, 1,
+        "a refused import must leave only the row that landed in the window"
+    );
+}
+
+/// The import's commit is durable before the post-commit verification runs, so
+/// the sidecar is the only artefact that says what happened. A refused
+/// verification must therefore leave no sidecar: written first, a refused
+/// import would leave a file shaped exactly like a successful one.
+#[test]
+fn a_refused_verification_leaves_no_success_shaped_sidecar() {
+    let (target, document) = import_target("trust-post-verify");
+    let store_path = target.join("store.db");
+    arm_trust_import_fault(&target, TrustImportFaultPoint::AfterCommit, move || {
+        // The verification counts each imported table; a row that arrived
+        // after the commit is exactly what it is there to catch.
+        let connection = rusqlite::Connection::open(&store_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO roster
+                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
+                 VALUES (?1, 'local_pending', 1, '0')",
+                ["ff".repeat(32)],
+            )
+            .unwrap();
+        None
+    });
+
+    let refused = import_trust_document(&document, &target, None).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("post-import verification failed"),
+        "the refusal must come from the verification: {refused}"
+    );
+    assert!(
+        !target.join("trust-import.json").exists(),
+        "a refused verification must leave no success-shaped sidecar"
+    );
 }
