@@ -2769,7 +2769,6 @@ mod hygiene_tests;
 #[cfg(test)]
 #[path = "cli_pairing_key_tests.rs"]
 mod pairing_key_tests;
-// sentinel: forces the CLI test tree to rebuild in a fresh checkout
 
 #[cfg(test)]
 mod audit_tests {
