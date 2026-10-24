@@ -1768,6 +1768,20 @@ pub(crate) mod scripted_daemon {
 
     /// Start the stand-in and connect a real consumer dispatch to it.
     pub(crate) async fn start(label: &str) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
+        start_with_route_opens(label, true).await
+    }
+
+    /// Let the test answer route opens so it can drive restart refusals and recovery.
+    pub(crate) async fn start_with_manual_route_opens(
+        label: &str,
+    ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
+        start_with_route_opens(label, false).await
+    }
+
+    async fn start_with_route_opens(
+        label: &str,
+        accept_route_opens: bool,
+    ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
         static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -1829,7 +1843,7 @@ pub(crate) mod scripted_daemon {
                     let _ = replies.send(pong);
                     continue;
                 }
-                if header.channel == 0 && header.ty == FrameType::Request {
+                if accept_route_opens && header.channel == 0 && header.ty == FrameType::Request {
                     if let Ok(ClientControlRequest::RouteOpen { .. }) =
                         serde_json::from_slice::<ClientControlRequest>(&frame.body)
                     {

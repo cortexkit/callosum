@@ -4063,6 +4063,10 @@ mod tests {
         include!("forwarder_cancel_propagation_tests.rs");
     }
 
+    mod route_drain {
+        include!("forwarder_route_drain_tests.rs");
+    }
+
     mod local_management_policy {
         include!("forwarder_local_management_policy_tests.rs");
     }
