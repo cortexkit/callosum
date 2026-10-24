@@ -2768,6 +2768,132 @@ fn run_trust_import_after_empty_check_hook(store_directory: &Path) {
     }
 }
 
+/// Test points inside a trust import, keyed by the store directory the import
+/// is writing, so a test arms only the directory it owns.
+///
+/// A hook returns the fault an import must report, or `None` to import
+/// normally.
+#[cfg(test)]
+type TrustImportFaultHook =
+    (std::path::PathBuf, Box<dyn FnOnce() -> Option<StoreError> + Send + 'static>);
+
+/// Armed by [`arm_trust_import_fault`]: runs once, after the target store has
+/// taken its lease and before the import reads anything from it.
+#[cfg(test)]
+static TRUST_IMPORT_AFTER_LEASE_HOOK: Mutex<Option<TrustImportFaultHook>> = Mutex::new(None);
+
+/// Armed by [`arm_trust_import_fault`]: runs once, after the import's
+/// transaction has committed and before the post-commit verification reads the
+/// store back.
+#[cfg(test)]
+static TRUST_IMPORT_AFTER_COMMIT_HOOK: Mutex<Option<TrustImportFaultHook>> = Mutex::new(None);
+
+/// Where in an import [`arm_trust_import_fault`] arms the fault.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrustImportFaultPoint {
+    /// While this import holds the target store's lease.
+    AfterLease,
+    /// After this import's transaction committed.
+    AfterCommit,
+}
+
+/// Arm one fault for the import that next writes `store_directory`.
+#[cfg(test)]
+pub(crate) fn arm_trust_import_fault(
+    store_directory: &Path,
+    point: TrustImportFaultPoint,
+    fault: impl FnOnce() -> Option<StoreError> + Send + 'static,
+) {
+    let slot = match point {
+        TrustImportFaultPoint::AfterLease => &TRUST_IMPORT_AFTER_LEASE_HOOK,
+        TrustImportFaultPoint::AfterCommit => &TRUST_IMPORT_AFTER_COMMIT_HOOK,
+    };
+    let mut pending = slot.lock().expect("trust-import fault hook mutex poisoned");
+    assert!(
+        pending.is_none(),
+        "an import fault is already armed for {}",
+        store_directory.display()
+    );
+    *pending = Some((store_directory.to_path_buf(), Box::new(fault)));
+}
+
+/// Run the armed fault for `store_directory` at `point`, if there is one.
+#[cfg(test)]
+fn run_trust_import_fault(
+    slot: &Mutex<Option<TrustImportFaultHook>>,
+    store_directory: &Path,
+) -> Option<StoreError> {
+    let hook = {
+        let mut pending = slot
+            .lock()
+            .expect("trust-import fault hook mutex poisoned");
+        if pending
+            .as_ref()
+            .is_some_and(|(directory, _)| directory == store_directory)
+        {
+            pending.take()
+        } else {
+            None
+        }
+    }?;
+    (hook.1)()
+}
+
+/// The peers whose roster-retirement journal gets a test point armed by
+/// [`arm_roster_retirement_before_commit_fault`].
+#[cfg(test)]
+static ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Arm the fault between a roster retirement's journal append and its commit
+/// for the next retirement of `peer_pubkey_hex`.
+#[cfg(test)]
+pub(crate) fn arm_roster_retirement_before_commit_fault(peer_pubkey_hex: &str) {
+    ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS
+        .lock()
+        .expect("roster-retirement fault hook mutex poisoned")
+        .push(peer_pubkey_hex.to_owned());
+}
+
+/// Fail the retirement of `peer_pubkey_hex` with the armed fault, if one is.
+#[cfg(test)]
+fn run_roster_retirement_before_commit_hook(peer_pubkey_hex: &str) -> Result<(), StoreError> {
+    let armed = {
+        let mut peers = ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS
+            .lock()
+            .expect("roster-retirement fault hook mutex poisoned");
+        peers
+            .iter()
+            .position(|peer| peer == peer_pubkey_hex)
+            .map(|index| peers.remove(index))
+    };
+    match armed {
+        Some(_) => Err(StoreError::Backend(
+            "injected fault after journal append and before commit".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Set by [`arm_pairing_before_commit_fault`].
+#[cfg(test)]
+static PAIRING_BEFORE_COMMIT_FAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Fail the next pairing confirmation between its ceremony bookkeeping and its
+/// commit, so a test can check that the failed attempt left the window, the
+/// ceremony and the roster as they were.
+#[cfg(test)]
+pub(crate) fn arm_pairing_before_commit_fault() {
+    PAIRING_BEFORE_COMMIT_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a pairing fault is armed, consuming it.
+#[cfg(test)]
+fn run_pairing_before_commit_hook() -> bool {
+    PAIRING_BEFORE_COMMIT_FAULT.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Import a validated trust document into a never-served canonical store directory.
 ///
 /// `local_machine_id` is the importing machine's id from the daemon's file, or
@@ -2797,34 +2923,6 @@ pub fn import_trust_document(
         store_directory,
         Some(OsStr::new(own_lease_filename.as_str())),
     )?;
-    // Fault injection, compiled in only by the `fault-hooks` feature the
-    // integration tests turn on. The window this fences is between
-    // preflight_target's read and FedStore::open taking the lease, and a test
-    // cannot hit it from outside because both happen inside this call. The
-    // integration test sets this to a peer key and expects the import to
-    // refuse under the write handle rather than commit.
-    #[cfg(test)]
-    if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_PAIR_BEFORE_LEASE") {
-        let peer = peer.to_string_lossy().into_owned();
-        let racer = FedStore::open(&trust_store_descriptor(&store_path))?;
-        racer.store.with_conn(|connection| {
-            // A pending row, not a verified one: the gate keys on the table
-            // being non-empty rather than on the row granting trust, so this
-            // proves the same thing without the seam minting trust.
-            // `every_verified_trust_mint_is_enumerated` scans the file's
-            // production side, which this unit-test-only block is part of, and
-            // would refuse a verified mint here.
-            connection.execute(
-                "INSERT INTO roster
-                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
-                 VALUES (?1, 'local_pending', 1, '0')",
-                [peer.as_str()],
-            )?;
-            Ok(())
-        })?;
-        drop(racer);
-    }
-
     let descriptor = trust_store_descriptor(&store_path);
     let store = FedStore::open(&descriptor).map_err(|error| match error {
         StoreError::Lease(_) => trust_error(format!(
@@ -2832,6 +2930,13 @@ pub fn import_trust_document(
         )),
         other => other,
     })?;
+    // A test point while this import holds the target's lease: whatever it
+    // does with the store, it happens before the import reads or writes it.
+    #[cfg(test)]
+    if let Some(fault) = run_trust_import_fault(&TRUST_IMPORT_AFTER_LEASE_HOOK, store_directory) {
+        return Err(fault);
+    }
+
     // Pairing holds this same journal lock through its roster commit. Keeping
     // it until this import is verified prevents a pairing row from appearing
     // between the empty-target check and the imported snapshot's commit.
@@ -2915,18 +3020,11 @@ pub fn import_trust_document(
     // hand it a store that is inconsistent AFTER commit, and there is no public
     // seam between commit and verify. The integration test sets this to a peer
     // key and expects the import to exit non-zero naming that peer.
+    // The window between the commit and the verification below has no public
+    // seam, so a test arms one here and checks that the verification refuses.
     #[cfg(test)]
-    if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY") {
-        let peer = peer.to_string_lossy();
-        store.store.with_conn(|connection| {
-            connection.execute(
-                "UPDATE rdv_tombstone_summary
-                    SET history_revision = history_revision + 1
-                  WHERE peer_pubkey_hex = ?1",
-                [peer.as_ref()],
-            )?;
-            Ok(())
-        })?;
+    if let Some(fault) = run_trust_import_fault(&TRUST_IMPORT_AFTER_COMMIT_HOOK, store_directory) {
+        return Err(fault);
     }
 
     drop(store);
@@ -4415,7 +4513,7 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
 
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
     #[cfg(test)]
-    if std::env::var_os("CK_CALLOSUM_TEST_FAULT_REPAIR_BEFORE_COMMIT").is_some() {
+    if run_pairing_before_commit_hook() {
         return Err(StoreError::Backend(
             "injected pairing fault before commit".into(),
         ));
@@ -4612,16 +4710,12 @@ pub fn rdv_cli_retire_roster_entry(
                     },
                 )?;
 
-                // Fault injection, compiled in only by the `fault-hooks` feature:
-                // prove the journal append and fsync must occur before SQLite
-                // transaction commit so a crash between them leaves an extra
-                // journal entry rather than a lost retirement.
+                // Prove the journal append and fsync must occur before the
+                // commit: the fault fires in that window, so a crash between
+                // the two leaves an extra journal entry rather than a lost
+                // retirement.
                 #[cfg(test)]
-                if std::env::var_os("CK_CALLOSUM_TEST_FAULT_RETIRE_BEFORE_COMMIT").is_some() {
-                    return Err(StoreError::Backend(
-                        "injected fault after journal append and before commit".into(),
-                    ));
-                }
+                run_roster_retirement_before_commit_hook(peer_pubkey_hex)?;
 
                 RosterRetirementOutcome::Retired
             }

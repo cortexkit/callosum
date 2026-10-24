@@ -254,3 +254,180 @@ fn new_roster_retirement_journal_is_owner_only() {
     assert_eq!(mode, 0o600, "the roster journal contains peer keys");
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// A target directory with the store file an import writes into, plus the
+/// trust document that import reads.
+fn import_target(tag: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let source = temp_dir(&format!("{tag}-source"));
+    drop(FedStore::open(&descriptor(&source)).unwrap());
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let target = temp_dir(&format!("{tag}-target"));
+    drop(FedStore::open(&descriptor(&target)).unwrap());
+    (target, artifact.bytes)
+}
+
+/// The import takes the target's lease before it reads the store, so a writer
+/// that opens the store while the import runs is refused that lease and the
+/// import still finishes cleanly.
+#[test]
+fn an_import_holds_its_lease_while_it_writes() {
+    let (target, document) = import_target("trust-import-lease-held");
+    let store_path = target.join("store.db");
+    let refused_while_importing = Arc::new(std::sync::Mutex::new(None));
+    let overlap = Arc::new(std::sync::Barrier::new(2));
+    let refused_for_hook = Arc::clone(&refused_while_importing);
+    let overlap_for_hook = Arc::clone(&overlap);
+    arm_trust_import_fault(&target, TrustImportFaultPoint::AfterLease, move || {
+        let opened = FedStore::open(&trust_store_descriptor(&store_path));
+        *refused_for_hook.lock().unwrap() = Some(opened.is_err());
+        overlap_for_hook.wait();
+        None
+    });
+
+    let import = std::thread::spawn(move || import_trust_document(&document, &target, None));
+    overlap.wait();
+    let imported = import.join().unwrap();
+    assert!(
+        imported.is_ok(),
+        "a store that nobody else opens must import: {imported:?}"
+    );
+    assert!(
+        refused_while_importing
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the hook ran"),
+        "another handle must be refused the lease while the import holds it"
+    );
+}
+
+/// The post-commit verification counts each imported table, so a row planted
+/// between the commit and that read must refuse the import rather than report
+/// it as verified.
+#[test]
+fn an_import_refuses_a_store_that_changed_after_its_commit() {
+    let (target, document) = import_target("trust-import-changed-after-commit");
+    let store_path = target.join("store.db");
+    let changed = Arc::new(std::sync::Mutex::new(false));
+    let changed_for_hook = Arc::clone(&changed);
+    arm_trust_import_fault(&target, TrustImportFaultPoint::AfterCommit, move || {
+        // The import has released the store by now, so this is an ordinary
+        // writer arriving one moment too late.
+        let connection = rusqlite::Connection::open(&store_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO roster
+                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
+                 VALUES (?1, 'local_pending', 1, '0')",
+                ["ff".repeat(32)],
+            )
+            .unwrap();
+        *changed_for_hook.lock().unwrap() = true;
+        None
+    });
+
+    let refused = import_trust_document(&document, &target, None);
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("post-import verification failed")),
+        "a store that changed after the commit must fail the verification: {refused:?}"
+    );
+    assert!(
+        *changed.lock().unwrap(),
+        "the hook must have changed the store before the verification ran"
+    );
+    assert!(
+        !target.join("trust-import.json").exists(),
+        "a refused verification must not leave the verified sidecar behind"
+    );
+}
+
+/// A retirement whose commit fails must still leave its journal entry, so a
+/// later import retires the peer again.
+#[test]
+fn a_failed_retirement_commit_keeps_its_journal_entry() {
+    let dir = temp_dir("roster-retirement-fault");
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let peer_hex = peer.to_hex();
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store
+        .store
+        .with_conn(|connection| insert_pending_roster_row(connection, &peer_hex))
+        .unwrap();
+    let store_path = dir.join("store.db");
+    drop(store);
+
+    arm_roster_retirement_before_commit_fault(&peer_hex);
+    let failed = rdv_cli_retire_roster_entry(&store_path, &peer_hex, 1, false).unwrap_err();
+    assert_eq!(
+        failed.to_string(),
+        "storage backend: injected fault after journal append and before commit"
+    );
+
+    let journal = std::fs::read_to_string(dir.join("roster-retirements.jsonl")).unwrap();
+    assert!(
+        journal.contains(&peer_hex),
+        "the journal entry must be on disk before the commit it guards"
+    );
+    let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+    assert!(
+        reopened.roster_entry(peer).unwrap().is_some(),
+        "the failed commit must have rolled the retirement back"
+    );
+}
+
+/// A pairing confirmation that fails between its ceremony bookkeeping and its
+/// commit must grant nothing and keep the window and ceremony it consumed.
+#[test]
+fn a_failed_pairing_confirmation_leaves_its_window_and_ceremony() {
+    let dir = temp_dir("pairing-fault-before-commit");
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let peer_hex = peer.to_hex();
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store
+        .store
+        .with_conn(|connection| insert_pending_roster_row(connection, &peer_hex))
+        .unwrap();
+    let store_path = dir.join("store.db");
+    rdv_cli_begin_pairing_ceremony(&store_path, peer, now_unix_ms() + 600_000).unwrap();
+    let before = pairing_rows(&store);
+    assert_eq!(before.len(), 2, "a window and its ceremony must both be open");
+
+    arm_pairing_before_commit_fault();
+    let failed = rdv_cli_confirm_pairing_ceremony(&store_path, peer).unwrap_err();
+    assert_eq!(
+        failed.to_string(),
+        "storage backend: injected pairing fault before commit"
+    );
+    assert_eq!(
+        pairing_rows(&store),
+        before,
+        "a failed confirmation must leave the window and ceremony in place"
+    );
+    drop(store);
+    let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+    assert!(
+        reopened.roster_entry(peer).unwrap().is_some_and(|entry| {
+            !matches!(entry.provenance, Provenance::Local(LocalTrust::Verified))
+        }),
+        "a failed confirmation must not have granted trust"
+    );
+}
+
+/// The pairing window and ceremony rows, as a comparable listing.
+fn pairing_rows(store: &FedStore) -> Vec<(String, String)> {
+    store
+        .store
+        .with_conn(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT 'window', peer_pubkey_hex FROM rdv_pairing_windows
+                 UNION ALL
+                 SELECT 'ceremony', peer_pubkey_hex FROM rdv_pairing_ceremonies
+                 ORDER BY 1, 2",
+            )?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
