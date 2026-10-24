@@ -1505,7 +1505,7 @@ peer exposure list names it.
 | `callosum.push_device_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |
-| `callosum.paired_devices_read` | `reserved:occipital` only | Never federated |
+| `callosum.paired_devices_read` | `reserved:occipital or reserved:claustrum` only | Never federated |
 
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
@@ -1514,7 +1514,7 @@ the body is validated; `push_targets_read` reports that lookup as an item error.
 
 Occipital requests `{"method":"callosum.paired_devices_read","params":{}}`
 before binding a phone interface approval to a device. This local-only **query**
-accepts only the daemon-stamped `reserved:occipital` principal. Other or missing
+accepts only the daemon-stamped `reserved:occipital` or `reserved:claustrum` principal. Other or missing
 principals receive `fed_not_authorized`; missing, non-object or non-empty params
 receive `fed_bad_request`. Caller fields in JSON convey no authority. A peer
 call is refused with `fed_not_exposed`, even when the operation is exposed.

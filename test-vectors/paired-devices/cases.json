@@ -60,7 +60,7 @@
       "name": "wrong_caller",
       "reply": {
         "code": "fed_not_authorized",
-        "message": "callosum.paired_devices_read requires reserved:occipital"
+        "message": "callosum.paired_devices_read requires reserved:occipital or reserved:claustrum"
       },
       "request": {
         "method": "callosum.paired_devices_read",
