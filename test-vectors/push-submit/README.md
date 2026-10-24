@@ -12,7 +12,7 @@ by the worker in **cortexkit-cloud** and landed here first for producer review.
 Each entry records its name, HTTP status, and exact response bytes as a string;
 the TypeScript-produced bytes are vendored unchanged, not regenerated here.
 The file's SHA-256 is
-`8370693b9520ff80cab48d2e469457f5bc352ac2eae414b9fb41ec497789a891`.
+`dc930353cf2fac49747afb1947a3533e079af39eae0b20d2460d7576911cda73`.
 `responses.json` now contains only callosum-produced transport outcomes and
 non-200 HTTP mappings, not synthetic worker outcomes.
 `sealed-versions.json` contains named sealed-payload frames at each version's
@@ -62,4 +62,4 @@ SHA-256 of each file for `push-submit-vectors-v3.0`:
 | `requests.json` | `6767336acbe78d68f121a66deede79a3849539bc4d52dc8c04dc52bd478c019b` |
 | `responses.json` | `522535c4e16a80d6b332fc7ae851fea26b255c9ce918a3587e9121743266b759` |
 | `sealed-versions.json` | `18ce774c0fbfdb8b2da84893c5a238002ce79162868ae1ab28109455a88efd5b` |
-| `worker-replies.json` | `8370693b9520ff80cab48d2e469457f5bc352ac2eae414b9fb41ec497789a891` |
+| `worker-replies.json` | `dc930353cf2fac49747afb1947a3533e079af39eae0b20d2460d7576911cda73` |

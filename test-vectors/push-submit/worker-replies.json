@@ -47,7 +47,7 @@
   {
     "name": "too_large_with_cap",
     "http_status": 200,
-    "body": "{\"ok\":false,\"error\":\"too_large\",\"retryable\":false,\"cap\":2097,\"observed_size\":2098}"
+    "body": "{\"ok\":false,\"error\":\"too_large\",\"retryable\":false,\"cap\":2105,\"observed_size\":2106}"
   },
   {
     "name": "too_large_from_apns",
