@@ -1,0 +1,1155 @@
+use super::*;
+
+#[cfg(test)]
+impl ActivationRecovery {
+    pub(super) fn is_synchronous(self) -> bool {
+        matches!(
+            self,
+            ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect
+        )
+    }
+}
+
+pub(super) async fn wait_active_event(
+    active: &mut ActivePeerSession,
+    accepted_rx: &mut mpsc::Receiver<AcceptedConnection>,
+    control_rx: &mut mpsc::Receiver<PeerControl>,
+    shutdown: &CancellationToken,
+    drain_deadline: Option<tokio::time::Instant>,
+    admission: &PeerAdmission,
+) -> ActiveEvent {
+    tokio::select! {
+        _ = admission.wait_for_drain(drain_deadline.unwrap_or_else(tokio::time::Instant::now)), if drain_deadline.is_some() => ActiveEvent::DrainReady,
+        notice = active.notices.recv(), if drain_deadline.is_none() && !active.notices.is_closed() => match notice {
+            Some(SessionNotice::RekeyDue(at)) => ActiveEvent::RekeyDue(at),
+            None => ActiveEvent::NoticesClosed,
+        },
+        joined = &mut active.task => {
+            ActiveEvent::SessionClosed(joined.unwrap_or_else(|e| CloseReason::Transport {
+                what: format!("session task failed: {e}"),
+            }))
+        }
+        accepted = accepted_rx.recv(), if !accepted_rx.is_closed() => {
+            match accepted {
+                Some(accepted) => ActiveEvent::Accepted(accepted),
+                None => ActiveEvent::AcceptedClosed,
+            }
+        }
+        command = control_rx.recv(), if !control_rx.is_closed() => {
+            match command {
+                Some(command) => ActiveEvent::Control(command),
+                None => ActiveEvent::ControlClosed,
+            }
+        }
+        () = shutdown.cancelled() => ActiveEvent::Shutdown,
+    }
+}
+
+impl CarrierKind {
+    pub(super) fn health_label(self) -> &'static str {
+        match self {
+            Self::Tcp => "direct",
+            Self::RelayWs => "relay",
+        }
+    }
+}
+
+impl DormantDemandGate {
+    pub(super) fn new(deadline: Option<Instant>, capacity: usize) -> Self {
+        Self {
+            deadline: StdMutex::new(deadline),
+            permits: Arc::new(Semaphore::new(capacity)),
+            demand: Notify::new(),
+            #[cfg(test)]
+            capacity,
+        }
+    }
+
+    pub(super) async fn notified(&self) {
+        self.demand.notified().await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn parked_len(&self) -> usize {
+        self.capacity
+            .saturating_sub(self.permits.available_permits())
+    }
+}
+
+impl From<SessionSendError> for PeerLinkSendError {
+    fn from(error: SessionSendError) -> Self {
+        match error {
+            SessionSendError::Closed => Self::Closed,
+            SessionSendError::WireLength(fed_core::frame::FrameEncodeError::BodyTooLarge {
+                actual,
+                limit,
+            }) => Self::BodyTooLarge {
+                actual,
+                limit: u64::from(limit),
+            },
+            SessionSendError::WireLength(fed_core::frame::FrameEncodeError::HeaderTooLarge {
+                actual,
+                limit,
+            }) => Self::HeaderTooLarge { actual, limit },
+            SessionSendError::BodyTooLarge { actual, limit } => {
+                Self::BodyTooLarge { actual, limit }
+            }
+            SessionSendError::HeaderTooLarge { actual, limit } => {
+                Self::HeaderTooLarge { actual, limit }
+            }
+        }
+    }
+}
+
+impl PeerLinkHandle {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Arc::new(StdMutex::new(PeerLinkState::Down)),
+            changed: Arc::new(Notify::new()),
+            #[cfg(test)]
+            after_snapshot: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            install_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            header_decodes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_session(handle: SessionHandle) -> Self {
+        let link = Self::new();
+        link.install(handle);
+        link
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_after_snapshot_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_after_snapshot_hook(&self) {
+        let hook = self
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_count(&self) -> usize {
+        self.install_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn install(&self, handle: SessionHandle) {
+        self.install_with_generation(handle, 0);
+    }
+
+    pub(super) fn install_with_generation(&self, handle: SessionHandle, generation: u64) {
+        #[cfg(test)]
+        self.install_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *crate::lock_poison::lock(&self.state) = PeerLinkState::Active { handle, generation };
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn clear(&self) {
+        *crate::lock_poison::lock(&self.state) = PeerLinkState::Down;
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn enter_dormant(
+        &self,
+        deadline: Instant,
+        queue_capacity: usize,
+    ) -> Arc<DormantDemandGate> {
+        let mut state = crate::lock_poison::lock(&self.state);
+        let gate = match &*state {
+            PeerLinkState::Draining { gate, .. } => {
+                *crate::lock_poison::lock(&gate.deadline) = Some(deadline);
+                Arc::clone(gate)
+            }
+            _ => Arc::new(DormantDemandGate::new(
+                Some(deadline),
+                queue_capacity.max(1),
+            )),
+        };
+        *state = PeerLinkState::Dormant(Arc::clone(&gate));
+        drop(state);
+        self.changed.notify_waiters();
+        gate
+    }
+
+    pub(super) fn enter_draining(&self, capacity: usize) {
+        let mut state = crate::lock_poison::lock(&self.state);
+        if let PeerLinkState::Active { handle, generation } = &*state {
+            *state = PeerLinkState::Draining {
+                handle: handle.clone(),
+                generation: *generation,
+                gate: Arc::new(DormantDemandGate::new(None, capacity)),
+            };
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub(super) fn is_draining(&self) -> bool {
+        matches!(
+            &*crate::lock_poison::lock(&self.state),
+            PeerLinkState::Draining { .. }
+        )
+    }
+
+    /// Return the current session generation while it is active or draining.
+    /// Rotation keeps the same generation so outstanding work can be matched
+    /// to the session that carried it.
+    fn draining_generation(&self) -> Option<u64> {
+        match &*crate::lock_poison::lock(&self.state) {
+            PeerLinkState::Draining { generation, .. }
+            | PeerLinkState::Active { generation, .. } => Some(*generation),
+            _ => None,
+        }
+    }
+
+    pub(super) fn current(&self) -> Option<SessionHandle> {
+        match &*crate::lock_poison::lock(&self.state) {
+            PeerLinkState::Active { handle, .. } | PeerLinkState::Draining { handle, .. } => {
+                Some(handle.clone())
+            }
+            PeerLinkState::Down | PeerLinkState::Dormant(_) => None,
+        }
+    }
+
+    pub(super) fn notify_demand(&self) {
+        if let PeerLinkState::Dormant(gate) = &*crate::lock_poison::lock(&self.state) {
+            gate.demand.notify_one();
+        }
+    }
+
+    pub(super) async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
+        self.send_with_deadline(frame, Duration::ZERO)
+            .await
+            .map_err(|_| SessionClosed)
+    }
+
+    pub(super) async fn send_with_deadline(
+        &self,
+        frame: OutboundFrame,
+        wait_budget: Duration,
+    ) -> Result<(), PeerLinkSendError> {
+        self.send_frame(frame, wait_budget, None, LinkFrameKind::Other)
+            .await
+    }
+
+    pub(super) async fn send_stamped(
+        &self,
+        frame: OutboundFrame,
+        wait_budget: Duration,
+        written_on: Option<&std::sync::OnceLock<u64>>,
+    ) -> Result<(), PeerLinkSendError> {
+        // Only origin calls use the enqueue stamp. Control frames may still use
+        // a draining session, while calls must wait for its replacement.
+        self.send_frame(frame, wait_budget, written_on, LinkFrameKind::Call)
+            .await
+    }
+
+    async fn send_frame(
+        &self,
+        frame: OutboundFrame,
+        wait_budget: Duration,
+        written_on: Option<&std::sync::OnceLock<u64>>,
+        kind: LinkFrameKind,
+    ) -> Result<(), PeerLinkSendError> {
+        let origin_call = kind == LinkFrameKind::Call;
+        let wait_deadline = Instant::now() + wait_budget;
+        let mut parked_permit = None;
+        // The frame stays here until a session's queue has a slot for it. A
+        // wait that is abandoned (the session was replaced, or the deadline
+        // passed) drops only its slot reservation, so the next pass sends the
+        // same frame without copying it.
+        let mut unsent = Some(frame);
+        loop {
+            // Register before observing state: notify_waiters does not retain a
+            // permit for a waiter created after the state transition.
+            let changed = Arc::clone(&self.changed);
+            let notified = changed.notified();
+            let snapshot = {
+                let state = crate::lock_poison::lock(&self.state);
+                match &*state {
+                    PeerLinkState::Down => PeerLinkSnapshot::Down,
+                    PeerLinkState::Active { handle, generation }
+                    | PeerLinkState::Draining {
+                        handle, generation, ..
+                    } if !origin_call => {
+                        if handle.is_closed() {
+                            PeerLinkSnapshot::ClosedHandle
+                        } else {
+                            PeerLinkSnapshot::Active(handle.clone(), *generation)
+                        }
+                    }
+                    PeerLinkState::Active { handle, generation } => {
+                        if handle.is_closed() {
+                            PeerLinkSnapshot::ClosedHandle
+                        } else {
+                            PeerLinkSnapshot::Active(handle.clone(), *generation)
+                        }
+                    }
+                    PeerLinkState::Draining { gate, .. } | PeerLinkState::Dormant(gate) => {
+                        PeerLinkSnapshot::Dormant(Arc::clone(gate))
+                    }
+                }
+            };
+            #[cfg(test)]
+            self.run_after_snapshot_hook();
+
+            match snapshot {
+                PeerLinkSnapshot::Active(handle, generation) => {
+                    // Size refusals come before any wait for a queue slot.
+                    handle
+                        .check_frame(
+                            unsent
+                                .as_ref()
+                                .expect("the frame is held until it is queued"),
+                        )
+                        .map_err(PeerLinkSendError::from)?;
+                    let reserve = handle.reserve_send();
+                    tokio::pin!(reserve);
+                    // The written_on stamp records the session generation whose
+                    // command queue accepted this call, not a completed socket write.
+                    // Poll for a queue slot, queue the frame and set that stamp
+                    // while holding PeerLinkHandle::state, the mutex also used to
+                    // enter Draining. Draining retires the current session for
+                    // rotation; new origin calls wait for its successor rather than
+                    // enter the old queue. A pending reservation waits for a
+                    // command-queue slot and releases the mutex. Dropping it on a
+                    // link-state wake leaves the call unqueued, so this pass wrote
+                    // nothing. If the link is draining, the loop parks the call
+                    // until a successor is ready or the call's wait budget expires.
+                    let enqueue = std::future::poll_fn(|cx| {
+                        let state = crate::lock_poison::lock(&self.state);
+                        let current = match &*state {
+                            PeerLinkState::Active {
+                                generation: active, ..
+                            } => *active == generation,
+                            PeerLinkState::Draining {
+                                generation: active, ..
+                            } => !origin_call && *active == generation,
+                            _ => false,
+                        };
+                        if !current {
+                            return std::task::Poll::Ready(None);
+                        }
+                        match std::future::Future::poll(reserve.as_mut(), cx) {
+                            std::task::Poll::Ready(Ok(slot)) => {
+                                let frame =
+                                    unsent.take().expect("the frame is held until it is queued");
+                                let result = slot.send(frame);
+                                if result.is_ok() {
+                                    if let Some(stamp) = written_on {
+                                        let _ = stamp.set(generation);
+                                    }
+                                }
+                                std::task::Poll::Ready(Some(result))
+                            }
+                            std::task::Poll::Ready(Err(SessionClosed)) => {
+                                std::task::Poll::Ready(Some(Err(SessionSendError::Closed)))
+                            }
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    });
+                    // An origin call carries a deadline its caller is waiting
+                    // on, so a session that is up but back-pressured must not
+                    // hold it past that deadline; it answers Busy, as the
+                    // parked arms below do. Other frames (cancels, catalogs,
+                    // control) are sent with a zero budget that means "do not
+                    // park on a missing session", not "give up on a full
+                    // queue": dropping them there would lose a cancel, so they
+                    // still wait for a slot. `biased` polls the enqueue first so
+                    // a reservation that is ready wins over an expired deadline.
+                    tokio::select! {
+                        biased;
+                        result = enqueue => {
+                            if let Some(result) = result { return result.map_err(PeerLinkSendError::from); }
+                        }
+                        () = notified => {},
+                        () = sleep(wait_deadline.saturating_duration_since(Instant::now())), if origin_call => {
+                            return Err(PeerLinkSendError::Busy);
+                        }
+                    }
+                }
+                PeerLinkSnapshot::ClosedHandle => {
+                    if Instant::now() >= wait_deadline {
+                        return Err(PeerLinkSendError::Busy);
+                    }
+                    tokio::select! { () = notified => {}, () = sleep(wait_deadline.saturating_duration_since(Instant::now())) => return Err(PeerLinkSendError::Busy) }
+                }
+                PeerLinkSnapshot::Down => return Err(PeerLinkSendError::Closed),
+                PeerLinkSnapshot::Dormant(gate) => {
+                    if parked_permit.is_none() {
+                        parked_permit = Some(
+                            Arc::clone(&gate.permits)
+                                .try_acquire_owned()
+                                .map_err(|_| PeerLinkSendError::Busy)?,
+                        );
+                    }
+                    gate.demand.notify_one();
+                    let gate_deadline = *crate::lock_poison::lock(&gate.deadline);
+                    let effective_deadline = gate_deadline.map_or(wait_deadline, |deadline| {
+                        std::cmp::min(wait_deadline, deadline)
+                    });
+                    let now = Instant::now();
+                    if now >= effective_deadline {
+                        return if gate_deadline.is_some_and(|deadline| deadline <= wait_deadline) {
+                            Err(PeerLinkSendError::Closed)
+                        } else {
+                            Err(PeerLinkSendError::Busy)
+                        };
+                    }
+                    tokio::select! {
+                        () = notified => {},
+                        () = sleep(effective_deadline.saturating_duration_since(now)) => {
+                            return if gate_deadline.is_some_and(|deadline| deadline <= wait_deadline) {
+                                Err(PeerLinkSendError::Closed)
+                            } else {
+                                Err(PeerLinkSendError::Busy)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PeerLink {
+    pub(super) fn new(runtime: &PeerRuntime) -> Self {
+        let peer_fp = runtime.peer.public_key.fingerprint();
+        let session = PeerLinkHandle::new();
+        let admission = Arc::clone(&runtime.admission);
+        let execution_budget = ExecutionBudget::new(runtime.peer.max_in_flight as usize);
+        let pure_dedup = PureDedupTracker::new();
+        let outbound = Arc::new(Mutex::new(HashMap::new()));
+        let providers = ProviderSet::new(
+            Arc::clone(&runtime.shared),
+            runtime.peer.public_key.fingerprint(),
+            session.clone(),
+            Arc::clone(&admission),
+            Arc::clone(&outbound),
+            Arc::clone(&runtime.mutating_lane),
+            runtime.peer.as_ref(),
+        );
+        Self {
+            peer_fp,
+            session,
+            admission,
+            execution_budget,
+            share_slot: Arc::new(share_serving::ShareSlot::default()),
+            pure_dedup,
+            outbound,
+            pending_status: pending_status_queries(),
+            providers: StdMutex::new(Some(providers)),
+            catalog_processing: Arc::new(Mutex::new(())),
+            catalog_parse_permits: Arc::clone(&runtime.shared.catalog_parse_permits),
+            provider_reconcile_retry: StdMutex::new(ProviderReconcileRetryState::default()),
+            provider_reconcile_wake: Notify::new(),
+            #[cfg(test)]
+            provider_retry_dependency: StdMutex::new(None),
+            #[cfg(test)]
+            provider_retry_task: StdMutex::new(None),
+            #[cfg(test)]
+            before_provider_reconcile: StdMutex::new(None),
+            #[cfg(test)]
+            after_provider_commit_revalidated: StdMutex::new(None),
+            #[cfg(test)]
+            provider_reconcile_retry_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            provider_reconcile_retry_sleeps: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            provider_reconcile_completed_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            provider_reconcile_revalidations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            provider_reconcile_commit_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            provider_reconcile_commit_refusals: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_next_activation: AtomicBool::new(false),
+            recovery_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(super) fn recovery_owner(&self) -> RecoveryOwner {
+        RecoveryOwner {
+            peer_fp: self.peer_fp.clone(),
+            admission: Arc::clone(&self.admission),
+            outbound: Arc::clone(&self.outbound),
+        }
+    }
+
+    pub(super) async fn activate_session(&self, generation: u64, max_in_flight: usize) -> bool {
+        #[cfg(test)]
+        if self.fail_next_activation.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.admission.final_install(
+            generation,
+            &self.session,
+            &self.execution_budget,
+            max_in_flight,
+        )
+    }
+
+    pub(super) fn enter_dormant(
+        &self,
+        deadline: Instant,
+        queue_capacity: usize,
+    ) -> Arc<DormantDemandGate> {
+        self.admission.close("peer entered dormant state");
+        self.session.enter_dormant(deadline, queue_capacity)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_provider_set(&self, apply: impl FnOnce(&ProviderSet)) {
+        let providers = self.providers.lock().expect("provider set lock poisoned");
+        apply(
+            providers
+                .as_ref()
+                .expect("provider set missing before test configuration"),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_provider_attachment_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        self.with_provider_set(|providers| {
+            *providers
+                .after_provider_attached
+                .lock()
+                .expect("provider attachment hook lock poisoned") =
+                Some(TestStageWait { entered, release });
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_provider_drain_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        self.with_provider_set(|providers| {
+            *providers
+                .after_provider_drain_started
+                .lock()
+                .expect("provider drain hook lock poisoned") =
+                Some(TestStageWait { entered, release });
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_fake_provider_spawn(&self) {
+        self.with_provider_set(|providers| {
+            providers
+                .fake_provider_spawn
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn disable_fake_provider_spawn(&self) {
+        self.with_provider_set(|providers| {
+            providers
+                .fake_provider_spawn
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_registration_attempts(&self) -> usize {
+        let mut attempts = 0;
+        self.with_provider_set(|providers| {
+            attempts = providers
+                .registration_attempts
+                .load(std::sync::atomic::Ordering::Relaxed);
+        });
+        attempts
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_retry_attempts(&self) -> usize {
+        self.provider_reconcile_retry_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_retry_sleeps(&self) -> usize {
+        self.provider_reconcile_retry_sleeps
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending_provider_retry(&self) -> bool {
+        crate::lock_poison::lock(&self.provider_reconcile_retry)
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.retry_at.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_provider_reconcile_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        *self
+            .before_provider_reconcile
+            .lock()
+            .expect("provider reconcile hook lock poisoned") =
+            Some(TestStageWait { entered, release });
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_provider_commit_pause(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .after_provider_commit_revalidated
+            .lock()
+            .expect("provider commit hook lock poisoned") =
+            Some(TestCompactionPause { entered, release });
+    }
+
+    #[cfg(test)]
+    async fn wait_before_provider_reconcile(&self) {
+        let wait = self
+            .before_provider_reconcile
+            .lock()
+            .expect("provider reconcile hook lock poisoned")
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_after_provider_commit_revalidated(&self) {
+        let pause = self
+            .after_provider_commit_revalidated
+            .lock()
+            .expect("provider commit hook lock poisoned")
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_reconcile_completed_attempts(&self) -> usize {
+        self.provider_reconcile_completed_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_revalidation_count(&self) -> usize {
+        self.provider_reconcile_revalidations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_commit_attempts(&self) -> usize {
+        self.provider_reconcile_commit_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_commit_refusals(&self) -> usize {
+        self.provider_reconcile_commit_refusals
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_applied_generation(&self) -> Option<u64> {
+        let mut generation = None;
+        self.with_provider_set(|providers| generation = providers.last_applied_generation);
+        generation
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_snapshot(&self) -> Vec<(String, u64)> {
+        let mut snapshot = Vec::new();
+        self.with_provider_set(|providers| {
+            snapshot.extend(
+                providers
+                    .providers
+                    .iter()
+                    .map(|(id, entry)| (id.clone(), entry.authority_generation)),
+            );
+        });
+        snapshot.sort_unstable();
+        snapshot
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_reconcile_generations(&self) -> Vec<u64> {
+        let mut generations = Vec::new();
+        self.with_provider_set(|providers| {
+            generations = providers
+                .reconcile_generations
+                .lock()
+                .expect("provider reconcile generation lock poisoned")
+                .clone();
+        });
+        generations
+    }
+
+    // Test waits below are bounded by wall time, not a yield count: the
+    // reconcile worker's store work runs on the blocking pool, which a fixed
+    // number of yields does not cover on a loaded machine. 30 s is only a
+    // hang guard.
+    #[cfg(test)]
+    pub(super) async fn wait_for_provider_reconcile_quiescence(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            let quiescent = {
+                let state = self
+                    .provider_reconcile_retry
+                    .lock()
+                    .expect("provider reconcile retry lock poisoned");
+                state.pending.is_none() && !state.worker_active
+            };
+            if quiescent {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("provider reconcile worker did not become quiescent");
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_provider_reconcile_attempts(&self, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if self.provider_reconcile_completed_attempts() >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("provider reconcile worker did not complete {expected} attempts");
+    }
+
+    async fn translate_catalog(&self, body: &[u8]) -> Result<Vec<RemoteModule>, String> {
+        // The caller holds the body credit until this returns. Parse
+        // concurrency is a separate bound on transient DOMs, and provider
+        // drains stay outside the session loop.
+        let parse_permit = Arc::clone(&self.catalog_parse_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| "catalog parse limiter closed".to_string())?;
+        // A catalog body can be 1 MiB, and parsing it inline would stall every
+        // other task on this async worker. The parse permit moves into the
+        // blocking task, so a parse whose caller was dropped keeps counting
+        // against the parse bound until it finishes.
+        let body = body.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _parse_permit = parse_permit;
+            translate_and_validate_catalog(&body)
+        })
+        .await
+        .map_err(|error| format!("catalog translation task failed: {error}"))?
+    }
+
+    #[cfg(test)]
+    pub(super) async fn process_catalog(
+        self: &Arc<Self>,
+        session_generation: u64,
+        generation: u64,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let modules = self.translate_catalog(body).await?;
+        self.enqueue_provider_reconcile(session_generation, generation, modules);
+        Ok(())
+    }
+
+    pub(super) async fn process_catalog_with_credit(
+        self: &Arc<Self>,
+        session_generation: u64,
+        generation: u64,
+        body: &[u8],
+        credit: CatalogCredit,
+    ) -> Result<(), String> {
+        if !credit.is_held() {
+            return Err("catalog body credit missing before translation".to_string());
+        }
+        let translated = self.translate_catalog(body).await;
+        drop(credit);
+        let modules = translated?;
+        self.enqueue_provider_reconcile(session_generation, generation, modules);
+        Ok(())
+    }
+
+    pub(super) fn enqueue_provider_reconcile(
+        self: &Arc<Self>,
+        session_generation: u64,
+        generation: u64,
+        modules: Vec<RemoteModule>,
+    ) {
+        let start_worker = {
+            let mut state = self
+                .provider_reconcile_retry
+                .lock()
+                .expect("provider reconcile retry lock poisoned");
+            // Wire generations are ordered only within one session epoch. Retain the
+            // newest queued generation for that epoch, but always let a replacement
+            // session displace stale work even if its resent generation is lower.
+            if state.pending.as_ref().is_some_and(|pending| {
+                pending.session_generation == session_generation && pending.generation > generation
+            }) {
+                return;
+            }
+            state.next_token = state.next_token.wrapping_add(1);
+            let token = state.next_token;
+            state.pending = Some(PendingProviderReconcile {
+                token,
+                session_generation,
+                generation,
+                modules,
+                attempts: 0,
+                retry_at: None,
+                #[cfg(test)]
+                retry_sleep_counted: false,
+            });
+            if state.worker_active {
+                None
+            } else {
+                state.worker_active = true;
+                let owner = Arc::new(());
+                state.worker_owner = Some(Arc::clone(&owner));
+                Some(owner)
+            }
+        };
+        self.provider_reconcile_wake.notify_one();
+        if let Some(token) = start_worker {
+            let owner = ProviderRetryOwner {
+                link: Arc::clone(self),
+                token,
+            };
+            let task = tokio::spawn(Arc::clone(self).run_provider_reconcile_worker(owner));
+            #[cfg(test)]
+            {
+                *self.provider_retry_task.lock().unwrap() = Some(task);
+            }
+            #[cfg(not(test))]
+            {
+                drop(task);
+            }
+        }
+    }
+
+    fn clear_pending_provider_reconcile(&self) {
+        crate::lock_poison::lock(&self.provider_reconcile_retry).pending = None;
+        self.provider_reconcile_wake.notify_one();
+    }
+
+    async fn run_provider_reconcile_worker(self: Arc<Self>, _owner: ProviderRetryOwner) {
+        loop {
+            let step = {
+                let mut state = self
+                    .provider_reconcile_retry
+                    .lock()
+                    .expect("provider reconcile retry lock poisoned");
+                let Some(pending) = state.pending.as_mut() else {
+                    state.worker_active = false;
+                    return;
+                };
+                if let Some(retry_at) = pending.retry_at {
+                    if retry_at > tokio::time::Instant::now() {
+                        #[cfg(test)]
+                        if !pending.retry_sleep_counted {
+                            pending.retry_sleep_counted = true;
+                            #[cfg(test)]
+                            self.provider_reconcile_retry_sleeps
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        ProviderReconcileWorkerStep::Wait(retry_at)
+                    } else {
+                        ProviderReconcileWorkerStep::Run {
+                            token: pending.token,
+                        }
+                    }
+                } else {
+                    ProviderReconcileWorkerStep::Run {
+                        token: pending.token,
+                    }
+                }
+            };
+
+            match step {
+                ProviderReconcileWorkerStep::Wait(retry_at) => {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(retry_at) => {}
+                        () = self.provider_reconcile_wake.notified() => {}
+                    }
+                    continue;
+                }
+                ProviderReconcileWorkerStep::Run { token } => {
+                    #[cfg(test)]
+                    self.wait_before_provider_reconcile().await;
+
+                    #[cfg(test)]
+                    {
+                        let hook = self.provider_retry_dependency.lock().unwrap().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
+
+                    let _peer_reconcile = self.catalog_processing.lock().await;
+                    let pending = {
+                        let mut state = self
+                            .provider_reconcile_retry
+                            .lock()
+                            .expect("provider reconcile retry lock poisoned");
+                        let Some(pending) = state.pending.as_mut() else {
+                            continue;
+                        };
+                        if pending.token != token
+                            || pending
+                                .retry_at
+                                .is_some_and(|retry_at| retry_at > tokio::time::Instant::now())
+                        {
+                            continue;
+                        }
+                        if pending.retry_at.take().is_some() {
+                            pending.attempts += 1;
+                            #[cfg(test)]
+                            self.provider_reconcile_retry_attempts
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        pending.clone()
+                    };
+
+                    let result = self
+                        .reconcile_providers_serialized(
+                            pending.session_generation,
+                            pending.generation,
+                            &pending.modules,
+                        )
+                        .await;
+                    #[cfg(test)]
+                    self.provider_reconcile_completed_attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                    let mut state = self
+                        .provider_reconcile_retry
+                        .lock()
+                        .expect("provider reconcile retry lock poisoned");
+                    let Some(current) = state.pending.as_mut() else {
+                        continue;
+                    };
+                    if current.token != token {
+                        continue;
+                    }
+                    if result.retry_registration() {
+                        if current.attempts >= PROVIDER_RECONCILE_RETRY_ATTEMPTS {
+                            tracing::error!(target: "runtime",
+                                "re-export provider reconciliation for peer {} exhausted {} local retries",
+                                self.peer_fp,
+                                PROVIDER_RECONCILE_RETRY_ATTEMPTS
+                            );
+                            state.pending = None;
+                        } else {
+                            current.retry_at = Some(
+                                tokio::time::Instant::now()
+                                    + provider_reconcile_retry_delay(current.attempts),
+                            );
+                            #[cfg(test)]
+                            {
+                                current.retry_sleep_counted = false;
+                            }
+                        }
+                    } else {
+                        state.pending = None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
+        let session_generation = self
+            .admission
+            .session_generation()
+            .expect("test provider reconcile requires a live session");
+        let _peer_reconcile = self.catalog_processing.lock().await;
+        let _ = self
+            .reconcile_providers_serialized(session_generation, generation, &modules)
+            .await;
+    }
+
+    pub(super) async fn reconcile_providers_serialized(
+        &self,
+        session_generation: u64,
+        generation: u64,
+        modules: &[RemoteModule],
+    ) -> ProviderReconcileResult {
+        #[cfg(test)]
+        self.provider_reconcile_revalidations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.admission.catalog_session_current(session_generation) {
+            return ProviderReconcileResult::SessionReplaced;
+        }
+
+        let mut providers = ProviderSetLease::take(&self.providers);
+        let stage = providers
+            .providers_mut()
+            .stage_reconcile(generation, modules)
+            .await;
+        self.commit_provider_reconcile(session_generation, providers, stage)
+    }
+
+    fn commit_provider_reconcile(
+        &self,
+        session_generation: u64,
+        mut providers: ProviderSetLease<'_>,
+        stage: ProviderReconcileStage,
+    ) -> ProviderReconcileResult {
+        let ProviderReconcileStage::Prepared(staged) = stage else {
+            providers.release();
+            return ProviderReconcileResult::Ignored;
+        };
+
+        let _local_barrier = self.admission.local_membership.admission_barrier();
+        let local = self.admission.local_membership.gate();
+        let mut state = self.admission.lock_state();
+        #[cfg(test)]
+        self.provider_reconcile_commit_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        if !PeerAdmission::catalog_session_current_locked(&state, session_generation) {
+            // The shared local-membership barrier and admission-state lock are
+            // acquired in the same order as `bind_session`, so epoch refusal and
+            // provider-set publication are one linearized decision. Drains and
+            // in-place updates are intentionally kept; the replacement session's
+            // catalog replay reconstructs the full set.
+            providers.release();
+            drop(state);
+            #[cfg(test)]
+            self.provider_reconcile_commit_refusals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            staged.abandon_after_session_replacement();
+            return ProviderReconcileResult::SessionReplaced;
+        }
+        #[cfg(test)]
+        self.wait_after_provider_commit_revalidated();
+
+        let generations: Vec<_> = staged.authority_generations().collect();
+        let activation_allowed = generations.iter().all(|generation| {
+            PeerAdmission::provider_activation_valid_locked(&state, local.allows_new, *generation)
+        });
+        if !activation_allowed {
+            providers.release();
+            drop(state);
+            drop(staged);
+            return ProviderReconcileResult::RegistrationFailed;
+        }
+
+        for generation in generations {
+            assert!(PeerAdmission::activate_provider_locked(
+                &mut state,
+                local.allows_new,
+                generation,
+            ));
+        }
+        let result = providers.providers_mut().commit_staged_reconcile(staged);
+        // `_local_barrier` is the load-bearing exclusion against `bind_session`,
+        // which acquires the same barrier before the admission-state lock. Keep it
+        // through provider-set publication. Publishing before dropping `state` is
+        // defense in depth: if either path ever stops sharing the barrier, the state
+        // lock ordering must still prevent a new epoch from preceding this commit.
+        providers.release();
+        drop(state);
+        self.admission.changed.notify_waiters();
+        result
+    }
+
+    pub(super) async fn teardown_providers(&self) {
+        let _peer_reconcile = self.catalog_processing.lock().await;
+        self.clear_pending_provider_reconcile();
+        let mut providers = ProviderSetLease::take(&self.providers);
+        providers.providers_mut().teardown_all().await;
+        providers.release();
+    }
+
+    pub(super) async fn invalidate_roster(&self, entry: RosterEntry) {
+        let _peer_reconcile = self.catalog_processing.lock().await;
+        let mut providers = ProviderSetLease::take(&self.providers);
+        providers.providers_mut().invalidate_roster(entry).await;
+        providers.release();
+    }
+
+    pub(super) async fn complete_rotation(&self) {
+        let generation = self.session.draining_generation();
+        let mut pending = self.outbound.lock().await;
+        let retiring: Vec<_> = pending
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.mutating
+                    && matches!((entry.written_on.get(), generation), (Some(w), Some(g)) if *w == g)
+            })
+            .map(|(effect, _)| effect.clone())
+            .collect();
+        for effect in retiring {
+            if let Some(entry) = pending.remove(&effect) {
+                let _ =
+                    entry
+                        .reply
+                        .send(OutboundReply::SentCallLost(subc_protocol::ErrorBody::new(
+                            "fed_partition".to_string(),
+                            "session to origin peer lost before terminal".to_string(),
+                        )));
+            }
+        }
+        self.pending_status.lock().await.clear();
+    }
+
+    pub(super) async fn teardown_reachable_close(&self) {
+        self.admission.clear_rotating();
+        self.admission.down("peer session closed");
+        self.session.clear();
+        let mut pending = self.outbound.lock().await;
+        let effects = std::mem::take(&mut *pending);
+        for (effect_ref, effect) in effects {
+            if effect.mutating {
+                pending.insert(effect_ref, effect);
+            } else {
+                let error = subc_protocol::ErrorBody::new(
+                    "fed_partition".to_string(),
+                    "session to origin peer lost before terminal".to_string(),
+                );
+                let reply = if effect.written_on.get().is_some() {
+                    OutboundReply::SentCallLost(error)
+                } else {
+                    OutboundReply::LocalError(error)
+                };
+                let _ = effect.reply.send(reply);
+            }
+        }
+        drop(pending);
+        self.pending_status.lock().await.clear();
+        self.teardown_providers().await;
+    }
+}
