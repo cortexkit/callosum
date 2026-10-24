@@ -1,0 +1,1154 @@
+use super::*;
+
+impl<'de> DeserializeSeed<'de> for OriginCallMetadataSeed<'_> {
+    type Value = OriginCallMetadata;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OriginCallMetadataVisitor {
+            name_field: self.name_field,
+        })
+    }
+}
+
+impl<'de> Visitor<'de> for OriginCallMetadataVisitor<'_> {
+    type Value = OriginCallMetadata;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object containing outbound call metadata")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut metadata = OriginCallMetadata::default();
+        while let Some(is_name_field) = map.next_key_seed(OriginCallFieldSeed {
+            name_field: self.name_field,
+        })? {
+            if is_name_field {
+                metadata.call_name = map.next_value_seed(OriginCallNameSeed)?;
+                #[cfg(test)]
+                {
+                    metadata.owned_name_bytes = metadata.call_name.as_ref().map_or(0, String::len);
+                }
+            } else {
+                map.next_value::<IgnoredAny>()?;
+                #[cfg(test)]
+                {
+                    metadata.ignored_top_level_values += 1;
+                }
+            }
+        }
+        Ok(metadata)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for OriginCallFieldSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_identifier(OriginCallFieldVisitor {
+            name_field: self.name_field,
+        })
+    }
+}
+
+impl Visitor<'_> for OriginCallFieldVisitor<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object member name")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(value == self.name_field)
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(value == self.name_field)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for OriginCallNameSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OriginCallNameVisitor)
+    }
+}
+
+impl<'de> Visitor<'de> for OriginCallNameVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+pub(super) fn parse_origin_call_metadata(body: &[u8], name_field: &str) -> OriginCallMetadata {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let parsed = OriginCallMetadataSeed { name_field }
+        .deserialize(&mut deserializer)
+        .and_then(|metadata| {
+            deserializer.end()?;
+            Ok(metadata)
+        });
+    parsed.unwrap_or_default()
+}
+
+impl ProviderCallEffects {
+    fn lost_effect(&self) -> Option<&EffectRef> {
+        self.ledgered.get().or_else(|| {
+            self.pure
+                .get()
+                .and_then(|(effect, written_on)| written_on.get().map(|_| effect))
+        })
+    }
+}
+
+impl ReexportHandler {
+    pub(super) fn bind_attested_surface(
+        &self,
+        handle: subc_client_rs::RouteHandle,
+        target: &subc_protocol::RouteTarget,
+        principal: Option<&subc_protocol::Principal>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let mut callers = match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
+            Ok(callers) => callers,
+            Err(_) => {
+                tracing::error!(target: "runtime", "vault caller authorization lock poisoned; refusing bind");
+                return Err((
+                    "fed_not_authorized",
+                    "vault re-exports require reserved:claustrum",
+                ));
+            }
+        };
+        callers.remove(&handle);
+        if self.remote_module == crate::subc::VAULT_MODULE_ID
+            && !matches!(principal, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "claustrum")
+        {
+            return Err((
+                "fed_not_authorized",
+                "vault re-exports require reserved:claustrum",
+            ));
+        }
+        self.bind_surface(handle.channel, target)
+            .map_err(|message| ("fed_bad_route", message))?;
+        callers.insert(handle);
+        Ok(())
+    }
+
+    pub(super) async fn handle_attested_request(
+        &self,
+        handle: subc_client_rs::RouteHandle,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        if self.remote_module == crate::subc::VAULT_MODULE_ID {
+            let allowed = match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
+                Ok(callers) => callers.contains(&handle),
+                Err(_) => {
+                    tracing::error!(target: "runtime", "vault caller authorization lock poisoned; refusing request");
+                    false
+                }
+            };
+            if !allowed {
+                return subc_client_rs::HandlerOutcome::Error {
+                    code: "fed_not_authorized".into(),
+                    message: "vault re-exports require reserved:claustrum".into(),
+                };
+            }
+        }
+        self.handle_bound_request(handle.channel, cancellation, body)
+            .await
+    }
+
+    pub(super) fn bind_surface(
+        &self,
+        channel: u16,
+        target: &subc_protocol::RouteTarget,
+    ) -> Result<(), &'static str> {
+        let surface = match target {
+            subc_protocol::RouteTarget::ToolProvider { .. } => CallSurfaceKind::Tool,
+            subc_protocol::RouteTarget::ManagementSurface { .. } => CallSurfaceKind::Management,
+            subc_protocol::RouteTarget::InternalService { .. } => {
+                return Err("re-export providers do not serve internal-service routes")
+            }
+        };
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(channel, surface);
+        Ok(())
+    }
+
+    fn surface_for_channel(&self, channel: u16) -> Option<CallSurfaceKind> {
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&channel)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn handle_request(
+        &self,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let surface_kind = if self.tool_modes.is_empty() && !self.ops_modes.is_empty() {
+            CallSurfaceKind::Management
+        } else {
+            CallSurfaceKind::Tool
+        };
+        self.handle_request_with_provider(cancellation, surface_kind, body, None, None, None)
+            .await
+    }
+
+    async fn handle_request_with_provider(
+        &self,
+        cancellation: CancellationToken,
+        surface_kind: CallSurfaceKind,
+        body: Vec<u8>,
+        provider_generation: Option<u64>,
+        provider_facts: Option<SessionFacts>,
+        provider_effects: Option<Arc<ProviderCallEffects>>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
+        let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
+        let mut mutation = if mutating {
+            self.session.notify_demand();
+            match self
+                .admission
+                .begin_mutation(
+                    Arc::clone(&self.mutating_lane),
+                    provider_generation,
+                    deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                )
+                .await
+            {
+                Ok(admission) => Some(admission),
+                Err(MutationAdmissionError::Busy) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_busy".to_string(),
+                        message: "peer mutation admission queue is full".to_string(),
+                    };
+                }
+                Err(MutationAdmissionError::Closed) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_partition".to_string(),
+                        message: "peer has no mutation-capable session".to_string(),
+                    };
+                }
+                Err(MutationAdmissionError::Suspended) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: fed_core::rdv::FED_SUSPENDED_TERMINAL.to_string(),
+                        message: "peer membership is suspended".to_string(),
+                    };
+                }
+                Err(MutationAdmissionError::Tombstoned) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_tombstoned".to_string(),
+                        message: "peer admission was revoked".to_string(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        let facts = mutation
+            .as_ref()
+            .map(|admission| admission.facts.clone())
+            .or(provider_facts)
+            .or_else(|| self.admission.pure_facts());
+        let Some(facts) = facts else {
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.commit_failed();
+            }
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "session to peer is down".to_string(),
+            };
+        };
+        if body.len() as u64 > facts.peer_max_body {
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.commit_failed();
+            }
+            return Self::body_too_large(body.len(), facts.peer_max_body);
+        }
+        if mutating && !facts.peer_effects_v1 {
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.commit_failed();
+            }
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_effects_unsupported".to_string(),
+                message: "peer did not negotiate effects-v1 for a mutating federated call"
+                    .to_string(),
+            };
+        }
+
+        let store = Arc::clone(&self.store);
+        // No send-log row exists yet, so a failed mint is not-sent either way.
+        let seq = match run_blocking("effect sequence", move || store.next_seq()).await {
+            Ok(Ok(sequence)) => sequence,
+            failed => {
+                if let Some(admission) = mutation.as_mut() {
+                    admission.guard.commit_failed();
+                }
+                // A failed task was already logged by `run_blocking`.
+                if let Ok(Err(error)) = failed {
+                    tracing::error!(target: "runtime", "seq mint failed: {error}");
+                }
+                return subc_client_rs::HandlerOutcome::Error {
+                    code: "fed_internal".to_string(),
+                    message: "effect id mint failed".to_string(),
+                };
+            }
+        };
+        let effect = EffectRef {
+            incarnation: self.store.incarnation().to_string(),
+            seq,
+        };
+        if let Some(mut admission) = mutation.take() {
+            let store = Arc::clone(&self.store);
+            let peer_fp = self.peer_fp.clone();
+            let intent_facts = facts.clone();
+            let intent_effect = effect.clone();
+            let module = self.remote_module.clone();
+            let name = call_name.clone().unwrap_or_default();
+            let provider_effects = provider_effects.clone();
+            let published = run_blocking("origin intent publication", move || {
+                admission.guard.set_effect(intent_effect.clone());
+                if let Err(error) = store.send_log_intent(
+                    &peer_fp,
+                    &intent_facts.peer_incarnation,
+                    &intent_facts.peer_ledger_epoch,
+                    &intent_effect,
+                    &module,
+                    &name,
+                ) {
+                    admission.guard.commit_failed();
+                    tracing::error!(target: "runtime", "send-log intent failed: {error}");
+                    return (admission, Err(()));
+                }
+                #[cfg(any(test, feature = "fault-hooks"))]
+                store
+                    .fault_hooks()
+                    .check(FaultPoint::AfterIntentFsyncBeforeSend);
+                let committed = admission.guard.commit_succeeded();
+                if committed {
+                    if let Some(slots) = provider_effects.as_ref() {
+                        let _ = slots.ledgered.set(intent_effect);
+                    }
+                }
+                (admission, Ok(committed))
+            })
+            .await;
+            // The intent may already be durable when the unit panics. Its
+            // admission guard was dropped with the unit, which hands the effect
+            // to recovery, so the caller gets the ambiguous answer.
+            let Ok((admission, committed)) = published else {
+                return self.ambiguous_error(
+                    true,
+                    &effect,
+                    "fed_internal",
+                    "send-log intent publication failed",
+                );
+            };
+            mutation = Some(admission);
+            let committed = match committed {
+                Ok(committed) => committed,
+                Err(()) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_internal".to_string(),
+                        message: "send-log intent failed".to_string(),
+                    }
+                }
+            };
+            if !committed {
+                return self.ambiguous_error(
+                    true,
+                    &effect,
+                    "fed_partition",
+                    "session changed while the durable intent was committing",
+                );
+            }
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let written_on = Arc::new(std::sync::OnceLock::new());
+        if !mutating {
+            if let Some(slots) = provider_effects.as_ref() {
+                let _ = slots.pure.set((effect.clone(), Arc::clone(&written_on)));
+            }
+        }
+        self.outbound.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                peer_fp: self.peer_fp.clone(),
+                reply: reply_tx,
+                mutating,
+                written_on: Arc::clone(&written_on),
+            },
+        );
+        let _registration = OutboundRegistration {
+            outbound: Arc::clone(&self.outbound),
+            effect: effect.clone(),
+        };
+        let watermark = if mutating {
+            let store = Arc::clone(&self.store);
+            let peer_fp = self.peer_fp.clone();
+            match run_blocking("origin watermark read", move || {
+                store.send_log_settled_watermark(&peer_fp)
+            })
+            .await
+            {
+                Ok(Ok(watermark)) => watermark,
+                Ok(Err(error)) => {
+                    tracing::error!(target: "runtime", "send-log watermark read failed: {error}");
+                    None
+                }
+                // Logged by `run_blocking`; the call goes out without a
+                // watermark, as for a store error.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let surface = match surface_kind {
+            CallSurfaceKind::Tool => CallSurface::Tool,
+            CallSurfaceKind::Management => CallSurface::Management,
+        };
+        let header = call_header(
+            &effect.incarnation,
+            effect.seq,
+            &self.remote_module,
+            Some(&surface),
+            facts.peer_effects_v1.then_some(mutating),
+            watermark.as_ref(),
+            self.deadline_ms,
+        );
+        let transmit_token = if let Some(admission) = mutation.as_mut() {
+            #[cfg(any(test, feature = "fault-hooks"))]
+            self.store
+                .fault_hooks()
+                .check(FaultPoint::BeforeTransmitTokenMint);
+            match admission.guard.transmit_token() {
+                Ok(token) => Some(token),
+                Err(error) => {
+                    let message = error.message();
+                    admission.guard.handoff(message);
+                    self.outbound.lock().await.remove(&effect);
+                    return self.ambiguous_error(true, &effect, "fed_partition", message);
+                }
+            }
+        } else {
+            None
+        };
+        let frame = OutboundFrame {
+            header_json: header,
+            body,
+        };
+        let (send_result, exact_session) = match transmit_token {
+            Some(token) => {
+                let _ = written_on.set(token.generation);
+                match token
+                    .send(
+                        frame,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await
+                {
+                    Ok(session) => (Ok(()), Some(session)),
+                    Err(error) => (Err(error), None),
+                }
+            }
+            None => (
+                self.session
+                    .send_stamped(
+                        frame,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        Some(&written_on),
+                    )
+                    .await,
+                None,
+            ),
+        };
+        if let Err(error) = send_result {
+            let size_refusal = match error {
+                PeerLinkSendError::BodyTooLarge { actual, limit } => {
+                    Some(Self::body_too_large(actual, limit))
+                }
+                PeerLinkSendError::HeaderTooLarge { actual, limit } => {
+                    Some(subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_body_too_large".to_string(),
+                        message: format!(
+                            "call header ({actual} bytes) exceeds the fixed header cap ({limit})"
+                        ),
+                    })
+                }
+                PeerLinkSendError::Closed | PeerLinkSendError::Busy => None,
+            };
+            if let Some(outcome) = size_refusal {
+                // Only size errors prove pre-enqueue refusal. Closed sessions
+                // and timed-out writes still require recovery of durable intent.
+                self.outbound.lock().await.remove(&effect);
+                if let Some(mut mutation) = mutation.take() {
+                    let store = Arc::clone(&self.store);
+                    let admission = Arc::clone(&self.admission);
+                    let refused_effect = effect.clone();
+                    let settled = run_blocking("origin size refusal publication", move || {
+                        let settled = match store.send_log_settle_state(&refused_effect, "not_sent")
+                        {
+                            Ok(SettlementTransition::Applied) => true,
+                            Ok(SettlementTransition::AlreadyTerminal(row)) => {
+                                row.state == "not_sent"
+                            }
+                            Ok(SettlementTransition::Conflict) | Err(_) => false,
+                        };
+                        if settled {
+                            admission.release_origin_reservation(&refused_effect);
+                            mutation.guard.disarm();
+                        } else {
+                            mutation
+                                .guard
+                                .handoff("local size-refusal settlement failed or conflicted");
+                        }
+                        settled
+                    })
+                    .await
+                    // A panicked unit dropped the guard, which hands the effect
+                    // to recovery: answer as an unsettled refusal.
+                    .unwrap_or(false);
+                    if !settled {
+                        return self.ambiguous_error(
+                            true,
+                            &effect,
+                            "fed_internal",
+                            "could not persist local size refusal",
+                        );
+                    }
+                }
+                return outcome;
+            }
+            if let Some(admission) = mutation.as_mut() {
+                admission
+                    .guard
+                    .handoff("exact session write did not complete");
+            }
+            self.outbound.lock().await.remove(&effect);
+            let (code, message) = match error {
+                PeerLinkSendError::BodyTooLarge { .. }
+                | PeerLinkSendError::HeaderTooLarge { .. } => {
+                    unreachable!("size refusal returned before ambiguous send handling")
+                }
+                PeerLinkSendError::Closed => ("fed_partition", "session to peer is down"),
+                PeerLinkSendError::Busy => {
+                    ("fed_busy", "peer reconnect queue is full or timed out")
+                }
+            };
+            return self.ambiguous_error(mutating, &effect, code, message);
+        }
+        self.await_outcome(
+            effect,
+            reply_rx,
+            cancellation,
+            mutation,
+            exact_session,
+            deadline,
+        )
+        .await
+    }
+
+    pub(super) async fn handle_bound_request(
+        &self,
+        channel: u16,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let Some(surface_kind) = self.surface_for_channel(channel) else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_bad_route".to_string(),
+                message: "re-export route channel has no bound call surface".to_string(),
+            };
+        };
+        self.handle_provider_request(cancellation, surface_kind, body)
+            .await
+    }
+
+    pub(super) async fn handle_provider_request(
+        &self,
+        cancellation: CancellationToken,
+        surface_kind: CallSurfaceKind,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation is not active".to_string(),
+            };
+        };
+        let force_cancel = permit.force_cancel.clone();
+        let facts = permit.facts.clone();
+        // Durable intents must be named even before transmission; dropping the
+        // request hands them to recovery. Pure calls have no durable outcome,
+        // so name them only after the session queue accepted the call, using
+        // the same written_on stamp as session-close and rotation teardown.
+        let provider_effects = Arc::new(ProviderCallEffects::default());
+        tokio::select! {
+            biased;
+            () = force_cancel.cancelled() => {
+                const MESSAGE: &str = "re-export provider generation was force-cancelled during drain";
+                match provider_effects.lost_effect() {
+                    Some(effect) => self.ambiguous_error(true, effect, "fed_partition", MESSAGE),
+                    None => subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_partition".to_string(),
+                        message: MESSAGE.to_string(),
+                    },
+                }
+            }
+            outcome = async {
+                if body.len() as u64 > facts.peer_max_body {
+                    return Self::body_too_large(body.len(), facts.peer_max_body);
+                }
+                self.handle_request_with_provider(
+                    cancellation,
+                    surface_kind,
+                    body,
+                    Some(permit.provider_generation),
+                    Some(facts),
+                    Some(Arc::clone(&provider_effects)),
+                ).await
+            } => outcome,
+        }
+    }
+
+    fn body_too_large(body_len: usize, peer_max_body: u64) -> subc_client_rs::HandlerOutcome {
+        subc_client_rs::HandlerOutcome::Error {
+            code: "fed_body_too_large".to_string(),
+            message: format!(
+                "call body ({body_len} bytes) exceeds the peer's advertised cap ({peer_max_body})"
+            ),
+        }
+    }
+
+    pub(super) fn origin_call_mutability(
+        &self,
+        surface_kind: CallSurfaceKind,
+        body: &[u8],
+    ) -> (Option<String>, bool) {
+        #[cfg(test)]
+        self.metadata_parse_count.fetch_add(1, Ordering::Relaxed);
+        let name_field = match surface_kind {
+            CallSurfaceKind::Tool => "name",
+            CallSurfaceKind::Management => "method",
+        };
+        let call_name = parse_origin_call_metadata(body, name_field).call_name;
+        let mutating = match surface_kind {
+            CallSurfaceKind::Tool => call_name
+                .as_ref()
+                .and_then(|name| self.tool_modes.get(name))
+                .is_some_and(|mode| {
+                    matches!(
+                        mode,
+                        WireExecutionMode::Mutating | WireExecutionMode::Unfenceable
+                    )
+                }),
+            CallSurfaceKind::Management => call_name
+                .as_ref()
+                .and_then(|name| self.ops_modes.get(name))
+                .is_some_and(|kind| matches!(kind, WireOpKind::Mutate)),
+        };
+        // Unknown or unparsable call names are not a security decision here: the
+        // serving side is authoritative for exposure and body validation. The
+        // origin lookup only decides whether to trigger its send-log ledger.
+        (call_name, mutating)
+    }
+
+    pub(super) async fn await_outcome(
+        &self,
+        effect: EffectRef,
+        mut reply_rx: oneshot::Receiver<OutboundReply>,
+        cancellation: CancellationToken,
+        mut mutation: Option<MutationAdmission>,
+        exact_session: Option<ExactSession>,
+        deadline: tokio::time::Instant,
+    ) -> subc_client_rs::HandlerOutcome {
+        let mutating = mutation.is_some();
+        let backstop = tokio::time::sleep_until(deadline + Duration::from_secs(5));
+        tokio::pin!(backstop);
+        let mut cancel_sent = false;
+        loop {
+            tokio::select! {
+                result = &mut reply_rx => {
+                    let reply = match result {
+                        Ok(reply) => reply,
+                        Err(_) => {
+                            if let Some(admission) = mutation.as_mut() {
+                                admission.guard.handoff("session lost before terminal");
+                            }
+                            return self.ambiguous_error(mutating, &effect, "fed_partition", "session lost before terminal");
+                        }
+                    };
+                    return match reply {
+                        OutboundReply::Terminal(terminal) => {
+                            #[cfg(any(test, feature = "fault-hooks"))]
+                            self.store
+                                .fault_hooks()
+                                .check(FaultPoint::AfterTerminalReceivedBeforeOriginSettle);
+                            if let Some(admission) = mutation.take() {
+                                if let Err(error) = self.settle_terminal(&effect, &terminal, admission).await {
+                                    return error;
+                                }
+                            }
+                            terminal_to_handler_outcome(terminal)
+                        }
+                        OutboundReply::Recovery(settlement) => {
+                            let admission = mutation
+                                .as_mut()
+                                .expect("only mutating waiters receive recovery settlements");
+                            admission.guard.accept_recovery_settlement();
+                            match settlement {
+                                RecoverySettlement::Recorded { kind, body } => {
+                                    terminal_to_handler_outcome(OutboundTerminal {
+                                        kind,
+                                        body,
+                                        body_omitted: false,
+                                    })
+                                }
+                                RecoverySettlement::NotSent => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_not_sent",
+                                    "recovery proved the call was not sent",
+                                ),
+                                RecoverySettlement::Ambiguous => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_dispatch_ambiguous",
+                                    "recovery could not prove the dispatch outcome",
+                                ),
+                            }
+                        }
+                        OutboundReply::SentCallLost(error_body) => {
+                            // The peer keeps no record of pure-call outcomes, so
+                            // a sent call lost to session close or rotation must
+                            // name its effect to identify what the peer may have run.
+                            self.ambiguous_error(true, &effect, &error_body.code, &error_body.message)
+                        }
+                        OutboundReply::LocalError(error_body) => {
+                            if let Some(admission) = mutation.as_mut() {
+                                admission.guard.handoff("local session error before terminal");
+                            }
+                            self.ambiguous_error(mutating, &effect, &error_body.code, &error_body.message)
+                        }
+                    };
+                }
+                () = cancellation.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    let cancel = OutboundFrame {
+                        header_json: call_cancel_header(&effect.incarnation, effect.seq),
+                        body: Vec::new(),
+                    };
+                    if let Some(session) = exact_session.as_ref() {
+                        let _ = session.send(cancel).await;
+                    } else {
+                        let _ = self.session.send(cancel).await;
+                    }
+                    if !mutating {
+                        self.outbound.lock().await.remove(&effect);
+                        return subc_client_rs::HandlerOutcome::Error {
+                            code: "fed_cancelled".to_string(),
+                            message: "cancelled by local consumer".to_string(),
+                        };
+                    }
+                }
+                () = &mut backstop => {
+                    if let Some(admission) = mutation.as_mut() {
+                        admission.guard.handoff("no terminal arrived before ambiguity backstop");
+                    }
+                    self.outbound.lock().await.remove(&effect);
+                    return self.ambiguous_error(mutating, &effect, "fed_deadline", "no terminal from serving peer within deadline");
+                }
+            }
+        }
+    }
+
+    pub(super) fn nonsettling_terminal(terminal: &OutboundTerminal) -> Option<(String, String)> {
+        if terminal.body_omitted {
+            return Some((
+                "fed_dispatch_ambiguous".to_string(),
+                "peer replay omitted the terminal body".to_string(),
+            ));
+        }
+        if terminal.kind != CallFrameKind::Error {
+            return None;
+        }
+        let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body).ok()?;
+        matches!(
+            error.code.as_str(),
+            "fed_deadline"
+                | "fed_cancelled"
+                // Two spellings, and they are NOT a migration pair — both are
+                // permanent. `fed_session_closed` is a peer SESSION ending with
+                // calls in flight (the serving forwarder's per-session
+                // teardown). `fed_shutdown` is the peer RUNTIME going away, and
+                // is still emitted as a bye code by this daemon's own teardown
+                // (`SHUTDOWN_BYE`), where the name is accurate.
+                //
+                // A peer on an older build also emits `fed_shutdown` for the
+                // session case, so this arm cannot distinguish them — but it
+                // does not need to: neither is an outcome, so an interrupted
+                // call is equally un-settled either way. They differ only in
+                // what they tell a human reading a log.
+                //
+                // Do not delete `fed_shutdown` here as legacy. It has a live
+                // meaning of its own.
+                //
+                // The unknown-code arm of `ledgered_terminal_disposition`
+                // already settles any unrecognised `fed_` code as Ambiguous, so
+                // neither spelling could fabricate a Recorded outcome even if
+                // it were absent here. Listed explicitly anyway: that arm is a
+                // general default someone may reasonably narrow later, and on
+                // that day every seam relying on it fails at once and silently.
+                // An explicit entry fails loudly instead.
+                | "fed_session_closed"
+                | "fed_shutdown"
+                | "fed_dispatch_ambiguous"
+                | fed_core::rdv::FED_SUSPENDED_TERMINAL
+        )
+        .then(|| (error.code, error.message))
+    }
+
+    pub(super) fn ledgered_terminal_disposition(
+        effect: &EffectRef,
+        terminal: &OutboundTerminal,
+    ) -> LedgeredTerminalDisposition {
+        if terminal.kind != CallFrameKind::Error {
+            return LedgeredTerminalDisposition::Recorded;
+        }
+        let error = match serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body) {
+            Ok(error) => error,
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "peer returned an undecodable error terminal for ledgered effect {}:{}; settling ambiguous: {error}",
+                    effect.incarnation,
+                    effect.seq
+                );
+                return LedgeredTerminalDisposition::Ambiguous;
+            }
+        };
+        match error.code.as_str() {
+            "fed_body_too_large" => LedgeredTerminalDisposition::Recorded,
+            // Unreachable through `settle_terminal`, which is the only
+            // production caller: `nonsettling_terminal` lists this same code and
+            // returns before the disposition is consulted, so the advisory path
+            // fences the generation and hands off to recovery instead. Kept
+            // because the two lists are maintained separately and this classifier
+            // is public enough to be called directly -- and because Ambiguous is
+            // the only safe answer if that ordering ever changes. Collapsing it
+            // to NotSent would tell the origin a possibly-executed mutation was
+            // never sent, which is the double-execution direction.
+            fed_core::rdv::FED_SUSPENDED_TERMINAL => LedgeredTerminalDisposition::Ambiguous,
+            "fed_not_exposed"
+            | "fed_unknown_module"
+            | "fed_bad_call"
+            | "fed_busy"
+            | "fed_duplicate_effect"
+            | "fed_ledger_full"
+            | "fed_target_unavailable"
+            | "fed_internal" => LedgeredTerminalDisposition::NotSent,
+            "fed_seq_fenced" | "fed_outcome_expired" => LedgeredTerminalDisposition::Ambiguous,
+            code if !code.starts_with("fed_") => LedgeredTerminalDisposition::Recorded,
+            code => {
+                tracing::warn!(target: "runtime",
+                    "peer returned unrecognized federation error terminal {code} for ledgered effect {}:{}; settling ambiguous",
+                    effect.incarnation,
+                    effect.seq
+                );
+                LedgeredTerminalDisposition::Ambiguous
+            }
+        }
+    }
+
+    pub(super) async fn settle_terminal(
+        &self,
+        effect: &EffectRef,
+        terminal: &OutboundTerminal,
+        mut mutation: MutationAdmission,
+    ) -> Result<(), subc_client_rs::HandlerOutcome> {
+        if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
+            self.health.set_gate_closed_for_peer(
+                self.admission
+                    .health
+                    .as_ref()
+                    .expect("peer admission carries its health identity")
+                    .1,
+                &self.peer_name,
+                "peer returned a non-settling terminal",
+            );
+            self.admission.fence_generation(
+                mutation.guard.generation(),
+                "peer returned a non-settling terminal",
+            );
+            mutation
+                .guard
+                .handoff("non-settling terminal requires recovery");
+            return Err(self.ambiguous_error(true, effect, &code, &message));
+        }
+        let store = Arc::clone(&self.store);
+        let admission = Arc::clone(&self.admission);
+        let peer_fp = self.peer_fp.clone();
+        let durable_effect = effect.clone();
+        let disposition = Self::ledgered_terminal_disposition(effect, terminal);
+        let kind = terminal.kind;
+        let body = terminal.body.clone();
+        // Move the guard with the durable write. Dropping the async waiter must
+        // neither disarm it early nor separate settlement from reservation release.
+        let published = run_blocking("origin terminal publication", move || {
+            let result = (|| {
+                #[cfg(any(test, feature = "fault-hooks"))]
+                store
+                    .fault_hooks()
+                    .check(FaultPoint::AfterTerminalBeforeSettle);
+                let transition = match disposition {
+                    LedgeredTerminalDisposition::Recorded => {
+                        store.send_log_settle(&durable_effect, kind.as_str(), &body)
+                    }
+                    LedgeredTerminalDisposition::NotSent => {
+                        store.send_log_settle_state(&durable_effect, "not_sent")
+                    }
+                    LedgeredTerminalDisposition::Ambiguous => {
+                        store.send_log_settle_state(&durable_effect, "ambiguous")
+                    }
+                };
+                match transition {
+                    Ok(SettlementTransition::Applied) => match disposition {
+                        LedgeredTerminalDisposition::Recorded => {
+                            admission.record_origin_terminal(&durable_effect, body.len() as u64)
+                        }
+                        LedgeredTerminalDisposition::NotSent
+                        | LedgeredTerminalDisposition::Ambiguous => {
+                            admission.release_origin_reservation(&durable_effect)
+                        }
+                    },
+                    Ok(SettlementTransition::AlreadyTerminal(_)) => {
+                        admission.release_origin_reservation(&durable_effect)
+                    }
+                    Ok(SettlementTransition::Conflict) => {
+                        mutation
+                            .guard
+                            .handoff("durable terminal conflicted with an existing settlement");
+                        return Err(
+                            "send-log settlement conflicted before the terminal could be returned",
+                        );
+                    }
+                    Err(error) => {
+                        mutation.guard.handoff("durable terminal settlement failed");
+                        tracing::error!(target: "runtime", "send-log settle failed: {error}");
+                        return Err("send-log settle failed before the terminal could be returned");
+                    }
+                }
+                let generation = mutation.guard.generation();
+                mutation.guard.disarm();
+                Ok((generation, store.send_log_settled_watermark(&peer_fp)))
+            })();
+            (mutation, result)
+        })
+        .await;
+        // A panicked unit dropped the guard, which hands the effect to
+        // recovery; the terminal is not known to be durable, so it is ambiguous.
+        // The guard stays bound until this function returns, as before.
+        let (_mutation, result) = match published {
+            Ok((mutation, result)) => (Some(mutation), result),
+            Err(_) => (
+                None,
+                Err("send-log settlement failed before the terminal could be returned"),
+            ),
+        };
+        let (generation, watermark) = result
+            .map_err(|message| self.ambiguous_error(true, effect, "fed_internal", message))?;
+        match watermark {
+            Ok(Some(watermark)) => {
+                if let Some(session) = self.admission.current_exact_session(generation) {
+                    let _ = session.set_watermark(watermark).await;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(target: "runtime", "send-log watermark advance failed: {error}")
+            }
+        }
+        Ok(())
+    }
+
+    fn ambiguous_error(
+        &self,
+        include_effect: bool,
+        effect: &EffectRef,
+        code: &str,
+        message: &str,
+    ) -> subc_client_rs::HandlerOutcome {
+        let message = if include_effect {
+            with_effect_suffix(message, effect)
+        } else {
+            message.to_string()
+        };
+        subc_client_rs::HandlerOutcome::Error {
+            code: code.to_string(),
+            message,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for ReexportHandler {
+    async fn handle(
+        &self,
+        ctx: subc_client_rs::RequestCtx,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        self.handle_attested_request(ctx.route_handle(), ctx.cancellation_token(), body)
+            .await
+    }
+
+    async fn on_bind(
+        &self,
+        request: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        if !self.admission.local_membership.allows_new() {
+            return subc_client_rs::BindDecision::reject(
+                FED_SUSPENDED_BYE,
+                "local membership is suspended",
+            );
+        }
+        match self.bind_attested_surface(
+            request.handle,
+            &request.target,
+            request.principal.as_ref(),
+        ) {
+            Ok(()) => subc_client_rs::BindDecision::accept(),
+            Err((code, message)) => subc_client_rs::BindDecision::reject(code, message),
+        }
+    }
+
+    async fn on_bound(&self, handle: &subc_client_rs::RouteHandle) {
+        if self.surface_for_channel(handle.channel).is_none() {
+            tracing::error!(target: "runtime",
+                "re-export route channel {} completed binding without a call surface",
+                handle.channel
+            );
+        }
+    }
+
+    async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
+            Ok(mut callers) => {
+                callers.remove(handle);
+            }
+            Err(_) => {
+                tracing::error!(target: "runtime", "vault caller authorization lock poisoned; skipping route release");
+                return;
+            }
+        }
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&handle.channel);
+    }
+}
+
+pub(super) fn terminal_to_handler_outcome(
+    terminal: OutboundTerminal,
+) -> subc_client_rs::HandlerOutcome {
+    // fed-wire allows `body_omitted:true` only on a recorded replay whose body
+    // exceeds the cap, and such a replay never settles anything. A mutating
+    // terminal with the bit set is stopped earlier, in `settle_terminal`, and a
+    // recovery settlement never sets it, so only a pure call can arrive here with
+    // it. Pure calls are never recorded, so an honest peer never sends it: treat
+    // it as a peer fault rather than turning the omitted body into an empty
+    // successful response.
+    if terminal.body_omitted {
+        return subc_client_rs::HandlerOutcome::Error {
+            code: "fed_internal".to_string(),
+            message: "peer omitted a pure-call body".to_string(),
+        };
+    }
+    match terminal.kind {
+        CallFrameKind::Response => subc_client_rs::HandlerOutcome::Response(terminal.body),
+        CallFrameKind::Error => {
+            let error_body = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body)
+                .unwrap_or_else(|_| {
+                    subc_protocol::ErrorBody::new(
+                        "fed_internal".to_string(),
+                        "peer sent an undecodable error body".to_string(),
+                    )
+                });
+            subc_client_rs::HandlerOutcome::Error {
+                code: error_body.code,
+                message: error_body.message,
+            }
+        }
+        _ => unreachable!("only terminal call_frame kinds reach the re-export handler"),
+    }
+}
+
+pub(super) fn with_effect_suffix(message: &str, effect: &EffectRef) -> String {
+    format!("{} [effect:{}:{}]", message, effect.incarnation, effect.seq)
+}
