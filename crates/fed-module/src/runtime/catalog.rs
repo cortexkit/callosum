@@ -1,0 +1,235 @@
+use super::*;
+
+impl std::fmt::Display for RemoteEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inbound(addr) => write!(f, "from {addr}"),
+            Self::Outbound(addr) => write!(f, "to {addr}"),
+            Self::Relay => f.write_str("via relay"),
+            Self::Unknown => f.write_str("from unknown"),
+        }
+    }
+}
+
+impl<T> SessionStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+pub(super) fn forwarder_output_channel() -> (
+    mpsc::Sender<OutboundCallFrame>,
+    mpsc::Receiver<OutboundCallFrame>,
+) {
+    mpsc::channel(FORWARDER_OUTPUT_CHANNEL_CAPACITY)
+}
+
+/// Build the per-daemon catalog-parse concurrency limiter shared across peers.
+pub fn new_catalog_parse_permits() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(CATALOG_PARSE_CONCURRENCY))
+}
+
+/// Build the per-daemon catalog body pool shared by every session driver.
+pub fn new_catalog_credit_pool() -> CatalogCreditPool {
+    CatalogCreditPool::new(CATALOG_RETAINED_BODY_BYTE_LIMIT)
+}
+
+pub fn new_startup_buffer_budget() -> Arc<StartupBufferBudget> {
+    Arc::new(StartupBufferBudget::new(STARTUP_BUFFER_PROCESS_BYTE_LIMIT))
+}
+
+/// Create the retained process-wide catalog stream. `None` is preserved until
+/// startup obtains a real daemon catalog; an empty synthetic snapshot is unsafe
+/// because peers would interpret it as a re-export withdrawal.
+pub fn new_catalog_watch() -> watch::Sender<CatalogWatchValue> {
+    watch::channel(None).0
+}
+
+impl Shared {
+    fn catalog_poll_interval(&self) -> Duration {
+        let keepalive_ms = self
+            .active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|(_, keepalive)| *keepalive)
+            .min()
+            .unwrap_or(DEFAULT_KEEPALIVE_MS);
+        Duration::from_millis(keepalive_ms)
+    }
+
+    pub(super) fn register_active_peer(&self, peer: &Peer) {
+        let fingerprint = peer.public_key.fingerprint();
+        self.active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                fingerprint,
+                (
+                    std::ptr::from_ref(peer) as usize,
+                    peer.keepalive_interval_ms,
+                ),
+            );
+        self.catalog_hub_wake.notify_one();
+    }
+
+    pub(super) fn unregister_active_peer(&self, peer: &Peer) {
+        let fingerprint = peer.public_key.fingerprint();
+        let mut active = self
+            .active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .get(&fingerprint)
+            .is_some_and(|(owner, _)| *owner == std::ptr::from_ref(peer) as usize)
+        {
+            active.remove(&fingerprint);
+            drop(active);
+            self.catalog_hub_wake.notify_one();
+        }
+    }
+}
+
+fn publish_catalog_if_changed(shared: &Shared, local: LocalCatalog) {
+    let changed = !matches!(
+        &*shared.catalog_tx.borrow(),
+        Some(Ok(current)) if current.generation == local.generation
+    );
+    if changed {
+        shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+    }
+}
+
+fn record_successful_catalog_poll(shared: &Shared) {
+    shared.health.set_last_successful_poll_ms(unix_now_ms());
+}
+
+/// Report frames the SDK dropped since the previous sample.
+///
+/// See [`crate::subc::DroppedFrameCounts`] for what each counter means. Route
+/// frames dropped around a route ending are frames that were still in flight
+/// when callosum or the daemon closed a route, logged at DEBUG; route frames
+/// with no ending to explain them, and dropped pushes, stay WARN. Logged here
+/// because nothing on the wire says a push was dropped. `prefrontal-core`
+/// declares `emits_push: true` on a role and is exposed to the phone peers,
+/// so a push WARN is the evidence that an exposed operation pushes.
+fn report_dropped_frames(shared: &Shared, watch: &mut crate::subc::DroppedFrameWatch) {
+    let report = watch.sample(
+        shared.dispatch.dropped_frame_counts(),
+        shared.dispatch.route_endings(),
+    );
+    for (level, line) in report.log_lines() {
+        if level == tracing::Level::WARN {
+            tracing::warn!(target: "runtime", "{line}");
+        } else {
+            tracing::debug!(target: "runtime", "{line}");
+        }
+    }
+}
+
+/// Obtain a real initial catalog before any peer runtime can become established.
+pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
+    for attempt in 1..=CATALOG_SEED_ATTEMPTS {
+        match shared.catalog.list().await {
+            Ok(local) => {
+                record_successful_catalog_poll(shared);
+                publish_catalog_if_changed(shared, local);
+                return Ok(());
+            }
+            Err(CatalogClientError::IncompatibleDaemon(message)) => {
+                return Err(format!(
+                    "catalog daemon is incompatible; refusing startup: {message}"
+                ));
+            }
+            Err(error) if attempt < CATALOG_SEED_ATTEMPTS => {
+                tracing::warn!(target: "runtime",
+                    "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
+                );
+                sleep(CATALOG_SEED_RETRY_DELAY).await;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "startup catalog.list failed after {CATALOG_SEED_ATTEMPTS} attempts: {error}"
+                ));
+            }
+        }
+    }
+    unreachable!("the bounded startup catalog loop always returns")
+}
+
+async fn run_catalog_hub(shared: Arc<Shared>) {
+    run_catalog_hub_loop(shared, None).await;
+}
+
+pub(super) async fn run_catalog_hub_loop(
+    shared: Arc<Shared>,
+    mut before_incompatible_cancel: Option<BeforeIncompatibleCancel>,
+) {
+    let mut cadence = shared.catalog_poll_interval();
+    let mut next_poll = tokio::time::Instant::now() + cadence;
+    let mut tick = tokio::time::interval_at(next_poll, cadence);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Seeded from the live counters rather than from zero: the consumer has
+    // already served the startup catalog reads by this point, so a zero seed
+    // would report their drops as though they had just happened.
+    let mut dropped_frames = crate::subc::DroppedFrameWatch::new(
+        shared.dispatch.dropped_frame_counts(),
+        shared.dispatch.route_endings(),
+    );
+
+    loop {
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            () = shared.catalog_hub_wake.notified() => {
+                let updated = shared.catalog_poll_interval();
+                if updated != cadence {
+                    cadence = updated;
+                    next_poll = next_poll.min(tokio::time::Instant::now() + cadence);
+                    tick = tokio::time::interval_at(next_poll, cadence);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                }
+            }
+            _ = tick.tick() => {
+                next_poll = tokio::time::Instant::now() + cadence;
+                report_dropped_frames(&shared, &mut dropped_frames);
+                match shared.catalog.list().await {
+                    Ok(local) => {
+                        record_successful_catalog_poll(&shared);
+                        publish_catalog_if_changed(&shared, local);
+                    }
+                    Err(CatalogClientError::IncompatibleDaemon(message)) => {
+                        tracing::error!(target: "runtime", "catalog daemon wire-version incompatibility; refusing to retry: {message}");
+                        shared.catalog_tx.send_replace(Some(Err(IncompatibleTerminal { message })));
+                        if let Some(hook) = before_incompatible_cancel.take() {
+                            let _ = hook.published.send(());
+                            let _ = hook.release.await;
+                        }
+                        shared.shutdown.cancel();
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "runtime", "catalog.list failed: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spawn the single catalog poller and a supervisor that makes a poller panic
+/// process-fatal instead of silently freezing catalog updates for every peer.
+pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(share_serving::maintenance(Arc::clone(&shared)));
+    let hub = tokio::spawn(run_catalog_hub(shared));
+    tokio::spawn(async move {
+        match hub.await {
+            Ok(()) => {}
+            Err(error) if error.is_panic() => {
+                tracing::error!(target: "runtime", "process-wide catalog hub panicked: {error}");
+                // Deployment is assumed to have an external daemon supervisor
+                // that restarts aborted modules; without one, a loud stop is still
+                // safer and more diagnosable than a silently frozen catalog.
+                std::process::abort();
+            }
+            Err(error) => {
+                tracing::error!(target: "runtime", "process-wide catalog hub stopped unexpectedly: {error}");
+            }
+        }
+    })
+}
