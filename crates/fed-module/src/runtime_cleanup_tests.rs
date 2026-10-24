@@ -14,10 +14,14 @@ impl LocalManagementCall for DelayedWatchVault {
     async fn call_management(
         &self,
         _module: &str,
-        _body: Vec<u8>,
+        body: Vec<u8>,
         _deadline: Duration,
     ) -> Result<Vec<u8>, String> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
+        // Count one signing-key attempt per refresh, independent of other key kinds.
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if request["params"]["credential_id"] == crate::subc::MSGSIG_CREDENTIAL_ID {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
         Err("vault key unavailable".into())
     }
 }

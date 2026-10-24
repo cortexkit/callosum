@@ -1243,9 +1243,9 @@ impl OwnKeyRecordSource for NoOwnKeyRecord {
     }
 }
 
-/// The kind this machine announces from the vault today. `seal_x25519` is not
-/// served by the vault yet, so it is never announced.
+/// Public key kinds announced from this machine's vault.
 pub const MSGSIG_KIND: &str = "msgsig_ed25519";
+pub const VAULT_TRANSFER_KIND: &str = "vault_transfer_x25519";
 
 /// How often this machine re-reads its own keys when a watch is unavailable.
 ///
@@ -1259,8 +1259,8 @@ pub const OWN_KEY_RECORD_REFRESH: Duration = Duration::from_secs(60);
 
 /// This machine's own record as last read from the vault (N1 design §3.2).
 ///
-/// It holds the result of the LAST read only. A failed read clears it, so a
-/// failure is never answered with a value read earlier: announcing nothing
+/// Each kind holds the result of its last read only. A failed read omits that
+/// kind, so a failure is never answered with a value read earlier: announcing nothing
 /// leaves what peers hold untouched, while a stale key announced after a
 /// rotation would be one peers keep sealing to.
 #[derive(Default)]
@@ -1285,13 +1285,27 @@ impl VaultOwnKeyRecord {
     /// vault is optional: any failure means `msgsig_ed25519` is not announced
     /// until a later read succeeds, logged once at WARN with its reason.
     pub async fn refresh(&self, vault: &dyn crate::subc::LocalManagementCall) {
+        let transfer =
+            crate::subc::read_own_public_key(vault, crate::subc::VAULT_TRANSFER_CREDENTIAL_ID)
+                .await
+                .ok()
+                .and_then(|(public, version)| {
+                    let entry = (
+                        VAULT_TRANSFER_KIND.to_string(),
+                        fed_core::frame::VersionedKey::new(public, version),
+                    );
+                    KeyRecord::new([entry.clone()]).ok().map(|_| entry)
+                });
         let read = crate::subc::read_own_msgsig_key(vault)
             .await
             .and_then(|(public, version)| {
-                KeyRecord::new([(
-                    MSGSIG_KIND.to_string(),
-                    fed_core::frame::VersionedKey::new(public, version),
-                )])
+                KeyRecord::new(
+                    std::iter::once((
+                        MSGSIG_KIND.to_string(),
+                        fed_core::frame::VersionedKey::new(public, version),
+                    ))
+                    .chain(transfer.clone()),
+                )
                 .map_err(|error| format!("the vault's {MSGSIG_KIND} key is out of bounds: {error}"))
             });
         let mut last_failure = self.last_failure.lock().unwrap_or_else(|p| p.into_inner());
@@ -1317,7 +1331,8 @@ impl VaultOwnKeyRecord {
                 }
             }
             Err(reason) => {
-                *self.current.write().unwrap_or_else(|p| p.into_inner()) = None;
+                *self.current.write().unwrap_or_else(|p| p.into_inner()) =
+                    KeyRecord::new(transfer).ok();
                 if last_failure.as_deref() != Some(reason.as_str()) {
                     tracing::warn!(target: "runtime",
                         "not announcing this machine's {MSGSIG_KIND} key: {reason}; federation \
@@ -1658,6 +1673,9 @@ mod own_key_watch_tests {
             assert_eq!(module, "claustrum");
             assert_eq!(deadline, crate::subc::VAULT_CALL_DEADLINE);
             let request: Value = serde_json::from_slice(&body).unwrap();
+            if request["params"]["credential_id"] == crate::subc::VAULT_TRANSFER_CREDENTIAL_ID {
+                return Err("transfer key is absent in this signing-key fixture".into());
+            }
             let method = request["method"].as_str().unwrap();
             assert_eq!(
                 request,
@@ -48657,12 +48675,14 @@ mod n1_identity_tests {
     /// while it is not, as an absent vault does.
     struct FakeVault {
         key: std::sync::Mutex<Option<(String, serde_json::Value)>>,
+        transfer: std::sync::Mutex<Option<(String, serde_json::Value)>>,
     }
 
     impl FakeVault {
         fn serving(public: &str, version: serde_json::Value) -> Self {
             Self {
                 key: std::sync::Mutex::new(Some((public.to_string(), version))),
+                transfer: std::sync::Mutex::new(None),
             }
         }
 
@@ -48681,11 +48701,13 @@ mod n1_identity_tests {
         ) -> Result<Vec<u8>, String> {
             assert_eq!(module_id, "claustrum");
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                request["params"],
-                serde_json::json!({"credential_id": "signing:msgsig"})
-            );
-            let Some((public, version)) = self.key.lock().unwrap().clone() else {
+            let credential_id = request["params"]["credential_id"].as_str().unwrap();
+            let key = match credential_id {
+                "signing:msgsig" => &self.key,
+                "kem:vault-transfer:1" => &self.transfer,
+                other => panic!("unexpected credential {other}"),
+            };
+            let Some((public, version)) = key.lock().unwrap().clone() else {
                 return Err("target module claustrum is not available".to_string());
             };
             let result = match request["method"].as_str().unwrap() {
@@ -48693,7 +48715,7 @@ mod n1_identity_tests {
                     "ready": true,
                     "last_error_code": null,
                     "lease_held": false,
-                    "credential_id": "signing:msgsig",
+                    "credential_id": credential_id,
                     "record_version": version,
                     "stale_pending": false,
                 }),
@@ -48714,6 +48736,50 @@ mod n1_identity_tests {
             VersionedKey::new(public, version),
         )])
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn own_transfer_key_is_announced_rotated_and_omitted_independently() {
+        let peer = DeviceKeypair::generate().unwrap();
+        let mut node = node("own-transfer", Some(ID_LOCAL), &[(peer.public(), None)]);
+        let source = Arc::new(VaultOwnKeyRecord::default());
+        node.shared.health.set_own_key_record_source(source.clone());
+        let manager = node.manager_for(peer.public());
+        let vault = FakeVault::serving("abcd", serde_json::json!(7));
+        for value in [Some(("0011", 3)), Some(("2233", 4)), None] {
+            *vault.transfer.lock().unwrap() =
+                value.map(|(public, version)| (public.into(), serde_json::json!(version)));
+            source.refresh(&vault).await;
+            let (prepared, heard) = session(
+                &manager,
+                &node.keypair,
+                &peer,
+                RemoteHello::Announce(HelloAnnouncement::default()),
+            )
+            .await;
+            assert!(prepared);
+            let record = heard
+                .unwrap()
+                .unwrap()
+                .peer_announcement
+                .key_record
+                .unwrap();
+            assert_eq!(record.get(MSGSIG_KIND), Some(&VersionedKey::new("abcd", 7)));
+            assert_eq!(
+                record.get(VAULT_TRANSFER_KIND),
+                value
+                    .map(|(public, version)| VersionedKey::new(public, version))
+                    .as_ref()
+            );
+        }
+        *vault.transfer.lock().unwrap() = Some(("4455".into(), serde_json::json!(5)));
+        vault.set(None);
+        source.refresh(&vault).await;
+        assert_eq!(source.current().unwrap().keys().len(), 1);
+        *vault.transfer.lock().unwrap() = None;
+        source.refresh(&vault).await;
+        assert_eq!(source.current(), None);
+        node.stop();
     }
 
     /// With the vault answering, the hello announces `msgsig_ed25519` at the

@@ -1370,6 +1370,7 @@ pub const VAULT_MODULE_ID: &str = "claustrum";
 /// The vault credential holding this machine's message-signing key. It has
 /// no host part: each machine has its own vault.
 pub const MSGSIG_CREDENTIAL_ID: &str = "signing:msgsig";
+pub const VAULT_TRANSFER_CREDENTIAL_ID: &str = "kem:vault-transfer:1";
 /// How long one vault operation may take before the read gives up.
 pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -1382,16 +1383,23 @@ pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 /// announced under the other key's version. A disagreement is retried once;
 /// a second one fails the read, and the next refresh tries again.
 pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(String, u64), String> {
+    read_own_public_key(vault, MSGSIG_CREDENTIAL_ID).await
+}
+
+pub(crate) async fn read_own_public_key(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+) -> Result<(String, u64), String> {
     for _ in 0..2 {
-        let before = vault_record_version(vault).await?;
-        let public = vault_public_key(vault).await?;
-        let after = vault_record_version(vault).await?;
+        let before = vault_record_version(vault, credential_id).await?;
+        let public = vault_public_key(vault, credential_id).await?;
+        let after = vault_record_version(vault, credential_id).await?;
         if before == after {
             return Ok((public, after));
         }
     }
     Err(format!(
-        "{MSGSIG_CREDENTIAL_ID} was rotated while it was being read, twice"
+        "{credential_id} was rotated while it was being read, twice"
     ))
 }
 
@@ -1401,10 +1409,11 @@ pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(Str
 async fn vault_operation(
     vault: &dyn LocalManagementCall,
     method: &str,
+    credential_id: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let body = serde_json::to_vec(&serde_json::json!({
         "method": method,
-        "params": { "credential_id": MSGSIG_CREDENTIAL_ID },
+        "params": { "credential_id": credential_id },
     }))
     .expect("vault request serialization cannot fail");
     let response = vault
@@ -1422,7 +1431,7 @@ async fn vault_operation(
             .get("code")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("<no code>");
-        return Err(format!("{method} refused {MSGSIG_CREDENTIAL_ID}: {code}"));
+        return Err(format!("{method} refused {credential_id}: {code}"));
     }
     Ok(result.clone())
 }
@@ -1431,11 +1440,14 @@ async fn vault_operation(
 /// wire's bound of 2^63-1. Anything else (absent, as the vault answers for a
 /// credential it will not describe to this caller, negative, fractional, a
 /// string) is refused rather than announced.
-async fn vault_record_version(vault: &dyn LocalManagementCall) -> Result<u64, String> {
-    let status = vault_operation(vault, "credential.status").await?;
+async fn vault_record_version(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+) -> Result<u64, String> {
+    let status = vault_operation(vault, "credential.status", credential_id).await?;
     let version = status.get("record_version").ok_or_else(|| {
         format!(
-            "credential.status names no record_version for {MSGSIG_CREDENTIAL_ID}: the \
+            "credential.status names no record_version for {credential_id}: the \
              credential is missing or this module holds no read grant on it"
         )
     })?;
@@ -1447,8 +1459,11 @@ async fn vault_record_version(vault: &dyn LocalManagementCall) -> Result<u64, St
         })
 }
 
-async fn vault_public_key(vault: &dyn LocalManagementCall) -> Result<String, String> {
-    let key = vault_operation(vault, "credential.public_key").await?;
+async fn vault_public_key(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+) -> Result<String, String> {
+    let key = vault_operation(vault, "credential.public_key", credential_id).await?;
     key.get("public_key_hex")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
