@@ -20201,6 +20201,7 @@ impl ProviderSet {
             peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
             route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+            vault_callers: StdMutex::new(HashSet::new()),
             tool_modes: tool_modes.clone(),
             ops_modes: ops_modes.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
@@ -20660,6 +20661,7 @@ struct ReexportHandler {
     remote_module: String,
     /// Surface kind keyed by the loopback route channel selected by the local daemon.
     route_surfaces: Arc<StdMutex<HashMap<u16, CallSurfaceKind>>>,
+    vault_callers: StdMutex<HashSet<subc_client_rs::RouteHandle>>,
     /// Execution modes for re-exported tool calls, copied from the peer's
     /// translated export snapshot.
     tool_modes: HashMap<String, WireExecutionMode>,
@@ -20674,6 +20676,62 @@ struct ReexportHandler {
 }
 
 impl ReexportHandler {
+    fn bind_attested_surface(
+        &self,
+        handle: subc_client_rs::RouteHandle,
+        target: &subc_protocol::RouteTarget,
+        principal: Option<&subc_protocol::Principal>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let mut callers = match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
+            Ok(callers) => callers,
+            Err(_) => {
+                tracing::error!(target: "runtime", "vault caller authorization lock poisoned; refusing bind");
+                return Err((
+                    "fed_not_authorized",
+                    "vault re-exports require reserved:claustrum",
+                ));
+            }
+        };
+        callers.remove(&handle);
+        if self.remote_module == crate::subc::VAULT_MODULE_ID
+            && !matches!(principal, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "claustrum")
+        {
+            return Err((
+                "fed_not_authorized",
+                "vault re-exports require reserved:claustrum",
+            ));
+        }
+        self.bind_surface(handle.channel, target)
+            .map_err(|message| ("fed_bad_route", message))?;
+        callers.insert(handle);
+        Ok(())
+    }
+
+    async fn handle_attested_request(
+        &self,
+        handle: subc_client_rs::RouteHandle,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        if self.remote_module == crate::subc::VAULT_MODULE_ID {
+            let allowed = match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
+                Ok(callers) => callers.contains(&handle),
+                Err(_) => {
+                    tracing::error!(target: "runtime", "vault caller authorization lock poisoned; refusing request");
+                    false
+                }
+            };
+            if !allowed {
+                return subc_client_rs::HandlerOutcome::Error {
+                    code: "fed_not_authorized".into(),
+                    message: "vault re-exports require reserved:claustrum".into(),
+                };
+            }
+        }
+        self.handle_bound_request(handle.channel, cancellation, body)
+            .await
+    }
+
     fn bind_surface(
         &self,
         channel: u16,
@@ -21522,7 +21580,7 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_bound_request(ctx.route_handle().channel, ctx.cancellation_token(), body)
+        self.handle_attested_request(ctx.route_handle(), ctx.cancellation_token(), body)
             .await
     }
 
@@ -21536,9 +21594,13 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
                 "local membership is suspended",
             );
         }
-        match self.bind_surface(request.handle.channel, &request.target) {
+        match self.bind_attested_surface(
+            request.handle,
+            &request.target,
+            request.principal.as_ref(),
+        ) {
             Ok(()) => subc_client_rs::BindDecision::accept(),
-            Err(message) => subc_client_rs::BindDecision::reject("fed_bad_route", message),
+            Err((code, message)) => subc_client_rs::BindDecision::reject(code, message),
         }
     }
 
@@ -21552,6 +21614,15 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
+            Ok(mut callers) => {
+                callers.remove(handle);
+            }
+            Err(_) => {
+                tracing::error!(target: "runtime", "vault caller authorization lock poisoned; skipping route release");
+                return;
+            }
+        }
         self.route_surfaces
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -25219,6 +25290,7 @@ mod tests {
                 peer_fp: self.peer_fp.clone(),
                 remote_module: "remote".to_string(),
                 route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+                vault_callers: StdMutex::new(HashSet::new()),
                 tool_modes,
                 ops_modes: HashMap::new(),
                 mutating_lane: Arc::clone(&self.lane),
@@ -25253,6 +25325,7 @@ mod tests {
                 peer_fp: self.peer_fp.clone(),
                 remote_module: "remote".to_string(),
                 route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+                vault_callers: StdMutex::new(HashSet::new()),
                 tool_modes: HashMap::new(),
                 ops_modes: HashMap::from([
                     ("usage.get".to_string(), WireOpKind::Query),
@@ -32261,6 +32334,7 @@ mod tests {
             peer_fp: peer_fp.clone(),
             remote_module: "remote".to_string(),
             route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+            vault_callers: StdMutex::new(HashSet::new()),
             tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
             ops_modes: HashMap::new(),
             mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
@@ -41031,6 +41105,148 @@ mod tests {
             management_task.await.unwrap(),
             subc_client_rs::HandlerOutcome::Response(b"ok".to_vec())
         );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn vault_reexport_requires_attested_vault_on_bind_and_every_call() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut handler = harness.provider_handler(5_000);
+        Arc::get_mut(&mut handler).unwrap().remote_module = "claustrum".into();
+        let handle = subc_client_rs::RouteHandle::detached(11, 1);
+        let target = subc_protocol::RouteTarget::ManagementSurface {
+            module_id: "fed:peer:claustrum".into(),
+        };
+        for principal in [
+            None,
+            Some(subc_protocol::Principal::Direct),
+            Some(subc_protocol::Principal::Unverified),
+            Some(subc_protocol::Principal::Reserved {
+                module_id: "occipital".into(),
+            }),
+            Some(subc_protocol::Principal::Reserved {
+                module_id: "callosum".into(),
+            }),
+        ] {
+            assert!(handler
+                .bind_attested_surface(handle, &target, principal.as_ref())
+                .is_err());
+            assert!(
+                matches!(handler.handle_attested_request(handle, CancellationToken::new(), management_call_body("credential.public_key")).await, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+            );
+        }
+        let principal = subc_protocol::Principal::Reserved {
+            module_id: "claustrum".into(),
+        };
+        handler
+            .bind_attested_surface(handle, &target, Some(&principal))
+            .unwrap();
+        let other_epoch = subc_client_rs::RouteHandle::detached(11, 2);
+        assert!(
+            matches!(handler.handle_attested_request(other_epoch, CancellationToken::new(), vec![]).await, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+        );
+        assert!(handler
+            .bind_attested_surface(handle, &target, None)
+            .is_err());
+        assert!(
+            matches!(handler.handle_attested_request(handle, CancellationToken::new(), vec![]).await, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+        );
+        assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+        handler
+            .bind_attested_surface(handle, &target, Some(&principal))
+            .unwrap();
+        let _pump = harness.spawn_origin_pump();
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_attested_request(
+                        handle,
+                        CancellationToken::new(),
+                        management_call_body("credential.public_key"),
+                    )
+                    .await
+            }
+        });
+        let frame = harness.next_peer_call_frame(Duration::from_secs(10)).await;
+        let (effect, surface, _, _) = take_call_surface(frame);
+        assert_eq!(surface, CallSurface::Management);
+        harness
+            .send_terminal(&effect, "response", b"ok".to_vec())
+            .await;
+        assert_eq!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"ok".to_vec())
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn poisoned_vault_caller_authorization_refuses_binds_and_requests() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut handler = harness.provider_handler(5_000);
+        Arc::get_mut(&mut handler).unwrap().remote_module = "claustrum".into();
+        let handle = subc_client_rs::RouteHandle::detached(11, 1);
+        let target = subc_protocol::RouteTarget::ManagementSurface {
+            module_id: "fed:peer:claustrum".into(),
+        };
+        let principal = subc_protocol::Principal::Reserved {
+            module_id: "claustrum".into(),
+        };
+        let refusal = subc_client_rs::HandlerOutcome::Error {
+            code: "fed_not_authorized".into(),
+            message: "vault re-exports require reserved:claustrum".into(),
+        };
+        handler
+            .bind_attested_surface(handle, &target, Some(&principal))
+            .unwrap();
+        subc_client_rs::ModuleHandler::on_route_gone(handler.as_ref(), &handle).await;
+        assert_eq!(
+            handler
+                .handle_attested_request(handle, CancellationToken::new(), vec![])
+                .await,
+            refusal
+        );
+        handler
+            .bind_attested_surface(handle, &target, Some(&principal))
+            .unwrap();
+        assert!(std::thread::spawn({
+            let handler = Arc::clone(&handler);
+            move || {
+                let _guard = handler.vault_callers.lock().unwrap();
+                panic!("poison vault caller authorization");
+            }
+        })
+        .join()
+        .is_err());
+        assert!(handler.vault_callers.is_poisoned());
+
+        // Even a previously authorized route must refuse before parsing its body.
+        assert_eq!(
+            handler
+                .handle_attested_request(handle, CancellationToken::new(), b"not-json".to_vec())
+                .await,
+            refusal
+        );
+        assert_eq!(
+            handler.bind_attested_surface(
+                subc_client_rs::RouteHandle::detached(12, 1),
+                &target,
+                Some(&principal)
+            ),
+            Err((
+                "fed_not_authorized",
+                "vault re-exports require reserved:claustrum"
+            ))
+        );
+        subc_client_rs::ModuleHandler::on_route_gone(handler.as_ref(), &handle).await;
+        assert_eq!(
+            handler
+                .handle_attested_request(handle, CancellationToken::new(), vec![])
+                .await,
+            refusal
+        );
+        assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
         harness.cleanup();
     }
 
