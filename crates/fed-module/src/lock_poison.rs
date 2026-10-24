@@ -24,9 +24,7 @@
 //!
 //! When a call site is not clearly tier 1, it is tier 2.
 
-use std::sync::{
-    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Tier 1: lock `lock`, recovering the guard from a poisoned mutex.
 pub fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -42,7 +40,9 @@ pub fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 /// Tier 2: lock `lock`, handing a poisoned mutex back to the caller.
 /// Recovering the guard is the dangerous choice for safety state, so the
 /// caller decides what its existing refusal means.
-pub fn lock_or_refuse<T>(lock: &Mutex<T>) -> Result<MutexGuard<'_, T>, PoisonError<MutexGuard<'_, T>>> {
+pub fn lock_or_refuse<T>(
+    lock: &Mutex<T>,
+) -> Result<MutexGuard<'_, T>, PoisonError<MutexGuard<'_, T>>> {
     lock.lock()
 }
 

@@ -22014,20 +22014,24 @@ mod tests {
                 seq: 1,
             },
         );
-        store.abandon_admitted(
-            "bbx",
-            &EffectRef {
-                incarnation: "bbx-1".to_string(),
-                seq: 1,
-            },
-        ).unwrap();
-        store.abandon_admitted(
-            "cc",
-            &EffectRef {
-                incarnation: "cc-1".to_string(),
-                seq: 1,
-            },
-        ).unwrap();
+        store
+            .abandon_admitted(
+                "bbx",
+                &EffectRef {
+                    incarnation: "bbx-1".to_string(),
+                    seq: 1,
+                },
+            )
+            .unwrap();
+        store
+            .abandon_admitted(
+                "cc",
+                &EffectRef {
+                    incarnation: "cc-1".to_string(),
+                    seq: 1,
+                },
+            )
+            .unwrap();
 
         let actual = store.pending_release_keys("bb").unwrap();
         let expected = BTreeSet::from([
@@ -22755,7 +22759,9 @@ mod tests {
             )
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
-        store.abandon_admitted("peer-orphan-rollback", &orphan).unwrap();
+        store
+            .abandon_admitted("peer-orphan-rollback", &orphan)
+            .unwrap();
         let refused = EffectRef {
             incarnation: orphan.incarnation.clone(),
             seq: 2,
