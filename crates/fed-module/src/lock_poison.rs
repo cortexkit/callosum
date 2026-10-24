@@ -47,10 +47,13 @@ pub fn lock_or_refuse<T>(
 }
 
 /// Tier 2 for a read/write lock: write-lock `lock`, handing a poisoned lock
+/// back to the caller.
 ///
-/// The only writers are the authority domain's test accessors, so a
-/// production build has no call site for it yet.
-#[cfg(test)]
+/// Its production writer is the authority boot read, which the org plane being
+/// unwired leaves with nothing to install; it stays in the shipped build per
+/// the owner's ruling.
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn lock_or_refuse_write<T>(
     lock: &RwLock<T>,
 ) -> Result<RwLockWriteGuard<'_, T>, PoisonError<RwLockWriteGuard<'_, T>>> {

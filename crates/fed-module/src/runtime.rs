@@ -121,18 +121,13 @@ use crate::{
         LocalTrust, OrgMembership, Provenance, RosterAuthority, RosterEntry,
     },
     store::{
-        AuditPruneContinuation, AuthorityRegressionLatch, CappedLedgerAnswer, CappedLedgerBody,
-        DurableExposureRecord, FedStore, RdvReenrollmentResetRequirement, RdvSupersessionDisposition,
-        RdvSupersessionReconciliation, RelayAttemptOutcome, SessionFactsOutcome, SettlementTransition,
+        AuditPruneContinuation, AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity,
+        CappedLedgerAnswer, CappedLedgerBody, DurableExposureRecord, FedStore,
+        RdvReenrollmentResetRequirement, RdvSupersessionDisposition, RdvSupersessionReconciliation,
+        RelayAttemptOutcome, SessionFactsOutcome, SettlementTransition,
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
-
-// The authority boot snapshot and the severity it classifies are test-only:
-// the daemon starts from the default (not-ready) domain state instead of
-// reading one.
-#[cfg(test)]
-use crate::store::{AuthorityBootSnapshot, AuthoritySeverity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteEndpoint {
@@ -260,21 +255,28 @@ pub fn new_catalog_watch() -> watch::Sender<CatalogWatchValue> {
     watch::channel(None).0
 }
 
+/// Where the authority boot projection stands.
+///
+/// `AuthorityLocked` and `Failed` are set from a boot snapshot and from a
+/// failed boot read. The org plane is deliberately unwired, so the read finds
+/// no rows and neither fires yet; the boot read stays in the shipped build
+/// per the owner's ruling.
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthorityBootStatus {
     Loading,
     Ready,
-    /// Set only from a boot snapshot, which no production caller builds: the
-    /// store read that builds one has no caller outside tests either.
-    #[cfg(test)]
     AuthorityLocked,
-    #[cfg(test)]
     Failed(String),
 }
 
-/// How one authority axis stands. Test-only: the admission path asks the
-/// boolean question directly, and only the test accessors report a status.
-#[cfg(test)]
+/// How one authority axis stands.
+///
+/// Only the test accessors report it: the admission path asks `usable`
+/// instead, so a production build constructs none of these variants.
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthorityAxisStatus {
     Missing,
@@ -298,10 +300,20 @@ impl RuntimeAuthorityAxis {
     }
 }
 
-/// The test side of an axis: how it stands, spelled out per tier, and the one
-/// way a test builds one. No production path starts an axis from a snapshot.
-#[cfg(test)]
 impl RuntimeAuthorityAxis {
+    /// The one way an axis is built, at boot and in a test alike.
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn booted(generation: u64, admits: bool) -> Self {
+        Self {
+            generation,
+            admits,
+            fresh: false,
+        }
+    }
+
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     fn status(self) -> AuthorityAxisStatus {
         if !self.admits {
             AuthorityAxisStatus::Fenced
@@ -309,14 +321,6 @@ impl RuntimeAuthorityAxis {
             AuthorityAxisStatus::Stale
         } else {
             AuthorityAxisStatus::Usable
-        }
-    }
-
-    fn booted(generation: u64, admits: bool) -> Self {
-        Self {
-            generation,
-            admits,
-            fresh: false,
         }
     }
 }
@@ -327,12 +331,15 @@ struct AuthorityDomainState {
     accounts: HashMap<(String, String), RuntimeAuthorityAxis>,
     devices: HashMap<(String, String), RuntimeAuthorityAxis>,
     local_orgs: HashMap<String, RuntimeAuthorityAxis>,
-    /// Read only by the test accessors and by the boot snapshot list, which no
-    /// production caller builds.
-    #[cfg(test)]
+    /// Both of these are filled only from a boot snapshot. The org plane is
+    /// deliberately unwired, so the snapshot they come from is always empty;
+    /// the boot read stays in the shipped build per the owner's ruling.
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     org_floors: HashMap<String, u64>,
     regressions: HashMap<String, AuthorityRegressionLatch>,
-    #[cfg(test)]
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     legacy_unattributed_fence: Option<u64>,
 }
 
@@ -343,10 +350,8 @@ impl Default for AuthorityDomainState {
             accounts: HashMap::new(),
             devices: HashMap::new(),
             local_orgs: HashMap::new(),
-            #[cfg(test)]
             org_floors: HashMap::new(),
             regressions: HashMap::new(),
-            #[cfg(test)]
             legacy_unattributed_fence: None,
         }
     }
@@ -362,6 +367,102 @@ pub struct AuthorityDomains {
 }
 
 impl AuthorityDomains {
+    /// The domain state the store's durable authority rows describe.
+    ///
+    /// The org plane is deliberately unwired: nothing writes those rows yet,
+    /// so this read finds none and every org-domain admission below stays
+    /// shut. It is the boot read that will start carrying rows once the plane
+    /// is switched on, so it stays in the shipped build.
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reconstruct(store: &FedStore) -> Arc<Self> {
+        let authority = Arc::new(Self::default());
+        match store.authority_boot_snapshot() {
+            Ok(snapshot) => authority.install_boot_snapshot(snapshot),
+            Err(error) => authority.fail_boot(error.to_string()),
+        }
+        authority
+    }
+
+    #[cfg(test)]
+    fn ready_for_test() -> Arc<Self> {
+        let authority = Arc::new(Self::default());
+        authority.install_boot_snapshot(AuthorityBootSnapshot {
+            accounts: Vec::new(),
+            devices: Vec::new(),
+            local_orgs: Vec::new(),
+            org_floors: Vec::new(),
+            regressions: Vec::new(),
+            legacy_unattributed_fence: None,
+        });
+        authority
+    }
+
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn install_boot_snapshot(&self, snapshot: AuthorityBootSnapshot) {
+        let mut next = AuthorityDomainState::default();
+        for account in snapshot.accounts {
+            let key = (account.org, account.account);
+            let admits = account.severity == AuthoritySeverity::Member
+                && account.conflict_at_version.is_none();
+            next.accounts.insert(
+                key,
+                RuntimeAuthorityAxis::booted(account.generation, admits),
+            );
+        }
+        for device in snapshot.devices {
+            let key = (device.peer_static, device.account);
+            next.devices
+                .insert(key, RuntimeAuthorityAxis::booted(device.generation, true));
+        }
+        for local in snapshot.local_orgs {
+            let key = local.org;
+            let admits = local.severity == AuthoritySeverity::Member;
+            next.local_orgs
+                .insert(key, RuntimeAuthorityAxis::booted(local.generation, admits));
+        }
+        for (org, floor) in snapshot.org_floors {
+            next.org_floors.insert(org, floor);
+        }
+        for regression in snapshot.regressions {
+            next.regressions.insert(regression.org.clone(), regression);
+        }
+        next.legacy_unattributed_fence = snapshot.legacy_unattributed_fence;
+        next.boot_status = if next.legacy_unattributed_fence.is_some() {
+            AuthorityBootStatus::AuthorityLocked
+        } else {
+            AuthorityBootStatus::Ready
+        };
+
+        // Tier 2: these domains decide org admission, so a poisoned lock keeps
+        // failing closed. The snapshot stays exactly as it was.
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            tracing::error!(target: "runtime",
+                "authority domain lock is poisoned; org admission remains closed"
+            );
+            return;
+        };
+        *state = next;
+    }
+
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn fail_boot(&self, error: String) {
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            tracing::error!(target: "runtime",
+                "authority domain lock is poisoned; org admission remains closed: {error}"
+            );
+            return;
+        };
+        *state = AuthorityDomainState {
+            boot_status: AuthorityBootStatus::Failed(error.clone()),
+            ..AuthorityDomainState::default()
+        };
+        tracing::error!(target: "runtime",
+            "durable authority reconstruction failed; org admission remains closed: {error}"
+        );
+    }
 
     pub(crate) fn snapshot(
         &self,
@@ -382,7 +483,8 @@ impl AuthorityDomains {
             .get(&(peer_static.to_string(), account.to_string()))?;
         if [local, account_axis, device]
             .into_iter()
-            .any(|axis| !axis.usable())        {
+            .any(|axis| !axis.usable())
+        {
             return None;
         }
         Some(OrgAuthoritySnapshot {
@@ -396,12 +498,13 @@ impl AuthorityDomains {
     }
 }
 
-
-/// What a unit test can ask of the domain state directly.
+/// What a unit test can ask of the domain state directly, plus what the boot
+/// read above leaves resting on a test-only caller.
 ///
-/// None of these has a production caller: production reads the state through
-/// `snapshot` and the admission gate, and writes it only from `install_boot_snapshot`,
-/// `fail_boot` and the admission path. They exist so a test can set up one axis
+/// `boot_status`, `org_floor`, `regression_latch`, `local_axis_status`,
+/// `account_axis_status`, `device_axis_status` and the three `mark_*_fresh`
+/// writers have no production caller: production reads the state through
+/// `snapshot` and the admission gate. They exist so a test can set up one axis
 /// and assert on another, so one `#[cfg(test)]` seals the whole `impl`.
 #[cfg(test)]
 impl AuthorityDomains {
@@ -510,95 +613,6 @@ impl AuthorityDomains {
         }
         axis.fresh = true;
         true
-    }
-
-    /// The state a store's durable authority rows describe.
-    ///
-    /// Test-only for now: the daemon starts from the default (not-ready)
-    /// state and never reads those rows. Tests that seed them need the state
-    /// that read produces, so this keeps the read exercised.
-    pub fn reconstruct(store: &FedStore) -> Arc<Self> {
-        let authority = Arc::new(Self::default());
-        match store.authority_boot_snapshot() {
-            Ok(snapshot) => authority.install_boot_snapshot(snapshot),
-            Err(error) => authority.fail_boot(error.to_string()),
-        }
-        authority
-    }
-
-    fn ready_for_test() -> Arc<Self> {
-        let authority = Arc::new(Self::default());
-        authority.install_boot_snapshot(AuthorityBootSnapshot {
-            accounts: Vec::new(),
-            devices: Vec::new(),
-            local_orgs: Vec::new(),
-            org_floors: Vec::new(),
-            regressions: Vec::new(),
-            legacy_unattributed_fence: None,
-        });
-        authority
-    }
-
-    fn install_boot_snapshot(&self, snapshot: AuthorityBootSnapshot) {
-        let mut next = AuthorityDomainState::default();
-        for account in snapshot.accounts {
-            let key = (account.org, account.account);
-            let admits = account.severity == AuthoritySeverity::Member
-                && account.conflict_at_version.is_none();
-            next.accounts.insert(
-                key,
-                RuntimeAuthorityAxis::booted(account.generation, admits),
-            );
-        }
-        for device in snapshot.devices {
-            let key = (device.peer_static, device.account);
-            next.devices
-                .insert(key, RuntimeAuthorityAxis::booted(device.generation, true));
-        }
-        for local in snapshot.local_orgs {
-            let key = local.org;
-            let admits = local.severity == AuthoritySeverity::Member;
-            next.local_orgs
-                .insert(key, RuntimeAuthorityAxis::booted(local.generation, admits));
-        }
-        for (org, floor) in snapshot.org_floors {
-            next.org_floors.insert(org, floor);
-        }
-        for regression in snapshot.regressions {
-            next.regressions.insert(regression.org.clone(), regression);
-        }
-        next.legacy_unattributed_fence = snapshot.legacy_unattributed_fence;
-        next.boot_status = if next.legacy_unattributed_fence.is_some() {
-            AuthorityBootStatus::AuthorityLocked
-        } else {
-            AuthorityBootStatus::Ready
-        };
-
-        // Tier 2: these domains decide org admission, so a poisoned lock keeps
-        // failing closed. The snapshot stays exactly as it was.
-        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
-            tracing::error!(target: "runtime",
-                "authority domain lock is poisoned; org admission remains closed"
-            );
-            return;
-        };
-        *state = next;
-    }
-
-    fn fail_boot(&self, error: String) {
-        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
-            tracing::error!(target: "runtime",
-                "authority domain lock is poisoned; org admission remains closed: {error}"
-            );
-            return;
-        };
-        *state = AuthorityDomainState {
-            boot_status: AuthorityBootStatus::Failed(error.clone()),
-            ..AuthorityDomainState::default()
-        };
-        tracing::error!(target: "runtime",
-            "durable authority reconstruction failed; org admission remains closed: {error}"
-        );
     }
 }
 

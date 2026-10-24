@@ -42,6 +42,33 @@ const SEAMS: &[&str] = &[
     "allow(dead_code)",
 ];
 
+/// The one marker that exempts a declaration from the seam rules, and the only
+/// reason a shipped item may carry it.
+const OWNER_RULING_MARKER: &str = "boot read kept per owner ruling";
+
+/// Items that stay in the shipped build although nothing production-side
+/// constructs them yet, because the org plane is deliberately unwired and the
+/// owner ruled that its boot read stays as it is. Every entry names the item
+/// that carries the marker above; adding to this list is a deliberate act, not
+/// a way to quiet the scan.
+const ALLOWED_UNUSED: &[(&str, &str)] = &[
+    ("src/lock_poison.rs", "lock_or_refuse_write"),
+    ("src/runtime.rs", "AuthorityBootStatus"),
+    ("src/runtime.rs", "AuthorityAxisStatus"),
+    ("src/runtime.rs", "booted"),
+    ("src/runtime.rs", "status"),
+    ("src/runtime.rs", "org_floors"),
+    ("src/runtime.rs", "legacy_unattributed_fence"),
+    ("src/runtime.rs", "reconstruct"),
+    ("src/runtime.rs", "install_boot_snapshot"),
+    ("src/runtime.rs", "fail_boot"),
+    ("src/store.rs", "AuthorityBootAccount"),
+    ("src/store.rs", "AuthorityBootSnapshot"),
+    ("src/store.rs", "authority_boot_snapshot"),
+    ("src/store.rs", "authority_boot_snapshot_conn"),
+    ("src/store.rs", "validate_authority_boot_key"),
+];
+
 
 /// One shipped source file.
 struct Source {
@@ -263,6 +290,52 @@ fn group_end(code: &[char], open: usize) -> usize {
     code.len()
 }
 
+/// Whether the marker line at `index` is one of the named, reasoned exemptions
+/// above: it must carry the marker, and the declaration it sits on must name an
+/// exempt item.
+///
+/// The marker lives in a comment, which `strip_comments` blanks, so it is read
+/// from the raw line. The item name is read from the code text, starting at the
+/// marker line and running down through the attribute lines to the first line
+/// that is not an attribute, so `#[derive(...)]` between the marker and the
+/// type is fine while an exemption that never names its item is not.
+fn is_allowed_unused(
+    path: &str,
+    raw_lines: &[&str],
+    code_lines: &[&str],
+    index: usize,
+) -> bool {
+    // The marker stands on its own line (rustfmt moves a trailing comment off
+    // an attribute), directly above the attribute that carries the allowance.
+    // Accept it at the marker's line or at the attribute's line.
+    let mut at = if raw_lines
+        .get(index)
+        .is_some_and(|line| line.contains(OWNER_RULING_MARKER))
+    {
+        index + 1
+    } else if index > 0
+        && raw_lines
+            .get(index - 1)
+            .is_some_and(|line| line.contains(OWNER_RULING_MARKER))
+    {
+        index
+    } else {
+        return false;
+    };
+    // Walk down through the attribute lines to the declaration: the first line
+    // that is not an attribute names the item.
+    for line in code_lines.get(at..).unwrap_or(&[]) {
+        if !line.trim_start().starts_with("#[") {
+            break;
+        }
+        at += 1;
+    }
+    let declaration = code_lines.get(at).copied().unwrap_or("").to_owned();
+    ALLOWED_UNUSED
+        .iter()
+        .any(|(file, item)| *file == path && declaration.contains(item))
+}
+
 /// Whether `line` declares an item rather than using one.
 fn declares_an_item(line: &str) -> bool {
     let trimmed = line.trim_start();
@@ -341,7 +414,7 @@ fn shipped_after() {
     let (code, in_literal) = strip_comments(source);
     let text: String = code.iter().collect();
     assert_eq!(
-        uncovered_names(&text, &test_only_mask(&code, &in_literal)),
+        uncovered_names(&text, &not_compiled_cover(&code, &in_literal)),
         vec![(8, "scripted_daemon::start(\"x\");".to_owned())],
         "the gate must end with the item it covers"
     );
@@ -391,14 +464,57 @@ fn shipped_after() {
     let (code, in_literal) = strip_comments(after_the_module);
     let text: String = code.iter().collect();
     assert_eq!(
-        uncovered_names(&text, &test_only_mask(&code, &in_literal)).len(),
+        uncovered_names(&text, &not_compiled_cover(&code, &in_literal)).len(),
         1,
         "the gate must not cover the lines after the module"
     );
 }
 
+/// The owner-ruling exemption accepts only the exact reasoned marker on a
+/// named item: an unmarked allowance, a marked allowance on an unnamed item,
+/// or the marker in a file that does not carry the item are all still faults.
+#[test]
+fn the_owner_ruling_exemption_is_narrow() {
+    let marked = format!("#[allow(dead_code)] // {OWNER_RULING_MARKER}");
+    let direct = [
+        marked.as_str(),
+        "pub fn reconstruct(store: &FedStore) -> Arc<Self> {",
+    ];
+    assert!(
+        is_allowed_unused("src/runtime.rs", &direct, &direct, 0),
+        "a named item with the reasoned marker is exempt"
+    );
+    let derived = [
+        marked.as_str(),
+        "#[derive(Debug)]",
+        "pub(crate) enum AuthorityBootStatus {",
+    ];
+    assert!(
+        is_allowed_unused("src/runtime.rs", &derived, &derived, 0),
+        "a derive between the marker and the type keeps the exemption"
+    );
+    let unmarked = [
+        "#[allow(dead_code)]",
+        "pub fn reconstruct(store: &FedStore) -> Arc<Self> {",
+    ];
+    assert!(
+        !is_allowed_unused("src/runtime.rs", &unmarked, &unmarked, 0),
+        "an allowance without the reasoned marker is not exempt"
+    );
+    let unnamed = [marked.as_str(), "pub fn something_else() {"];
+    assert!(
+        !is_allowed_unused("src/runtime.rs", &unnamed, &unnamed, 0),
+        "a marker that names no exempt item is not exempt"
+    );
+    assert!(
+        !is_allowed_unused("src/subc.rs", &direct, &direct, 0),
+        "an exempt item named in another file is not exempt"
+    );
+}
+
 /// The real files: no production line names a seam, and no seam declaration
-/// sits outside a test gate.
+/// sits outside a test gate. The one exception is the named set of items the
+/// owner ruled stay in the shipped build while the org plane is unwired.
 #[test]
 fn no_test_seam_reaches_a_production_build() {
     let sources = load_sources();
@@ -413,7 +529,12 @@ fn no_test_seam_reaches_a_production_build() {
         }
         let code = strip_comments(&source.text).0;
         let text: String = code.iter().collect();
+        let raw_lines: Vec<&str> = source.text.split('\n').collect();
+        let code_lines: Vec<&str> = text.split('\n').collect();
         for (line, named) in uncovered_names(&text, &production_cover(source, &test_files)) {
+            if is_allowed_unused(&source.path, &raw_lines, &code_lines, line - 1) {
+                continue;
+            }
             faults.push(format!(
                 "{}:{line}: {named} (a test seam in production code)",
                 source.path

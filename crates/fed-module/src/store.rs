@@ -3390,10 +3390,11 @@ pub struct AuthorityRegressionLatch {
 
 /// Minimal account state retained by runtime boot reconstruction.
 ///
-/// Test-only: the daemon starts from the runtime's default (not-ready) domain
-/// state rather than reading these rows, so nothing outside tests builds or
-/// consumes this snapshot.
-#[cfg(test)]
+/// The org plane is deliberately unwired, so the boot read that builds these
+/// finds no rows today. The read and these records stay in the shipped build
+/// per the owner's ruling.
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthorityBootAccount {
     pub(crate) org: String,
@@ -3404,7 +3405,8 @@ pub(crate) struct AuthorityBootAccount {
 }
 
 /// Durable authority input consumed exactly once while runtime admission is closed.
-#[cfg(test)]
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthorityBootSnapshot {
     pub(crate) accounts: Vec<AuthorityBootAccount>,
@@ -5567,7 +5569,8 @@ impl FedStore {
     ///
     /// This is intentionally a boot-only aggregate rather than a general table
     /// enumeration surface (`F12-BOOT-BEFORE-ADMIT`).
-    #[cfg(test)]
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn authority_boot_snapshot(&self) -> Result<AuthorityBootSnapshot, StoreError> {
         self.store.with_conn(authority_boot_snapshot_conn)
     }
@@ -12424,7 +12427,8 @@ fn validate_authority_account_shape(standing: &AuthorityAccountStanding) -> rusq
     Ok(())
 }
 
-#[cfg(test)]
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 fn authority_boot_snapshot_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<AuthorityBootSnapshot> {
@@ -12532,7 +12536,8 @@ fn authority_boot_snapshot_conn(
     })
 }
 
-#[cfg(test)]
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_authority_boot_key(value: &str, name: &'static str) -> rusqlite::Result<()> {
     validate_authority_key(value, name)
         .map_err(|error| authority_corruption(format!("invalid {name} at boot: {error}")))

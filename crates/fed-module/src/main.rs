@@ -643,10 +643,7 @@ async fn run_module() -> Result<Stop, String> {
     } else {
         None
     };
-    // Durable org-domain authority. The store read behind it is test-only
-    // today (see `runtime.rs`), so production starts from the empty state and
-    // every org-domain admission below refuses until that changes.
-    let authority_domains = Arc::new(AuthorityDomains::default());
+    let authority_domains = AuthorityDomains::reconstruct(&store);
     let probe_watch = fed_module::reachability::ProbeWatch::default();
     let shared = Arc::new(Shared {
         keypair: Arc::clone(&keypair),
@@ -2583,11 +2580,11 @@ mod tests {
         dir
     }
 
-    /// Whether `source` prepares authority before building the shared
+    /// Whether `source` reconstructs authority before building the shared
     /// state, seeds the catalog after that, and builds runtimes last.
     fn authority_reconstructed_first(source: &str) -> bool {
         let source = crate::source_scan::code(source);
-        let reconstruct = ["let authority_domains = Arc::new(AuthorityDomains::", "default());"].concat();
+        let reconstruct = ["AuthorityDomains::", "reconstruct(&store)"].concat();
         let reconstruct = source.find(&reconstruct).unwrap();
         let shared = source.find("let shared = Arc::new(Shared {").unwrap();
         let catalog = source.find("seed_catalog_hub(&shared)").unwrap();
@@ -2607,14 +2604,14 @@ mod tests {
             "let shared = Arc::new(Shared {",
             "seed_catalog_hub(&shared)",
             "build_runtimes_with_control(Arc::clone(&shared))",
-            &["let authority_domains = Arc::new(AuthorityDomains::", "default());"].concat(),
+            &["AuthorityDomains::", "reconstruct(&store)"].concat(),
         ]
         .join("\n");
         assert!(!authority_reconstructed_first(&planted));
         let comment = format!(
             "/* {} */\n{planted}",
             [
-                "let authority_domains = Arc::new(AuthorityDomains::default());",
+                "AuthorityDomains::reconstruct(&store)",
                 "let shared = Arc::new(Shared {",
                 "seed_catalog_hub(&shared)",
                 "build_runtimes_with_control(Arc::clone(&shared))",
