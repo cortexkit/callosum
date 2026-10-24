@@ -241,8 +241,12 @@ async fn management_query_completes_after_route_open_restart_refusals() {
     management_queries_complete_after_restart(false).await;
 }
 
+/// Two calls pending on one route both get `module_reloading` while the module
+/// restarts. Both must be resent on the replacement route and answered.
+/// subc-client-rs 0.30.13 lost the second one: retiring the route on the first
+/// refusal made the reader discard the second, so that call waited out its
+/// deadline. 0.30.14 keeps a retired route readable until its calls settle.
 #[tokio::test]
-#[ignore = "subc-client-rs: second module_reloading refusal on an invalidated route is dropped (consumer.rs:4626-4644, 5724-5727); un-ignore after the SDK fix"]
 async fn management_queries_resend_after_old_route_drain_refusal() {
     management_queries_complete_after_restart(true).await;
 }
