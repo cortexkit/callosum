@@ -7951,9 +7951,6 @@ impl FedStore {
     ) -> Result<usize, StoreError> {
         let requested_at_ms = decimal_sql_value(requested_at_ms, "requested_at_ms")?;
         with_write_transaction(self, |tx| {
-            // Bound the copy of the caller's timestamp used by the outbox insert.
-            let requested_at_ms = i64::try_from(requested_at_ms)
-                .map_err(|_| counter_error("requested_at_ms exceeds SQLite INTEGER"))?;
             let notices = {
                 let mut stmt = tx.prepare("SELECT join_event_id, device_pubkey FROM rdv_join_notices WHERE acked_at_ms IS NULL")?;
                 let rows = stmt
