@@ -7472,6 +7472,10 @@ impl FedStore {
     }
 
     /// Load the locally persisted rendezvous candidate overlay for one peer.
+    ///
+    /// Unit tests only: production needs the receipt-time anchors beside each
+    /// candidate, which `rdv_candidates_with_timing` returns.
+    #[cfg(test)]
     pub fn rdv_candidates(&self, peer_pubkey: PublicKey) -> Result<Vec<Candidate>, StoreError> {
         self.rdv_candidates_with_timing(peer_pubkey)
             .map(|rows| rows.into_iter().map(|(candidate, _)| candidate).collect())
@@ -8758,7 +8762,7 @@ impl FedStore {
     /// would stall every other store write. Pruning verifies incrementally
     /// through `verify_audit_rows_through` instead. Exposing this to
     /// operators would first need a batched walk.
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn verify_audit_chain(&self) -> Result<AuditChainState, StoreError> {
         self.store.with_conn(|conn| {
             // The store mutex serializes this connection today; the explicit
@@ -11039,6 +11043,11 @@ impl FedStore {
     /// pruning must never remove a row the watermark has not passed
     /// (fed-wire §8.8, retention rule). Rows released only by a confirmed
     /// range are left to [`Self::ledger_prune_due`].
+    ///
+    /// Unit tests only: their fixtures age a row past the grace without a
+    /// retention pass. Production prunes through `ledger_prune_due` and the
+    /// retention worker.
+    #[cfg(test)]
     pub fn ledger_prune(
         &self,
         peer_fp: &str,
