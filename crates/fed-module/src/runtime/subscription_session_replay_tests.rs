@@ -95,8 +95,8 @@ use super::*;
 use crate::subscription::{test_support::ScriptedRoutes, ModuleWatchEnd, RELAY_QUEUE_BYTES};
 use tokio::sync::Semaphore;
 
-const SESSIONS: &str = include_str!("../../../test-vectors/fed-subscriptions-v1/sessions.json");
-const FRAMES: &str = include_str!("../../../test-vectors/fed-subscriptions-v1/frames.json");
+const SESSIONS: &str = include_str!("../../../../test-vectors/fed-subscriptions-v1/sessions.json");
+const FRAMES: &str = include_str!("../../../../test-vectors/fed-subscriptions-v1/frames.json");
 /// The number of transcripts the vectors hold; the coverage test fails if
 /// the vectors, the case table or the replay tests hold any other number.
 const TRANSCRIPTS: usize = 47;

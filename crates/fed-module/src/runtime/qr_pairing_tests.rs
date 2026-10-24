@@ -36,7 +36,7 @@ impl Fixture {
         let dir = std::env::temp_dir().join(format!("qr-pairing-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let corpus: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../test-vectors/fed-pairing-v1/handshakes.json"
+            "../../../../test-vectors/fed-pairing-v1/handshakes.json"
         ))
         .unwrap();
         let vector = &corpus["positive_cases"][0];
@@ -293,7 +293,7 @@ fn first(fixture: &Fixture) -> (snow::HandshakeState, Vec<u8>) {
 #[tokio::test]
 async fn responder_vectors_refuse_through_real_listener() {
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     ))
     .unwrap();
     for case in corpus["cases"].as_array().unwrap() {
@@ -350,7 +350,7 @@ async fn foreign_then_legitimate_preserves_window() {
     let id = fixture.open_with_distinct_log_id();
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     ))
     .unwrap();
     zero_bytes(
@@ -814,7 +814,7 @@ async fn failed_trial_caps_refuse_without_consuming_window() {
     let id = fixture.open();
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     ))
     .unwrap();
     let wrong = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
@@ -1019,7 +1019,7 @@ async fn refusal_closes_before_failed_trial_store_write() {
         .unwrap();
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     ))
     .unwrap();
     let msg = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
@@ -1175,7 +1175,7 @@ async fn window_trial_cap_holds_while_refusal_writes_are_deferred() {
     let id = fixture.open();
     let limits = TrialLimits::default();
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     ))
     .unwrap();
     let wrong = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();

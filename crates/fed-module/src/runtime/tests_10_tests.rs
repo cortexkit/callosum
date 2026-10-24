@@ -1,0 +1,1864 @@
+
+    #[cfg(test)]
+
+    #[tokio::test(start_paused = true)]
+    async fn soft_membership_drain_deadline_bounds_a_missing_terminal() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let drain_budget = Duration::from_millis(session.peer.ledger_dispatch_max_ms)
+            + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let held_dispatch = hold_test_inbound_dispatch(&harness.admission);
+        assert_eq!(harness.admission.inbound_dispatches(), 1);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let started = Instant::now();
+
+        latch_test_local_membership(&harness, false);
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: false })
+            .await;
+        assert!(manager_task.await.unwrap());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= drain_budget + Duration::from_secs(1),
+            "closure exceeded the bounded drain: {elapsed:?}"
+        );
+
+        drop(held_dispatch);
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test(start_paused = true)]
+    async fn hard_membership_fence_closes_without_waiting_for_dispatch_drain() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let drain_budget = Duration::from_millis(session.peer.ledger_dispatch_max_ms)
+            + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let held_dispatch = hold_test_inbound_dispatch(&harness.admission);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let started = Instant::now();
+
+        latch_test_local_membership(&harness, true);
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: true })
+            .await;
+        harness
+            .wait_for_peer_bye(
+                SENDER_MEMBERSHIP_FENCED_BYE,
+                drain_budget + Duration::from_secs(1),
+            )
+            .await;
+        assert!(manager_task.await.unwrap());
+        assert!(
+            started.elapsed() < drain_budget,
+            "a hard fence must not advance through the dispatch-drain timer"
+        );
+
+        drop(held_dispatch);
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn snapshot_withdrawal_drops_queued_mutation_without_ledger_row() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, driver_events, dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let (session_events, queued, release, bridge) = hold_first_call_event(driver_events);
+        let session_task = harness.spawn_production_session(session, session_events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let snapshot_runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 41,
+        };
+
+        harness.send_mutating_call(&effect).await;
+        timeout(Duration::from_secs(1), queued)
+            .await
+            .expect("the driver did not decode the queued mutation")
+            .unwrap();
+        assert!(snapshot_runtime.apply_registry_snapshot(&[], 1).await);
+        harness
+            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(30))
+            .await;
+        release.send(()).unwrap();
+
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("snapshot withdrawal did not close the session")
+            .unwrap());
+        bridge.await.unwrap();
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(&harness.peer_fp, &effect)
+                .unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "a call decoded before withdrawal but dispatched after it must never execute"
+        );
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn authoritative_snapshot_withdrawal_sends_bye_and_closes_session() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let snapshot_runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+
+        assert!(snapshot_runtime.apply_registry_snapshot(&[], 1).await);
+        harness
+            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(30))
+            .await;
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("snapshot withdrawal left the session task running")
+            .unwrap());
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn authoritative_snapshot_present_peer_keeps_serving_and_ledgers_mutation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let snapshot_runtime = snapshot_runtime_for_test(
+            Arc::clone(&session.shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 42,
+        };
+
+        assert!(
+            snapshot_runtime
+                .apply_registry_snapshot(&[snapshot_registry_row(peer.public_key)], 1)
+                .await
+        );
+        assert!(
+            control_rx.try_recv().is_err(),
+            "a present peer must not receive snapshot-withdrawal control"
+        );
+
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+        ));
+        let ledger_admission: Arc<dyn EffectAdmission> =
+            Arc::new(LedgerAdmission::with_reachability(
+                Arc::clone(&session.shared.store),
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+                reachability,
+                Arc::clone(&link.pure_dedup),
+            ));
+        let dispatch = Arc::new(CountingPureDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (out, mut terminals) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
+            Arc::clone(&dispatch),
+            ledger_admission,
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+            Arc::clone(&link.execution_budget),
+            Duration::from_millis(peer.ledger_dispatch_max_ms),
+            true,
+            session.negotiated.peer_max_body_bytes,
+            Some(Arc::clone(&harness.admission)),
+            session.shared.catalog_tx.subscribe(),
+            out,
+        ));
+        let permit = harness
+            .admission
+            .inbound_permit(session.admission_generation, session.authority_generation)
+            .expect("present peer retains inbound admission");
+        let _dispatch_guard = permit
+            .admit_dispatch()
+            .expect("present peer retains dispatch admission");
+        forwarder
+            .on_call(
+                &peer,
+                InboundCall {
+                    effect: effect.clone(),
+                    module: "remote".to_string(),
+                    surface: CallSurface::Tool,
+                    mutating: Some(true),
+                    confirmed_watermark: None,
+                    peer_mgmt_v1: false,
+                    authority_snapshot: permit.snapshot.clone(),
+                    deadline_ms: 30_000,
+                    framed: false,
+                    body: call_body("mutate"),
+                },
+            )
+            .await;
+        timeout(Duration::from_secs(1), terminals.recv())
+            .await
+            .expect("the present peer's mutation did not produce a terminal")
+            .expect("the present peer's terminal channel closed");
+
+        assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(matches!(
+            harness.store.ledger_lookup(&harness.peer_fp, &effect),
+            Ok(LedgerAnswer::Recorded { .. })
+        ));
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    /// The forwarder's early checks read the authority snapshot taken when the
+    /// call arrived; the final-start fence re-reads the live authority just
+    /// before a ledgered call is admitted. A peer tombstoned after the snapshot
+    /// (the snapshot carries no tombstone bit, so every early check passes)
+    /// must be refused by that fence, and nothing may be admitted or run.
+    #[tokio::test]
+    async fn forwarder_refuses_a_ledgered_call_when_the_final_start_fence_fails() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+        ));
+        let ledger_admission: Arc<dyn EffectAdmission> =
+            Arc::new(LedgerAdmission::with_reachability(
+                Arc::clone(&session.shared.store),
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+                reachability,
+                Arc::clone(&link.pure_dedup),
+            ));
+        let dispatch = Arc::new(CountingPureDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (out, mut terminals) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
+            Arc::clone(&dispatch),
+            ledger_admission,
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+            Arc::clone(&link.execution_budget),
+            Duration::from_millis(peer.ledger_dispatch_max_ms),
+            true,
+            session.negotiated.peer_max_body_bytes,
+            Some(Arc::clone(&harness.admission)),
+            session.shared.catalog_tx.subscribe(),
+            out,
+        ));
+        let permit = harness
+            .admission
+            .inbound_permit(session.admission_generation, session.authority_generation)
+            .expect("an admitted peer has an inbound permit");
+        let _dispatch_guard = permit
+            .admit_dispatch()
+            .expect("an admitted peer has dispatch admission");
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstoned = true;
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 43,
+        };
+        forwarder
+            .on_call(
+                &peer,
+                InboundCall {
+                    effect: effect.clone(),
+                    module: "remote".to_string(),
+                    surface: CallSurface::Tool,
+                    mutating: Some(true),
+                    confirmed_watermark: None,
+                    peer_mgmt_v1: false,
+                    authority_snapshot: permit.snapshot.clone(),
+                    deadline_ms: 30_000,
+                    framed: false,
+                    body: call_body("mutate"),
+                },
+            )
+            .await;
+        let terminal = timeout(Duration::from_secs(1), terminals.recv())
+            .await
+            .expect("the fenced call did not produce a terminal")
+            .expect("the terminal channel closed");
+
+        assert_eq!(
+            terminal.kind, "error",
+            "a call whose final-start fence fails must be refused, not dispatched"
+        );
+        assert_eq!(frame_error_code(&terminal), "fed_admission_fenced");
+        assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(matches!(
+            harness.store.ledger_lookup(&harness.peer_fp, &effect),
+            Ok(LedgerAnswer::NotFound { .. })
+        ));
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    /// fed-wire §8.3 makes `mutating` REQUIRED on every call once effects-v1 is
+    /// negotiated, and §10.5 classes a header-schema violation as fail-loud:
+    /// `fed_protocol_violation` and close, never a per-call refusal.
+    ///
+    /// The failure direction is ACCEPTANCE, which is why this is worth a test at
+    /// the session layer rather than trusting the field's type. `mutating` is
+    /// `Option<bool>` because r3 peers legitimately omit it, so absence is a
+    /// SEMANTIC violation that no deserializer can catch. Every downstream
+    /// decision matches on `Some(true)`, so an omitted field reads as a PURE
+    /// call: a mutating request would bypass the durable ledger entirely — no
+    /// intent row, no dedup, no exactly-once — while still executing against
+    /// local tools and returning success. Nothing downstream can recover the
+    /// distinction, because the wire never carried it.
+    ///
+    /// The check must live here rather than in the forwarder: only the session
+    /// owns the handle that can send `bye` and close. A forwarder-layer refusal
+    /// would be the wrong code AND structurally unable to close the session.
+    #[tokio::test]
+    async fn effects_violation_drops_queued_call_but_sends_bye_and_closes() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let session_task = harness.spawn_production_session(session, events);
+        let queued_effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 2,
+        };
+
+        // Build the violating header directly so the wire document has no
+        // `mutating` member, then place a valid mutation in the same driver read.
+        let violating_header = serde_json::to_vec(&serde_json::json!({
+            "type": "call",
+            "effect": {"incarnation": INC_B, "seq": 1},
+            "module": "remote",
+            "surface": "tool",
+            "deadline_ms": 30_000,
+        }))
+        .unwrap();
+        let queued_header = call_header(
+            &queued_effect.incarnation,
+            queued_effect.seq,
+            "remote",
+            Some(&CallSurface::Tool),
+            Some(true),
+            None,
+            30_000,
+        );
+        let mut frames = encode_frame(&violating_header, &call_body("mutate")).unwrap();
+        frames.extend_from_slice(&encode_frame(&queued_header, &call_body("mutate")).unwrap());
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frames)
+            .await
+            .unwrap();
+
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+        assert!(
+            matches!(
+                frame.header,
+                FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
+            ),
+            "an effects-v1 call omitting `mutating` must send the fail-loud bye: {:?}",
+            frame.header
+        );
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("the protocol violation did not close the peer session")
+            .unwrap();
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(&harness.peer_fp, &queued_effect)
+                .unwrap(),
+            crate::store::LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "a mutation queued after a protocol violation must have no dedup-ledger row"
+        );
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn back_to_back_valid_calls_both_execute() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let session_task = harness.spawn_production_session(session, events);
+        let first = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 11,
+        };
+        let second = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 12,
+        };
+        let mut frames = encode_frame(
+            &call_header(
+                &first.incarnation,
+                first.seq,
+                "remote",
+                Some(&CallSurface::Tool),
+                Some(true),
+                None,
+                30_000,
+            ),
+            &call_body("mutate"),
+        )
+        .unwrap();
+        frames.extend_from_slice(
+            &encode_frame(
+                &call_header(
+                    &second.incarnation,
+                    second.seq,
+                    "remote",
+                    Some(&CallSurface::Tool),
+                    Some(true),
+                    None,
+                    30_000,
+                ),
+                &call_body("mutate"),
+            )
+            .unwrap(),
+        );
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frames)
+            .await
+            .unwrap();
+
+        // Anti-hang bounds only: each mutating call commits ledger rows on the
+        // blocking pool before it dispatches, which takes seconds on a loaded
+        // build server.
+        timeout(Duration::from_secs(30), async {
+            while dispatch.dispatched_calls() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both valid back-to-back calls were not dispatched");
+        assert_eq!(dispatch.dispatched_calls(), 2);
+
+        harness.send_peer_bye("test_complete").await;
+        timeout(Duration::from_secs(30), session_task)
+            .await
+            .expect("the positive-control session did not close")
+            .unwrap();
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn class_a_catalog_cap_sends_protocol_violation_bye() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let session_task = tokio::spawn(session.run(events));
+        let oversized = provider_catalog_body(
+            (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+                .map(|index| {
+                    provider_catalog_module(
+                        format!("candidate-{index}"),
+                        serde_json::json!({"type": "object"}),
+                    )
+                })
+                .collect(),
+        );
+        harness.send_catalog(1, oversized).await;
+
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
+        ));
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("protocol violation did not close the peer session")
+            .unwrap();
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn class_b_refusal_preserves_incumbent_providers() {
+        let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let incumbent = provider_catalog_body(vec![provider_catalog_module(
+            "incumbent".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(
+            link.admission
+                .session_generation()
+                .expect("test catalog processing requires a live session"),
+            1,
+            &incumbent,
+        )
+        .await
+        .unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+        assert_eq!(harness.health.catalog_module_total(), 1);
+
+        let oversized_manifest = provider_catalog_body(vec![provider_catalog_module(
+            "replacement".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "padding": "x".repeat(CLASS_B_MANIFEST_BYTES_PER_PEER),
+            }),
+        )]);
+        link.process_catalog(
+            link.admission
+                .session_generation()
+                .expect("test catalog processing requires a live session"),
+            2,
+            &oversized_manifest,
+        )
+        .await
+        .unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(1));
+            assert!(providers.providers.contains_key("incumbent"));
+            assert_eq!(providers.providers.len(), 1);
+        });
+        assert_eq!(link.provider_registration_attempts(), 1);
+        assert_eq!(harness.health.catalog_module_total(), 1);
+        let snapshot = harness.health.snapshot();
+        let reason = snapshot["peers"]["peer"]["catalog_refusal_reason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("dimension"), "reason was {reason}");
+        assert!(reason.contains("translated_manifest_bytes"));
+        assert!(reason.contains("observed="));
+        assert!(reason.contains("limit=1048576"));
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn session_delivers_terminal_while_replacement_provider_drains() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        let old_generation = link.provider_snapshot()[0].1;
+        let force_cancel = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .providers[&old_generation]
+            .force_cancel
+            .clone();
+
+        let mut handler = harness.handler(true, 300_000);
+        let configured = Arc::get_mut(&mut handler).expect("new handler has one owner");
+        configured.session = link.session.clone();
+        configured.outbound = Arc::clone(&link.outbound);
+        configured.provider_generation = old_generation;
+
+        let loop_task_id = Arc::clone(&session.session_loop_task_id);
+        let terminal_task_id = Arc::clone(&session.terminal_delivery_task_id);
+        let close_task_id = Arc::clone(&session.session_close_task_id);
+        let shutdown = session.shared.shutdown.clone();
+        let session_task = tokio::spawn(session.run(events));
+        let request = tokio::spawn(async move {
+            handler
+                .handle_provider_request(
+                    CancellationToken::new(),
+                    CallSurfaceKind::Tool,
+                    call_body("pure"),
+                )
+                .await
+        });
+        let call = loop {
+            let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+            if matches!(frame.header, FedHeader::Call { .. }) {
+                break frame;
+            }
+        };
+        let (effect, mutating, _) = take_call(call);
+        assert_eq!(mutating, Some(false));
+
+        let (drain_entered_tx, drain_entered_rx) = oneshot::channel();
+        let (drain_release_tx, drain_release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(drain_entered_tx, drain_release_rx);
+        let mut replacement = provider_catalog_module(
+            "registration-race".to_string(),
+            serde_json::json!({"type": "object"}),
+        );
+        replacement["concurrency"] = serde_json::json!("stateless_parallel");
+        harness
+            .send_catalog(2, provider_catalog_body(vec![replacement]))
+            .await;
+        timeout(Duration::from_secs(30), drain_entered_rx)
+            .await
+            .expect("replacement reconcile never entered provider drain")
+            .unwrap();
+
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Draining),
+            1,
+            "the old generation must remain present and draining while its request is live"
+        );
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            0,
+            "the replacement must not activate before the old request settles"
+        );
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Registering),
+            0,
+            "registration should not begin while the old generation is draining"
+        );
+        assert!(!force_cancel.is_cancelled());
+
+        drain_release_tx.send(()).unwrap();
+        let real_body = b"real-peer-response".to_vec();
+        let terminal_started = Instant::now();
+        harness
+            .send_terminal(&effect, "response", real_body.clone())
+            .await;
+        assert_eq!(
+            timeout(Duration::from_secs(1), request)
+                .await
+                .expect("the session loop did not deliver the peer terminal")
+                .unwrap(),
+            subc_client_rs::HandlerOutcome::Response(real_body)
+        );
+        assert!(
+            terminal_started.elapsed() < PROVIDER_DRAIN_DEADLINE,
+            "the real terminal must settle the request before force-cancel deadline"
+        );
+        assert!(
+            !force_cancel.is_cancelled(),
+            "a healthy terminal must complete the drain without force cancellation"
+        );
+        link.wait_for_provider_reconcile_quiescence().await;
+        assert_eq!(link.last_applied_generation(), Some(2));
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1
+        );
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Registering),
+            0
+        );
+
+        shutdown.cancel();
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("session did not close after test shutdown")
+            .unwrap();
+        let loop_id = *loop_task_id.lock().expect("session task-id lock poisoned");
+        assert_eq!(
+            *terminal_task_id
+                .lock()
+                .expect("terminal task-id lock poisoned"),
+            loop_id,
+            "terminal delivery must remain on the session loop task"
+        );
+        assert_eq!(
+            *close_task_id
+                .lock()
+                .expect("session close task-id lock poisoned"),
+            loop_id,
+            "terminal delivery and session close must remain ordered on one task"
+        );
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn queued_catalog_is_cleared_before_provider_teardown() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let initial_next_generation = harness.admission.next_provider_generation();
+        let (worker_entered_tx, worker_entered_rx) = oneshot::channel();
+        let (worker_release_tx, worker_release_rx) = oneshot::channel();
+        link.set_provider_reconcile_wait(worker_entered_tx, worker_release_rx);
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "queued-before-close".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(link.admission.session_generation().unwrap(), 1, &body)
+            .await
+            .unwrap();
+        worker_entered_rx.await.unwrap();
+
+        harness.admission.down("test session closed");
+        link.teardown_providers().await;
+        worker_release_tx.send(()).unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        assert_eq!(harness.admission.provider_count(), 0);
+        assert_eq!(
+            harness.admission.next_provider_generation(),
+            initial_next_generation,
+            "teardown must clear queued work before it can mint a provider generation"
+        );
+        assert_eq!(link.last_applied_generation(), None);
+        assert_eq!(
+            link.provider_revalidation_count(),
+            0,
+            "the stale wakeup must recheck the cleared slot before reconciling"
+        );
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn catalog_queued_before_rebind_is_refused_without_provider_mutation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        let before_snapshot = link.provider_snapshot();
+        let before_next_generation = harness.admission.next_provider_generation();
+        let before_revalidations = link.provider_revalidation_count();
+
+        let (worker_entered_tx, worker_entered_rx) = oneshot::channel();
+        let (worker_release_tx, worker_release_rx) = oneshot::channel();
+        link.set_provider_reconcile_wait(worker_entered_tx, worker_release_rx);
+        let mut replacement = provider_catalog_module(
+            "registration-race".to_string(),
+            serde_json::json!({"type": "object"}),
+        );
+        replacement["concurrency"] = serde_json::json!("stateless_parallel");
+        let body = provider_catalog_body(vec![replacement]);
+        let old_session_generation = link.admission.session_generation().unwrap();
+        link.process_catalog(old_session_generation, 2, &body)
+            .await
+            .unwrap();
+        worker_entered_rx.await.unwrap();
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        worker_release_tx.send(()).unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        assert_eq!(link.provider_snapshot(), before_snapshot);
+        assert_eq!(
+            harness.admission.next_provider_generation(),
+            before_next_generation
+        );
+        assert_eq!(link.last_applied_generation(), Some(1));
+        assert_eq!(
+            link.provider_revalidation_count(),
+            before_revalidations + 1,
+            "the mutating snapshot must survive translation and queueing to reach epoch revalidation"
+        );
+        assert_eq!(link.provider_commit_refusals(), 0);
+        assert!(!link.has_pending_provider_retry());
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn rebind_during_reconcile_refuses_commit_without_fencing_new_session() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        let before_commit_attempts = link.provider_commit_attempts();
+        let old_session_generation = link.admission.session_generation().unwrap();
+
+        let (drain_entered_tx, drain_entered_rx) = oneshot::channel();
+        let (drain_release_tx, drain_release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(drain_entered_tx, drain_release_rx);
+        let mut replacement = provider_catalog_module(
+            "registration-race".to_string(),
+            serde_json::json!({"type": "object"}),
+        );
+        replacement["concurrency"] = serde_json::json!("stateless_parallel");
+        let body = provider_catalog_body(vec![replacement]);
+        link.process_catalog(old_session_generation, 2, &body)
+            .await
+            .unwrap();
+        drain_entered_rx.await.unwrap();
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Draining),
+            1,
+            "a non-empty drain proves the worker passed its initial epoch check"
+        );
+
+        let (new_session_generation, _, _) = harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .expect("replacement session should bind without provider teardown");
+        drain_release_tx.send(()).unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if harness.admission.provider_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(harness.admission.provider_count(), 0);
+
+        assert_eq!(link.last_applied_generation(), Some(1));
+        assert!(
+            link.provider_snapshot().is_empty(),
+            "the drained provider is expected to remain absent until the replacement session resends its catalog"
+        );
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Registering),
+            0,
+            "a refused staged registration must be retired"
+        );
+        assert_eq!(link.provider_commit_attempts(), before_commit_attempts + 1);
+        assert_eq!(link.provider_commit_refusals(), 1);
+        assert!(!link.has_pending_provider_retry());
+        assert!(harness
+            .admission
+            .catalog_session_current(new_session_generation));
+        let probe_generation = harness.admission.register_provider();
+        assert!(
+            harness.admission.activate_provider(probe_generation),
+            "stale staged-provider cleanup must leave the replacement session admitting providers"
+        );
+        harness.admission.abandon_provider(probe_generation);
+        harness.cleanup();
+
+        let mut positive = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, positive_link) = positive.peer_session(None, None);
+        positive_link.enable_fake_provider_spawn();
+        positive_link
+            .reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        let (positive_drain_entered_tx, positive_drain_entered_rx) = oneshot::channel();
+        let (positive_drain_release_tx, positive_drain_release_rx) = oneshot::channel();
+        positive_link.set_provider_drain_wait(positive_drain_entered_tx, positive_drain_release_rx);
+        let mut positive_replacement = provider_catalog_module(
+            "registration-race".to_string(),
+            serde_json::json!({"type": "object"}),
+        );
+        positive_replacement["concurrency"] = serde_json::json!("stateless_parallel");
+        let positive_body = provider_catalog_body(vec![positive_replacement]);
+        positive_link
+            .process_catalog(
+                positive_link.admission.session_generation().unwrap(),
+                2,
+                &positive_body,
+            )
+            .await
+            .unwrap();
+        positive_drain_entered_rx.await.unwrap();
+        positive_drain_release_tx.send(()).unwrap();
+        positive_link.wait_for_provider_reconcile_quiescence().await;
+        assert_eq!(positive_link.last_applied_generation(), Some(2));
+        assert_eq!(
+            positive
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1,
+            "the same drain arm must activate when no rebind invalidates its commit"
+        );
+        assert_eq!(positive_link.provider_commit_refusals(), 0);
+        positive_link.teardown_providers().await;
+        positive.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn malformed_catalog_byes_while_reconcile_worker_is_draining() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        let (drain_entered_tx, drain_entered_rx) = oneshot::channel();
+        let (drain_release_tx, drain_release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(drain_entered_tx, drain_release_rx);
+        let session_task = tokio::spawn(session.run(events));
+
+        let mut replacement = provider_catalog_module(
+            "registration-race".to_string(),
+            serde_json::json!({"type": "object"}),
+        );
+        replacement["concurrency"] = serde_json::json!("stateless_parallel");
+        harness
+            .send_catalog(2, provider_catalog_body(vec![replacement]))
+            .await;
+        timeout(Duration::from_secs(30), drain_entered_rx)
+            .await
+            .expect("valid catalog did not occupy the reconcile worker")
+            .unwrap();
+        harness.send_catalog(3, b"{".to_vec()).await;
+        let bye = loop {
+            let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+            if matches!(frame.header, FedHeader::Bye { .. }) {
+                break frame;
+            }
+        };
+        assert!(matches!(
+            bye.header,
+            FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
+        ));
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("malformed catalog bye did not close the session task")
+            .unwrap();
+        harness.admission.down("test session closed");
+        drain_release_tx.send(()).unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn local_provider_registration_failure_does_not_send_bye() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, link) = harness.peer_session(None, None);
+        let shutdown = session.shared.shutdown.clone();
+        let session_task = tokio::spawn(session.run(events));
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "local-registration-failure".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        harness.send_catalog(1, body).await;
+        link.wait_for_provider_reconcile_attempts(1).await;
+        assert!(link.has_pending_provider_retry());
+        assert!(
+            harness.no_peer_frame_for(Duration::from_millis(100)).await,
+            "a local provider registration failure must not emit a protocol bye"
+        );
+
+        shutdown.cancel();
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("session did not close after test shutdown")
+            .unwrap();
+        harness.admission.down("test session closed");
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn queued_catalog_burst_coalesces_without_generation_regression() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        let session_generation = link.admission.session_generation().unwrap();
+        let (drain_entered_tx, drain_entered_rx) = oneshot::channel();
+        let (drain_release_tx, drain_release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(drain_entered_tx, drain_release_rx);
+
+        let mut generation_two = provider_catalog_module(
+            "registration-race".to_string(),
+            serde_json::json!({"type": "object"}),
+        );
+        generation_two["concurrency"] = serde_json::json!("stateless_parallel");
+        link.process_catalog(
+            session_generation,
+            2,
+            &provider_catalog_body(vec![generation_two]),
+        )
+        .await
+        .unwrap();
+        drain_entered_rx.await.unwrap();
+        let generation_three = provider_catalog_body(vec![provider_catalog_module(
+            "generation-three".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        let generation_four = provider_catalog_body(vec![provider_catalog_module(
+            "generation-four".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(session_generation, 3, &generation_three)
+            .await
+            .unwrap();
+        link.process_catalog(session_generation, 4, &generation_four)
+            .await
+            .unwrap();
+        link.process_catalog(session_generation, 3, &generation_three)
+            .await
+            .unwrap();
+        drain_release_tx.send(()).unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        assert_eq!(link.provider_reconcile_generations(), vec![1, 2, 4]);
+        assert_eq!(link.last_applied_generation(), Some(4));
+        assert_eq!(
+            link.provider_snapshot()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["generation-four".to_string()]
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn replacement_session_catalog_supersedes_older_epoch_queue() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let old_session_generation = link.admission.session_generation().unwrap();
+        let (worker_entered_tx, worker_entered_rx) = oneshot::channel();
+        let (worker_release_tx, worker_release_rx) = oneshot::channel();
+        link.set_provider_reconcile_wait(worker_entered_tx, worker_release_rx);
+        let old_body = provider_catalog_body(vec![provider_catalog_module(
+            "old-session".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(old_session_generation, 5, &old_body)
+            .await
+            .unwrap();
+        worker_entered_rx.await.unwrap();
+
+        let (new_session_generation, _, _) = harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .expect("replacement session should bind");
+        let new_body = provider_catalog_body(vec![provider_catalog_module(
+            "new-session".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(new_session_generation, 1, &new_body)
+            .await
+            .unwrap();
+        worker_release_tx.send(()).unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        assert_eq!(link.last_applied_generation(), Some(1));
+        assert_eq!(
+            link.provider_snapshot()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["new-session".to_string()]
+        );
+        assert_eq!(
+            link.provider_revalidation_count(),
+            1,
+            "the stale worker wake must recheck its token before epoch validation"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn catalog_worker_rejects_a_cancelled_session_fence() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let session_generation = link.admission.session_generation().unwrap();
+        let initial_next_generation = harness.admission.next_provider_generation();
+        let (worker_entered_tx, worker_entered_rx) = oneshot::channel();
+        let (worker_release_tx, worker_release_rx) = oneshot::channel();
+        link.set_provider_reconcile_wait(worker_entered_tx, worker_release_rx);
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "cancelled-session".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(session_generation, 1, &body)
+            .await
+            .unwrap();
+        worker_entered_rx.await.unwrap();
+        harness.admission.close("test session fence");
+        worker_release_tx.send(()).unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        assert_eq!(link.provider_revalidation_count(), 1);
+        assert_eq!(link.last_applied_generation(), None);
+        assert!(link.provider_snapshot().is_empty());
+        assert_eq!(
+            harness.admission.next_provider_generation(),
+            initial_next_generation
+        );
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_commit_holds_epoch_lock_through_provider_set_publication() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let session_generation = link.admission.session_generation().unwrap();
+        let (commit_entered_tx, commit_entered_rx) = oneshot::channel();
+        let (commit_release_tx, commit_release_rx) = std::sync::mpsc::channel();
+        link.set_provider_commit_pause(commit_entered_tx, commit_release_rx);
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "atomic-commit".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(session_generation, 1, &body)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(30), commit_entered_rx)
+            .await
+            .expect("provider commit did not reach its epoch linearization point")
+            .unwrap();
+
+        let local_membership = Arc::clone(&harness.admission.local_membership);
+        let (barrier_acquired_tx, barrier_acquired_rx) = std::sync::mpsc::channel();
+        let barrier_thread = std::thread::spawn(move || {
+            let _barrier = local_membership.admission_barrier();
+            barrier_acquired_tx.send(()).unwrap();
+        });
+        assert!(
+            matches!(
+                barrier_acquired_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the commit pause must remain inside the shared local-membership barrier"
+        );
+
+        let admission = Arc::clone(&harness.admission);
+        let handle = harness.handle.clone();
+        let negotiated = harness.negotiated.clone();
+        let (bind_done_tx, bind_done_rx) = std::sync::mpsc::channel();
+        let bind_thread = std::thread::spawn(move || {
+            bind_done_tx
+                .send(admission.bind_session(handle, &negotiated, false))
+                .unwrap();
+        });
+        assert!(
+            matches!(
+                bind_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "bind_session must block while the old epoch publishes its provider set"
+        );
+        commit_release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            barrier_thread.join().unwrap();
+            bind_thread.join().unwrap();
+        })
+        .await
+        .unwrap();
+        barrier_acquired_rx.recv().unwrap();
+        assert!(bind_done_rx.recv().unwrap().is_some());
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        assert_eq!(link.last_applied_generation(), Some(1));
+        assert_eq!(
+            link.provider_snapshot()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["atomic-commit".to_string()]
+        );
+        assert_eq!(link.provider_commit_refusals(), 0);
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[test]
+    fn class_b_total_cap_preflight_never_evicts_incumbents() {
+        let health = Arc::new(HealthState::default());
+        for index in 0..8 {
+            health
+                .reserve_catalog_modules(&format!("incumbent-{index}"), 64)
+                .unwrap()
+                .commit(64);
+        }
+        assert_eq!(health.catalog_module_total(), CLASS_B_TOTAL_MODULES);
+
+        assert_eq!(
+            health
+                .reserve_catalog_modules("candidate", 1)
+                .err()
+                .unwrap(),
+            CatalogCapViolation {
+                dimension: "total_modules",
+                observed: CLASS_B_TOTAL_MODULES + 1,
+                limit: CLASS_B_TOTAL_MODULES,
+            }
+        );
+        assert_eq!(
+            health.catalog_module_total(),
+            CLASS_B_TOTAL_MODULES,
+            "aggregate refusal must preserve every incumbent reservation"
+        );
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn catalog_reconcile_shares_one_drain_window_and_freezes_batch_before_waiting() {
+        // The production deadlines use std::time::Instant, so Tokio's paused clock
+        // cannot reliably reproduce the serial per-call windows this test guards.
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let modules: Vec<_> = (0..3)
+            .map(|index| {
+                let mut module = provider_reconcile_test_module();
+                module.module_id = format!("drain-{index}");
+                module
+            })
+            .collect();
+        link.reconcile_providers(1, modules).await;
+
+        let mut generations = Vec::new();
+        link.with_provider_set(|providers| {
+            generations.extend(
+                providers
+                    .providers
+                    .values()
+                    .map(|entry| entry.authority_generation),
+            );
+        });
+        assert_eq!(generations.len(), 3);
+        let permits: Vec<_> = generations
+            .iter()
+            .map(|generation| {
+                harness
+                    .admission
+                    .handler_permit(*generation)
+                    .expect("active provider must admit the held request")
+            })
+            .collect();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(entered_tx, release_rx);
+        let started = Instant::now();
+        let removal = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.reconcile_providers(2, Vec::new()).await }
+        });
+        entered_rx.await.unwrap();
+        let all_frozen_before_first_wait = harness
+            .admission
+            .provider_lifecycle_count(ProviderLifecycle::Draining)
+            == generations.len();
+        release_tx.send(()).unwrap();
+        removal.await.unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "three-provider catalog drain elapsed {elapsed:?}; all frozen before wait: {all_frozen_before_first_wait}"
+        );
+
+        let single_window = PROVIDER_DRAIN_DEADLINE + PROVIDER_FORCE_CANCEL_SETTLE_BUDGET;
+        assert!(
+            elapsed < single_window.saturating_mul(2),
+            "one reconcile used serial provider drain windows: {elapsed:?}"
+        );
+        assert!(
+            all_frozen_before_first_wait,
+            "every removed generation must be frozen before reconciliation starts waiting"
+        );
+        assert!(
+            permits
+                .iter()
+                .all(|permit| permit.force_cancel.is_cancelled()),
+            "every held provider request must reach force cancellation"
+        );
+
+        drop(permits);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("deferred provider retirement did not complete");
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn cancelled_removed_provider_hands_generation_to_retirement() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let module = provider_reconcile_test_module();
+        link.reconcile_providers(1, vec![module.clone()]).await;
+        assert_eq!(harness.admission.provider_count(), 1);
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(entered_tx, release_rx);
+        let removal = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.reconcile_providers(2, Vec::new()).await }
+        });
+        entered_rx.await.unwrap();
+        removal.abort();
+        assert!(removal.await.unwrap_err().is_cancelled());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled removed generation was not retired");
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Draining),
+            0,
+            "cancelled removal must leave no draining generation behind"
+        );
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        link.reconcile_providers(2, vec![module]).await;
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1,
+            "the same-generation replay must activate the replacement"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn cancelled_staged_registration_retires_before_same_generation_replay() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let module = provider_reconcile_test_module();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        link.set_provider_attachment_wait(entered_tx, release_rx);
+        let first = tokio::spawn({
+            let link = Arc::clone(&link);
+            let module = module.clone();
+            async move { link.reconcile_providers(1, vec![module]).await }
+        });
+        entered_rx.await.unwrap();
+        let generation = harness
+            .admission
+            .latest_provider_generation()
+            .expect("attached registration must have an authority generation");
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Registering),
+            1,
+            "an attached provider must remain inert until the epoch-bound commit"
+        );
+        assert!(
+            harness.admission.handler_permit(generation).is_none(),
+            "a staged provider must not admit work before its atomic activation"
+        );
+        let force_cancel = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .providers[&generation]
+            .force_cancel
+            .clone();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            force_cancel.is_cancelled(),
+            "cancelled staged registration must cancel its attached serve task"
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled attached registration was not retired");
+        assert_eq!(
+            crate::lock_poison::lock(&link.providers)
+                .as_ref()
+                .expect("provider set must be restored")
+                .last_applied_generation,
+            None,
+            "cancelled reconciliation must not consume the catalog generation"
+        );
+
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        link.reconcile_providers(1, vec![module]).await;
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1,
+            "the same-generation replay must activate after attached-work retirement"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn handled_spawn_failure_does_not_consume_catalog_generation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let module = provider_reconcile_test_module();
+
+        link.reconcile_providers(7, vec![module.clone()]).await;
+        assert_eq!(link.provider_registration_attempts(), 1);
+        assert_eq!(
+            crate::lock_poison::lock(&link.providers)
+                .as_ref()
+                .expect("provider set must remain installed")
+                .last_applied_generation,
+            None,
+            "handled provider registration failure must not consume its snapshot"
+        );
+        link.reconcile_providers(7, vec![module]).await;
+        assert_eq!(
+            link.provider_registration_attempts(),
+            2,
+            "the same catalog generation must retry after a handled spawn failure"
+        );
+        assert_eq!(harness.admission.provider_count(), 0);
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    async fn advance_provider_reconcile_retry(link: &PeerLink, attempt: usize) {
+        for _ in 0..64 {
+            if link.provider_retry_sleeps() > attempt {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            link.provider_retry_sleeps() > attempt,
+            "retry worker did not arm sleep for attempt {}",
+            attempt + 1
+        );
+        tokio::time::advance(provider_reconcile_retry_delay(attempt) + Duration::from_millis(1))
+            .await;
+        link.wait_for_provider_reconcile_attempts(attempt + 2).await;
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn provider_registration_retry_converges_after_transient_failure() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "retry-converges".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        tokio::time::pause();
+
+        link.process_catalog(
+            link.admission
+                .session_generation()
+                .expect("test catalog processing requires a live session"),
+            7,
+            &body,
+        )
+        .await
+        .unwrap();
+        link.wait_for_provider_reconcile_attempts(1).await;
+        assert_eq!(link.provider_registration_attempts(), 1);
+        assert!(link.has_pending_provider_retry());
+        link.enable_fake_provider_spawn();
+
+        advance_provider_reconcile_retry(&link, 0).await;
+
+        assert_eq!(link.provider_retry_attempts(), 1);
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(7));
+            assert!(providers.providers.contains_key("retry-converges"));
+        });
+        assert!(!link.has_pending_provider_retry());
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn newer_catalog_drops_stale_provider_registration_retry() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let stale = provider_catalog_body(vec![provider_catalog_module(
+            "stale".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        let current = provider_catalog_body(vec![provider_catalog_module(
+            "current".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        tokio::time::pause();
+
+        link.process_catalog(
+            link.admission
+                .session_generation()
+                .expect("test catalog processing requires a live session"),
+            8,
+            &stale,
+        )
+        .await
+        .unwrap();
+        link.wait_for_provider_reconcile_attempts(1).await;
+        assert!(link.has_pending_provider_retry());
+        link.enable_fake_provider_spawn();
+        link.process_catalog(
+            link.admission
+                .session_generation()
+                .expect("test catalog processing requires a live session"),
+            9,
+            &current,
+        )
+        .await
+        .unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(link.provider_registration_attempts(), 2);
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(9));
+            assert_eq!(providers.providers.len(), 1);
+            assert!(providers.providers.contains_key("current"));
+            assert!(!providers.providers.contains_key("stale"));
+            assert_eq!(
+                *providers
+                    .reconcile_generations
+                    .lock()
+                    .expect("provider reconcile generation lock poisoned"),
+                vec![8, 9],
+                "the provider set must never execute the superseded generation"
+            );
+        });
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn provider_registration_retry_rereads_revoked_authority() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "revoked-before-retry".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        tokio::time::pause();
+
+        link.process_catalog(
+            link.admission
+                .session_generation()
+                .expect("test catalog processing requires a live session"),
+            10,
+            &body,
+        )
+        .await
+        .unwrap();
+        link.wait_for_provider_reconcile_attempts(1).await;
+        assert!(link.has_pending_provider_retry());
+        link.enable_fake_provider_spawn();
+        assert!(harness
+            .admission
+            .publish_roster_downgrade(RosterEntry::local(LocalTrust::Revoked, 2)));
+
+        advance_provider_reconcile_retry(&link, 0).await;
+
+        assert_eq!(link.provider_retry_attempts(), 1);
+        assert!(!link.has_pending_provider_retry());
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(10));
+            assert!(providers.providers.is_empty());
+        });
+        assert_eq!(harness.admission.provider_count(), 0);
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn provider_registration_retry_is_bounded_and_success_never_schedules() {
+        let mut failing_harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, failing_link) = failing_harness.peer_session(None, None);
+        let mut successful_harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, successful_link) =
+            successful_harness.peer_session(None, None);
+        successful_link.enable_fake_provider_spawn();
+        let failing_body = provider_catalog_body(vec![provider_catalog_module(
+            "bounded".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        let successful_body = provider_catalog_body(vec![provider_catalog_module(
+            "positive-control".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        tokio::time::pause();
+
+        successful_link
+            .process_catalog(
+                successful_link
+                    .admission
+                    .session_generation()
+                    .expect("test catalog processing requires a live session"),
+                1,
+                &successful_body,
+            )
+            .await
+            .unwrap();
+        successful_link
+            .wait_for_provider_reconcile_quiescence()
+            .await;
+        assert_eq!(successful_link.provider_registration_attempts(), 1);
+        assert_eq!(successful_link.provider_retry_attempts(), 0);
+        assert!(!successful_link.has_pending_provider_retry());
+        successful_link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(1));
+            assert!(providers.providers.contains_key("positive-control"));
+        });
+
+        failing_link
+            .process_catalog(
+                failing_link
+                    .admission
+                    .session_generation()
+                    .expect("test catalog processing requires a live session"),
+                11,
+                &failing_body,
+            )
+            .await
+            .unwrap();
+        failing_link.wait_for_provider_reconcile_attempts(1).await;
+        for attempt in 0..PROVIDER_RECONCILE_RETRY_ATTEMPTS {
+            advance_provider_reconcile_retry(&failing_link, attempt).await;
+        }
+
+        assert_eq!(
+            failing_link.provider_retry_attempts(),
+            PROVIDER_RECONCILE_RETRY_ATTEMPTS
+        );
+        assert_eq!(
+            failing_link.provider_registration_attempts(),
+            PROVIDER_RECONCILE_RETRY_ATTEMPTS + 1
+        );
+        assert!(!failing_link.has_pending_provider_retry());
+        failing_link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, None);
+            assert!(providers.providers.is_empty());
+        });
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            failing_link.provider_registration_attempts(),
+            PROVIDER_RECONCILE_RETRY_ATTEMPTS + 1,
+            "the exhausted retry worker must not schedule more registration attempts"
+        );
+        assert_eq!(successful_link.provider_retry_attempts(), 0);
+        failing_harness.cleanup();
+        successful_harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn version_only_upgrade_re_registers_provider_with_new_manifest_version() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let old = provider_reconcile_test_module();
+        link.reconcile_providers(1, vec![old.clone()]).await;
+        let old_authority_generation = link.provider_snapshot()[0].1;
+
+        let mut upgraded = old;
+        upgraded.module_version = "2.0.0".to_string();
+        let upgraded_hash = module_hash(&upgraded);
+        link.reconcile_providers(2, vec![upgraded]).await;
+
+        assert_eq!(
+            link.provider_registration_attempts(),
+            2,
+            "a version-only upgrade must register a replacement provider"
+        );
+        link.with_provider_set(|providers| {
+            let entry = &providers.providers["registration-race"];
+            assert_ne!(
+                entry.authority_generation, old_authority_generation,
+                "the upgraded manifest must belong to a replacement provider"
+            );
+            assert_eq!(entry.module_version, "2.0.0");
+            assert_eq!(entry.modules_hash, upgraded_hash);
+            assert_eq!(providers.last_applied_generation, Some(2));
+        });
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+    #[cfg(test)]
+
+    #[tokio::test]
+    async fn description_only_update_stays_in_place_without_provider_drain() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let old = provider_reconcile_test_module();
+        link.reconcile_providers(1, vec![old.clone()]).await;
+        let old_authority_generation = link.provider_snapshot()[0].1;
+
+        let mut described = old;
+        described.tools[0].description = Some("updated description".to_string());
+        let described_hash = module_hash(&described);
+        link.reconcile_providers(2, vec![described]).await;
+
+        assert_eq!(
+            link.provider_registration_attempts(),
+            1,
+            "a description-only update must not register a replacement provider"
+        );
+        link.with_provider_set(|providers| {
+            let entry = &providers.providers["registration-race"];
+            assert_eq!(
+                entry.authority_generation, old_authority_generation,
+                "an in-place update must retain the active provider generation"
+            );
+            assert_eq!(entry.module_version, "1");
+            assert_eq!(entry.modules_hash, described_hash);
+            assert_eq!(providers.last_applied_generation, Some(2));
+        });
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Draining),
+            0,
+            "a description-only update must not drain its provider"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }

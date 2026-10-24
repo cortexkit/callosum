@@ -6,7 +6,7 @@ async fn source_limiter_does_not_spend_window_trials() {
     let id = f.open();
     let limits = TrialLimits::default();
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     )).unwrap();
     let wrong = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
     for attempt in 1..=20 {
@@ -65,7 +65,7 @@ async fn global_limiter_does_not_spend_window_trials() {
     f.open();
     let limits = TrialLimits::default();
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     )).unwrap();
     let wrong = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
     for source in 0..256u16 {

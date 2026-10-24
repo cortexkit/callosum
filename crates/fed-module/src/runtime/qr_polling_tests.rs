@@ -313,7 +313,7 @@ async fn first_failed_trial_from_a_64_costs_what_a_later_one_costs() {
     let fixture = Fixture::new();
     let limits = TrialLimits::default();
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/fed-pairing-v1/responder.json"
+        "../../../../test-vectors/fed-pairing-v1/responder.json"
     ))
     .unwrap();
     let wrong = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
