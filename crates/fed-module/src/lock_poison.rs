@@ -47,7 +47,10 @@ pub fn lock_or_refuse<T>(
 }
 
 /// Tier 2 for a read/write lock: write-lock `lock`, handing a poisoned lock
-/// back to the caller.
+///
+/// The only writers are the authority domain's test accessors, so a
+/// production build has no call site for it yet.
+#[cfg(test)]
 pub fn lock_or_refuse_write<T>(
     lock: &RwLock<T>,
 ) -> Result<RwLockWriteGuard<'_, T>, PoisonError<RwLockWriteGuard<'_, T>>> {

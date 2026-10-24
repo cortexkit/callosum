@@ -39,9 +39,6 @@ const SEAMS: &[&str] = &[
     "CK_CALLOSUM_TEST_",
 ];
 
-/// The two attributes that legitimately wrap a seam declaration in its file.
-const TEST_GATE: &str = "#[cfg(test)]";
-const FEATURE_GATE: &str = r#"#[cfg(feature = "fault-hooks")]"#;
 
 /// One shipped source file.
 struct Source {
@@ -169,8 +166,8 @@ fn production_cover(source: &Source, test_files: &BTreeSet<String>) -> Vec<bool>
 }
 
 /// `true` where the text is not compiled into a production build. Two
-/// attributes do that: `#[cfg(test)]`, and `#[cfg(any(test, feature =
-/// "fault-hooks"))]`. The feature is off in every production build, so this
+/// attributes do that: `#[cfg(test)]`, and any `#[cfg(... feature =
+/// "fault-hooks" ...)]`. The feature is off in every production build, so this
 /// guard reads the second as the first.
 fn not_compiled_cover(code: &[char], in_literal: &[bool]) -> Vec<bool> {
     let mut cover = test_only_mask(code, in_literal);
@@ -183,16 +180,14 @@ fn not_compiled_cover(code: &[char], in_literal: &[bool]) -> Vec<bool> {
     cover
 }
 
-/// Where every `#[cfg(any(test, feature = "fault-hooks"))]` attribute starts.
+/// Where every `#[cfg(...)]` attribute naming the `fault-hooks` feature
+/// starts.
 fn every_complete_config_any(code: &[char]) -> Vec<usize> {
     let text: String = code.iter().collect();
     let mut starts = Vec::new();
     for (at, _) in text.match_indices("#[cfg") {
         let attribute: String = text[at..].chars().take_while(|c| *c != ']').collect();
-        if attribute.starts_with("#[cfg(any(")
-            && attribute.contains("test")
-            && attribute.contains("fault-hooks")
-        {
+        if attribute.contains("fault-hooks") {
             starts.push(text[..at].chars().count());
         }
     }
@@ -216,10 +211,10 @@ fn after_attributes(code: &[char], mut at: usize) -> usize {
 /// The index of the `]` matching the `[` at `open`.
 fn closing_bracket(code: &[char], open: usize) -> usize {
     let mut depth = 0usize;
-    for at in open..code.len() {
-        if code[at] == '[' {
+    for (at, character) in code.iter().enumerate().skip(open) {
+        if *character == '[' {
             depth += 1;
-        } else if code[at] == ']' {
+        } else if *character == ']' {
             depth -= 1;
             if depth == 0 {
                 return at;
@@ -250,10 +245,10 @@ fn item_end(code: &[char], at: usize) -> usize {
 /// The index just past the `}` matching the `{` at `open`.
 fn group_end(code: &[char], open: usize) -> usize {
     let mut depth = 0usize;
-    for at in open..code.len() {
-        if code[at] == '{' {
+    for (at, character) in code.iter().enumerate().skip(open) {
+        if *character == '{' {
             depth += 1;
-        } else if code[at] == '}' {
+        } else if *character == '}' {
             depth -= 1;
             if depth == 0 {
                 return at + 1;
@@ -262,7 +257,6 @@ fn group_end(code: &[char], open: usize) -> usize {
     }
     code.len()
 }
-
 
 /// Whether `line` declares an item rather than using one.
 fn declares_an_item(line: &str) -> bool {

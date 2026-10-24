@@ -1486,68 +1486,6 @@ fn trust_error(message: impl Into<String>) -> StoreError {
     StoreError::Backend(message.into())
 }
 
-// Trust import's fault points. Each one lives in its own `#[cfg(test)]`
-// function so the fault point is named in exactly one place that a production
-// build does not compile; the call sites only read the environment variable.
-
-/// Open the store a second time underneath a trust import that is about to take
-/// its lease, so the import meets a lease held by another handle.
-///
-/// The row written is pending, not verified: the gate keys on the table being
-/// non-empty rather than on the row granting trust, so the import proves the
-/// same thing without this seam minting trust.
-#[cfg(test)]
-fn fault_pair_before_lease(store_path: &Path, peer: &OsStr) -> Result<(), StoreError> {
-    let peer = peer.to_string_lossy().into_owned();
-    let racer = FedStore::open(&trust_store_descriptor(store_path))?;
-    racer.store.with_conn(|connection| {
-        // `every_verified_trust_mint_is_enumerated` scans the file's
-        // production half, which is where this insert runs in a unit-test
-        // build, and would refuse a verified mint here.
-        connection.execute(
-            "INSERT INTO roster
-                 (peer_pubkey_hex, provenance, roster_version, device_epoch)
-             VALUES (?1, 'local_pending', 1, '0')",
-            [peer.as_str()],
-        )?;
-        Ok(())
-    })?;
-    drop(racer);
-    Ok(())
-}
-
-/// Bump the tombstone summary the import just committed, so the post-commit
-/// verification sees a store inconsistent with the document it verified after
-/// commit. Nothing else can reach that window: there is no public seam between
-/// the commit and the verification.
-#[cfg(test)]
-fn fault_corrupt_trust_summary(store: &mut FedStore, peer: &OsStr) -> Result<(), StoreError> {
-    let peer = peer.to_string_lossy();
-    store.store.with_conn(|connection| {
-        connection.execute(
-            "UPDATE rdv_tombstone_summary
-                SET history_revision = history_revision + 1
-              WHERE peer_pubkey_hex = ?1",
-            [peer.as_ref()],
-        )?;
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// The pairing fault raised before the confirmation's commit.
-#[cfg(test)]
-fn fault_repair_before_commit() -> StoreError {
-    StoreError::Backend("injected pairing fault before commit".into())
-}
-
-/// The roster-retirement fault raised after the journal append and fsync and
-/// before the commit, which proves the journal must come first.
-#[cfg(test)]
-fn fault_retire_before_commit() -> StoreError {
-    StoreError::Backend("injected fault after journal append and before commit".into())
-}
-
 fn trust_store_descriptor(store_path: &Path) -> StorageDescriptor {
     StorageDescriptor {
         module_id: TRUST_STORE_MODULE_ID.to_string(),
@@ -2867,7 +2805,24 @@ pub fn import_trust_document(
     // refuse under the write handle rather than commit.
     #[cfg(test)]
     if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_PAIR_BEFORE_LEASE") {
-        fault_pair_before_lease(&store_path, &peer)?;
+        let peer = peer.to_string_lossy().into_owned();
+        let racer = FedStore::open(&trust_store_descriptor(&store_path))?;
+        racer.store.with_conn(|connection| {
+            // A pending row, not a verified one: the gate keys on the table
+            // being non-empty rather than on the row granting trust, so this
+            // proves the same thing without the seam minting trust.
+            // `every_verified_trust_mint_is_enumerated` scans the file's
+            // production side, which this unit-test-only block is part of, and
+            // would refuse a verified mint here.
+            connection.execute(
+                "INSERT INTO roster
+                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
+                 VALUES (?1, 'local_pending', 1, '0')",
+                [peer.as_str()],
+            )?;
+            Ok(())
+        })?;
+        drop(racer);
     }
 
     let descriptor = trust_store_descriptor(&store_path);
@@ -2962,7 +2917,16 @@ pub fn import_trust_document(
     // key and expects the import to exit non-zero naming that peer.
     #[cfg(test)]
     if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY") {
-        fault_corrupt_trust_summary(&mut store, &peer)?;
+        let peer = peer.to_string_lossy();
+        store.store.with_conn(|connection| {
+            connection.execute(
+                "UPDATE rdv_tombstone_summary
+                    SET history_revision = history_revision + 1
+                  WHERE peer_pubkey_hex = ?1",
+                [peer.as_ref()],
+            )?;
+            Ok(())
+        })?;
     }
 
     drop(store);
@@ -3329,6 +3293,11 @@ pub struct AuthorityRegressionLatch {
 }
 
 /// Minimal account state retained by runtime boot reconstruction.
+///
+/// Test-only: the daemon starts from the runtime's default (not-ready) domain
+/// state rather than reading these rows, so nothing outside tests builds or
+/// consumes this snapshot.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthorityBootAccount {
     pub(crate) org: String,
@@ -3339,6 +3308,7 @@ pub(crate) struct AuthorityBootAccount {
 }
 
 /// Durable authority input consumed exactly once while runtime admission is closed.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthorityBootSnapshot {
     pub(crate) accounts: Vec<AuthorityBootAccount>,
@@ -4446,7 +4416,9 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
     #[cfg(test)]
     if std::env::var_os("CK_CALLOSUM_TEST_FAULT_REPAIR_BEFORE_COMMIT").is_some() {
-        return Err(fault_repair_before_commit());
+        return Err(StoreError::Backend(
+            "injected pairing fault before commit".into(),
+        ));
     }
     transaction
         .commit()
@@ -4646,7 +4618,9 @@ pub fn rdv_cli_retire_roster_entry(
                 // journal entry rather than a lost retirement.
                 #[cfg(test)]
                 if std::env::var_os("CK_CALLOSUM_TEST_FAULT_RETIRE_BEFORE_COMMIT").is_some() {
-                    return Err(fault_retire_before_commit());
+                    return Err(StoreError::Backend(
+                        "injected fault after journal append and before commit".into(),
+                    ));
                 }
 
                 RosterRetirementOutcome::Retired
@@ -5501,6 +5475,7 @@ impl FedStore {
     ///
     /// This is intentionally a boot-only aggregate rather than a general table
     /// enumeration surface (`F12-BOOT-BEFORE-ADMIT`).
+    #[cfg(test)]
     pub(crate) fn authority_boot_snapshot(&self) -> Result<AuthorityBootSnapshot, StoreError> {
         self.store.with_conn(authority_boot_snapshot_conn)
     }
@@ -12348,6 +12323,7 @@ fn validate_authority_account_shape(standing: &AuthorityAccountStanding) -> rusq
     Ok(())
 }
 
+#[cfg(test)]
 fn authority_boot_snapshot_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<AuthorityBootSnapshot> {
@@ -12455,6 +12431,7 @@ fn authority_boot_snapshot_conn(
     })
 }
 
+#[cfg(test)]
 fn validate_authority_boot_key(value: &str, name: &'static str) -> rusqlite::Result<()> {
     validate_authority_key(value, name)
         .map_err(|error| authority_corruption(format!("invalid {name} at boot: {error}")))
