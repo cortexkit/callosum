@@ -113,7 +113,7 @@ fn a_peer_key_that_is_not_hex_never_reaches_the_pairing_path() {
     let source = fs::read_to_string(&profile).unwrap();
     assert!(source.contains("public_key_hex"));
 
-    let error = match load_profile(Path::new(&profile)) {
+    let error = match load_profile(Path::new(&profile)) { // NON-VACUITY BREAK: sentinel probe
         Ok(_) => panic!("a profile with a key that is not hex must not load"),
         Err(error) => error,
     };
