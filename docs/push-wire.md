@@ -1497,7 +1497,7 @@ peer exposure list names it.
 | `fed.effect_status` | Any local caller (local effect-status consumers) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
-| `callosum.peer_keys_read` | Any local caller | Never federated |
+| `callosum.peer_keys_read` | Any local caller; `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
@@ -1510,6 +1510,11 @@ peer exposure list names it.
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
 the body is validated; `push_targets_read` reports that lookup as an item error.
+`callosum.peer_keys_read` omits the `vault_transfer_x25519` key kind unless the
+daemon attests the opener as `reserved:claustrum`. Other kinds, including
+`msgsig_ed25519` and unknown future kinds, retain their existing visibility.
+If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
+
 ## Local approval identity discovery: `callosum.paired_devices_read`
 
 Occipital requests `{"method":"callosum.paired_devices_read","params":{}}`

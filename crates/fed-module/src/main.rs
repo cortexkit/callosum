@@ -1068,7 +1068,15 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                local_peer_keys_read(runtime).await
+                let route = ctx.route_handle();
+                let caller = self
+                    .state
+                    .push_callers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&(route.channel, route.epoch))
+                    .cloned();
+                local_peer_keys_read(runtime, caller).await
             }
             PAIRING_QR_OPEN_OPERATION
             | PAIRING_QR_WATCH_OPERATION
@@ -1470,9 +1478,12 @@ async fn local_account_read(value: Value, credential_path: Option<PathBuf>) -> H
     .await
 }
 
-async fn local_peer_keys_read(runtime: Option<Arc<RendezvousRuntime>>) -> HandlerOutcome {
+async fn local_peer_keys_read(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<subc_protocol::Principal>,
+) -> HandlerOutcome {
     blocking_management_read(PEER_KEYS_LOOKUP, move || {
-        handle_local_peer_keys_read(runtime.as_deref())
+        handle_local_peer_keys_read(runtime.as_deref(), caller.as_ref())
     })
     .await
 }
@@ -1510,7 +1521,10 @@ fn local_account_not_enrolled() -> HandlerOutcome {
     }
 }
 
-fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOutcome {
+fn handle_local_peer_keys_read(
+    runtime: Option<&RendezvousRuntime>,
+    caller: Option<&subc_protocol::Principal>,
+) -> HandlerOutcome {
     let Some(runtime) = runtime else {
         return HandlerOutcome::Error {
             code: "fed_not_ready".to_string(),
@@ -1518,7 +1532,7 @@ fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOu
         };
     };
     HandlerOutcome::Response(
-        serde_json::to_vec(&peer_keys_response(&runtime.peer_keys_read()))
+        serde_json::to_vec(&peer_keys_response(&runtime.peer_keys_read(), caller))
             .expect("peer keys response serialization cannot fail"),
     )
 }
@@ -1527,7 +1541,8 @@ fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOu
 /// is `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`, each kind with
 /// its own version. A field is omitted when the
 /// accessor serves none for that peer, never sent empty.
-fn peer_keys_response(peers: &[PeerKeys]) -> Value {
+fn peer_keys_response(peers: &[PeerKeys], caller: Option<&subc_protocol::Principal>) -> Value {
+    let vault = matches!(caller, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "claustrum");
     let peers: Vec<Value> = peers
         .iter()
         .map(|peer| {
@@ -1536,7 +1551,19 @@ fn peer_keys_response(peers: &[PeerKeys]) -> Value {
                 entry["machine_id"] = Value::String(machine_id.clone());
             }
             if let Some(record) = &peer.key_record {
-                entry["key_record"] = record.to_wire();
+                let mut record = record.to_wire();
+                if !vault {
+                    record["keys"]
+                        .as_object_mut()
+                        .expect("key record keys are an object")
+                        .remove("vault_transfer_x25519");
+                }
+                if record["keys"]
+                    .as_object()
+                    .is_some_and(|keys| !keys.is_empty())
+                {
+                    entry["key_record"] = record;
+                }
             }
             if let Some(platform) = peer
                 .registry_platform
@@ -2000,7 +2027,7 @@ mod tests {
             "not_enrolled"
         );
         assert_eq!(
-            refusal_code(local_peer_keys_read(None).await),
+            refusal_code(local_peer_keys_read(None, None).await),
             "fed_not_ready"
         );
 
@@ -2020,7 +2047,7 @@ mod tests {
             "fed_internal"
         );
         assert_eq!(
-            refusal_code(local_peer_keys_read(None).await),
+            refusal_code(local_peer_keys_read(None, None).await),
             "fed_internal"
         );
         for label in [
@@ -2501,20 +2528,23 @@ mod tests {
             ("msgsig_ed25519".to_string(), VersionedKey::new("bb02", 5)),
         ])
         .unwrap();
-        let response = peer_keys_response(&[
-            PeerKeys {
-                public_key: with_keys,
-                machine_id: None,
-                key_record: Some(record),
-                registry_platform: None,
-            },
-            PeerKeys {
-                public_key: name_only,
-                machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
-                key_record: None,
-                registry_platform: None,
-            },
-        ]);
+        let response = peer_keys_response(
+            &[
+                PeerKeys {
+                    public_key: with_keys,
+                    machine_id: None,
+                    key_record: Some(record),
+                    registry_platform: None,
+                },
+                PeerKeys {
+                    public_key: name_only,
+                    machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
+                    key_record: None,
+                    registry_platform: None,
+                },
+            ],
+            None,
+        );
         assert_eq!(
             response,
             json!({"peers": [
@@ -2534,15 +2564,67 @@ mod tests {
     }
 
     #[test]
+    fn vault_transfer_peer_keys_are_visible_only_to_attested_claustrum() {
+        use fed_core::frame::{KeyRecord, VersionedKey};
+        let peers = [PeerKeys {
+            public_key: DeviceKeypair::generate().unwrap().public(),
+            machine_id: None,
+            registry_platform: None,
+            key_record: Some(
+                KeyRecord::new([
+                    ("vault_transfer_x25519".into(), VersionedKey::new("aa01", 3)),
+                    ("msgsig_ed25519".into(), VersionedKey::new("bb02", 5)),
+                    ("future_kind".into(), VersionedKey::new("cc03", 7)),
+                ])
+                .unwrap(),
+            ),
+        }];
+        for caller in [
+            None,
+            Some(subc_protocol::Principal::Direct),
+            Some(subc_protocol::Principal::Unverified),
+            Some(subc_protocol::Principal::Reserved {
+                module_id: "occipital".into(),
+            }),
+            Some(subc_protocol::Principal::Reserved {
+                module_id: "callosum".into(),
+            }),
+            Some(subc_protocol::Principal::Reserved {
+                module_id: "claustrum".into(),
+            }),
+        ] {
+            let response = peer_keys_response(&peers, caller.as_ref());
+            let keys = &response["peers"][0]["key_record"]["keys"];
+            assert_eq!(keys["msgsig_ed25519"], json!({"pub":"bb02","version":"5"}));
+            assert_eq!(keys["future_kind"], json!({"pub":"cc03","version":"7"}));
+            let is_vault = matches!(caller, Some(subc_protocol::Principal::Reserved { ref module_id }) if module_id == "claustrum");
+            assert_eq!(keys.get("vault_transfer_x25519").is_some(), is_vault);
+        }
+        let only_transfer = [PeerKeys {
+            key_record: Some(
+                KeyRecord::new([("vault_transfer_x25519".into(), VersionedKey::new("aa01", 3))])
+                    .unwrap(),
+            ),
+            ..peers[0].clone()
+        }];
+        assert!(peer_keys_response(&only_transfer, None)["peers"][0]
+            .get("key_record")
+            .is_none());
+    }
+
+    #[test]
     fn registry_platform_response_present_absent_and_never_empty() {
         let peer = DeviceKeypair::generate().unwrap().public();
         for platform in [Some("ios"), None, Some("")] {
-            let response = peer_keys_response(&[PeerKeys {
-                public_key: peer,
-                machine_id: None,
-                key_record: None,
-                registry_platform: platform.map(str::to_string),
-            }]);
+            let response = peer_keys_response(
+                &[PeerKeys {
+                    public_key: peer,
+                    machine_id: None,
+                    key_record: None,
+                    registry_platform: platform.map(str::to_string),
+                }],
+                None,
+            );
             let value = response["peers"][0].get("registry_platform");
             assert_eq!(
                 value,
