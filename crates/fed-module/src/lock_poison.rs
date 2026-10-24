@@ -1,4 +1,4 @@
-//! The volume's poison policy for `std` locks, in two tiers.
+//! The module's poison policy for `std` locks, in two tiers.
 //!
 //! A mutex is poisoned once a thread panics while holding it. What to do next
 //! depends on what the lock guards, so there are two tiers of helper and every

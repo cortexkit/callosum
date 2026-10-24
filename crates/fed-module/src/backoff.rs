@@ -41,8 +41,8 @@ mod tests {
 
     #[test]
     fn every_caller_keeps_its_backoff_bounds() {
-        // These are literal pre-refactor bounds, not expectations derived from
-        // the policy being tested. The cap applies before jitter, hence 72 s.
+        // Each caller's bounds are written out literally rather than derived from
+        // the policy under test, so a change to the shared policy fails here. The cap applies before jitter, hence 72 s.
         for (caller, policy, initial, cap, low_initial, high_initial, low_cap, high_cap) in [
             (
                 "rendezvous control reconnect",
