@@ -543,11 +543,9 @@ mod tests {
                 .peers
                 .is_empty());
             assert!(self.store().roster_entry(self.phone).unwrap().is_none());
-            assert!(
-                rdv_cli_pairing_ceremony(&self.store_path, self.phone)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(rdv_cli_pairing_ceremony(&self.store_path, self.phone)
+                .unwrap()
+                .is_none());
             assert!(!self
                 .store()
                 .rdv_pairing_window_open(&self.phone.to_hex(), unix_now_ms())

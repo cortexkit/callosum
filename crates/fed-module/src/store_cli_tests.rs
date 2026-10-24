@@ -136,8 +136,7 @@ fn a_journal_repair_failure_after_commit_still_reports_the_grant() {
     )
     .unwrap();
 
-    let outcome =
-        rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, "phone").unwrap();
+    let outcome = rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, "phone").unwrap();
 
     assert!(
         matches!(

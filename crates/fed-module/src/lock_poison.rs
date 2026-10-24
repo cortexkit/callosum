@@ -15,9 +15,7 @@
 //! The helpers here exist so the choice is stated in one place and every
 //! caller is visibly making the same one.
 
-use std::sync::{
-    Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard,
-};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 
 /// Lock `lock`, recovering the guard from a poisoned mutex.
 pub fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -8,7 +8,10 @@ fn peer_hex() -> String {
     DeviceKeypair::generate().unwrap().public().to_hex()
 }
 
-fn profile_with_peer_key(tag: &str, public_key_hex: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+fn profile_with_peer_key(
+    tag: &str,
+    public_key_hex: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("cli-pairing-key-{tag}-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     let device = dir.join("device.key");
@@ -47,7 +50,10 @@ fn a_peer_key_that_is_not_hex_is_still_refused_before_the_store() {
     let good = peer_hex();
     // Non-hex characters and a short key are refused while the profile is
     // parsed, before any command reaches the store.
-    for (tag, hex) in [("nonhex", "zz".repeat(32)), ("short", good[..60].to_string())] {
+    for (tag, hex) in [
+        ("nonhex", "zz".repeat(32)),
+        ("short", good[..60].to_string()),
+    ] {
         let (dir, profile) = profile_with_peer_key(tag, &hex);
         let store = dir.join("store.db");
         let error = cmd_pair(&pair_args(&profile, &store)).unwrap_err();
@@ -56,7 +62,10 @@ fn a_peer_key_that_is_not_hex_is_still_refused_before_the_store() {
             "{tag}: {}",
             error.message
         );
-        assert!(!store.exists(), "{tag}: the pairing store must not be created");
+        assert!(
+            !store.exists(),
+            "{tag}: the pairing store must not be created"
+        );
         fs::remove_dir_all(dir).ok();
     }
 }
@@ -66,24 +75,28 @@ fn a_valid_peer_key_opens_the_window_under_its_own_lowercase_hex() {
     let hex = peer_hex();
     let (dir, profile) = profile_with_peer_key("valid", &hex);
     let store = dir.join("store.db");
-    drop(crate::store::FedStore::open(&StorageDescriptor {
-        module_id: "callosum".to_string(),
-        storage_namespace: "default".to_string(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: store.to_string_lossy().into_owned(),
-        },
-    })
-    .unwrap());
+    drop(
+        crate::store::FedStore::open(&StorageDescriptor {
+            module_id: "callosum".to_string(),
+            storage_namespace: "default".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: store.to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap(),
+    );
 
     cmd_pair(&pair_args(&profile, &store)).unwrap();
 
     // The window is keyed by the canonical lowercase hex of the parsed key.
     let conn = rusqlite::Connection::open(&store).unwrap();
     let keyed: String = conn
-        .query_row("SELECT peer_pubkey_hex FROM rdv_pairing_windows", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT peer_pubkey_hex FROM rdv_pairing_windows",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(keyed, hex);
     drop(conn);

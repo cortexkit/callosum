@@ -310,10 +310,7 @@ fn db<T>(value: rusqlite::Result<T>) -> Result<T, StoreError> {
 
 /// Carry a [`QrPairingError`] through a `rusqlite::Result` block.
 fn sql_error(error: QrPairingError) -> rusqlite::Error {
-    rusqlite::Error::InvalidParameterName(format!(
-        "{}: {error}",
-        StoreDomain::Pairing.label()
-    ))
+    rusqlite::Error::InvalidParameterName(format!("{}: {error}", StoreDomain::Pairing.label()))
 }
 
 fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Option<QrWindow>> {
@@ -392,7 +389,11 @@ fn live_device(
         |row| row.get(0),
     )
     .optional()
-    .map_err(|error| sql_error(QrPairingError::new(format!("read QR account device: {error}"))))
+    .map_err(|error| {
+        sql_error(QrPairingError::new(format!(
+            "read QR account device: {error}"
+        )))
+    })
 }
 
 fn audit(

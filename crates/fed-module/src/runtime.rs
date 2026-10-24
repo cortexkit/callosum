@@ -1294,8 +1294,7 @@ impl VaultOwnKeyRecord {
         match read {
             Ok(record) => {
                 let version = record.keys().get(MSGSIG_KIND).map(|key| key.version);
-                let previous =
-                    crate::lock_poison::write(&self.current).replace(record);
+                let previous = crate::lock_poison::write(&self.current).replace(record);
                 // Log when the record starts being announced (the first read
                 // after startup, or the first after a failure), never on the
                 // periodic re-read. Without it a successful vault read leaves
@@ -8933,8 +8932,7 @@ impl PeerLinkHandle {
         #[cfg(test)]
         self.install_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *crate::lock_poison::lock(&self.state) =
-            PeerLinkState::Active { handle, generation };
+        *crate::lock_poison::lock(&self.state) = PeerLinkState::Active { handle, generation };
         self.changed.notify_waiters();
     }
 
@@ -9001,9 +8999,7 @@ impl PeerLinkHandle {
     }
 
     fn notify_demand(&self) {
-        if let PeerLinkState::Dormant(gate) =
-            &*crate::lock_poison::lock(&self.state)
-        {
+        if let PeerLinkState::Dormant(gate) = &*crate::lock_poison::lock(&self.state) {
             gate.demand.notify_one();
         }
     }
@@ -13682,8 +13678,7 @@ impl PeerLink {
     }
 
     fn clear_pending_provider_reconcile(&self) {
-        crate::lock_poison::lock(&self.provider_reconcile_retry)
-            .pending = None;
+        crate::lock_poison::lock(&self.provider_reconcile_retry).pending = None;
         self.provider_reconcile_wake.notify_one();
     }
 

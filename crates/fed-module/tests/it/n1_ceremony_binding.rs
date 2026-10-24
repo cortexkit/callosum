@@ -454,7 +454,9 @@ fn t5_ceremony_refuses_an_id_bound_to_another_row_naming_both_fingerprints() {
     assert_eq!(binding(&store, claimant), None);
     assert_eq!(binding(&store, holder), Some((Some(ID_X.to_string()), 1)));
     assert_eq!(sequence_next(&store), next_before);
-    assert!(rdv_cli_pairing_ceremony(&store, claimant).unwrap().is_some());
+    assert!(rdv_cli_pairing_ceremony(&store, claimant)
+        .unwrap()
+        .is_some());
 
     // Positive control: once the stale row is retired, the same ceremony
     // succeeds. (Retire refuses a key still in the profile; this store has
@@ -509,13 +511,10 @@ fn t5_a_pending_row_holding_the_id_also_conflicts() {
         .unwrap();
 
     open_window(&store, claimant, Some(&machine_id(ID_X)));
-    let error = rdv_cli_confirm_pairing_ceremony_for_machine(
-        &store,
-        claimant,
-        Some(&machine_id(ID_X)),
-    )
-    .unwrap_err()
-    .to_string();
+    let error =
+        rdv_cli_confirm_pairing_ceremony_for_machine(&store, claimant, Some(&machine_id(ID_X)))
+            .unwrap_err()
+            .to_string();
 
     assert!(
         error.contains(&format!("machine id {ID_X} is already bound")),

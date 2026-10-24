@@ -1781,11 +1781,8 @@ fn confirm_pairing_ceremony(
     peer_id: Option<&MachineId>,
     class: &str,
 ) -> Result<(), CliError> {
-    let outcome =
-        rdv_cli_confirm_pairing_ceremony_for_device(store_path, peer, peer_id, class)
-            .map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}"))
-            })?;
+    let outcome = rdv_cli_confirm_pairing_ceremony_for_device(store_path, peer, peer_id, class)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}")))?;
     match outcome {
         RdvPairingConfirmationOutcome::Granted => Ok(()),
         // Trust is committed; only the journal record that keeps a later

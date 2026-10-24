@@ -1473,7 +1473,11 @@ fn upsert_registry_platform_tx(
          VALUES (?1, ?2, ?3)
          ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
              platform = excluded.platform, updated_ms = excluded.updated_ms",
-        rusqlite::params![peer.to_hex(), platform, sql_seq(now_unix_ms(), "now_unix_ms")?],
+        rusqlite::params![
+            peer.to_hex(),
+            platform,
+            sql_seq(now_unix_ms(), "now_unix_ms")?
+        ],
     )?;
     Ok(())
 }
@@ -5665,10 +5669,12 @@ impl FedStore {
                     || row.authority_version != authority_version
             });
             let generation = match current.as_ref() {
-                Some(row) if changed => row
-                    .generation
-                    .checked_add(1)
-                    .ok_or_else(|| domain_error(StoreDomain::Authority, "authority account generation overflow"))?,
+                Some(row) if changed => row.generation.checked_add(1).ok_or_else(|| {
+                    domain_error(
+                        StoreDomain::Authority,
+                        "authority account generation overflow",
+                    )
+                })?,
                 Some(row) => row.generation,
                 None => 1,
             };
@@ -6330,7 +6336,10 @@ impl FedStore {
                             KeyOutcome::Stored | KeyOutcome::Replaced => {
                                 let key = &next_keys[kind];
                                 let version = i64::try_from(key.version).map_err(|_| {
-                                    domain_error(StoreDomain::PeerKey, "key version exceeds SQLite INTEGER")
+                                    domain_error(
+                                        StoreDomain::PeerKey,
+                                        "key version exceeds SQLite INTEGER",
+                                    )
                                 })?;
                                 tx.execute(
                                     "INSERT INTO peer_keys
@@ -6563,24 +6572,34 @@ impl FedStore {
                 rusqlite::params![
                     peer_hex,
                     encoded,
-                    i64::try_from(entry.roster_version)
-                        .map_err(|_| domain_error(StoreDomain::Roster, "roster_version exceeds SQLite INTEGER"))?,
-                    i64::try_from(entry.device_epoch)
-                        .map_err(|_| domain_error(StoreDomain::Roster, "device_epoch exceeds SQLite INTEGER"))?,
+                    i64::try_from(entry.roster_version).map_err(|_| domain_error(
+                        StoreDomain::Roster,
+                        "roster_version exceeds SQLite INTEGER"
+                    ))?,
+                    i64::try_from(entry.device_epoch).map_err(|_| domain_error(
+                        StoreDomain::Roster,
+                        "device_epoch exceeds SQLite INTEGER"
+                    ))?,
                     entry.org,
                     entry.account,
                     entry
                         .membership_epoch
                         .map(i64::try_from)
                         .transpose()
-                        .map_err(|_| domain_error(StoreDomain::Roster, "membership_epoch exceeds SQLite INTEGER"))?,
+                        .map_err(|_| domain_error(
+                            StoreDomain::Roster,
+                            "membership_epoch exceeds SQLite INTEGER"
+                        ))?,
                     entry.grant_ref,
                     entry
                         .session_assertion_anchor_ms
                         .map(i64::try_from)
                         .transpose()
                         .map_err(|_| {
-                            domain_error(StoreDomain::Roster, "session_assertion_anchor_ms exceeds SQLite INTEGER")
+                            domain_error(
+                                StoreDomain::Roster,
+                                "session_assertion_anchor_ms exceeds SQLite INTEGER",
+                            )
                         })?,
                     entry.reenrollment_enrollment_id,
                     i64::from(entry.resync_required),
@@ -6749,22 +6768,30 @@ impl FedStore {
                     peer.to_hex(),
                     encoded,
                     next_version_sql,
-                    i64::try_from(new_entry.device_epoch)
-                        .map_err(|_| domain_error(StoreDomain::Roster, "device_epoch exceeds SQLite INTEGER"))?,
+                    i64::try_from(new_entry.device_epoch).map_err(|_| domain_error(
+                        StoreDomain::Roster,
+                        "device_epoch exceeds SQLite INTEGER"
+                    ))?,
                     new_entry.org,
                     new_entry.account,
                     new_entry
                         .membership_epoch
                         .map(i64::try_from)
                         .transpose()
-                        .map_err(|_| domain_error(StoreDomain::Roster, "membership_epoch exceeds SQLite INTEGER"))?,
+                        .map_err(|_| domain_error(
+                            StoreDomain::Roster,
+                            "membership_epoch exceeds SQLite INTEGER"
+                        ))?,
                     new_entry.grant_ref,
                     new_entry
                         .session_assertion_anchor_ms
                         .map(i64::try_from)
                         .transpose()
                         .map_err(|_| {
-                            domain_error(StoreDomain::Roster, "session_assertion_anchor_ms exceeds SQLite INTEGER")
+                            domain_error(
+                                StoreDomain::Roster,
+                                "session_assertion_anchor_ms exceeds SQLite INTEGER",
+                            )
                         })?,
                     new_entry.reenrollment_enrollment_id,
                     i64::from(new_entry.resync_required),
@@ -6871,10 +6898,10 @@ impl FedStore {
             let mut entries = Vec::with_capacity(projections.len());
             for (peer_hex, mut entry) in projections {
                 if entry.resync_required {
-                    entry.roster_version = entry
-                        .roster_version
-                        .checked_add(1)
-                        .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
+                    entry.roster_version =
+                        entry.roster_version.checked_add(1).ok_or_else(|| {
+                            domain_error(StoreDomain::Roster, "roster_version overflow")
+                        })?;
                     entry.resync_required = false;
                     write_roster_entry_conn(tx, &peer_hex, &entry)?;
                     changed = true;
@@ -6929,12 +6956,14 @@ impl FedStore {
                 entry.resync_required = required;
                 let changed = update.execute(rusqlite::params![
                     peer_hex,
-                    i64::try_from(entry.roster_version)
-                        .map_err(|_| { domain_error(StoreDomain::Roster, "roster_version exceeds SQLite INTEGER") })?,
+                    i64::try_from(entry.roster_version).map_err(|_| {
+                        domain_error(StoreDomain::Roster, "roster_version exceeds SQLite INTEGER")
+                    })?,
                     i64::from(required),
                 ])?;
                 if changed != 1 {
-                    return Err(domain_error(StoreDomain::Roster,
+                    return Err(domain_error(
+                        StoreDomain::Roster,
                         "bulk roster resync update did not change exactly one row",
                     ));
                 }
@@ -7200,7 +7229,8 @@ impl FedStore {
                 replace_candidate_row(tx, candidate_row)?;
                 if let Some(generation) = generation {
                     let Some(enrollment_id) = enrollment_id else {
-                        return Err(domain_error(StoreDomain::Rendezvous,
+                        return Err(domain_error(
+                            StoreDomain::Rendezvous,
                             "authoritative supersession row has no enrollment_id",
                         ));
                     };
@@ -7310,7 +7340,8 @@ impl FedStore {
                 return Ok(None);
             };
             let Some(enrollment_id) = enrollment_id else {
-                return Err(domain_error(StoreDomain::Rendezvous,
+                return Err(domain_error(
+                    StoreDomain::Rendezvous,
                     "authoritative supersession row has no enrollment_id",
                 ));
             };
@@ -7762,8 +7793,12 @@ impl FedStore {
                         relay_close_code: row
                             .get::<_, Option<i64>>(8)?
                             .map(|value| {
-                                u16::try_from(value)
-                                    .map_err(|_| domain_error(StoreDomain::Rendezvous, "invalid relay close code"))
+                                u16::try_from(value).map_err(|_| {
+                                    domain_error(
+                                        StoreDomain::Rendezvous,
+                                        "invalid relay close code",
+                                    )
+                                })
                             })
                             .transpose()?,
                         relay_refusal_site: row.get(9)?,
@@ -8371,10 +8406,14 @@ impl FedStore {
             for (record_json, column_generation) in tombstone_rows {
                 let record: LocalTombstoneRecord =
                     serde_json::from_str(&record_json).map_err(|error| {
-                        domain_error(StoreDomain::Tombstone, &format!("tombstone deserialization: {error}"))
+                        domain_error(
+                            StoreDomain::Tombstone,
+                            &format!("tombstone deserialization: {error}"),
+                        )
                     })?;
                 if record_generation_text(&record) != column_generation.as_deref() {
-                    return Err(domain_error(StoreDomain::Tombstone,
+                    return Err(domain_error(
+                        StoreDomain::Tombstone,
                         "tombstone supersession metadata disagrees with its durable column",
                     ));
                 }
@@ -8382,9 +8421,10 @@ impl FedStore {
                     return Ok(false);
                 };
                 let value = value.parse_u64().map_err(|error| {
-                    domain_error(StoreDomain::Tombstone, &format!(
-                        "tombstone supersession generation is invalid: {error}"
-                    ))
+                    domain_error(
+                        StoreDomain::Tombstone,
+                        &format!("tombstone supersession generation is invalid: {error}"),
+                    )
                 })?;
                 latest = Some(latest.map_or(value, |current: u64| current.max(value)));
             }
@@ -8402,8 +8442,9 @@ impl FedStore {
                 .optional()?;
             if let Some((current_generation, _, _)) = current.as_ref() {
                 let current_generation =
-                    parse_sql_u64(current_generation, "supersession generation")
-                        .map_err(|error| domain_error(StoreDomain::Tombstone, &error.to_string()))?;
+                    parse_sql_u64(current_generation, "supersession generation").map_err(
+                        |error| domain_error(StoreDomain::Tombstone, &error.to_string()),
+                    )?;
                 if current_generation >= authoritative_supersession_generation {
                     return Ok(false);
                 }
@@ -8452,7 +8493,11 @@ impl FedStore {
                 "SELECT admitted_reachable_ms, recorded_reachable_ms
                  FROM dedup_ledger
                  WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
+                rusqlite::params![
+                    peer_fp,
+                    effect.incarnation,
+                    sql_seq(effect.seq, "effect seq")?
+                ],
                 |row| {
                     Ok((
                         nonnegative_i64(row.get(0)?, "admitted_reachable_ms")?,
@@ -9422,9 +9467,8 @@ impl FedStore {
             let epochs = stmt
                 .query_map(
                     rusqlite::params![peer_fp, sql_seq(cutoff_ms, "body-retention cutoff")?],
-                    |row| {
-                    row.get(0)
-                })?
+                    |row| row.get(0),
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(epochs)
         })
@@ -9563,12 +9607,17 @@ impl FedStore {
         effect: &EffectRef,
         age_ms: u64,
     ) -> Result<(), StoreError> {
-        let settled_ms = i64::try_from(now_unix_ms().saturating_sub(age_ms))
-            .map_err(|_| StoreError::Backend("test settlement age exceeds SQLite INTEGER".into()))?;
+        let settled_ms = i64::try_from(now_unix_ms().saturating_sub(age_ms)).map_err(|_| {
+            StoreError::Backend("test settlement age exceeds SQLite INTEGER".into())
+        })?;
         self.store.with_conn(|conn| {
             conn.execute(
                 "UPDATE send_log SET settled_ms = ?3 WHERE incarnation = ?1 AND seq = ?2",
-                rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?, settled_ms],
+                rusqlite::params![
+                    effect.incarnation,
+                    sql_seq(effect.seq, "effect seq")?,
+                    settled_ms
+                ],
             )?;
             Ok(())
         })
@@ -9673,7 +9722,12 @@ impl FedStore {
                 "INSERT OR IGNORE INTO peer_epoch_poison
                  (peer_fp, peer_ledger_epoch, poisoned_ms, reason)
                  VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![peer_fp, peer_ledger_epoch, sql_seq(now_unix_ms(), "now_unix_ms")?, reason],
+                rusqlite::params![
+                    peer_fp,
+                    peer_ledger_epoch,
+                    sql_seq(now_unix_ms(), "now_unix_ms")?,
+                    reason
+                ],
             )?;
             Ok(())
         })?;
@@ -9774,9 +9828,7 @@ impl FedStore {
             let rows = stmt
                 .query_map(rusqlite::params![peer_fp, incarnation], |row| {
                     let seq: i64 = row.get(0)?;
-                    u64::try_from(seq).map_err(|_| {
-                        counter_error("admitted row has a negative seq")
-                    })
+                    u64::try_from(seq).map_err(|_| counter_error("admitted row has a negative seq"))
                 })?
                 .collect::<rusqlite::Result<BTreeSet<_>>>()?;
             Ok(rows)
@@ -9787,10 +9839,10 @@ impl FedStore {
     /// The key-only set makes repeated abandonment and an already-drained row no-ops.
     pub fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
         crate::lock_poison::lock(&self.orphan_releases).insert(LedgerKey {
-                peer_fp: peer_fp.to_string(),
-                incarnation: effect.incarnation.clone(),
-                seq: effect.seq,
-            });
+            peer_fp: peer_fp.to_string(),
+            incarnation: effect.incarnation.clone(),
+            seq: effect.seq,
+        });
     }
 
     /// True if this peer has any queued orphan releases awaiting drainage.
@@ -9853,207 +9905,216 @@ impl FedStore {
     ) -> Result<LedgerAdmitResult, StoreError> {
         let admitted_ms = now_unix_ms();
         let release_keys = self.pending_release_keys(peer_fp);
-        let result =
-            self.store.with_conn(|conn| {
-                let transaction = rusqlite::Transaction::new_unchecked(
-                    conn,
-                    rusqlite::TransactionBehavior::Immediate,
-                )?;
-                drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
+        let result = self.store.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
 
-                let exact: Option<LedgerRowState> = transaction
+            let exact: Option<LedgerRowState> = transaction
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-                )
-                .optional()?;
-                let exact_present = exact.is_some();
-                if let Some((state, kind, body, reservation, binary)) = exact {
-                    let reservation = checked_nonnegative(reservation, "reservation_bytes")?;
-                    if state == "recorded" {
-                        if reservation != 0 {
-                            return Err(counter_error(
-                                "recorded row retains a nonzero reservation_bytes value",
-                            ));
-                        }
-                        let kind = kind
-                            .ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
-                        let body = body
-                            .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
-                        return Ok(LedgerAdmitResult {
-                            decision: LedgerAdmitDecision::ReplayRecorded { kind, body, binary },
-                            committed: false,
-                        });
-                    }
-                    if state != "admitted" || kind.is_some() || body.is_some() {
-                        return Err(counter_error("malformed serving-ledger row"));
-                    }
-                }
-
-                let mut meta = query_ledger_meta(&transaction, peer_fp, &effect.incarnation)?
-                    .unwrap_or_default();
-                if meta
-                    .expired_floor_seq
-                    .is_some_and(|floor| effect.seq <= floor)
-                {
-                    return Ok(LedgerAdmitResult {
-                        decision: LedgerAdmitDecision::Expired,
-                        committed: false,
-                    });
-                }
-                if exact_present
-                    || meta
-                        .high_water_seq
-                        .is_some_and(|high_water| effect.seq <= high_water)
-                {
-                    return Ok(LedgerAdmitResult {
-                        decision: LedgerAdmitDecision::Fenced,
-                        committed: false,
-                    });
-                }
-
-                let usage = query_usage_row(&transaction, peer_fp)?;
-                if usage.is_none()
-                    && transaction.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM dedup_ledger WHERE peer_fp = ?1)",
-                        rusqlite::params![peer_fp],
-                        |row| row.get::<_, bool>(0),
-                    )?
-                {
-                    return Err(counter_error(
-                        "dedup rows exist without ledger_peer_usage row",
-                    ));
-                }
-                let usage_exists = usage.is_some();
-                let current = usage.unwrap_or_default();
-                let quota_exempt = incarnation_is_quota_exempt(
-                    &transaction,
-                    peer_fp,
-                    &effect.incarnation,
-                    current.superseded_through_generation,
-                )?;
-                if !quota_exempt {
-                    let row_count = checked_nonnegative(current.row_count, "row_count")? as u64;
-                    let reserved =
-                        checked_nonnegative(current.reserved_bytes, "reserved_bytes")? as u64;
-                    let settled =
-                        checked_nonnegative(current.settled_bytes, "settled_bytes")? as u64;
-                    let row_full = u128::from(row_count) + 1 > u128::from(max_rows_per_peer);
-                    let byte_full =
-                        u128::from(reserved) + u128::from(settled) + u128::from(reservation_bytes)
-                            > u128::from(max_bytes_per_peer);
-                    if row_full || byte_full {
-                        return Ok(LedgerAdmitResult {
-                            decision: LedgerAdmitDecision::LedgerFull {
-                                reservation_driven: byte_full,
-                            },
-                            committed: false,
-                        });
-                    }
-                }
-                if !try_acquire() {
-                    return Ok(LedgerAdmitResult {
-                        decision: LedgerAdmitDecision::Busy,
-                        committed: false,
-                    });
-                }
-
-                accrue_ledger_reachable_time(&transaction, peer_fp, reachable_delta_ms)?;
-                meta = query_ledger_meta(&transaction, peer_fp, &effect.incarnation)?
-                    .unwrap_or_default();
-                meta.high_water_seq = Some(
-                    meta.high_water_seq
-                        .map_or(effect.seq, |high| high.max(effect.seq)),
-                );
-                if let Some(watermark) = confirmed_watermark
-                    .filter(|watermark| watermark.incarnation == effect.incarnation)
-                {
-                    advance_confirmed_watermark(&mut meta, watermark);
-                }
-                let reservation_i64 = i64::try_from(reservation_bytes)
-                    .map_err(|_| counter_error("reservation_bytes does not fit sqlite INTEGER"))?;
-                transaction.execute(
-                    "INSERT INTO dedup_ledger
-                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
-                  recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes)
-                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6)",
                     rusqlite::params![
                         peer_fp,
                         effect.incarnation,
-                        sql_seq(effect.seq, "effect seq")?,
-                        sql_seq(admitted_ms, "admitted_ms")?,
-                        i64::try_from(meta.reachable_time_ms).map_err(|_| counter_error(
-                            "reachable_time_ms exceeds SQLite INTEGER"
-                        ))?,
-                        reservation_i64,
+                        sql_seq(effect.seq, "effect seq")?
                     ],
-                )?;
-                #[cfg(any(test, feature = "fault-hooks"))]
-                if self
-                    .fault_hooks
-                    .fail(FaultPoint::AfterLedgerAdmitRowBeforeCounter)
-                {
-                    return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let exact_present = exact.is_some();
+            if let Some((state, kind, body, reservation, binary)) = exact {
+                let reservation = checked_nonnegative(reservation, "reservation_bytes")?;
+                if state == "recorded" {
+                    if reservation != 0 {
+                        return Err(counter_error(
+                            "recorded row retains a nonzero reservation_bytes value",
+                        ));
+                    }
+                    let kind =
+                        kind.ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
+                    let body =
+                        body.ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
+                    return Ok(LedgerAdmitResult {
+                        decision: LedgerAdmitDecision::ReplayRecorded { kind, body, binary },
+                        committed: false,
+                    });
                 }
+                if state != "admitted" || kind.is_some() || body.is_some() {
+                    return Err(counter_error("malformed serving-ledger row"));
+                }
+            }
 
-                if !quota_exempt {
-                    let next_usage = LedgerUsageRow {
-                        row_count: checked_counter_add(current.row_count, 1, "row_count")?,
-                        reserved_bytes: checked_counter_add(
-                            current.reserved_bytes,
-                            reservation_bytes,
-                            "reserved_bytes",
-                        )?,
-                        settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
-                        superseded_through_generation: current.superseded_through_generation,
-                    };
-                    if usage_exists {
-                        update_usage_row(&transaction, peer_fp, next_usage)?;
-                    } else {
-                        transaction.execute(
-                            "INSERT INTO ledger_peer_usage
+            let mut meta =
+                query_ledger_meta(&transaction, peer_fp, &effect.incarnation)?.unwrap_or_default();
+            if meta
+                .expired_floor_seq
+                .is_some_and(|floor| effect.seq <= floor)
+            {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::Expired,
+                    committed: false,
+                });
+            }
+            if exact_present
+                || meta
+                    .high_water_seq
+                    .is_some_and(|high_water| effect.seq <= high_water)
+            {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::Fenced,
+                    committed: false,
+                });
+            }
+
+            let usage = query_usage_row(&transaction, peer_fp)?;
+            if usage.is_none()
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dedup_ledger WHERE peer_fp = ?1)",
+                    rusqlite::params![peer_fp],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(counter_error(
+                    "dedup rows exist without ledger_peer_usage row",
+                ));
+            }
+            let usage_exists = usage.is_some();
+            let current = usage.unwrap_or_default();
+            let quota_exempt = incarnation_is_quota_exempt(
+                &transaction,
+                peer_fp,
+                &effect.incarnation,
+                current.superseded_through_generation,
+            )?;
+            if !quota_exempt {
+                let row_count = checked_nonnegative(current.row_count, "row_count")? as u64;
+                let reserved =
+                    checked_nonnegative(current.reserved_bytes, "reserved_bytes")? as u64;
+                let settled = checked_nonnegative(current.settled_bytes, "settled_bytes")? as u64;
+                let row_full = u128::from(row_count) + 1 > u128::from(max_rows_per_peer);
+                let byte_full =
+                    u128::from(reserved) + u128::from(settled) + u128::from(reservation_bytes)
+                        > u128::from(max_bytes_per_peer);
+                if row_full || byte_full {
+                    return Ok(LedgerAdmitResult {
+                        decision: LedgerAdmitDecision::LedgerFull {
+                            reservation_driven: byte_full,
+                        },
+                        committed: false,
+                    });
+                }
+            }
+            if !try_acquire() {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::Busy,
+                    committed: false,
+                });
+            }
+
+            accrue_ledger_reachable_time(&transaction, peer_fp, reachable_delta_ms)?;
+            meta =
+                query_ledger_meta(&transaction, peer_fp, &effect.incarnation)?.unwrap_or_default();
+            meta.high_water_seq = Some(
+                meta.high_water_seq
+                    .map_or(effect.seq, |high| high.max(effect.seq)),
+            );
+            if let Some(watermark) =
+                confirmed_watermark.filter(|watermark| watermark.incarnation == effect.incarnation)
+            {
+                advance_confirmed_watermark(&mut meta, watermark);
+            }
+            let reservation_i64 = i64::try_from(reservation_bytes)
+                .map_err(|_| counter_error("reservation_bytes does not fit sqlite INTEGER"))?;
+            transaction.execute(
+                "INSERT INTO dedup_ledger
+                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
+                  recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes)
+                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6)",
+                rusqlite::params![
+                    peer_fp,
+                    effect.incarnation,
+                    sql_seq(effect.seq, "effect seq")?,
+                    sql_seq(admitted_ms, "admitted_ms")?,
+                    i64::try_from(meta.reachable_time_ms)
+                        .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
+                    reservation_i64,
+                ],
+            )?;
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self
+                .fault_hooks
+                .fail(FaultPoint::AfterLedgerAdmitRowBeforeCounter)
+            {
+                return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
+            }
+
+            if !quota_exempt {
+                let next_usage = LedgerUsageRow {
+                    row_count: checked_counter_add(current.row_count, 1, "row_count")?,
+                    reserved_bytes: checked_counter_add(
+                        current.reserved_bytes,
+                        reservation_bytes,
+                        "reserved_bytes",
+                    )?,
+                    settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
+                    superseded_through_generation: current.superseded_through_generation,
+                };
+                if usage_exists {
+                    update_usage_row(&transaction, peer_fp, next_usage)?;
+                } else {
+                    transaction.execute(
+                        "INSERT INTO ledger_peer_usage
                          (peer_fp, row_count, reserved_bytes, settled_bytes,
                           superseded_through_generation)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
-                            rusqlite::params![
-                                peer_fp,
-                                next_usage.row_count,
-                                next_usage.reserved_bytes,
-                                next_usage.settled_bytes,
-                                next_usage.superseded_through_generation.to_string(),
-                            ],
-                        )?;
-                    }
-                }
-                upsert_ledger_meta(&transaction, peer_fp, &effect.incarnation, &meta)?;
-                if let Some(watermark) = confirmed_watermark
-                    .filter(|watermark| watermark.incarnation != effect.incarnation)
-                {
-                    let mut watermark_meta =
-                        query_ledger_meta(&transaction, peer_fp, &watermark.incarnation)?
-                            .unwrap_or_default();
-                    if advance_confirmed_watermark(&mut watermark_meta, watermark) {
-                        upsert_ledger_meta(
-                            &transaction,
+                        rusqlite::params![
                             peer_fp,
-                            &watermark.incarnation,
-                            &watermark_meta,
-                        )?;
-                    }
+                            next_usage.row_count,
+                            next_usage.reserved_bytes,
+                            next_usage.settled_bytes,
+                            next_usage.superseded_through_generation.to_string(),
+                        ],
+                    )?;
                 }
-                #[cfg(any(test, feature = "fault-hooks"))]
-                if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
-                    return Err(fault_error(FaultPoint::BeforeLedgerCommit));
+            }
+            upsert_ledger_meta(&transaction, peer_fp, &effect.incarnation, &meta)?;
+            if let Some(watermark) =
+                confirmed_watermark.filter(|watermark| watermark.incarnation != effect.incarnation)
+            {
+                let mut watermark_meta =
+                    query_ledger_meta(&transaction, peer_fp, &watermark.incarnation)?
+                        .unwrap_or_default();
+                if advance_confirmed_watermark(&mut watermark_meta, watermark) {
+                    upsert_ledger_meta(
+                        &transaction,
+                        peer_fp,
+                        &watermark.incarnation,
+                        &watermark_meta,
+                    )?;
                 }
-                transaction.commit()?;
-                Ok(LedgerAdmitResult {
-                    decision: LedgerAdmitDecision::Admit,
-                    committed: true,
-                })
-            })?;
+            }
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
+                return Err(fault_error(FaultPoint::BeforeLedgerCommit));
+            }
+            transaction.commit()?;
+            Ok(LedgerAdmitResult {
+                decision: LedgerAdmitDecision::Admit,
+                committed: true,
+            })
+        })?;
         if result.committed {
             self.acknowledge_releases(&release_keys);
             #[cfg(test)]
@@ -10099,139 +10160,146 @@ impl FedStore {
         let recorded_ms = now_unix_ms();
         let release_keys = self.pending_release_keys(peer_fp);
         let mut state_error = None;
-        let result =
-            with_write_transaction(self, |conn| {
-                drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
-                let row: Option<LedgerRowState> = conn
+        let result = with_write_transaction(self, |conn| {
+            drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
+            let row: Option<LedgerRowState> = conn
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    rusqlite::params![
+                        peer_fp,
+                        effect.incarnation,
+                        sql_seq(effect.seq, "effect seq")?
+                    ],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()?;
-                let Some((state, stored_kind, stored_body, reservation_bytes, stored_binary)) = row
-                else {
-                    return Err(rusqlite::Error::QueryReturnedNoRows);
-                };
-                let reservation =
-                    checked_nonnegative(reservation_bytes, "reservation_bytes")? as u64;
+            let Some((state, stored_kind, stored_body, reservation_bytes, stored_binary)) = row
+            else {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            };
+            let reservation = checked_nonnegative(reservation_bytes, "reservation_bytes")? as u64;
 
-                if state == "recorded" {
-                    if reservation != 0 {
-                        return Err(counter_error(
-                            "recorded row retains a nonzero reservation_bytes value",
-                        ));
+            if state == "recorded" {
+                if reservation != 0 {
+                    return Err(counter_error(
+                        "recorded row retains a nonzero reservation_bytes value",
+                    ));
+                }
+                let stored_kind = stored_kind
+                    .ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
+                let stored_body = stored_body
+                    .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
+                if stored_kind == kind && stored_body == body && stored_binary == binary {
+                    accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+                    append_audit_rows_tx(conn, audit)?;
+                    #[cfg(any(test, feature = "fault-hooks"))]
+                    if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
+                        return Err(fault_error(FaultPoint::BeforeLedgerCommit));
                     }
-                    let stored_kind = stored_kind
-                        .ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
-                    let stored_body = stored_body
-                        .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
-                    if stored_kind == kind && stored_body == body && stored_binary == binary {
-                        accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
-                        append_audit_rows_tx(conn, audit)?;
-                        #[cfg(any(test, feature = "fault-hooks"))]
-                        if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
-                            return Err(fault_error(FaultPoint::BeforeLedgerCommit));
-                        }
-                        return Ok(if reachable_delta_ms > 0 {
-                            LedgerApplyResult::Committed
-                        } else {
-                            LedgerApplyResult::Noop
-                        });
-                    }
-                    state_error = Some(LedgerRecordError::Conflict);
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                if state != "admitted" || stored_kind.is_some() || stored_body.is_some() {
-                    return Err(counter_error("malformed admitted serving-ledger row"));
-                }
-                if reservation == 0 {
-                    state_error = Some(LedgerRecordError::UnreservedOrphan);
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                let actual = u64::try_from(body.len())
-                    .map_err(|_| counter_error("terminal body length does not fit u64"))?;
-                if actual > reservation {
-                    state_error = Some(LedgerRecordError::ReservationExceeded {
-                        reservation,
-                        actual,
+                    return Ok(if reachable_delta_ms > 0 {
+                        LedgerApplyResult::Committed
+                    } else {
+                        LedgerApplyResult::Noop
                     });
-                    return Err(rusqlite::Error::InvalidQuery);
                 }
+                state_error = Some(LedgerRecordError::Conflict);
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if state != "admitted" || stored_kind.is_some() || stored_body.is_some() {
+                return Err(counter_error("malformed admitted serving-ledger row"));
+            }
+            if reservation == 0 {
+                state_error = Some(LedgerRecordError::UnreservedOrphan);
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let actual = u64::try_from(body.len())
+                .map_err(|_| counter_error("terminal body length does not fit u64"))?;
+            if actual > reservation {
+                state_error = Some(LedgerRecordError::ReservationExceeded {
+                    reservation,
+                    actual,
+                });
+                return Err(rusqlite::Error::InvalidQuery);
+            }
 
-                let usage = query_usage_row(conn, peer_fp)?.ok_or_else(|| {
-                    counter_error("dedup row exists without ledger_peer_usage row")
-                })?;
-                let quota_exempt = incarnation_is_quota_exempt(
-                    conn,
-                    peer_fp,
-                    &effect.incarnation,
-                    usage.superseded_through_generation,
-                )?;
-                let next_usage = if quota_exempt {
-                    None
-                } else {
-                    Some(LedgerUsageRow {
-                        row_count: checked_nonnegative(usage.row_count, "row_count")?,
-                        reserved_bytes: checked_counter_sub(
-                            usage.reserved_bytes,
-                            reservation,
-                            "reserved_bytes",
-                        )?,
-                        settled_bytes: checked_counter_add(
-                            usage.settled_bytes,
-                            actual,
-                            "settled_bytes",
-                        )?,
-                        superseded_through_generation: usage.superseded_through_generation,
-                    })
-                };
+            let usage = query_usage_row(conn, peer_fp)?
+                .ok_or_else(|| counter_error("dedup row exists without ledger_peer_usage row"))?;
+            let quota_exempt = incarnation_is_quota_exempt(
+                conn,
+                peer_fp,
+                &effect.incarnation,
+                usage.superseded_through_generation,
+            )?;
+            let next_usage = if quota_exempt {
+                None
+            } else {
+                Some(LedgerUsageRow {
+                    row_count: checked_nonnegative(usage.row_count, "row_count")?,
+                    reserved_bytes: checked_counter_sub(
+                        usage.reserved_bytes,
+                        reservation,
+                        "reserved_bytes",
+                    )?,
+                    settled_bytes: checked_counter_add(
+                        usage.settled_bytes,
+                        actual,
+                        "settled_bytes",
+                    )?,
+                    superseded_through_generation: usage.superseded_through_generation,
+                })
+            };
 
-                accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
-                let meta =
-                    query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
-                let changed = conn.execute(
-                    "UPDATE dedup_ledger
+            accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+            let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
+            let changed = conn.execute(
+                "UPDATE dedup_ledger
                  SET state = 'recorded', outcome_kind = ?4, outcome_body = ?5, recorded_ms = ?6,
                      recorded_reachable_ms = ?7, reservation_bytes = 0, outcome_binary = ?9
                  WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3
                    AND state = 'admitted' AND reservation_bytes = ?8",
-                    rusqlite::params![
-                        peer_fp,
-                        effect.incarnation,
-                        sql_seq(effect.seq, "effect seq")?,
-                        kind,
-                        body,
-                        sql_seq(recorded_ms, "recorded_ms")?,
-                        i64::try_from(meta.reachable_time_ms).map_err(|_| counter_error(
-                            "reachable_time_ms exceeds SQLite INTEGER"
-                        ))?,
-                        reservation_bytes,
-                        binary,
-                    ],
-                )?;
-                if changed != 1 {
-                    return Err(counter_error("admitted row changed during ledger_record"));
-                }
-                #[cfg(any(test, feature = "fault-hooks"))]
-                if self
-                    .fault_hooks
-                    .fail(FaultPoint::AfterLedgerRecordRowBeforeCounter)
-                {
-                    return Err(fault_error(FaultPoint::AfterLedgerRecordRowBeforeCounter));
-                }
-                if let Some(next_usage) = next_usage {
-                    update_usage_row(conn, peer_fp, next_usage)?;
-                }
-                append_audit_rows_tx(conn, audit)?;
-                #[cfg(any(test, feature = "fault-hooks"))]
-                if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
-                    return Err(fault_error(FaultPoint::BeforeLedgerCommit));
-                }
-                Ok(LedgerApplyResult::Committed)
-            });
+                rusqlite::params![
+                    peer_fp,
+                    effect.incarnation,
+                    sql_seq(effect.seq, "effect seq")?,
+                    kind,
+                    body,
+                    sql_seq(recorded_ms, "recorded_ms")?,
+                    i64::try_from(meta.reachable_time_ms)
+                        .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
+                    reservation_bytes,
+                    binary,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(counter_error("admitted row changed during ledger_record"));
+            }
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self
+                .fault_hooks
+                .fail(FaultPoint::AfterLedgerRecordRowBeforeCounter)
+            {
+                return Err(fault_error(FaultPoint::AfterLedgerRecordRowBeforeCounter));
+            }
+            if let Some(next_usage) = next_usage {
+                update_usage_row(conn, peer_fp, next_usage)?;
+            }
+            append_audit_rows_tx(conn, audit)?;
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
+                return Err(fault_error(FaultPoint::BeforeLedgerCommit));
+            }
+            Ok(LedgerApplyResult::Committed)
+        });
 
         if let Some(error) = state_error {
             return Err(error);
@@ -10264,7 +10332,11 @@ impl FedStore {
                     "SELECT state, outcome_kind, outcome_body, outcome_binary
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
+                    rusqlite::params![
+                        peer_fp,
+                        effect.incarnation,
+                        sql_seq(effect.seq, "effect seq")?
+                    ],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .map(Some)
@@ -10316,7 +10388,12 @@ impl FedStore {
             let row: Option<CappedLedgerSqlRow> = conn
                 .query_row(
                     LEDGER_LOOKUP_CAPPED_SQL,
-                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?, sql_max_body],
+                    rusqlite::params![
+                        peer_fp,
+                        effect.incarnation,
+                        sql_seq(effect.seq, "effect seq")?,
+                        sql_max_body
+                    ],
                     |row| {
                         let body_type = row.get::<_, String>(2)?;
                         let body = match body_type.as_str() {
@@ -10562,7 +10639,12 @@ impl FedStore {
                        AND outcome_kind IS NULL ORDER BY seq",
                 )?;
                 let orphan_seqs = orphans.query_map(
-                    rusqlite::params![peer_fp, range.incarnation, sql_seq(start, "confirmed range start")?, sql_seq(end, "confirmed range end")?],
+                    rusqlite::params![
+                        peer_fp,
+                        range.incarnation,
+                        sql_seq(start, "confirmed range start")?,
+                        sql_seq(end, "confirmed range end")?
+                    ],
                     |row| row.get::<_, i64>(0),
                 )?;
                 for orphan in orphan_seqs {
@@ -11497,7 +11579,11 @@ fn drain_orphan_releases(
     for key in keys.iter().filter(|key| key.peer_fp == peer_fp) {
         let row: Option<(String, i64)> = select
             .query_row(
-                rusqlite::params![key.peer_fp, key.incarnation, sql_seq(key.seq, "queued orphan seq")?],
+                rusqlite::params![
+                    key.peer_fp,
+                    key.incarnation,
+                    sql_seq(key.seq, "queued orphan seq")?
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -11972,8 +12058,7 @@ fn authority_corruption(message: impl Into<String>) -> rusqlite::Error {
 /// timestamp. A value past `i64::MAX` would wrap to a negative number, which
 /// reads back as a different seq, so it is refused instead of stored.
 fn sql_seq(value: u64, name: &str) -> rusqlite::Result<i64> {
-    i64::try_from(value)
-        .map_err(|_| counter_error(&format!("{name} exceeds SQLite INTEGER")))
+    i64::try_from(value).map_err(|_| counter_error(&format!("{name} exceeds SQLite INTEGER")))
 }
 
 fn validate_authority_key(value: &str, name: &str) -> Result<(), StoreError> {
@@ -12120,10 +12205,12 @@ fn validate_authority_account_write_comparison(
         }
         AuthorityVersionComparison::NewLineage | AuthorityVersionComparison::ReplacePolicy => {
             if let Some(current) = current {
-                let expected_generation = current
-                    .generation
-                    .checked_add(1)
-                    .ok_or_else(|| domain_error(StoreDomain::Authority, "authority account generation overflow"))?;
+                let expected_generation = current.generation.checked_add(1).ok_or_else(|| {
+                    domain_error(
+                        StoreDomain::Authority,
+                        "authority account generation overflow",
+                    )
+                })?;
                 if write.generation != expected_generation {
                     return Err(authority_corruption(
                         "a changed authority payload must advance generation exactly once",
@@ -12655,10 +12742,7 @@ fn advance_authority_org_floor_tx(
     tx.execute(
         "INSERT INTO org_authority_floor (org, max_floor) VALUES (?1, ?2)
          ON CONFLICT(org) DO UPDATE SET max_floor = MAX(max_floor, excluded.max_floor)",
-        rusqlite::params![
-            org,
-            sql_seq(floor, "org_authority_floor.max_floor")?
-        ],
+        rusqlite::params![org, sql_seq(floor, "org_authority_floor.max_floor")?],
     )?;
     Ok(())
 }
@@ -12862,21 +12946,33 @@ fn write_roster_entry_conn(
     .execute(rusqlite::params![
         peer_hex,
         encode_provenance(*provenance),
-        i64::try_from(*roster_version)
-            .map_err(|_| domain_error(StoreDomain::Roster, "roster_version exceeds SQLite INTEGER"))?,
-        i64::try_from(*device_epoch)
-            .map_err(|_| domain_error(StoreDomain::Roster, "device_epoch exceeds SQLite INTEGER"))?,
+        i64::try_from(*roster_version).map_err(|_| domain_error(
+            StoreDomain::Roster,
+            "roster_version exceeds SQLite INTEGER"
+        ))?,
+        i64::try_from(*device_epoch).map_err(|_| domain_error(
+            StoreDomain::Roster,
+            "device_epoch exceeds SQLite INTEGER"
+        ))?,
         org,
         account,
         membership_epoch
             .map(i64::try_from)
             .transpose()
-            .map_err(|_| domain_error(StoreDomain::Roster, "membership_epoch exceeds SQLite INTEGER"))?,
+            .map_err(|_| domain_error(
+                StoreDomain::Roster,
+                "membership_epoch exceeds SQLite INTEGER"
+            ))?,
         grant_ref,
         session_assertion_anchor_ms
             .map(i64::try_from)
             .transpose()
-            .map_err(|_| { domain_error(StoreDomain::Roster, "session_assertion_anchor_ms exceeds SQLite INTEGER") })?,
+            .map_err(|_| {
+                domain_error(
+                    StoreDomain::Roster,
+                    "session_assertion_anchor_ms exceeds SQLite INTEGER",
+                )
+            })?,
         reenrollment_enrollment_id,
         i64::from(*resync_required),
     ])?;
@@ -13086,8 +13182,12 @@ fn checked_u64_add(value: u64, delta: u64, name: &str) -> rusqlite::Result<u64> 
 /// value past `i64::MAX` is refused; casting it would store a negative number
 /// under a hash chain that recorded the unsigned one.
 fn audit_sql_value(value: u64, name: &str) -> rusqlite::Result<i64> {
-    i64::try_from(value)
-        .map_err(|_| domain_error(StoreDomain::Audit, &format!("{name} exceeds SQLite INTEGER")))
+    i64::try_from(value).map_err(|_| {
+        domain_error(
+            StoreDomain::Audit,
+            &format!("{name} exceeds SQLite INTEGER"),
+        )
+    })
 }
 
 /// The unsigned value of an audit column read back for verification. A stored
@@ -13764,9 +13864,12 @@ fn rdv_is_tombstoned_conn(conn: &rusqlite::Connection, pubkey_hex: &str) -> rusq
     let Some(superseded_through) = row.superseded_through else {
         return Ok(true);
     };
-    let superseded_through = superseded_through
-        .parse::<u64>()
-        .map_err(|error| domain_error(StoreDomain::Supersession, &format!("supersession generation is invalid: {error}")))?;
+    let superseded_through = superseded_through.parse::<u64>().map_err(|error| {
+        domain_error(
+            StoreDomain::Supersession,
+            &format!("supersession generation is invalid: {error}"),
+        )
+    })?;
     Ok(maximum >= superseded_through)
 }
 
@@ -13880,7 +13983,10 @@ fn backfill_rdv_tombstone_summaries(store: &SqliteStore) -> Result<(), StoreErro
         rebuild_rdv_tombstone_summaries_conn(&tx)?;
         tx.execute(
             "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
-            rusqlite::params![RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
+            rusqlite::params![
+                RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER,
+                sql_seq(now_unix_ms(), "now_unix_ms")?
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -14346,7 +14452,10 @@ fn supersession_tuple_conn(
     .optional()?
     .map(|(generation, enrollment_id)| {
         let generation = generation.parse::<u64>().map_err(|error| {
-            domain_error(StoreDomain::Supersession, &format!("supersession generation is invalid: {error}"))
+            domain_error(
+                StoreDomain::Supersession,
+                &format!("supersession generation is invalid: {error}"),
+            )
         })?;
         Ok((generation, enrollment_id))
     })
@@ -14430,7 +14539,8 @@ fn reconcile_authoritative_supersession_tx(
     if reenrolled_after_tombstone
         && !durable_reenrollment_authority_matches(tx, pubkey_hex, enrollment_id, true)?
     {
-        return Err(domain_error(StoreDomain::Supersession,
+        return Err(domain_error(
+            StoreDomain::Supersession,
             "sticky re-enrollment lineage changed after trust-reset preflight",
         ));
     }
@@ -14453,7 +14563,8 @@ fn reconcile_authoritative_supersession_tx(
                 // concurrent lineage advance can change the tuple between them,
                 // so commit revalidates that every reset-requiring advance still
                 // has its matching durable Pending downgrade.
-                return Err(domain_error(StoreDomain::Supersession,
+                return Err(domain_error(
+                    StoreDomain::Supersession,
                     "authoritative supersession lineage changed after trust-reset preflight",
                 ));
             }
@@ -14461,7 +14572,10 @@ fn reconcile_authoritative_supersession_tx(
     }
     upsert_supersession_tx(tx, pubkey_hex, generation, enrollment_id, server_seq)?;
     let actual_generation = supersession_generation_conn(tx, pubkey_hex)?.ok_or_else(|| {
-        domain_error(StoreDomain::Supersession, "authoritative supersession upsert did not leave a durable watermark")
+        domain_error(
+            StoreDomain::Supersession,
+            "authoritative supersession upsert did not leave a durable watermark",
+        )
     })?;
     Ok(match history {
         ValidatedTombstoneHistory::Empty => RdvSupersessionDisposition::Clearable {
@@ -14522,17 +14636,24 @@ fn upsert_supersession_tx(
         .optional()?;
     if let Some((current_generation, current_enrollment, current_seq)) = current {
         let current_generation = current_generation.parse::<u64>().map_err(|error| {
-            domain_error(StoreDomain::Supersession, &format!("supersession generation is invalid: {error}"))
+            domain_error(
+                StoreDomain::Supersession,
+                &format!("supersession generation is invalid: {error}"),
+            )
         })?;
         let current_seq = current_seq.parse::<u64>().map_err(|error| {
-            domain_error(StoreDomain::Supersession, &format!("authoritative server_seq is invalid: {error}"))
+            domain_error(
+                StoreDomain::Supersession,
+                &format!("authoritative server_seq is invalid: {error}"),
+            )
         })?;
         if current_generation > generation {
             return Ok(false);
         }
         if current_generation == generation {
             if current_enrollment != enrollment_id {
-                return Err(domain_error(StoreDomain::Supersession,
+                return Err(domain_error(
+                    StoreDomain::Supersession,
                     "conflicting authoritative enrollment at the same supersession generation",
                 ));
             }
@@ -14816,12 +14937,18 @@ fn replace_candidate_row(
         .prepare_cached("SELECT candidate_json FROM rdv_candidates WHERE peer_pubkey_hex = ?1")?;
     let mut current_generation = None;
     for candidate in stmt.query_map([&row.peer_hex], |row| row.get::<_, String>(0))? {
-        let candidate: Candidate = serde_json::from_str(&candidate?)
-            .map_err(|error| domain_error(StoreDomain::Rendezvous, &format!("candidate deserialization: {error}")))?;
-        let generation = candidate
-            .generation
-            .parse_u64()
-            .map_err(|error| domain_error(StoreDomain::Rendezvous, &format!("candidate generation: {error}")))?;
+        let candidate: Candidate = serde_json::from_str(&candidate?).map_err(|error| {
+            domain_error(
+                StoreDomain::Rendezvous,
+                &format!("candidate deserialization: {error}"),
+            )
+        })?;
+        let generation = candidate.generation.parse_u64().map_err(|error| {
+            domain_error(
+                StoreDomain::Rendezvous,
+                &format!("candidate generation: {error}"),
+            )
+        })?;
         current_generation =
             Some(current_generation.map_or(generation, |current: u64| current.max(generation)));
     }
@@ -20814,34 +20941,20 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, expired, 100).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(
-                &path,
-                expired,
-                None,
-                None,
-                || 101
-            )
-            .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, expired, None, None, || 101)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         assert!(store.roster_entry(expired).unwrap().is_none());
         drop(store);
-        assert!(rdv_cli_pairing_ceremony(&path, expired)
-            .unwrap()
-            .is_none());
+        assert!(rdv_cli_pairing_ceremony(&path, expired).unwrap().is_none());
 
         let boundary = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, boundary, 200).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(
-                &path,
-                boundary,
-                None,
-                None,
-                || 200
-            )
-            .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, boundary, None, None, || 200)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -20851,14 +20964,8 @@ mod tests {
         let unexpired = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, unexpired, 300).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(
-                &path,
-                unexpired,
-                None,
-                None,
-                || 299
-            )
-            .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, unexpired, None, None, || 299)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -20882,14 +20989,7 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, modern, 400).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(
-                &path,
-                modern,
-                None,
-                None,
-                || 399
-            )
-            .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, modern, None, None, || 399).unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -20926,8 +21026,7 @@ mod tests {
             .unwrap();
         drop(store);
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, stale, None, None, || 499)
-                .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, stale, None, None, || 499).unwrap(),
             RdvPairingConfirmationOutcome::Stale
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -20984,9 +21083,7 @@ mod tests {
         drop(store);
 
         rdv_cli_begin_pairing_ceremony(&path, modern, 1_000).unwrap();
-        let ceremony = rdv_cli_pairing_ceremony(&path, modern)
-            .unwrap()
-            .unwrap();
+        let ceremony = rdv_cli_pairing_ceremony(&path, modern).unwrap().unwrap();
         assert_eq!(ceremony.expected_roster_version, 0);
         assert_eq!(
             ceremony.expected_enrollment_id.as_deref(),
@@ -21020,9 +21117,7 @@ mod tests {
             .unwrap();
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, moved, 1_000).unwrap();
-        let stale = rdv_cli_pairing_ceremony(&path, moved)
-            .unwrap()
-            .unwrap();
+        let stale = rdv_cli_pairing_ceremony(&path, moved).unwrap().unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         store
             .rdv_apply_authoritative_registry_row(
@@ -21048,9 +21143,7 @@ mod tests {
         let legacy = DeviceKeypair::generate().unwrap().public();
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, legacy, 1_000).unwrap();
-        let legacy_ceremony = rdv_cli_pairing_ceremony(&path, legacy)
-            .unwrap()
-            .unwrap();
+        let legacy_ceremony = rdv_cli_pairing_ceremony(&path, legacy).unwrap().unwrap();
         assert_eq!(legacy_ceremony.expected_enrollment_id, None);
         assert!(roster_cli_compare_and_grant(
             &path,
@@ -21073,9 +21166,7 @@ mod tests {
             .unwrap();
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, present, 1_000).unwrap();
-        let present_ceremony = rdv_cli_pairing_ceremony(&path, present)
-            .unwrap()
-            .unwrap();
+        let present_ceremony = rdv_cli_pairing_ceremony(&path, present).unwrap().unwrap();
         assert!(roster_cli_compare_and_grant(
             &path,
             &present.to_hex(),
@@ -21174,12 +21265,8 @@ mod tests {
             .rdv_record_supersession(peer, 7, "enrollment-a", 11)
             .unwrap();
         drop(store);
-        rdv_cli_begin_pairing_ceremony(
-            &path,
-            peer,
-            now_unix_ms().checked_add(60_000).unwrap(),
-        )
-        .unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, peer, now_unix_ms().checked_add(60_000).unwrap())
+            .unwrap();
         assert_eq!(
             rdv_cli_confirm_pairing_ceremony(&path, peer).unwrap(),
             RdvPairingConfirmationOutcome::Granted
@@ -23401,9 +23488,7 @@ mod tests {
         drop(store);
 
         rdv_cli_begin_pairing_ceremony(&path, peer, 1_000).unwrap();
-        let ceremony = rdv_cli_pairing_ceremony(&path, peer)
-            .unwrap()
-            .unwrap();
+        let ceremony = rdv_cli_pairing_ceremony(&path, peer).unwrap().unwrap();
         assert!(roster_cli_compare_and_grant(
             &path,
             &peer.to_hex(),
