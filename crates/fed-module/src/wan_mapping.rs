@@ -6,12 +6,13 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use fed_core::rdv::{is_global_unicast, PublicCandidate};
+use fed_core::time::now_ms as system_unix_ms;
 use http_body_util::{BodyExt, Full};
 use hyper::{header, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -1266,15 +1267,6 @@ pub(crate) struct PortMappingController<C, E, M> {
 
 type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-fn system_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
 impl<C, E, M> PortMappingController<C, E, M>
 where
     C: IgdPortMapper,
@@ -2053,6 +2045,7 @@ where
 }
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
     use std::{
         collections::{HashMap, VecDeque},
         sync::Mutex,

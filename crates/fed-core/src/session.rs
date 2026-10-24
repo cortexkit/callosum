@@ -1739,9 +1739,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     if plaintext_len > 0 {
                         stale_at = authenticated_at + window;
                         if let Some(timestamp) = &self.last_seen_unix_ms {
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default().as_millis() as u64;
+                            let now_ms = crate::time::now_ms();
                             timestamp.store(now_ms, Ordering::Relaxed);
                         }
                     }

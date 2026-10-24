@@ -42,6 +42,7 @@ use fed_core::frame::encode_frame;
 use fed_core::session::effect_status_header;
 
 use cortexkit_store::StoreError;
+use fed_core::time::now_ms as unix_now_ms;
 use fed_core::{
     catalog::{
         build_snapshot_with_exposure, translate_snapshot, RemoteModule, WireExecutionMode,
@@ -160,8 +161,8 @@ use crate::store::FaultPoint;
 use crate::store::LedgerAnswer;
 
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
-const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
-const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(60);
+const DIAL_BACKOFF_INITIAL: Duration = crate::backoff::PEER_DIAL.initial;
+const DIAL_BACKOFF_CAP: Duration = crate::backoff::PEER_DIAL.cap;
 const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
 /// A provider generation gets five seconds to finish requests accepted before a
 /// catalog reclassification freezes it. Expiry requests cooperative force-cancel;
@@ -175,8 +176,8 @@ const PROVIDER_RECONCILE_RETRY_INITIAL: Duration = Duration::from_millis(250);
 const PROVIDER_RECONCILE_RETRY_ATTEMPTS: usize = 3;
 const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
-const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = Duration::from_secs(1);
-const EXPOSURE_RECOVERY_RETRY_CAP: Duration = Duration::from_secs(60);
+const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = crate::backoff::EXPOSURE_RECOVERY.initial;
+const EXPOSURE_RECOVERY_RETRY_CAP: Duration = crate::backoff::EXPOSURE_RECOVERY.cap;
 const EXPOSURE_RECOVERY_IDLE_POLL: Duration = Duration::from_secs(30);
 const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
 const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
@@ -3524,13 +3525,6 @@ impl Drop for CatalogReservation {
             modules.remove(&self.peer_fp);
         }
     }
-}
-
-fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Persist grant receipt before routing it to the dial worker.
@@ -7338,7 +7332,7 @@ impl RendezvousRuntime {
                     backoff = EXPOSURE_RECOVERY_RETRY_INITIAL;
                     EXPOSURE_RECOVERY_IDLE_POLL
                 } else {
-                    let delay = backoff.mul_f64(0.8 + rand_f64() * 0.4);
+                    let delay = crate::backoff::EXPOSURE_RECOVERY.delay(backoff);
                     backoff = (backoff * 2).min(EXPOSURE_RECOVERY_RETRY_CAP);
                     delay
                 };
@@ -15007,8 +15001,7 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
-        let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
-        let wait = self.backoff.mul_f64(jitter);
+        let wait = crate::backoff::PEER_DIAL.delay(self.backoff);
         self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
         let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
         tokio::select! {
@@ -16854,8 +16847,7 @@ impl ConnectionManager {
     }
 
     async fn sleep_after_failed_dial(&mut self) -> Option<RawConnection> {
-        let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
-        let wait = self.backoff.mul_f64(jitter);
+        let wait = crate::backoff::PEER_DIAL.delay(self.backoff);
         self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -21649,11 +21641,6 @@ fn hostname() -> String {
         .map(|h| h.to_string_lossy().into_owned())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "unknown-device".to_string())
-}
-
-fn rand_f64() -> f64 {
-    use rand::Rng;
-    rand::rng().random()
 }
 
 #[cfg(test)]

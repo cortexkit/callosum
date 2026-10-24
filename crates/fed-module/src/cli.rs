@@ -18,6 +18,7 @@ use fed_core::rdv::{
     parse_challenge_body, parse_enrollment_response, prove_enroll_context, AccountSigningKeyPin,
     ChallengeBody, EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
 };
+use fed_core::time::now_ms as unix_now_ms;
 use reqwest::{blocking::Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -1997,24 +1998,8 @@ pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
         }
     }
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "profile.json".to_string());
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let temp_path = parent.join(format!(".{file_name}.ck-callosum-{stamp}.tmp"));
+    use fed_core::atomic_file::{AtomicFile, FileMode};
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let permissions = match fs::metadata(path) {
         Ok(metadata) => Some(metadata.permissions()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -2025,41 +2010,27 @@ pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
             ))
         }
     };
-    let mut file = options.open(&temp_path).map_err(|e| {
+    let mode = permissions.map_or(FileMode::OwnerOnly, FileMode::Preserve);
+    let mut staged = AtomicFile::new(path, mode).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
-            format!("could not create temp file '{}': {e}", temp_path.display()),
+            format!("could not create temp file for '{}': {e}", path.display()),
         )
     })?;
-    if let Err(e) = file.write_all(contents).and_then(|_| {
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        file.sync_all()
-    }) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(CliError::new(
+    let temp_path = staged.temporary_path().to_owned();
+    staged.write_all(contents).map_err(|e| {
+        CliError::new(
             EXIT_FAILURE,
             format!("could not write temp file '{}': {e}", temp_path.display()),
-        ));
-    }
-    fs::rename(&temp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&temp_path);
+        )
+    })?;
+    staged.publish(false).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!(
                 "could not atomically replace '{}' with '{}': {e}",
                 path.display(),
                 temp_path.display()
-            ),
-        )
-    })?;
-    sync_parent_directory(path).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not sync parent directory for '{}': {e}",
-                path.display()
             ),
         )
     })?;
@@ -2277,13 +2248,6 @@ fn device_name_from_os_lookup(os_name: Option<String>) -> Result<String, CliErro
 
 fn default_enroll_platform() -> String {
     std::env::consts::OS.to_string()
-}
-
-fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn parse_dev_operator_secret(raw: Option<String>) -> Result<Option<String>, CliError> {

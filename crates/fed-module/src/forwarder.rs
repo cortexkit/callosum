@@ -24,6 +24,7 @@ use std::{
 #[cfg(test)]
 use std::time::Instant;
 
+use fed_core::time::now_ms as now_unix_ms;
 use fed_core::{
     catalog::{WireExecutionMode, WireOpKind},
     frame::{CallSurface, EffectRef},
@@ -3681,13 +3682,6 @@ impl LedgeredAudit<'_> {
             }
         }
     }
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// The §8.3 canonicalization: strict-parse the body, extract the checked

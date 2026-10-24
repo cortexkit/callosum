@@ -1,0 +1,123 @@
+//! Same-directory, crash-safe publication for small persistent files.
+
+use std::{
+    fs::{self, File, OpenOptions, Permissions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+/// The published mode. Staging starts owner-only while contents are written.
+pub enum FileMode {
+    OwnerOnly,
+    Preserve(Permissions),
+}
+
+/// A uniquely named temporary file, removed on failure or abandonment.
+/// Callers retain their own writer locks and replacement-identity checks.
+pub struct AtomicFile {
+    destination: PathBuf,
+    temporary: PathBuf,
+    file: Option<File>,
+    permissions: Option<Permissions>,
+}
+
+impl AtomicFile {
+    pub fn new(destination: &Path, mode: FileMode) -> io::Result<Self> {
+        refuse_symlink(destination)?;
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = destination.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name")
+        })?;
+        let temporary = parent.join(format!(
+            ".{}.tmp-{}-{:016x}",
+            name.to_string_lossy(),
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&temporary)?;
+        let mut staged = Self {
+            destination: destination.to_owned(),
+            temporary,
+            file: Some(file),
+            permissions: None,
+        };
+        match mode {
+            FileMode::OwnerOnly => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    staged
+                        .file
+                        .as_ref()
+                        .unwrap()
+                        .set_permissions(Permissions::from_mode(0o600))?;
+                }
+                #[cfg(windows)]
+                cortexkit_lease::protect_file(&staged.temporary).map_err(io::Error::other)?;
+            }
+            FileMode::Preserve(permissions) => {
+                staged.permissions = Some(permissions);
+            }
+        }
+        Ok(staged)
+    }
+
+    /// The staging path lets a caller apply additional protection before writing.
+    pub fn temporary_path(&self) -> &Path {
+        &self.temporary
+    }
+
+    pub fn write_all(&mut self, contents: &[u8]) -> io::Result<()> {
+        self.file.as_mut().unwrap().write_all(contents)
+    }
+
+    /// Sync contents before publication, then sync the directory. Exclusive
+    /// publication uses a hard link so a concurrent creator cannot be overwritten.
+    pub fn publish(mut self, no_replace: bool) -> io::Result<()> {
+        if let Some(permissions) = self.permissions.take() {
+            self.file.as_ref().unwrap().set_permissions(permissions)?;
+        }
+        self.file.as_ref().unwrap().sync_all()?;
+        drop(self.file.take());
+        refuse_symlink(&self.destination)?;
+        if no_replace {
+            fs::hard_link(&self.temporary, &self.destination)?;
+            fs::remove_file(&self.temporary)?;
+        } else {
+            fs::rename(&self.temporary, &self.destination)?;
+        }
+        crate::identity::sync_parent_directory(&self.destination)
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.temporary);
+    }
+}
+
+fn refuse_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to replace a symbolic link",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests;

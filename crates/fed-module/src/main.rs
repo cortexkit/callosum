@@ -632,13 +632,7 @@ async fn run_module() -> Result<Stop, String> {
         .as_ref()
         .map(|config| config.device_token_path.clone());
     tokio::task::spawn_blocking(move || {
-        qr_store.qr_select_credential(
-            qr_credential_path.as_deref(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        )
+        qr_store.qr_select_credential(qr_credential_path.as_deref(), fed_core::time::now_ms())
     })
     .await
     .map_err(|e| e.to_string())?

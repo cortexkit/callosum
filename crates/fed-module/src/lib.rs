@@ -26,6 +26,7 @@ pub const PAIRED_DEVICES_READ_OPERATION: &str = "callosum.paired_devices_read";
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
 pub mod admission;
+mod backoff;
 pub mod blocking;
 pub mod cli;
 pub mod devices_read;

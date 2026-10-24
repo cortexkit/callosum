@@ -155,10 +155,7 @@ pub(crate) trait RenewalClock: Send + Sync {
 struct WallClock;
 impl RenewalClock for WallClock {
     fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0)
+        fed_core::time::now_ms()
     }
 }
 

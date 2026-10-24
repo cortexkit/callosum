@@ -1,9 +1,10 @@
 //! Bounded, process-wide accounting for completed pure reads.
 
 use super::{AuditEvent, FedStore};
+use fed_core::time::now_ms;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 const MINUTE_MS: u64 = 60_000;
@@ -128,13 +129,6 @@ impl Accumulator {
         });
         rows
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 async fn append(store: &Weak<FedStore>, rows: Vec<AuditEvent>) {

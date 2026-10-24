@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::roster::{DeviceClass, LocalTrust, OrgMembership, Provenance, RosterEntry};
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
+use fed_core::time::now_ms as now_unix_ms;
 use fed_core::{
     authority_digest::{
         digest_authority_payload, digest_authority_payload_from_exposure_hash, digest_exposure_set,
@@ -2269,24 +2270,12 @@ pub fn ensure_engram_catalog(store_dir: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let temp = store_dir.join(format!(".{ENGRAM_CATALOG}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        std::io::Write::write_all(&mut file, ENGRAM_CATALOG_BYTES.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temp, &path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result.map(|()| true)
+    use fed_core::atomic_file::{AtomicFile, FileMode};
+
+    let mut staged = AtomicFile::new(&path, FileMode::OwnerOnly)?;
+    staged.write_all(ENGRAM_CATALOG_BYTES.as_bytes())?;
+    staged.publish(false)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -14957,13 +14946,6 @@ fn resolve_stored_body_digest(
         rusqlite::params![effect.incarnation, effect.seq as i64, digest.as_slice(),],
     )?;
     Ok(Some(digest))
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 const GENESIS_HASH: &str = "fed-audit-genesis";

@@ -14,8 +14,9 @@ use std::{
 };
 
 use fed_core::rdv::message::{CandidateKind, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
+use fed_core::time::now_ms as unix_now_ms;
 use fed_core::{
-    identity::{sync_parent_directory, PublicKey},
+    identity::PublicKey,
     rdv::{
         canonical_json, is_global_unicast, parse_epoch_push_jws, parse_server_message,
         parse_signed_payload_value_tolerating_oversized_snapshot_rows, prove_hello_context,
@@ -86,8 +87,8 @@ const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 // then give its Pong one 10-second scheduler tick to arrive before reconnecting.
 const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(30);
 const CONTROL_PONG_STALENESS: Duration = Duration::from_secs(10);
-const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
-const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
+const CONTROL_BACKOFF_INITIAL: Duration = crate::backoff::CONTROL_RECONNECT.initial;
+const CONTROL_BACKOFF_CAP: Duration = crate::backoff::CONTROL_RECONNECT.cap;
 /// A session that stayed up this long was healthy, however it ended, so the
 /// reconnect after it starts again from `CONTROL_BACKOFF_INITIAL`. Two daemons
 /// sharing one device key evict each other (close 4002) as soon as the other
@@ -1056,8 +1057,7 @@ fn spawn_control_client_with_renewal(
                     }
                 }
 
-                let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
-                let wait = backoff.mul_f64(jitter);
+                let wait = crate::backoff::CONTROL_RECONNECT.delay(backoff);
                 backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
                 tokio::select! {
                     () = sleep(wait) => {}
@@ -2622,10 +2622,7 @@ where
     // healthy phone looks like, so the stale row was unfalsifiable and four
     // hypotheses died against it before anyone doubted the premise.
     let last_seen = row.last_seen_ms.as_str().parse::<u64>().ok();
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = unix_now_ms();
     // A row whose ONLY candidate is the service-minted relay marker is
     // dial-only BY CONSTRUCTION: the service mints that marker itself, so the
     // device contributed nothing, and there is no publication that could have
@@ -4366,13 +4363,6 @@ where
     write_control_message(ws, Message::Text(text.into())).await
 }
 
-fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
     match message {
         Message::Text(text) => Ok(text.to_string().into_bytes()),
@@ -4613,6 +4603,10 @@ fn write_credential_locked(path: &Path, credential: &RendezvousCredential) -> Re
     write_credential_locked_with(path, credential, protect_credential_file)
 }
 
+#[cfg(test)]
+#[path = "rdv_control_shared_helpers_tests.rs"]
+mod shared_helpers_tests;
+
 fn write_credential_locked_with(
     path: &Path,
     credential: &RendezvousCredential,
@@ -4626,69 +4620,24 @@ fn write_credential_locked_with(
                 .map_err(|e| format!("could not create '{}': {e}", parent.display()))?;
         }
     }
-    // Unique per attempt, and refused if it somehow already exists: two writers
-    // sharing one temp path would both truncate it, interleave their bytes, and
-    // both rename it over the credential. The rename stays atomic, so what gets
-    // published atomically is a blend of two files. `create_new` makes the
-    // collision loud rather than silent, and the pid+random name means it does
-    // not fire on a stale temp left by a crashed process.
-    //
-    let temp = path.with_extension(format!(
-        "tmp-fed-rdv-{}-{}",
-        std::process::id(),
-        rand::rng().random::<u64>()
-    ));
-    // Removes the temporary file if anything fails before the rename. Once
-    // secret bytes are written it holds the full bearer token, so it must not
-    // be left behind next to the credential. Armed only after this call has
-    // created the file, so a name collision never deletes another writer's
-    // file.
-    struct RemoveUnpublishedTemp<'a>(Option<&'a Path>);
-    impl Drop for RemoveUnpublishedTemp<'_> {
-        fn drop(&mut self) {
-            if let Some(temp) = self.0 {
-                let _ = fs::remove_file(temp);
-            }
-        }
-    }
-    let mut unpublished = RemoveUnpublishedTemp(None);
-    {
-        let mut options = fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        use std::io::Write as _;
-        let mut file = options
-            .open(&temp)
-            .map_err(|e| format!("could not create '{}': {e}", temp.display()))?;
-        unpublished.0 = Some(&temp);
-        protect(&temp)?;
-        file.write_all(&rendered)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("could not write '{}': {e}", temp.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("could not chmod '{}': {e}", temp.display()))?;
-    }
-    fs::rename(&temp, path).map_err(|e| {
+    use fed_core::atomic_file::{AtomicFile, FileMode};
+
+    let mut staged = AtomicFile::new(path, FileMode::OwnerOnly).map_err(|e| {
+        format!(
+            "could not create temporary credential for '{}': {e}",
+            path.display()
+        )
+    })?;
+    let temp = staged.temporary_path().to_owned();
+    protect(&temp)?;
+    staged
+        .write_all(&rendered)
+        .map_err(|e| format!("could not write '{}': {e}", temp.display()))?;
+    staged.publish(false).map_err(|e| {
         format!(
             "could not replace '{}' with '{}': {e}",
             path.display(),
             temp.display()
-        )
-    })?;
-    // The temporary name no longer exists; nothing is left to remove.
-    unpublished.0 = None;
-    sync_parent_directory(path).map_err(|e| {
-        format!(
-            "could not sync parent directory for '{}': {e}",
-            path.display()
         )
     })
 }
@@ -4759,10 +4708,6 @@ fn mint_offer_nonce() -> String {
     let mut bytes = [0u8; 16];
     rand::rng().fill(&mut bytes);
     hex::encode(bytes)
-}
-
-fn rand_f64() -> f64 {
-    rand::rng().random()
 }
 
 fn lower_pubkey_initiates(local: PublicKey, peer: PublicKey) -> bool {

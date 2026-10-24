@@ -3,7 +3,7 @@
 use std::{
     error::Error,
     fmt, fs,
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind},
     path::Path,
 };
 
@@ -11,6 +11,8 @@ use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::random;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::io::Write;
 
 /// Bytes in an X25519 public or private key.
 pub const KEY_LEN: usize = 32;
@@ -621,6 +623,7 @@ fn protect_key_file(path: &Path) -> Result<(), IdentityError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<(), IdentityError> {
     let contents = serde_json::to_string_pretty(key_file).expect("key file struct serializes");
     let mut opts = fs::OpenOptions::new();
@@ -718,45 +721,31 @@ fn atomic_write_key_file<T: serde::Serialize>(
     key_file: &T,
     no_replace: bool,
 ) -> Result<(), IdentityError> {
-    let parent = path.parent().ok_or_else(|| {
-        IdentityError::KeyFileIo(format!("'{}' has no parent directory", path.display()))
-    })?;
-    let file_name = path.file_name().ok_or_else(|| {
-        IdentityError::KeyFileIo(format!("'{}' has no file name", path.display()))
-    })?;
-    let temp_path = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        random::<u64>()
-    ));
-    write_new_key_file(&temp_path, key_file)?;
+    use crate::atomic_file::{AtomicFile, FileMode};
+
+    let io_error = |error: io::Error| {
+        if no_replace
+            && (error.kind() == ErrorKind::AlreadyExists
+                || (error.kind() == ErrorKind::InvalidInput
+                    && fs::symlink_metadata(path)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink())))
+        {
+            IdentityError::KeyFileExists
+        } else {
+            IdentityError::KeyFileIo(error.to_string())
+        }
+    };
+    let contents = serde_json::to_string_pretty(key_file).expect("key file struct serializes");
+    let mut staged = AtomicFile::new(path, FileMode::OwnerOnly).map_err(io_error)?;
+    protect_key_file(staged.temporary_path())?;
+    staged.write_all(contents.as_bytes()).map_err(io_error)?;
     #[cfg(test)]
     KEY_PUBLICATION_BARRIER.with(|hook| {
         if let Some(barrier) = hook.borrow().as_ref() {
             barrier.wait();
         }
     });
-    let publication = if no_replace {
-        // A same-directory hard link publishes the synced inode only if the
-        // destination is absent; rename would overwrite a concurrent winner.
-        fs::hard_link(&temp_path, path)
-    } else {
-        fs::rename(&temp_path, path)
-    };
-    let cleanup = fs::remove_file(&temp_path);
-    publication.map_err(|e| {
-        if no_replace && e.kind() == ErrorKind::AlreadyExists {
-            IdentityError::KeyFileExists
-        } else {
-            IdentityError::KeyFileIo(e.to_string())
-        }
-    })?;
-    if no_replace {
-        cleanup.map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-    }
-    sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-    Ok(())
+    staged.publish(no_replace).map_err(io_error)
 }
 
 #[cfg(test)]

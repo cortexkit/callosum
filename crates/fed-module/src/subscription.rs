@@ -48,9 +48,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as StdMutex, MutexGuard, Weak,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+use fed_core::time::now_ms as now_unix_ms;
 use fed_core::{
     catalog::WireConcurrency,
     frame::FedHeader,
@@ -195,14 +196,6 @@ pub(crate) fn module_request(op: &str, body: &[u8]) -> Option<Vec<u8>> {
     request.push(b'}');
     fed_core::strict_json::parse(&request).ok()?;
     Some(request)
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 /// The peer's open-rate bucket. It runs on tokio's clock so paused-time tests

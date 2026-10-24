@@ -1,11 +1,8 @@
 //! Client-side relay data-plane helpers for rdv-wire relay pipes.
 
-use std::{
-    fmt,
-    net::IpAddr,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
@@ -60,10 +57,7 @@ pub struct RelayGrantReceipt {
 
 impl RelayGrantReceipt {
     pub fn now() -> Self {
-        let local_received_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0);
+        let local_received_at_ms = fed_core::time::now_ms();
         Self {
             local_received_at_ms,
             received_at: Instant::now(),
@@ -605,10 +599,7 @@ impl RelayStageStamps {
         let Some((store, row_id)) = &self.target else {
             return;
         };
-        let local_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0);
+        let local_at_ms = fed_core::time::now_ms();
         let store = Arc::clone(store);
         let row_id = *row_id;
         let pipe_id = self.pipe_id.clone();

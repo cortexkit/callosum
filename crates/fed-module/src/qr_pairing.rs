@@ -20,6 +20,7 @@ use tokio::{
 };
 
 use crate::store::{FedStore, QrWindow, QR_FAILED_TRIAL_CAP, QR_PENDING_MS};
+pub(crate) use fed_core::time::now_ms;
 
 #[derive(Default)]
 pub(crate) struct TrialLimits {
@@ -145,13 +146,6 @@ impl From<&str> for AcceptError {
     fn from(value: &str) -> Self {
         Self::Other(value.into())
     }
-}
-
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 async fn blocking<T: Send + 'static>(

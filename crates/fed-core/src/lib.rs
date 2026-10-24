@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atomic_file;
 pub mod authority_digest;
 pub mod catalog;
 pub mod frame;
@@ -20,4 +21,5 @@ pub mod rdv;
 pub mod session;
 pub mod share;
 pub mod strict_json;
+pub mod time;
 pub mod transport;
