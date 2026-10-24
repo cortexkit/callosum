@@ -18,7 +18,7 @@ fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Stri
         .flatten();
     match path {
         Some(path) => credential_binding(Path::new(&path))
-            .map_err(|error| sql_error(StoreError::Backend(error))),
+            .map_err(|error| sql_error(QrPairingError::new(error))),
         None => Ok(None),
     }
 }
@@ -267,12 +267,53 @@ pub struct QrClaimOutcome {
     pub device_name: Option<String>,
 }
 
-fn db<T>(value: rusqlite::Result<T>) -> Result<T, StoreError> {
-    value.map_err(|error| StoreError::Backend(format!("QR pairing: {error}")))
+/// A QR pairing failure in the pairer's own words, carrying a guidance line
+/// for the operator when one helps. It converts to the store's error with the
+/// pairing domain attached, so a caller can recognise it as a refusal rather
+/// than a storage failure without reading the text.
+#[derive(Debug)]
+struct QrPairingError {
+    message: String,
+    guidance: Option<&'static str>,
 }
 
-fn sql_error(error: StoreError) -> rusqlite::Error {
-    rusqlite::Error::InvalidParameterName(error.to_string())
+impl QrPairingError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            guidance: None,
+        }
+    }
+
+    fn with_guidance(message: impl Into<String>, guidance: &'static str) -> Self {
+        Self {
+            message: message.into(),
+            guidance: Some(guidance),
+        }
+    }
+}
+
+impl fmt::Display for QrPairingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)?;
+        if let Some(guidance) = self.guidance {
+            write!(f, "; {guidance}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Wrap a rusqlite failure from a QR statement as the pairing domain.
+fn db<T>(value: rusqlite::Result<T>) -> Result<T, StoreError> {
+    value.map_err(|error| StoreError::Backend(format!("{}: {error}", StoreDomain::Pairing.label())))
+}
+
+/// Carry a [`QrPairingError`] through a `rusqlite::Result` block.
+fn sql_error(error: QrPairingError) -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(format!(
+        "{}: {error}",
+        StoreDomain::Pairing.label()
+    ))
 }
 
 fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Option<QrWindow>> {
@@ -351,6 +392,7 @@ fn live_device(
         |row| row.get(0),
     )
     .optional()
+    .map_err(|error| sql_error(QrPairingError::new(format!("read QR account device: {error}"))))
 }
 
 fn audit(
@@ -489,7 +531,10 @@ pub fn qr_cli_open(
         select_credential(&tx, Some(credential_path), now)?;
         if !bound(&tx)? {
             tx.commit()?;
-            return Err(rusqlite::Error::InvalidParameterName("QR pairing needs the account's signed device list; enroll and let the daemon sync, or use ck callosum pair with the typed code".into()));
+            return Err(sql_error(QrPairingError::with_guidance(
+                "QR pairing needs the account's signed device list",
+                "enroll and let the daemon sync, or use ck callosum pair with the typed code",
+            )));
         }
         expire(&tx, now, true)?;
         tx.execute("INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state) VALUES (?1, ?2, ?3, ?4, ?5, 'open')", rusqlite::params![psk.as_slice(), class, group, now, now + QR_WINDOW_MS])?;
@@ -628,7 +673,7 @@ pub fn qr_cli_confirm(
             version,
             None,
         )
-        .map_err(sql_error)?;
+        .map_err(|error| sql_error(QrPairingError::new(error.to_string())))?;
         if granted {
             tx.execute(
                 "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",

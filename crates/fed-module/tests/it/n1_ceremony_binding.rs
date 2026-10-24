@@ -73,12 +73,11 @@ fn migrated_store(directory: &Path) -> PathBuf {
 }
 
 fn open_window(store: &Path, key: PublicKey, id: Option<&MachineId>) {
-    rdv_cli_begin_pairing_ceremony_for_machine(store, &key.to_hex(), now_ms() + 600_000, id)
-        .unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(store, key, now_ms() + 600_000, id).unwrap();
 }
 
 fn confirm(store: &Path, key: PublicKey, id: Option<&MachineId>) -> RdvPairingConfirmationOutcome {
-    rdv_cli_confirm_pairing_ceremony_for_machine(store, &key.to_hex(), id).unwrap()
+    rdv_cli_confirm_pairing_ceremony_for_machine(store, key, id).unwrap()
 }
 
 /// Open a window and confirm it, as a matching code comparison does.
@@ -439,7 +438,7 @@ fn t5_ceremony_refuses_an_id_bound_to_another_row_naming_both_fingerprints() {
     let next_before = sequence_next(&store);
 
     open_window(&store, claimant, Some(&id));
-    let error = rdv_cli_confirm_pairing_ceremony_for_machine(&store, &claimant.to_hex(), Some(&id))
+    let error = rdv_cli_confirm_pairing_ceremony_for_machine(&store, claimant, Some(&id))
         .unwrap_err()
         .to_string();
 
@@ -455,9 +454,7 @@ fn t5_ceremony_refuses_an_id_bound_to_another_row_naming_both_fingerprints() {
     assert_eq!(binding(&store, claimant), None);
     assert_eq!(binding(&store, holder), Some((Some(ID_X.to_string()), 1)));
     assert_eq!(sequence_next(&store), next_before);
-    assert!(rdv_cli_pairing_ceremony(&store, &claimant.to_hex())
-        .unwrap()
-        .is_some());
+    assert!(rdv_cli_pairing_ceremony(&store, claimant).unwrap().is_some());
 
     // Positive control: once the stale row is retired, the same ceremony
     // succeeds. (Retire refuses a key still in the profile; this store has
@@ -514,7 +511,7 @@ fn t5_a_pending_row_holding_the_id_also_conflicts() {
     open_window(&store, claimant, Some(&machine_id(ID_X)));
     let error = rdv_cli_confirm_pairing_ceremony_for_machine(
         &store,
-        &claimant.to_hex(),
+        claimant,
         Some(&machine_id(ID_X)),
     )
     .unwrap_err()
@@ -565,10 +562,10 @@ fn t5_ceremony_refuses_a_roster_without_the_column_and_names_the_migration() {
     let key = new_key();
 
     for error in [
-        rdv_cli_begin_pairing_ceremony_for_machine(&store, &key.to_hex(), now_ms() + 600_000, None)
+        rdv_cli_begin_pairing_ceremony_for_machine(&store, key, now_ms() + 600_000, None)
             .unwrap_err()
             .to_string(),
-        rdv_cli_confirm_pairing_ceremony_for_machine(&store, &key.to_hex(), None)
+        rdv_cli_confirm_pairing_ceremony_for_machine(&store, key, None)
             .unwrap_err()
             .to_string(),
     ] {
@@ -599,37 +596,37 @@ fn cli_store_writes(store: &Path, key: PublicKey) -> Vec<(&'static str, String)>
     vec![
         (
             "begin v1",
-            text(rdv_cli_begin_pairing_ceremony(store, &hex, expiry).map(|()| String::new())),
+            text(rdv_cli_begin_pairing_ceremony(store, key, expiry).map(|()| String::new())),
         ),
         (
             "begin with machine id",
             text(
-                rdv_cli_begin_pairing_ceremony_for_machine(store, &hex, expiry, Some(&id))
+                rdv_cli_begin_pairing_ceremony_for_machine(store, key, expiry, Some(&id))
                     .map(|()| String::new()),
             ),
         ),
         (
             "confirm v1",
-            text(rdv_cli_confirm_pairing_ceremony(store, &hex).map(|o| format!("{o:?}"))),
+            text(rdv_cli_confirm_pairing_ceremony(store, key).map(|o| format!("{o:?}"))),
         ),
         (
             "confirm with machine id",
             text(
-                rdv_cli_confirm_pairing_ceremony_for_machine(store, &hex, Some(&id))
+                rdv_cli_confirm_pairing_ceremony_for_machine(store, key, Some(&id))
                     .map(|o| format!("{o:?}")),
             ),
         ),
         (
             "read the pinned ceremony",
-            text(rdv_cli_pairing_ceremony(store, &hex).map(|c| format!("{c:?}"))),
+            text(rdv_cli_pairing_ceremony(store, key).map(|c| format!("{c:?}"))),
         ),
         (
             "delete the window",
-            text(rdv_cli_delete_pairing_window(store, &hex).map(|()| String::new())),
+            text(rdv_cli_delete_pairing_window(store, key).map(|()| String::new())),
         ),
         (
             "open a window",
-            text(rdv_cli_upsert_pairing_window(store, &hex, expiry).map(|()| String::new())),
+            text(rdv_cli_upsert_pairing_window(store, key, expiry).map(|()| String::new())),
         ),
         (
             "roster retire",
@@ -983,8 +980,10 @@ fn pair_args<'a>(local: &'a Machine, extra: &[&'a str]) -> Vec<&'a str> {
     let peer_hex = profile["peers"][0]["public_key_hex"].as_str().unwrap();
     let v2 = extra.contains(&"--peer-machine-id")
         || (extra.contains(&"--confirm-code")
-            && rdv_cli_pairing_ceremony(&local.store, peer_hex)
-                .unwrap()
+            && PublicKey::from_hex(peer_hex)
+                .ok()
+                .and_then(|peer| rdv_cli_pairing_ceremony(&local.store, peer).ok())
+                .flatten()
                 .is_some_and(|ceremony| ceremony.expected_machine_id.is_some()));
     if !v2 {
         args.extend_from_slice(&["--class", "sim"]);
@@ -1053,7 +1052,7 @@ fn t3_cli_pair_refuses_a_peer_id_when_this_machine_has_none() {
         )),
         "{stderr}"
     );
-    assert!(rdv_cli_pairing_ceremony(&a.store, &b.public_key.to_hex())
+    assert!(rdv_cli_pairing_ceremony(&a.store, b.public_key)
         .unwrap()
         .is_none());
 }

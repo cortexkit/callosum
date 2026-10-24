@@ -333,7 +333,7 @@ pub(super) fn add_pending_with_marker(
 }
 
 fn open_window(store: &Path, key: PublicKey) -> Result<(), CliError> {
-    rdv_cli_begin_pairing_ceremony_for_machine(store, &key.to_hex(), unix_now_ms() + 600_000, None)
+    rdv_cli_begin_pairing_ceremony_for_machine(store, key, unix_now_ms() + 600_000, None)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("pair window open failed: {error}")))
 }
 
@@ -360,7 +360,7 @@ fn cancel_owned_pending(
         })
         .find(|key| key.fingerprint() == fingerprint);
     if let Some(key) = key {
-        rdv_cli_delete_pairing_window(store, &key.to_hex()).map_err(|error| {
+        rdv_cli_delete_pairing_window(store, key).map_err(|error| {
             CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {error}"))
         })?;
         remove_pending(path, loaded, key)?;
@@ -399,10 +399,10 @@ fn confirm_pending(
             ));
         }
         check_code(typed, &code_for(loaded, device.public_key), writer)?;
-        confirm_pairing_ceremony(store, &device.public_key.to_hex(), None, &class)
+        confirm_pairing_ceremony(store, device.public_key, None, &class)
     })();
     if let Err(error) = result {
-        rdv_cli_delete_pairing_window(store, &device.public_key.to_hex()).map_err(|error| {
+        rdv_cli_delete_pairing_window(store, device.public_key).map_err(|error| {
             CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {error}"))
         })?;
         remove_pending(path, loaded, device.public_key)?;
@@ -544,7 +544,7 @@ mod tests {
                 .is_empty());
             assert!(self.store().roster_entry(self.phone).unwrap().is_none());
             assert!(
-                rdv_cli_pairing_ceremony(&self.store_path, &self.phone.to_hex())
+                rdv_cli_pairing_ceremony(&self.store_path, self.phone)
                     .unwrap()
                     .is_none()
             );
@@ -593,7 +593,7 @@ mod tests {
             roster.reenrollment_enrollment_id.as_deref(),
             Some("enrollment")
         );
-        assert!(rdv_cli_pairing_ceremony(&f.store_path, &f.phone.to_hex())
+        assert!(rdv_cli_pairing_ceremony(&f.store_path, f.phone)
             .unwrap()
             .is_none());
         #[cfg(unix)]

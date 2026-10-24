@@ -1464,7 +1464,7 @@ fn upsert_registry_platform_tx(
             "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms)
              VALUES (?1, '', ?2)
              ON CONFLICT(peer_pubkey_hex) DO NOTHING",
-            rusqlite::params![peer.to_hex(), now_unix_ms() as i64],
+            rusqlite::params![peer.to_hex(), sql_seq(now_unix_ms(), "now_unix_ms")?],
         )?;
         return Ok(());
     }
@@ -1473,7 +1473,7 @@ fn upsert_registry_platform_tx(
          VALUES (?1, ?2, ?3)
          ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
              platform = excluded.platform, updated_ms = excluded.updated_ms",
-        rusqlite::params![peer.to_hex(), platform, now_unix_ms() as i64],
+        rusqlite::params![peer.to_hex(), platform, sql_seq(now_unix_ms(), "now_unix_ms")?],
     )?;
     Ok(())
 }
@@ -2900,7 +2900,7 @@ pub fn import_trust_document(
         transaction.execute(
             "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET applied_ms = excluded.applied_ms",
-            rusqlite::params![TRUST_IMPORT_MARKER, now_unix_ms() as i64],
+            rusqlite::params![TRUST_IMPORT_MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
         )?;
         transaction.commit()?;
         Ok((reapplied, retired_keys))
@@ -3881,7 +3881,7 @@ pub fn rdv_cli_request_join_acks(
                     "INSERT OR IGNORE INTO rdv_ack_outbox (join_event_id, requested_at_ms)
                      SELECT join_event_id, ?2 FROM rdv_join_notices
                       WHERE join_event_id = ?1 AND acked_at_ms IS NULL",
-                    rusqlite::params![join_event_id, requested_at_ms as i64],
+                    rusqlite::params![join_event_id, requested_at_ms],
                 )
                 .map_err(|error| StoreError::Backend(format!("write fed ack outbox: {error}")))?;
         }
@@ -3895,7 +3895,7 @@ pub fn rdv_cli_request_join_acks(
 /// Open or replace one peer's pairing window from the separate CLI process.
 pub fn rdv_cli_upsert_pairing_window(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
     expires_at_ms: u64,
 ) -> Result<(), StoreError> {
     let expires_at_ms = i64::try_from(expires_at_ms)
@@ -3905,7 +3905,7 @@ pub fn rdv_cli_upsert_pairing_window(
         "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
          VALUES (?1, ?2)
          ON CONFLICT(peer_pubkey_hex) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
-        rusqlite::params![peer_pubkey_hex, expires_at_ms],
+        rusqlite::params![peer.to_hex(), expires_at_ms],
     )
     .map_err(|error| StoreError::Backend(format!("write fed pairing window: {error}")))?;
     Ok(())
@@ -3923,7 +3923,8 @@ pub fn rdv_cli_roster_list(path: &Path) -> Result<Vec<(PublicKey, RosterEntry)>,
 /// Delete one peer's pairing window from the separate CLI process. The window
 /// and its ceremony go together in one transaction: a window left without its
 /// ceremony, or a ceremony without its window, is never visible.
-pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
+pub fn rdv_cli_delete_pairing_window(path: &Path, peer: PublicKey) -> Result<(), StoreError> {
+    let peer_pubkey_hex = peer.to_hex();
     let mut conn = open_daemon_migrated_store(path)?;
     refuse_pre_ceremony_schema(&conn)?;
     let transaction = conn
@@ -3995,10 +3996,10 @@ pub enum RosterRetirementOutcome {
 /// Pins no peer machine id: the code is v1 and confirmation binds none.
 pub fn rdv_cli_begin_pairing_ceremony(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
     expires_at_ms: u64,
 ) -> Result<(), StoreError> {
-    rdv_cli_begin_pairing_ceremony_for_machine(path, peer_pubkey_hex, expires_at_ms, None)
+    rdv_cli_begin_pairing_ceremony_for_machine(path, peer, expires_at_ms, None)
 }
 
 /// Open a pairing window and pin, alongside the enrollment and roster version,
@@ -4007,7 +4008,7 @@ pub fn rdv_cli_begin_pairing_ceremony(
 /// different id from the one the operator compared.
 pub fn rdv_cli_begin_pairing_ceremony_for_machine(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
     expires_at_ms: u64,
     expected_machine_id: Option<&MachineId>,
 ) -> Result<(), StoreError> {
@@ -4024,7 +4025,7 @@ pub fn rdv_cli_begin_pairing_ceremony_for_machine(
     let roster_version: Option<i64> = transaction
         .query_row(
             "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
-            rusqlite::params![peer_pubkey_hex],
+            rusqlite::params![peer.to_hex()],
             |row| row.get(0),
         )
         .optional()
@@ -4038,7 +4039,7 @@ pub fn rdv_cli_begin_pairing_ceremony_for_machine(
         .query_row(
             "SELECT reenrollment_enrollment_id FROM rdv_supersession
              WHERE peer_pubkey_hex = ?1",
-            rusqlite::params![peer_pubkey_hex],
+            rusqlite::params![peer.to_hex()],
             |row| row.get(0),
         )
         .optional()
@@ -4048,7 +4049,7 @@ pub fn rdv_cli_begin_pairing_ceremony_for_machine(
             "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
              VALUES (?1, ?2)
              ON CONFLICT(peer_pubkey_hex) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
-            rusqlite::params![peer_pubkey_hex, expires_at_ms],
+            rusqlite::params![peer.to_hex(), expires_at_ms],
         )
         .map_err(|error| StoreError::Backend(format!("write fed pairing window: {error}")))?;
     transaction
@@ -4062,7 +4063,7 @@ pub fn rdv_cli_begin_pairing_ceremony_for_machine(
                  expected_roster_version = excluded.expected_roster_version,
                  expected_machine_id = excluded.expected_machine_id",
             rusqlite::params![
-                peer_pubkey_hex,
+                peer.to_hex(),
                 expected_enrollment_id,
                 i64::try_from(roster_version).map_err(|_| StoreError::Backend(
                     "roster_version exceeds SQLite INTEGER".to_string()
@@ -4250,11 +4251,11 @@ pub fn roster_cli_set_class(
 
 pub fn rdv_cli_pairing_ceremony(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
 ) -> Result<Option<RdvPairingCeremony>, StoreError> {
     let conn = open_daemon_migrated_store_read_only(path)?;
     refuse_pre_ceremony_schema(&conn)?;
-    read_pairing_ceremony(&conn, peer_pubkey_hex)
+    read_pairing_ceremony(&conn, &peer.to_hex())
 }
 
 fn read_pairing_ceremony(
@@ -4285,9 +4286,9 @@ fn read_pairing_ceremony(
 /// one is stale.
 pub fn rdv_cli_confirm_pairing_ceremony(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, None, None, now_unix_ms)
+    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer, None, None, now_unix_ms)
 }
 
 /// Confirm one ceremony whose verification code covered `machine_id`: the
@@ -4296,22 +4297,16 @@ pub fn rdv_cli_confirm_pairing_ceremony(
 /// binding is set to exactly this value, NULL included.
 pub fn rdv_cli_confirm_pairing_ceremony_for_machine(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
     machine_id: Option<&MachineId>,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    rdv_cli_confirm_pairing_ceremony_with_clock(
-        path,
-        peer_pubkey_hex,
-        machine_id,
-        None,
-        now_unix_ms,
-    )
+    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer, machine_id, None, now_unix_ms)
 }
 
 /// Confirm with the operator's declared class in the same transaction as trust.
 pub fn rdv_cli_confirm_pairing_ceremony_for_device(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
     machine_id: Option<&MachineId>,
     device_class: &str,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
@@ -4322,7 +4317,7 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_device(
     }
     rdv_cli_confirm_pairing_ceremony_with_clock(
         path,
-        peer_pubkey_hex,
+        peer,
         machine_id,
         Some(device_class),
         now_unix_ms,
@@ -4334,11 +4329,13 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_device(
 /// leaves the stored class as it is.
 fn rdv_cli_confirm_pairing_ceremony_with_clock(
     path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
     machine_id: Option<&MachineId>,
     device_class: Option<&str>,
     now: impl FnOnce() -> u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    let peer_pubkey_hex = peer.to_hex();
+    let peer_pubkey_hex = peer_pubkey_hex.as_str();
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     // Hold the journal lock from the database decision until the journal append,
     // so a later retirement can't be overtaken by this confirmation's Repair record.
@@ -5124,6 +5121,69 @@ impl From<StoreError> for LedgerRecordError {
     }
 }
 
+/// Which durable structure an operation's checks were about, so a failure
+/// names the right domain instead of calling everything a ledger invariant.
+///
+/// The value travels inside a `rusqlite::Error` while an operation runs inside
+/// a transaction, then becomes the `StoreError::Backend` text. Callers that
+/// used to recognise a failure by matching its text match this value instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreDomain {
+    ServingLedger,
+    Roster,
+    Authority,
+    PeerKey,
+    Supersession,
+    Tombstone,
+    Rendezvous,
+    Pairing,
+    Audit,
+}
+
+impl StoreDomain {
+    /// The prefix every error in this domain starts with.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ServingLedger => "serving ledger invariant",
+            Self::Roster => "roster invariant",
+            Self::Authority => "authority invariant",
+            Self::PeerKey => "peer key invariant",
+            Self::Supersession => "supersession invariant",
+            Self::Tombstone => "tombstone invariant",
+            Self::Rendezvous => "rendezvous invariant",
+            Self::Pairing => "pairing invariant",
+            Self::Audit => "audit invariant",
+        }
+    }
+}
+
+/// The domain member of a `StoreError::Backend` message, when it carries one.
+///
+/// Transactions work in `rusqlite::Result`, so the domain is attached as a
+/// prefix of the error text and recovered here. The prefix survives the wrap
+/// into `StoreError::Backend` (which repeats the driver's message), so callers
+/// that need to tell one domain's failure from another match on this value
+/// rather than repeating the message text.
+pub fn store_error_domain(error: &StoreError) -> Option<StoreDomain> {
+    const DOMAINS: [StoreDomain; 9] = [
+        StoreDomain::ServingLedger,
+        StoreDomain::Roster,
+        StoreDomain::Authority,
+        StoreDomain::PeerKey,
+        StoreDomain::Supersession,
+        StoreDomain::Tombstone,
+        StoreDomain::Rendezvous,
+        StoreDomain::Pairing,
+        StoreDomain::Audit,
+    ];
+    match error {
+        StoreError::Backend(message) => DOMAINS
+            .into_iter()
+            .find(|domain| message.contains(domain.label())),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LedgerKey {
     peer_fp: String,
@@ -5608,7 +5668,7 @@ impl FedStore {
                 Some(row) if changed => row
                     .generation
                     .checked_add(1)
-                    .ok_or_else(|| counter_error("authority account generation overflow"))?,
+                    .ok_or_else(|| domain_error(StoreDomain::Authority, "authority account generation overflow"))?,
                 Some(row) => row.generation,
                 None => 1,
             };
@@ -5672,7 +5732,7 @@ impl FedStore {
                     rusqlite::params![
                         org,
                         account,
-                        authority_sql_value(observed.authority_version, "authority_version")?
+                        sql_seq(observed.authority_version, "authority_version")?
                     ],
                 )?;
             }
@@ -5712,10 +5772,10 @@ impl FedStore {
                 rusqlite::params![
                     binding.peer_static,
                     binding.account,
-                    authority_sql_value(binding.device_epoch, "device_epoch")?,
-                    authority_sql_value(binding.generation, "device_binding.generation")?,
-                    authority_sql_value(binding.last_seen_ms, "device_binding.last_seen_ms")?,
-                    authority_sql_value(binding.retain_until_ms, "device_binding.retain_until_ms")?,
+                    sql_seq(binding.device_epoch, "device_epoch")?,
+                    sql_seq(binding.generation, "device_binding.generation")?,
+                    sql_seq(binding.last_seen_ms, "device_binding.last_seen_ms")?,
+                    sql_seq(binding.retain_until_ms, "device_binding.retain_until_ms")?,
                 ],
             )?;
             Ok(binding.clone())
@@ -5777,17 +5837,17 @@ impl FedStore {
                     fenced_at_ms = excluded.fenced_at_ms",
                 rusqlite::params![
                     local.org,
-                    authority_sql_value(local.membership_epoch, "local membership_epoch")?,
-                    authority_sql_value(local.authority_version, "local authority_version")?,
-                    authority_sql_value(
+                    sql_seq(local.membership_epoch, "local membership_epoch")?,
+                    sql_seq(local.authority_version, "local authority_version")?,
+                    sql_seq(
                         local.authority_version_floor,
                         "local authority_version_floor"
                     )?,
                     local.severity.as_sql(),
-                    authority_sql_value(local.generation, "local authority generation")?,
+                    sql_seq(local.generation, "local authority generation")?,
                     local
                         .fenced_at_ms
-                        .map(|value| authority_sql_value(value, "local fenced_at_ms"))
+                        .map(|value| sql_seq(value, "local fenced_at_ms"))
                         .transpose()?,
                 ],
             )?;
@@ -5814,9 +5874,9 @@ impl FedStore {
                  VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![
                     latch.org,
-                    authority_sql_value(latch.observed_version, "observed_version")?,
-                    authority_sql_value(latch.required_floor, "required_floor")?,
-                    authority_sql_value(latch.latched_at_ms, "latched_at_ms")?,
+                    sql_seq(latch.observed_version, "observed_version")?,
+                    sql_seq(latch.required_floor, "required_floor")?,
+                    sql_seq(latch.latched_at_ms, "latched_at_ms")?,
                 ],
             )?;
             authority_fault_after_regression_write(self)?;
@@ -5837,7 +5897,7 @@ impl FedStore {
             }
             tx.execute(
                 "INSERT INTO legacy_unattributed_fence (id, latched_at_ms) VALUES (1, ?1)",
-                rusqlite::params![authority_sql_value(latched_at_ms, "latched_at_ms")?],
+                rusqlite::params![sql_seq(latched_at_ms, "latched_at_ms")?],
             )?;
             Ok(latched_at_ms)
         })
@@ -5957,7 +6017,7 @@ impl FedStore {
                 if candidate.severity == AuthoritySeverity::Tombstoned {
                     tx.execute(
                         "INSERT INTO legacy_unattributed_fence (id, latched_at_ms) VALUES (1, ?1)",
-                        rusqlite::params![authority_sql_value(
+                        rusqlite::params![sql_seq(
                             migration_time_ms,
                             "legacy_unattributed_fence.latched_at_ms"
                         )?],
@@ -5976,7 +6036,7 @@ impl FedStore {
                 "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
                 rusqlite::params![
                     LEGACY_AUTHORITY_MIGRATION_MARKER,
-                    authority_sql_value(migration_time_ms, "legacy migration time")?
+                    sql_seq(migration_time_ms, "legacy migration time")?
                 ],
             )?;
             Ok(outcome)
@@ -6270,7 +6330,7 @@ impl FedStore {
                             KeyOutcome::Stored | KeyOutcome::Replaced => {
                                 let key = &next_keys[kind];
                                 let version = i64::try_from(key.version).map_err(|_| {
-                                    counter_error("key version exceeds SQLite INTEGER")
+                                    domain_error(StoreDomain::PeerKey, "key version exceeds SQLite INTEGER")
                                 })?;
                                 tx.execute(
                                     "INSERT INTO peer_keys
@@ -6480,7 +6540,7 @@ impl FedStore {
             let next = current
                 .unwrap_or(0)
                 .checked_add(1)
-                .ok_or_else(|| counter_error("roster_version overflow"))?;
+                .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
             entry.roster_version = entry.roster_version.max(next);
             tx.execute(
                 "INSERT INTO roster
@@ -6504,23 +6564,23 @@ impl FedStore {
                     peer_hex,
                     encoded,
                     i64::try_from(entry.roster_version)
-                        .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
+                        .map_err(|_| domain_error(StoreDomain::Roster, "roster_version exceeds SQLite INTEGER"))?,
                     i64::try_from(entry.device_epoch)
-                        .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
+                        .map_err(|_| domain_error(StoreDomain::Roster, "device_epoch exceeds SQLite INTEGER"))?,
                     entry.org,
                     entry.account,
                     entry
                         .membership_epoch
                         .map(i64::try_from)
                         .transpose()
-                        .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
+                        .map_err(|_| domain_error(StoreDomain::Roster, "membership_epoch exceeds SQLite INTEGER"))?,
                     entry.grant_ref,
                     entry
                         .session_assertion_anchor_ms
                         .map(i64::try_from)
                         .transpose()
                         .map_err(|_| {
-                            counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
+                            domain_error(StoreDomain::Roster, "session_assertion_anchor_ms exceeds SQLite INTEGER")
                         })?,
                     entry.reenrollment_enrollment_id,
                     i64::from(entry.resync_required),
@@ -6560,7 +6620,7 @@ impl FedStore {
                 current
                     .roster_version
                     .checked_add(1)
-                    .ok_or_else(|| counter_error("roster_version overflow"))
+                    .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))
             })?;
             entry.roster_version = entry.roster_version.max(next);
             write_roster_entry_conn(tx, &peer_hex, &entry)?;
@@ -6594,7 +6654,7 @@ impl FedStore {
                 predecessor
                     .roster_version
                     .checked_add(1)
-                    .ok_or_else(|| counter_error("roster_version overflow"))
+                    .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))
             })?;
             desired.device_class = current.and_then(|row| row.device_class);
             write_roster_entry_conn(tx, &peer_hex, &desired)?;
@@ -6690,21 +6750,21 @@ impl FedStore {
                     encoded,
                     next_version_sql,
                     i64::try_from(new_entry.device_epoch)
-                        .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
+                        .map_err(|_| domain_error(StoreDomain::Roster, "device_epoch exceeds SQLite INTEGER"))?,
                     new_entry.org,
                     new_entry.account,
                     new_entry
                         .membership_epoch
                         .map(i64::try_from)
                         .transpose()
-                        .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
+                        .map_err(|_| domain_error(StoreDomain::Roster, "membership_epoch exceeds SQLite INTEGER"))?,
                     new_entry.grant_ref,
                     new_entry
                         .session_assertion_anchor_ms
                         .map(i64::try_from)
                         .transpose()
                         .map_err(|_| {
-                            counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
+                            domain_error(StoreDomain::Roster, "session_assertion_anchor_ms exceeds SQLite INTEGER")
                         })?,
                     new_entry.reenrollment_enrollment_id,
                     i64::from(new_entry.resync_required),
@@ -6778,7 +6838,7 @@ impl FedStore {
             entry.roster_version = entry
                 .roster_version
                 .checked_add(1)
-                .ok_or_else(|| counter_error("roster_version overflow"))?;
+                .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
             entry.resync_required = false;
             write_roster_entry_conn(tx, &peer_hex, &entry)?;
             Ok(Some(entry))
@@ -6814,7 +6874,7 @@ impl FedStore {
                     entry.roster_version = entry
                         .roster_version
                         .checked_add(1)
-                        .ok_or_else(|| counter_error("roster_version overflow"))?;
+                        .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
                     entry.resync_required = false;
                     write_roster_entry_conn(tx, &peer_hex, &entry)?;
                     changed = true;
@@ -6865,16 +6925,16 @@ impl FedStore {
                 entry.roster_version = entry
                     .roster_version
                     .checked_add(1)
-                    .ok_or_else(|| counter_error("roster_version overflow"))?;
+                    .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
                 entry.resync_required = required;
                 let changed = update.execute(rusqlite::params![
                     peer_hex,
                     i64::try_from(entry.roster_version)
-                        .map_err(|_| { counter_error("roster_version exceeds SQLite INTEGER") })?,
+                        .map_err(|_| { domain_error(StoreDomain::Roster, "roster_version exceeds SQLite INTEGER") })?,
                     i64::from(required),
                 ])?;
                 if changed != 1 {
-                    return Err(counter_error(
+                    return Err(domain_error(StoreDomain::Roster,
                         "bulk roster resync update did not change exactly one row",
                     ));
                 }
@@ -6943,7 +7003,7 @@ impl FedStore {
             }
             tx.execute(
                 "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
-                rusqlite::params![MARKER, now_unix_ms() as i64],
+                rusqlite::params![MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
             )?;
             Ok(true)
         })
@@ -7140,7 +7200,7 @@ impl FedStore {
                 replace_candidate_row(tx, candidate_row)?;
                 if let Some(generation) = generation {
                     let Some(enrollment_id) = enrollment_id else {
-                        return Err(counter_error(
+                        return Err(domain_error(StoreDomain::Rendezvous,
                             "authoritative supersession row has no enrollment_id",
                         ));
                     };
@@ -7250,7 +7310,7 @@ impl FedStore {
                 return Ok(None);
             };
             let Some(enrollment_id) = enrollment_id else {
-                return Err(counter_error(
+                return Err(domain_error(StoreDomain::Rendezvous,
                     "authoritative supersession row has no enrollment_id",
                 ));
             };
@@ -7522,10 +7582,7 @@ impl FedStore {
             Ok(tx.last_insert_rowid())
         })?;
         {
-            let mut schedule = self
-                .relay_retention
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut schedule = crate::lock_poison::lock(&self.relay_retention);
             // Invalidate after commit; pruning may have counted the insertion
             // between commit and this lock, so incrementing could double-count.
             schedule.row_count = None;
@@ -7665,10 +7722,7 @@ impl FedStore {
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
         })?;
-        self.relay_retention
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .dirty = true;
+        crate::lock_poison::lock(&self.relay_retention).dirty = true;
         self.notify_audit_prune_wake();
         Ok(())
     }
@@ -7709,7 +7763,7 @@ impl FedStore {
                             .get::<_, Option<i64>>(8)?
                             .map(|value| {
                                 u16::try_from(value)
-                                    .map_err(|_| counter_error("invalid relay close code"))
+                                    .map_err(|_| domain_error(StoreDomain::Rendezvous, "invalid relay close code"))
                             })
                             .transpose()?,
                         relay_refusal_site: row.get(9)?,
@@ -7751,10 +7805,7 @@ impl FedStore {
         let low_water = decimal_sql_value(low_water, "relay-attempt low_water")?;
         let batch_rows = decimal_sql_value(batch_rows, "relay-attempt batch_rows")?;
         {
-            let schedule = self
-                .relay_retention
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let schedule = crate::lock_poison::lock(&self.relay_retention);
             if schedule.policy == Some((max_rows, low_water))
                 && !schedule.dirty
                 && schedule.row_count.is_some_and(|count| {
@@ -7768,10 +7819,7 @@ impl FedStore {
             }
         }
         self.store.with_conn(|conn| {
-            let mut schedule = self
-                .relay_retention
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut schedule = crate::lock_poison::lock(&self.relay_retention);
             let cap_due = schedule
                 .row_count
                 .is_some_and(|count| count > max_rows && count > low_water)
@@ -7839,13 +7887,23 @@ impl FedStore {
                 self.durable_transaction_commits
                     .fetch_add(1, Ordering::SeqCst);
             }
+            // A delete never removes more rows than the counted table holds,
+            // so these conversions keep their meaning; they are checked only
+            // so a broken assumption cannot wrap the cached count.
+            let deleted = u64::try_from(deleted).map_err(|_| {
+                domain_error(
+                    StoreDomain::Rendezvous,
+                    "relay-attempt batch deleted more rows than u64",
+                )
+            })?;
+            let deleted_sql = sql_seq(deleted, "relay-attempt batch deleted rows")?;
             *schedule = RelayRetentionSchedule {
-                row_count: Some(count - deleted as i64),
+                row_count: Some(count - deleted_sql),
                 oldest_terminal_ms,
                 policy: Some((max_rows, low_water)),
                 dirty: false,
             };
-            Ok(deleted as u64)
+            Ok(deleted)
         })
     }
 
@@ -7858,6 +7916,9 @@ impl FedStore {
     ) -> Result<usize, StoreError> {
         let requested_at_ms = decimal_sql_value(requested_at_ms, "requested_at_ms")?;
         with_write_transaction(self, |tx| {
+            // Bound the copy of the caller's timestamp used by the outbox insert.
+            let requested_at_ms = i64::try_from(requested_at_ms)
+                .map_err(|_| counter_error("requested_at_ms exceeds SQLite INTEGER"))?;
             let notices = {
                 let mut stmt = tx.prepare("SELECT join_event_id, device_pubkey FROM rdv_join_notices WHERE acked_at_ms IS NULL")?;
                 let rows = stmt
@@ -7909,7 +7970,7 @@ impl FedStore {
             tx.execute(
                 "UPDATE rdv_join_notices SET acked_at_ms = ?2
                  WHERE join_event_id = ?1 AND acked_at_ms IS NULL",
-                rusqlite::params![join_event_id, acked_at_ms as i64],
+                rusqlite::params![join_event_id, sql_seq(acked_at_ms, "acked_at_ms")?],
             )?;
             tx.execute(
                 "DELETE FROM rdv_ack_outbox WHERE join_event_id = ?1",
@@ -8026,7 +8087,7 @@ impl FedStore {
                 record.generation.as_str(),
                 record.issued_at_ms.as_str(),
                 record_json,
-                created_ms as i64,
+                sql_seq(created_ms, "send-log created_ms")?,
                 record
                     .supersession_generation
                     .as_ref()
@@ -8310,10 +8371,10 @@ impl FedStore {
             for (record_json, column_generation) in tombstone_rows {
                 let record: LocalTombstoneRecord =
                     serde_json::from_str(&record_json).map_err(|error| {
-                        counter_error(&format!("tombstone deserialization: {error}"))
+                        domain_error(StoreDomain::Tombstone, &format!("tombstone deserialization: {error}"))
                     })?;
                 if record_generation_text(&record) != column_generation.as_deref() {
-                    return Err(counter_error(
+                    return Err(domain_error(StoreDomain::Tombstone,
                         "tombstone supersession metadata disagrees with its durable column",
                     ));
                 }
@@ -8321,7 +8382,7 @@ impl FedStore {
                     return Ok(false);
                 };
                 let value = value.parse_u64().map_err(|error| {
-                    counter_error(&format!(
+                    domain_error(StoreDomain::Tombstone, &format!(
                         "tombstone supersession generation is invalid: {error}"
                     ))
                 })?;
@@ -8342,7 +8403,7 @@ impl FedStore {
             if let Some((current_generation, _, _)) = current.as_ref() {
                 let current_generation =
                     parse_sql_u64(current_generation, "supersession generation")
-                        .map_err(|error| counter_error(&error.to_string()))?;
+                        .map_err(|error| domain_error(StoreDomain::Tombstone, &error.to_string()))?;
                 if current_generation >= authoritative_supersession_generation {
                     return Ok(false);
                 }
@@ -8391,7 +8452,7 @@ impl FedStore {
                 "SELECT admitted_reachable_ms, recorded_reachable_ms
                  FROM dedup_ledger
                  WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
                 |row| {
                     Ok((
                         nonnegative_i64(row.get(0)?, "admitted_reachable_ms")?,
@@ -8416,7 +8477,7 @@ impl FedStore {
     }
 
     fn mint(&self, counter: &Mutex<CounterState>, name: &str) -> Result<u64, StoreError> {
-        let mut state = counter.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = crate::lock_poison::lock(counter);
         if state.next > MAX_SAFE_INT {
             return Err(StoreError::Backend(format!(
                 "counter '{name}' reached the fed-wire safe-integer ceiling"
@@ -8440,7 +8501,7 @@ impl FedStore {
                 conn.execute(
                     "INSERT INTO fed_counters (name, reserved) VALUES (?1, ?2)
                      ON CONFLICT(name) DO UPDATE SET reserved = excluded.reserved",
-                    rusqlite::params![name, new_reserved as i64],
+                    rusqlite::params![name, sql_seq(new_reserved, "reserved counter")?],
                 )?;
                 Ok(())
             })?;
@@ -8456,18 +8517,11 @@ impl FedStore {
     /// recovered by the worker's periodic poll, and signaling must never make
     /// a successful write fail.
     pub fn register_audit_prune_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
-        *self
-            .audit_prune_wake
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(wake));
+        *crate::lock_poison::lock(&self.audit_prune_wake) = Some(Arc::new(wake));
     }
 
     fn notify_audit_prune_wake(&self) {
-        let wake = self
-            .audit_prune_wake
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let wake = crate::lock_poison::lock(&self.audit_prune_wake).clone();
         let Some(wake) = wake else {
             return;
         };
@@ -9018,7 +9072,12 @@ impl FedStore {
             // pruned_rows in this same transaction so the cumulative count
             // advances atomically with the seal (0 when no prior checkpoint).
             let prior_pruned = checkpoint.as_ref().map_or(0, |(_, _, count)| *count);
-            let new_pruned = prior_pruned.checked_add(deleted as i64).ok_or_else(|| {
+            let deleted_sql = i64::try_from(deleted).map_err(|_| {
+                rusqlite::Error::ToSqlConversionFailure(
+                    "audit prune batch deleted more rows than SQLite INTEGER".into(),
+                )
+            })?;
+            let new_pruned = prior_pruned.checked_add(deleted_sql).ok_or_else(|| {
                 rusqlite::Error::ToSqlConversionFailure(
                     "pruned_rows cumulative count overflow".into(),
                 )
@@ -9035,7 +9094,7 @@ impl FedStore {
                 rusqlite::params![
                     k_batch,
                     k_batch_hash.as_bytes(),
-                    now_unix_ms() as i64,
+                    sql_seq(now_unix_ms(), "now_unix_ms")?,
                     new_pruned,
                 ],
             )?;
@@ -9115,13 +9174,13 @@ impl FedStore {
                  VALUES (?1, ?2, ?3, ?4, ?5, 'intent', ?6, ?7, 1, NULL, NULL, ?8, NULL)",
                 rusqlite::params![
                     effect.incarnation,
-                    effect.seq as i64,
+                    sql_seq(effect.seq, "effect seq")?,
                     peer_fp,
                     peer_incarnation,
                     peer_ledger_epoch,
                     module,
                     name,
-                    created_ms as i64,
+                    sql_seq(created_ms, "send-log created_ms")?,
                 ],
             )?;
             Ok(())
@@ -9141,7 +9200,7 @@ impl FedStore {
             let changed = conn.execute(
                 "UPDATE send_log SET state = 'sent'
                  WHERE incarnation = ?1 AND seq = ?2 AND state = 'intent'",
-                rusqlite::params![effect.incarnation, effect.seq as i64],
+                rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?],
             )?;
             if changed == 1 {
                 Ok(())
@@ -9174,10 +9233,10 @@ impl FedStore {
                  WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
                 rusqlite::params![
                     effect.incarnation,
-                    effect.seq as i64,
+                    sql_seq(effect.seq, "effect seq")?,
                     outcome_kind,
                     outcome_body,
-                    settled_ms as i64,
+                    sql_seq(settled_ms, "send-log settled_ms")?,
                     incoming_digest.as_slice(),
                 ],
             )?;
@@ -9239,9 +9298,9 @@ impl FedStore {
                  WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
                 rusqlite::params![
                     effect.incarnation,
-                    effect.seq as i64,
+                    sql_seq(effect.seq, "effect seq")?,
                     state,
-                    settled_ms as i64,
+                    sql_seq(settled_ms, "send-log settled_ms")?,
                 ],
             )?;
             if changed == 1 {
@@ -9361,7 +9420,9 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(SEND_LOG_COMPACTION_EPOCHS_QUERY)?;
             let epochs = stmt
-                .query_map(rusqlite::params![peer_fp, cutoff_ms as i64], |row| {
+                .query_map(
+                    rusqlite::params![peer_fp, sql_seq(cutoff_ms, "body-retention cutoff")?],
+                    |row| {
                     row.get(0)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -9416,8 +9477,8 @@ impl FedStore {
                         rusqlite::params![
                             peer_fp,
                             peer_ledger_epoch,
-                            cutoff_ms as i64,
-                            watermark.seq as i64,
+                            sql_seq(cutoff_ms, "body-retention cutoff")?,
+                            sql_seq(watermark.seq, "confirmed watermark seq")?,
                             batch_limit,
                         ],
                         |row| {
@@ -9502,11 +9563,12 @@ impl FedStore {
         effect: &EffectRef,
         age_ms: u64,
     ) -> Result<(), StoreError> {
-        let settled_ms = now_unix_ms().saturating_sub(age_ms) as i64;
+        let settled_ms = i64::try_from(now_unix_ms().saturating_sub(age_ms))
+            .map_err(|_| StoreError::Backend("test settlement age exceeds SQLite INTEGER".into()))?;
         self.store.with_conn(|conn| {
             conn.execute(
                 "UPDATE send_log SET settled_ms = ?3 WHERE incarnation = ?1 AND seq = ?2",
-                rusqlite::params![effect.incarnation, effect.seq as i64, settled_ms],
+                rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?, settled_ms],
             )?;
             Ok(())
         })
@@ -9592,7 +9654,14 @@ impl FedStore {
         )
     }
 
-    /// Append an epoch poison alarm. Poison history is intentionally never deleted.
+    /// Append an epoch poison alarm. Poison history is intentionally never
+    /// deleted.
+    ///
+    /// The alarm is durable before the in-memory epoch cache is updated, and a
+    /// poisoned cache must not block a new alarm: the cache is a projection of
+    /// this table, so its guard is recovered (see `lock_poison`) and the alarm
+    /// recorded. Both reads of the cache do the same, so a poisoned cache never
+    /// turns a durable poison into an admitted mutation.
     pub fn poison_peer_epoch(
         &self,
         peer_fp: &str,
@@ -9604,15 +9673,11 @@ impl FedStore {
                 "INSERT OR IGNORE INTO peer_epoch_poison
                  (peer_fp, peer_ledger_epoch, poisoned_ms, reason)
                  VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![peer_fp, peer_ledger_epoch, now_unix_ms() as i64, reason],
+                rusqlite::params![peer_fp, peer_ledger_epoch, sql_seq(now_unix_ms(), "now_unix_ms")?, reason],
             )?;
             Ok(())
         })?;
-        self.poisoned_epochs
-            .lock()
-            .map_err(|_| {
-                StoreError::Backend("epoch cache poisoned; durable poison retained".into())
-            })?
+        crate::lock_poison::lock(&self.poisoned_epochs)
             .entry(peer_fp.to_string())
             .or_default()
             .insert(peer_ledger_epoch.to_string());
@@ -9620,25 +9685,16 @@ impl FedStore {
     }
 
     pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {
-        self.poisoned_epochs.lock().map_or(true, |epochs| {
-            epochs
-                .get(peer_fp)
-                .is_some_and(|peer_epochs| peer_epochs.contains(peer_ledger_epoch))
-        })
+        crate::lock_poison::lock(&self.poisoned_epochs)
+            .get(peer_fp)
+            .is_some_and(|peer_epochs| peer_epochs.contains(peer_ledger_epoch))
     }
 
     pub fn poisoned_peer_epochs(&self) -> Result<Vec<(String, String)>, StoreError> {
-        self.poisoned_epochs
-            .lock()
-            .map(|epochs| {
-                epochs
-                    .iter()
-                    .flat_map(|(peer, epochs)| {
-                        epochs.iter().map(|epoch| (peer.clone(), epoch.clone()))
-                    })
-                    .collect()
-            })
-            .map_err(|_| StoreError::Backend("epoch cache poisoned; reload the store".into()))
+        Ok(crate::lock_poison::lock(&self.poisoned_epochs)
+            .iter()
+            .flat_map(|(peer, epochs)| epochs.iter().map(|epoch| (peer.clone(), epoch.clone())))
+            .collect())
     }
 
     /// Read one origin incarnation's serving-side ledger metadata.
@@ -9717,7 +9773,10 @@ impl FedStore {
             )?;
             let rows = stmt
                 .query_map(rusqlite::params![peer_fp, incarnation], |row| {
-                    row.get::<_, i64>(0).map(|seq| seq as u64)
+                    let seq: i64 = row.get(0)?;
+                    u64::try_from(seq).map_err(|_| {
+                        counter_error("admitted row has a negative seq")
+                    })
                 })?
                 .collect::<rusqlite::Result<BTreeSet<_>>>()?;
             Ok(rows)
@@ -9727,10 +9786,7 @@ impl FedStore {
     /// Queue an admitted row for release by the next existing ledger transaction.
     /// The key-only set makes repeated abandonment and an already-drained row no-ops.
     pub fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-        self.orphan_releases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(LedgerKey {
+        crate::lock_poison::lock(&self.orphan_releases).insert(LedgerKey {
                 peer_fp: peer_fp.to_string(),
                 incarnation: effect.incarnation.clone(),
                 seq: effect.seq,
@@ -9746,9 +9802,7 @@ impl FedStore {
             incarnation: String::new(),
             seq: 0,
         };
-        self.orphan_releases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::lock_poison::lock(&self.orphan_releases)
             .range(start..)
             .next()
             .is_some_and(|key| key.peer_fp == peer_fp)
@@ -9756,9 +9810,7 @@ impl FedStore {
 
     #[cfg(test)]
     pub(crate) fn queued_orphan_releases(&self, peer_fp: &str) -> usize {
-        self.orphan_releases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::lock_poison::lock(&self.orphan_releases)
             .iter()
             .filter(|key| key.peer_fp == peer_fp)
             .count()
@@ -9814,7 +9866,7 @@ impl FedStore {
                     "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
                 .optional()?;
@@ -9931,8 +9983,8 @@ impl FedStore {
                     rusqlite::params![
                         peer_fp,
                         effect.incarnation,
-                        effect.seq as i64,
-                        admitted_ms as i64,
+                        sql_seq(effect.seq, "effect seq")?,
+                        sql_seq(admitted_ms, "admitted_ms")?,
                         i64::try_from(meta.reachable_time_ms).map_err(|_| counter_error(
                             "reachable_time_ms exceeds SQLite INTEGER"
                         ))?,
@@ -10055,7 +10107,7 @@ impl FedStore {
                     "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
                 .optional()?;
@@ -10149,10 +10201,10 @@ impl FedStore {
                     rusqlite::params![
                         peer_fp,
                         effect.incarnation,
-                        effect.seq as i64,
+                        sql_seq(effect.seq, "effect seq")?,
                         kind,
                         body,
-                        recorded_ms as i64,
+                        sql_seq(recorded_ms, "recorded_ms")?,
                         i64::try_from(meta.reachable_time_ms).map_err(|_| counter_error(
                             "reachable_time_ms exceeds SQLite INTEGER"
                         ))?,
@@ -10212,7 +10264,7 @@ impl FedStore {
                     "SELECT state, outcome_kind, outcome_body, outcome_binary
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
-                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .map(Some)
@@ -10264,7 +10316,7 @@ impl FedStore {
             let row: Option<CappedLedgerSqlRow> = conn
                 .query_row(
                     LEDGER_LOOKUP_CAPPED_SQL,
-                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64, sql_max_body],
+                    rusqlite::params![peer_fp, effect.incarnation, sql_seq(effect.seq, "effect seq")?, sql_max_body],
                     |row| {
                         let body_type = row.get::<_, String>(2)?;
                         let body = match body_type.as_str() {
@@ -10510,7 +10562,7 @@ impl FedStore {
                        AND outcome_kind IS NULL ORDER BY seq",
                 )?;
                 let orphan_seqs = orphans.query_map(
-                    rusqlite::params![peer_fp, range.incarnation, start as i64, end as i64],
+                    rusqlite::params![peer_fp, range.incarnation, sql_seq(start, "confirmed range start")?, sql_seq(end, "confirmed range end")?],
                     |row| row.get::<_, i64>(0),
                 )?;
                 for orphan in orphan_seqs {
@@ -10541,8 +10593,8 @@ impl FedStore {
                     insert.execute(rusqlite::params![
                         peer_fp,
                         incarnation,
-                        from as i64,
-                        to as i64
+                        sql_seq(from, "confirmed range start")?,
+                        sql_seq(to, "confirmed range end")?
                     ])?;
                 }
             }
@@ -10866,9 +10918,7 @@ impl FedStore {
         };
         // LedgerKey orders by peer_fp first, so one peer's keys are contiguous
         // in the orphan-release BTreeSet.
-        self.orphan_releases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::lock_poison::lock(&self.orphan_releases)
             .range(start..)
             .take_while(|key| key.peer_fp == peer_fp)
             .cloned()
@@ -10879,10 +10929,7 @@ impl FedStore {
         if released.is_empty() {
             return;
         }
-        let mut queued = self
-            .orphan_releases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut queued = crate::lock_poison::lock(&self.orphan_releases);
         for key in released {
             queued.remove(key);
         }
@@ -10989,7 +11036,7 @@ fn confirmed_range_contains(
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM ledger_confirmed_ranges
          WHERE peer_fp = ?1 AND incarnation = ?2 AND from_seq <= ?3 AND to_seq >= ?3)",
-        rusqlite::params![peer_fp, incarnation, seq as i64],
+        rusqlite::params![peer_fp, incarnation, sql_seq(seq, "ledger seq")?],
         |row| row.get(0),
     )
 }
@@ -11003,12 +11050,12 @@ fn evict_confirmed_ranges(
     conn.execute(
         "DELETE FROM ledger_confirmed_ranges
          WHERE peer_fp = ?1 AND incarnation = ?2 AND to_seq <= ?3",
-        rusqlite::params![peer_fp, incarnation, floor as i64],
+        rusqlite::params![peer_fp, incarnation, sql_seq(floor, "superseded floor")?],
     )?;
     conn.execute(
         "UPDATE ledger_confirmed_ranges SET from_seq = ?3 + 1
          WHERE peer_fp = ?1 AND incarnation = ?2 AND from_seq <= ?3",
-        rusqlite::params![peer_fp, incarnation, floor as i64],
+        rusqlite::params![peer_fp, incarnation, sql_seq(floor, "superseded floor")?],
     )?;
     Ok(())
 }
@@ -11450,7 +11497,7 @@ fn drain_orphan_releases(
     for key in keys.iter().filter(|key| key.peer_fp == peer_fp) {
         let row: Option<(String, i64)> = select
             .query_row(
-                rusqlite::params![key.peer_fp, key.incarnation, key.seq as i64],
+                rusqlite::params![key.peer_fp, key.incarnation, sql_seq(key.seq, "queued orphan seq")?],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -11475,7 +11522,7 @@ fn drain_orphan_releases(
         let changed = release.execute(rusqlite::params![
             key.peer_fp,
             key.incarnation,
-            key.seq as i64,
+            sql_seq(key.seq, "queued orphan seq")?,
             i64::try_from(reservation)
                 .map_err(|_| counter_error("reservation_bytes does not fit i64"))?
         ])?;
@@ -11727,10 +11774,10 @@ fn insert_authority_device_binding_tx(
         rusqlite::params![
             binding.peer_static,
             binding.account,
-            authority_sql_value(binding.device_epoch, "device_epoch")?,
-            authority_sql_value(binding.generation, "device_binding.generation")?,
-            authority_sql_value(binding.last_seen_ms, "device_binding.last_seen_ms")?,
-            authority_sql_value(binding.retain_until_ms, "device_binding.retain_until_ms")?,
+            sql_seq(binding.device_epoch, "device_epoch")?,
+            sql_seq(binding.generation, "device_binding.generation")?,
+            sql_seq(binding.last_seen_ms, "device_binding.last_seen_ms")?,
+            sql_seq(binding.retain_until_ms, "device_binding.retain_until_ms")?,
         ],
     )?;
     Ok(())
@@ -11747,17 +11794,17 @@ fn insert_authority_local_org_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         rusqlite::params![
             local.org,
-            authority_sql_value(local.membership_epoch, "local membership_epoch")?,
-            authority_sql_value(local.authority_version, "local authority_version")?,
-            authority_sql_value(
+            sql_seq(local.membership_epoch, "local membership_epoch")?,
+            sql_seq(local.authority_version, "local authority_version")?,
+            sql_seq(
                 local.authority_version_floor,
                 "local authority_version_floor"
             )?,
             local.severity.as_sql(),
-            authority_sql_value(local.generation, "local authority generation")?,
+            sql_seq(local.generation, "local authority generation")?,
             local
                 .fenced_at_ms
-                .map(|value| authority_sql_value(value, "local fenced_at_ms"))
+                .map(|value| sql_seq(value, "local fenced_at_ms"))
                 .transpose()?,
         ],
     )?;
@@ -11921,8 +11968,12 @@ fn authority_corruption(message: impl Into<String>) -> rusqlite::Error {
     )
 }
 
-fn authority_sql_value(value: u64, name: &str) -> rusqlite::Result<i64> {
-    i64::try_from(value).map_err(|_| counter_error(&format!("{name} exceeds SQLite INTEGER")))
+/// The SQLite INTEGER value for an unsigned sequence, generation, floor or
+/// timestamp. A value past `i64::MAX` would wrap to a negative number, which
+/// reads back as a different seq, so it is refused instead of stored.
+fn sql_seq(value: u64, name: &str) -> rusqlite::Result<i64> {
+    i64::try_from(value)
+        .map_err(|_| counter_error(&format!("{name} exceeds SQLite INTEGER")))
 }
 
 fn validate_authority_key(value: &str, name: &str) -> Result<(), StoreError> {
@@ -12072,7 +12123,7 @@ fn validate_authority_account_write_comparison(
                 let expected_generation = current
                     .generation
                     .checked_add(1)
-                    .ok_or_else(|| counter_error("authority account generation overflow"))?;
+                    .ok_or_else(|| domain_error(StoreDomain::Authority, "authority account generation overflow"))?;
                 if write.generation != expected_generation {
                     return Err(authority_corruption(
                         "a changed authority payload must advance generation exactly once",
@@ -12473,15 +12524,15 @@ fn write_authority_account_standing_tx(
         rusqlite::params![
             &standing.org,
             &standing.account,
-            authority_sql_value(standing.membership_epoch, "membership_epoch")?,
-            authority_sql_value(standing.authority_version, "authority_version")?,
-            authority_sql_value(standing.authority_version_floor, "authority_version_floor")?,
+            sql_seq(standing.membership_epoch, "membership_epoch")?,
+            sql_seq(standing.authority_version, "authority_version")?,
+            sql_seq(standing.authority_version_floor, "authority_version_floor")?,
             standing
                 .conflict_at_version
-                .map(|value| authority_sql_value(value, "conflict_at_version"))
+                .map(|value| sql_seq(value, "conflict_at_version"))
                 .transpose()?,
             standing.severity.as_sql(),
-            authority_sql_value(standing.generation, "authority generation")?,
+            sql_seq(standing.generation, "authority generation")?,
             &standing.provenance,
             role,
             ceiling_tier,
@@ -12491,15 +12542,15 @@ fn write_authority_account_standing_tx(
             payload_hash,
             standing
                 .last_verified_ms
-                .map(|value| authority_sql_value(value, "last_verified_ms"))
+                .map(|value| sql_seq(value, "last_verified_ms"))
                 .transpose()?,
             standing
                 .fenced_at_ms
-                .map(|value| authority_sql_value(value, "fenced_at_ms"))
+                .map(|value| sql_seq(value, "fenced_at_ms"))
                 .transpose()?,
             standing
                 .retain_until_ms
-                .map(|value| authority_sql_value(value, "retain_until_ms"))
+                .map(|value| sql_seq(value, "retain_until_ms"))
                 .transpose()?,
         ],
     )?;
@@ -12606,7 +12657,7 @@ fn advance_authority_org_floor_tx(
          ON CONFLICT(org) DO UPDATE SET max_floor = MAX(max_floor, excluded.max_floor)",
         rusqlite::params![
             org,
-            authority_sql_value(floor, "org_authority_floor.max_floor")?
+            sql_seq(floor, "org_authority_floor.max_floor")?
         ],
     )?;
     Ok(())
@@ -12812,20 +12863,20 @@ fn write_roster_entry_conn(
         peer_hex,
         encode_provenance(*provenance),
         i64::try_from(*roster_version)
-            .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
+            .map_err(|_| domain_error(StoreDomain::Roster, "roster_version exceeds SQLite INTEGER"))?,
         i64::try_from(*device_epoch)
-            .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
+            .map_err(|_| domain_error(StoreDomain::Roster, "device_epoch exceeds SQLite INTEGER"))?,
         org,
         account,
         membership_epoch
             .map(i64::try_from)
             .transpose()
-            .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
+            .map_err(|_| domain_error(StoreDomain::Roster, "membership_epoch exceeds SQLite INTEGER"))?,
         grant_ref,
         session_assertion_anchor_ms
             .map(i64::try_from)
             .transpose()
-            .map_err(|_| { counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER") })?,
+            .map_err(|_| { domain_error(StoreDomain::Roster, "session_assertion_anchor_ms exceeds SQLite INTEGER") })?,
         reenrollment_enrollment_id,
         i64::from(*resync_required),
     ])?;
@@ -13030,8 +13081,37 @@ fn checked_u64_add(value: u64, delta: u64, name: &str) -> rusqlite::Result<u64> 
         .ok_or_else(|| counter_error(&format!("{name} overflow")))
 }
 
+/// The SQLite INTEGER column value for an audit timestamp, sequence or
+/// duration. Audit values come from clocks, counters and callers alike, so a
+/// value past `i64::MAX` is refused; casting it would store a negative number
+/// under a hash chain that recorded the unsigned one.
+fn audit_sql_value(value: u64, name: &str) -> rusqlite::Result<i64> {
+    i64::try_from(value)
+        .map_err(|_| domain_error(StoreDomain::Audit, &format!("{name} exceeds SQLite INTEGER")))
+}
+
+/// The unsigned value of an audit column read back for verification. A stored
+/// negative number cannot be what an append wrote, so it fails the read here
+/// instead of being cast into a `u64` that the hash would then disagree with.
+fn audit_row_value(value: i64, column: usize, name: &str) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Integer,
+            Box::new(domain_error(
+                StoreDomain::Audit,
+                &format!("{name} is negative in a stored audit row"),
+            )),
+        )
+    })
+}
+
+fn domain_error(domain: StoreDomain, message: &str) -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(format!("{}: {message}", domain.label()))
+}
+
 fn counter_error(message: &str) -> rusqlite::Error {
-    rusqlite::Error::InvalidParameterName(format!("serving ledger invariant: {message}"))
+    domain_error(StoreDomain::ServingLedger, message)
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -13113,16 +13193,24 @@ fn append_audit_rows_tx(
     )?;
     for event in events {
         let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
+        // An audit row is evidence: a value that no longer fits the column is
+        // refused here rather than wrapped into a negative number, and
+        // `AuditEvent` is public, so a caller's own large `u64` reaches this
+        // check. The hash above covers the unsigned value, as it did before.
+        let duration_ms = event
+            .duration_ms
+            .map(|duration| audit_sql_value(duration, "duration_ms"))
+            .transpose()?;
         insert.execute(rusqlite::params![
-            event.ts_unix_ms as i64,
+            audit_sql_value(event.ts_unix_ms, "ts_unix_ms")?,
             event.peer_fingerprint,
             event.incarnation,
-            event.seq as i64,
+            audit_sql_value(event.seq, "seq")?,
             event.module,
             event.tool,
             event.decision,
             event.outcome,
-            event.duration_ms.map(|duration| duration as i64),
+            duration_ms,
             event.detail,
             prev_hash,
             row_hash,
@@ -13167,17 +13255,18 @@ fn verify_audit_rows_through(
         }
         saw_row = true;
         let event = AuditEvent {
-            ts_unix_ms: row.get::<_, i64>(1)? as u64,
+            ts_unix_ms: audit_row_value(row.get(1)?, 1, "ts_unix_ms")?,
             peer_fingerprint: row.get(2)?,
             incarnation: row.get(3)?,
-            seq: row.get::<_, i64>(4)? as u64,
+            seq: audit_row_value(row.get(4)?, 4, "seq")?,
             module: row.get(5)?,
             tool: row.get(6)?,
             decision: row.get(7)?,
             outcome: row.get(8)?,
             duration_ms: row
                 .get::<_, Option<i64>>(9)?
-                .map(|duration| duration as u64),
+                .map(|duration| audit_row_value(duration, 9, "duration_ms"))
+                .transpose()?,
             detail: row.get(10)?,
         };
         let prev_hash: String = row.get(11)?;
@@ -13626,7 +13715,7 @@ fn stored_key_record(keys: BTreeMap<String, VersionedKey>) -> rusqlite::Result<O
     }
     KeyRecord::new(keys)
         .map(Some)
-        .map_err(|error| counter_error(&format!("stored peer keys: {error}")))
+        .map_err(|error| domain_error(StoreDomain::PeerKey, &format!("stored peer keys: {error}")))
 }
 /// Per-key answers from [`FedStore::rdv_tombstoned_many`], in input order.
 pub type RdvTombstoneLookups = Vec<(PublicKey, Result<bool, StoreError>)>;
@@ -13677,7 +13766,7 @@ fn rdv_is_tombstoned_conn(conn: &rusqlite::Connection, pubkey_hex: &str) -> rusq
     };
     let superseded_through = superseded_through
         .parse::<u64>()
-        .map_err(|error| counter_error(&format!("supersession generation is invalid: {error}")))?;
+        .map_err(|error| domain_error(StoreDomain::Supersession, &format!("supersession generation is invalid: {error}")))?;
     Ok(maximum >= superseded_through)
 }
 
@@ -13791,7 +13880,7 @@ fn backfill_rdv_tombstone_summaries(store: &SqliteStore) -> Result<(), StoreErro
         rebuild_rdv_tombstone_summaries_conn(&tx)?;
         tx.execute(
             "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
-            rusqlite::params![RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER, now_unix_ms() as i64],
+            rusqlite::params![RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
         )?;
         tx.commit()?;
         Ok(())
@@ -14257,7 +14346,7 @@ fn supersession_tuple_conn(
     .optional()?
     .map(|(generation, enrollment_id)| {
         let generation = generation.parse::<u64>().map_err(|error| {
-            counter_error(&format!("supersession generation is invalid: {error}"))
+            domain_error(StoreDomain::Supersession, &format!("supersession generation is invalid: {error}"))
         })?;
         Ok((generation, enrollment_id))
     })
@@ -14341,7 +14430,7 @@ fn reconcile_authoritative_supersession_tx(
     if reenrolled_after_tombstone
         && !durable_reenrollment_authority_matches(tx, pubkey_hex, enrollment_id, true)?
     {
-        return Err(counter_error(
+        return Err(domain_error(StoreDomain::Supersession,
             "sticky re-enrollment lineage changed after trust-reset preflight",
         ));
     }
@@ -14364,7 +14453,7 @@ fn reconcile_authoritative_supersession_tx(
                 // concurrent lineage advance can change the tuple between them,
                 // so commit revalidates that every reset-requiring advance still
                 // has its matching durable Pending downgrade.
-                return Err(counter_error(
+                return Err(domain_error(StoreDomain::Supersession,
                     "authoritative supersession lineage changed after trust-reset preflight",
                 ));
             }
@@ -14372,7 +14461,7 @@ fn reconcile_authoritative_supersession_tx(
     }
     upsert_supersession_tx(tx, pubkey_hex, generation, enrollment_id, server_seq)?;
     let actual_generation = supersession_generation_conn(tx, pubkey_hex)?.ok_or_else(|| {
-        counter_error("authoritative supersession upsert did not leave a durable watermark")
+        domain_error(StoreDomain::Supersession, "authoritative supersession upsert did not leave a durable watermark")
     })?;
     Ok(match history {
         ValidatedTombstoneHistory::Empty => RdvSupersessionDisposition::Clearable {
@@ -14433,17 +14522,17 @@ fn upsert_supersession_tx(
         .optional()?;
     if let Some((current_generation, current_enrollment, current_seq)) = current {
         let current_generation = current_generation.parse::<u64>().map_err(|error| {
-            counter_error(&format!("supersession generation is invalid: {error}"))
+            domain_error(StoreDomain::Supersession, &format!("supersession generation is invalid: {error}"))
         })?;
         let current_seq = current_seq.parse::<u64>().map_err(|error| {
-            counter_error(&format!("authoritative server_seq is invalid: {error}"))
+            domain_error(StoreDomain::Supersession, &format!("authoritative server_seq is invalid: {error}"))
         })?;
         if current_generation > generation {
             return Ok(false);
         }
         if current_generation == generation {
             if current_enrollment != enrollment_id {
-                return Err(counter_error(
+                return Err(domain_error(StoreDomain::Supersession,
                     "conflicting authoritative enrollment at the same supersession generation",
                 ));
             }
@@ -14728,11 +14817,11 @@ fn replace_candidate_row(
     let mut current_generation = None;
     for candidate in stmt.query_map([&row.peer_hex], |row| row.get::<_, String>(0))? {
         let candidate: Candidate = serde_json::from_str(&candidate?)
-            .map_err(|error| counter_error(&format!("candidate deserialization: {error}")))?;
+            .map_err(|error| domain_error(StoreDomain::Rendezvous, &format!("candidate deserialization: {error}")))?;
         let generation = candidate
             .generation
             .parse_u64()
-            .map_err(|error| counter_error(&format!("candidate generation: {error}")))?;
+            .map_err(|error| domain_error(StoreDomain::Rendezvous, &format!("candidate generation: {error}")))?;
         current_generation =
             Some(current_generation.map_or(generation, |current: u64| current.max(generation)));
     }
@@ -14862,7 +14951,7 @@ fn send_log_get_conn(
                 created_ms, settled_ms, body_compacted, body_digest
          FROM send_log
          WHERE incarnation = ?1 AND seq = ?2",
-        rusqlite::params![effect.incarnation, effect.seq as i64],
+        rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?],
         row_to_send_log,
     )
     .map(Some)
@@ -15051,53 +15140,31 @@ pub struct FaultHooks {
 #[cfg(any(test, feature = "fault-hooks"))]
 impl FaultHooks {
     pub fn arm(&self, point: FaultPoint) {
-        self.registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(point);
+        crate::lock_poison::lock(&self.registry).insert(point);
     }
 
     pub fn arm_times(&self, point: FaultPoint, times: usize) {
         if times == 0 {
             return;
         }
-        self.repeated
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(point, times);
+        crate::lock_poison::lock(&self.repeated).insert(point, times);
     }
 
     pub fn clear(&self) {
-        self.registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-        self.repeated
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.callbacks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        crate::lock_poison::lock(&self.registry).clear();
+        crate::lock_poison::lock(&self.repeated).clear();
+        crate::lock_poison::lock(&self.callbacks).clear();
     }
 
     pub fn arm_callback(&self, point: FaultPoint, callback: impl FnOnce() + Send + 'static) {
-        self.callbacks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(point, Box::new(callback));
+        crate::lock_poison::lock(&self.callbacks).insert(point, Box::new(callback));
     }
 
     pub fn fail(&self, point: FaultPoint) -> bool {
         // Remove the callback before invoking it so a callback can safely
         // perform another fault-aware store operation without recursively
         // holding the callback registry mutex.
-        let callback = self
-            .callbacks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&point);
+        let callback = crate::lock_poison::lock(&self.callbacks).remove(&point);
         if let Some(callback) = callback {
             callback();
             return true;
@@ -15111,10 +15178,7 @@ impl FaultHooks {
     /// whichever of them observes it.
     fn take_armed(&self, point: FaultPoint) -> bool {
         let fired_repeated = {
-            let mut repeated = self
-                .repeated
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut repeated = crate::lock_poison::lock(&self.repeated);
             if let Some(remaining) = repeated.get_mut(&point) {
                 *remaining -= 1;
                 let exhausted = *remaining == 0;
@@ -15126,20 +15190,11 @@ impl FaultHooks {
                 false
             }
         };
-        fired_repeated
-            || self
-                .registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&point)
+        fired_repeated || crate::lock_poison::lock(&self.registry).remove(&point)
     }
 
     pub fn check(&self, point: FaultPoint) {
-        let callback = self
-            .callbacks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&point);
+        let callback = crate::lock_poison::lock(&self.callbacks).remove(&point);
         if let Some(callback) = callback {
             callback();
             return;
@@ -17017,6 +17072,9 @@ mod tests {
     }
     mod registry_and_pairing_cleanup {
         include!("store_registry_cleanup_tests.rs");
+    }
+    mod typed_errors {
+        include!("store_typed_error_tests.rs");
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
@@ -20739,11 +20797,11 @@ mod tests {
 
         let expired = DeviceKeypair::generate().unwrap().public();
         drop(store);
-        rdv_cli_begin_pairing_ceremony(&path, &expired.to_hex(), 100).unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, expired, 100).unwrap();
         assert_eq!(
             rdv_cli_confirm_pairing_ceremony_with_clock(
                 &path,
-                &expired.to_hex(),
+                expired,
                 None,
                 None,
                 || 101
@@ -20754,16 +20812,16 @@ mod tests {
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         assert!(store.roster_entry(expired).unwrap().is_none());
         drop(store);
-        assert!(rdv_cli_pairing_ceremony(&path, &expired.to_hex())
+        assert!(rdv_cli_pairing_ceremony(&path, expired)
             .unwrap()
             .is_none());
 
         let boundary = DeviceKeypair::generate().unwrap().public();
-        rdv_cli_begin_pairing_ceremony(&path, &boundary.to_hex(), 200).unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, boundary, 200).unwrap();
         assert_eq!(
             rdv_cli_confirm_pairing_ceremony_with_clock(
                 &path,
-                &boundary.to_hex(),
+                boundary,
                 None,
                 None,
                 || 200
@@ -20776,11 +20834,11 @@ mod tests {
         drop(store);
 
         let unexpired = DeviceKeypair::generate().unwrap().public();
-        rdv_cli_begin_pairing_ceremony(&path, &unexpired.to_hex(), 300).unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, unexpired, 300).unwrap();
         assert_eq!(
             rdv_cli_confirm_pairing_ceremony_with_clock(
                 &path,
-                &unexpired.to_hex(),
+                unexpired,
                 None,
                 None,
                 || 299
@@ -20807,11 +20865,11 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 400).unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, modern, 400).unwrap();
         assert_eq!(
             rdv_cli_confirm_pairing_ceremony_with_clock(
                 &path,
-                &modern.to_hex(),
+                modern,
                 None,
                 None,
                 || 399
@@ -20839,7 +20897,7 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        rdv_cli_begin_pairing_ceremony(&path, &stale.to_hex(), 500).unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, stale, 500).unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         store
             .rdv_apply_authoritative_registry_row(
@@ -20853,7 +20911,7 @@ mod tests {
             .unwrap();
         drop(store);
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &stale.to_hex(), None, None, || 499)
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, stale, None, None, || 499)
                 .unwrap(),
             RdvPairingConfirmationOutcome::Stale
         );
@@ -20876,10 +20934,10 @@ mod tests {
         let replacement_expiry = 200;
         let transaction_time = 201;
         assert!(caller_sampled_at < replacement_expiry);
-        rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), replacement_expiry).unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, peer, replacement_expiry).unwrap();
 
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &peer.to_hex(), None, None, || transaction_time)
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, peer, None, None, || transaction_time)
                 .unwrap(),
             RdvPairingConfirmationOutcome::Expired,
             "a replacement window that expired before the confirmation transaction must not grant trust"
@@ -20910,8 +20968,8 @@ mod tests {
         assert!(store.roster_entry(modern).unwrap().is_none());
         drop(store);
 
-        rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 1_000).unwrap();
-        let ceremony = rdv_cli_pairing_ceremony(&path, &modern.to_hex())
+        rdv_cli_begin_pairing_ceremony(&path, modern, 1_000).unwrap();
+        let ceremony = rdv_cli_pairing_ceremony(&path, modern)
             .unwrap()
             .unwrap();
         assert_eq!(ceremony.expected_roster_version, 0);
@@ -20946,8 +21004,8 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        rdv_cli_begin_pairing_ceremony(&path, &moved.to_hex(), 1_000).unwrap();
-        let stale = rdv_cli_pairing_ceremony(&path, &moved.to_hex())
+        rdv_cli_begin_pairing_ceremony(&path, moved, 1_000).unwrap();
+        let stale = rdv_cli_pairing_ceremony(&path, moved)
             .unwrap()
             .unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -20974,8 +21032,8 @@ mod tests {
 
         let legacy = DeviceKeypair::generate().unwrap().public();
         drop(store);
-        rdv_cli_begin_pairing_ceremony(&path, &legacy.to_hex(), 1_000).unwrap();
-        let legacy_ceremony = rdv_cli_pairing_ceremony(&path, &legacy.to_hex())
+        rdv_cli_begin_pairing_ceremony(&path, legacy, 1_000).unwrap();
+        let legacy_ceremony = rdv_cli_pairing_ceremony(&path, legacy)
             .unwrap()
             .unwrap();
         assert_eq!(legacy_ceremony.expected_enrollment_id, None);
@@ -20999,8 +21057,8 @@ mod tests {
             .rdv_record_supersession(present, 1, "present-enrollment", 1)
             .unwrap();
         drop(store);
-        rdv_cli_begin_pairing_ceremony(&path, &present.to_hex(), 1_000).unwrap();
-        let present_ceremony = rdv_cli_pairing_ceremony(&path, &present.to_hex())
+        rdv_cli_begin_pairing_ceremony(&path, present, 1_000).unwrap();
+        let present_ceremony = rdv_cli_pairing_ceremony(&path, present)
             .unwrap()
             .unwrap();
         assert!(roster_cli_compare_and_grant(
@@ -21103,12 +21161,12 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(
             &path,
-            &peer.to_hex(),
+            peer,
             now_unix_ms().checked_add(60_000).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony(&path, &peer.to_hex()).unwrap(),
+            rdv_cli_confirm_pairing_ceremony(&path, peer).unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -22044,7 +22102,7 @@ mod tests {
         ] {
             let dir = temp_dir(tag);
             let path = dir.join("store.db");
-            let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+            let peer = DeviceKeypair::generate().unwrap().public();
             let legacy = open_sqlite(&descriptor(&dir)).unwrap();
             legacy.migrate("fed", &MIGRATIONS[..33]).unwrap();
             if let Some(ddl) = cli_created {
@@ -22056,7 +22114,7 @@ mod tests {
                     .unwrap();
             }
             if cli_created.is_none() {
-                let error = rdv_cli_begin_pairing_ceremony(&path, &peer, u64::MAX >> 2)
+                let error = rdv_cli_begin_pairing_ceremony(&path, peer, u64::MAX >> 2)
                     .unwrap_err()
                     .to_string();
                 assert!(error.contains("predates schema v34"), "{tag}: {error}");
@@ -22064,9 +22122,9 @@ mod tests {
             legacy.migrate("fed", &MIGRATIONS[33..]).unwrap();
             drop(legacy);
 
-            rdv_cli_begin_pairing_ceremony(&path, &peer, u64::MAX >> 2).unwrap();
+            rdv_cli_begin_pairing_ceremony(&path, peer, u64::MAX >> 2).unwrap();
             assert_eq!(
-                rdv_cli_confirm_pairing_ceremony(&path, &peer).unwrap(),
+                rdv_cli_confirm_pairing_ceremony(&path, peer).unwrap(),
                 RdvPairingConfirmationOutcome::Granted,
                 "{tag}"
             );
@@ -23327,8 +23385,8 @@ mod tests {
             .unwrap();
         drop(store);
 
-        rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), 1_000).unwrap();
-        let ceremony = rdv_cli_pairing_ceremony(&path, &peer.to_hex())
+        rdv_cli_begin_pairing_ceremony(&path, peer, 1_000).unwrap();
+        let ceremony = rdv_cli_pairing_ceremony(&path, peer)
             .unwrap()
             .unwrap();
         assert!(roster_cli_compare_and_grant(

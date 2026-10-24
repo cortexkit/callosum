@@ -547,19 +547,14 @@ async fn quarantine_drops_phone_frames_without_routing_or_extending_deadline() {
     let fixture = Fixture::new();
     rdv_cli_begin_pairing_ceremony_for_machine(
         &fixture.path,
-        &fixture.phone.to_hex(),
+        fixture.phone,
         now_ms() + 60_000,
         None,
     )
     .unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_device(
-            &fixture.path,
-            &fixture.phone.to_hex(),
-            None,
-            "phone"
-        )
-        .unwrap(),
+        rdv_cli_confirm_pairing_ceremony_for_device(&fixture.path, fixture.phone, None, "phone")
+            .unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
     let id = fixture.open();

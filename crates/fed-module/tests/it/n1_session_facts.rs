@@ -57,10 +57,10 @@ fn open_store(directory: &Path) -> (FedStore, PathBuf) {
 /// Pair `key` through the real ceremony, as a matching code comparison does.
 /// Every ceremony stamps the row with the next ceremony-sequence value.
 fn pair(store: &Path, key: PublicKey) {
-    rdv_cli_begin_pairing_ceremony_for_machine(store, &key.to_hex(), now_ms() + 600_000, None)
+    rdv_cli_begin_pairing_ceremony_for_machine(store, key, now_ms() + 600_000, None)
         .unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_machine(store, &key.to_hex(), None).unwrap(),
+        rdv_cli_confirm_pairing_ceremony_for_machine(store, key, None).unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
 }
@@ -416,15 +416,10 @@ fn withheld_name_survives_a_dropped_key() {
         .unwrap();
     let key = new_key();
     let bound = MachineId::parse("0123456789abcdef0123456789abcdef").unwrap();
-    rdv_cli_begin_pairing_ceremony_for_machine(
-        &path,
-        &key.to_hex(),
-        now_ms() + 600_000,
-        Some(&bound),
-    )
+    rdv_cli_begin_pairing_ceremony_for_machine(&path, key, now_ms() + 600_000, Some(&bound))
     .unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_machine(&path, &key.to_hex(), Some(&bound)).unwrap(),
+        rdv_cli_confirm_pairing_ceremony_for_machine(&path, key, Some(&bound)).unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
     let captured = store.roster_ceremony_counter(key).unwrap().unwrap();

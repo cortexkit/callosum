@@ -588,10 +588,9 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
                 format!("confirmation requires --store <store-path> or {FED_STORE_PATH_ENV}"),
             )
         })?;
-        let peer_pubkey_hex = peer.public_key.to_hex();
         // Confirm exactly what the open window pinned, and print the code
         // that covers it: v2 when the window pinned a peer machine id.
-        let pinned_id = pinned_peer_id(&confirmation_store, &peer_pubkey_hex)?;
+        let pinned_id = pinned_peer_id(&confirmation_store, peer.public_key)?;
         let local_id = read_local_machine_id();
         refuse_peer_id_without_local_id(pinned_id.as_ref(), local_id.as_ref())?;
         code = pairing_code(
@@ -603,7 +602,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
         let class = pairing_class(class.as_deref(), pinned_id.as_ref())?;
         confirm_pairing_ceremony(
             &confirmation_store,
-            &peer_pubkey_hex,
+            peer.public_key,
             pinned_id.as_ref(),
             &class,
         )?;
@@ -1637,7 +1636,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     let mut loaded = load_profile(profile_path)?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
-    let peer_pubkey_hex = peer.public_key.to_hex();
+    let peer_key = peer.public_key;
     let peer_name = peer.name.clone();
     let local_id = read_local_machine_id();
     // Opening the window pins the peer id the operator supplied. Confirming
@@ -1646,7 +1645,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     let peer_id = match &confirm_code {
         None => supplied_peer_id,
         Some(_) => {
-            let pinned_id = pinned_peer_id(&store_path, &peer_pubkey_hex)?;
+            let pinned_id = pinned_peer_id(&store_path, peer_key)?;
             if let Some(supplied) = &supplied_peer_id {
                 if pinned_id.as_ref() != Some(supplied) {
                     return Err(CliError::new(
@@ -1683,7 +1682,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             .ok_or_else(|| CliError::usage("--window expiry is out of range"))?;
         rdv_cli_begin_pairing_ceremony_for_machine(
             &store_path,
-            &peer_pubkey_hex,
+            peer_key,
             expires_at_ms,
             peer_id.as_ref(),
         )
@@ -1693,7 +1692,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         return Ok(());
     };
     if normalized_code(&confirm_code) != normalized_code(&code) {
-        rdv_cli_delete_pairing_window(&store_path, &peer_pubkey_hex)
+        rdv_cli_delete_pairing_window(&store_path, peer_key)
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
         return Err(CliError::new(
             EXIT_UNVERIFIED,
@@ -1701,7 +1700,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
                 .to_string(),
         ));
     }
-    confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, peer_id.as_ref(), &class)?;
+    confirm_pairing_ceremony(&store_path, peer_key, peer_id.as_ref(), &class)?;
     println!("paired {peer_name} for {code}");
     Ok(())
 }
@@ -1758,8 +1757,8 @@ fn refuse_peer_id_without_local_id(
 }
 
 /// The peer machine id pinned by this peer's open pairing window, if any.
-fn pinned_peer_id(store_path: &Path, peer_pubkey_hex: &str) -> Result<Option<MachineId>, CliError> {
-    let ceremony = rdv_cli_pairing_ceremony(store_path, peer_pubkey_hex)
+fn pinned_peer_id(store_path: &Path, peer: PublicKey) -> Result<Option<MachineId>, CliError> {
+    let ceremony = rdv_cli_pairing_ceremony(store_path, peer)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("read pairing ceremony failed: {e}")))?;
     ceremony
         .and_then(|ceremony| ceremony.expected_machine_id)
@@ -1776,12 +1775,12 @@ fn pinned_peer_id(store_path: &Path, peer_pubkey_hex: &str) -> Result<Option<Mac
 
 fn confirm_pairing_ceremony(
     store_path: &Path,
-    peer_pubkey_hex: &str,
+    peer: PublicKey,
     peer_id: Option<&MachineId>,
     class: &str,
 ) -> Result<(), CliError> {
     let outcome =
-        rdv_cli_confirm_pairing_ceremony_for_device(store_path, peer_pubkey_hex, peer_id, class)
+        rdv_cli_confirm_pairing_ceremony_for_device(store_path, peer, peer_id, class)
             .map_err(|e| {
                 CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}"))
             })?;

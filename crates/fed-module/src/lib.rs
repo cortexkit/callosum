@@ -34,6 +34,7 @@ pub mod effect_status_list;
 pub mod forwarder;
 pub mod ledger;
 mod listener_rate;
+mod lock_poison;
 pub mod paired_devices_read;
 pub mod pairing_qr;
 mod profile_health;

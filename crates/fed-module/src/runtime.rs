@@ -392,17 +392,11 @@ impl AuthorityDomains {
             AuthorityBootStatus::Ready
         };
 
-        *self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        *crate::lock_poison::write(&self.state) = next;
     }
 
     fn fail_boot(&self, error: String) {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = crate::lock_poison::write(&self.state);
         *state = AuthorityDomainState {
             boot_status: AuthorityBootStatus::Failed(error.clone()),
             ..AuthorityDomainState::default()
@@ -486,10 +480,7 @@ impl AuthorityDomains {
 
     #[allow(dead_code)]
     pub(crate) fn mark_local_fresh(&self, org: &str, generation: u64) -> bool {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = crate::lock_poison::write(&self.state);
         let Some(axis) = state.local_orgs.get_mut(org) else {
             return false;
         };
@@ -502,10 +493,7 @@ impl AuthorityDomains {
 
     #[allow(dead_code)]
     pub(crate) fn mark_account_fresh(&self, org: &str, account: &str, generation: u64) -> bool {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = crate::lock_poison::write(&self.state);
         let Some(axis) = state
             .accounts
             .get_mut(&(org.to_string(), account.to_string()))
@@ -526,10 +514,7 @@ impl AuthorityDomains {
         account: &str,
         generation: u64,
     ) -> bool {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = crate::lock_poison::write(&self.state);
         let Some(axis) = state
             .devices
             .get_mut(&(peer_static.to_string(), account.to_string()))
@@ -1309,11 +1294,8 @@ impl VaultOwnKeyRecord {
         match read {
             Ok(record) => {
                 let version = record.keys().get(MSGSIG_KIND).map(|key| key.version);
-                let previous = self
-                    .current
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .replace(record);
+                let previous =
+                    crate::lock_poison::write(&self.current).replace(record);
                 // Log when the record starts being announced (the first read
                 // after startup, or the first after a failure), never on the
                 // periodic re-read. Without it a successful vault read leaves
@@ -3076,9 +3058,7 @@ impl HealthState {
         if let Some(hook) = self.before_profile_snapshot.lock().unwrap().take() {
             hook();
         }
-        self.profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        crate::lock_poison::lock(&self.profile)
             .as_ref()
             .map(|gauge| gauge.check())
     }
@@ -3093,7 +3073,7 @@ impl HealthState {
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
-        *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner()) = status;
+        *crate::lock_poison::lock(&self.rendezvous) = status;
     }
 
     pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
@@ -3126,10 +3106,7 @@ impl HealthState {
 
     /// Replace the source of this machine's own key record.
     pub fn set_own_key_record_source(&self, source: Arc<dyn OwnKeyRecordSource>) {
-        *self
-            .own_key_record
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = source;
+        *crate::lock_poison::write(&self.own_key_record) = source;
     }
 
     fn own_key_record(&self) -> Option<KeyRecord> {
@@ -3362,7 +3339,7 @@ impl HealthState {
             .map(|stamp| unix_now_ms().saturating_sub(stamp))
             .into();
         let peers = self.serialized_peers();
-        let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
+        let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
         let candidate_publication = *self
             .candidate_publication
             .lock()
@@ -3428,7 +3405,7 @@ impl HealthState {
         let profile_down = self
             .profile_snapshot()
             .is_some_and(|profile| profile.status.degrades_health());
-        let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
+        let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
         let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
         let candidate_publication = *self
             .candidate_publication
@@ -8956,21 +8933,21 @@ impl PeerLinkHandle {
         #[cfg(test)]
         self.install_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *self.state.lock().expect("peer link session slot poisoned") =
+        *crate::lock_poison::lock(&self.state) =
             PeerLinkState::Active { handle, generation };
         self.changed.notify_waiters();
     }
 
     fn clear(&self) {
-        *self.state.lock().expect("peer link session slot poisoned") = PeerLinkState::Down;
+        *crate::lock_poison::lock(&self.state) = PeerLinkState::Down;
         self.changed.notify_waiters();
     }
 
     fn enter_dormant(&self, deadline: Instant, queue_capacity: usize) -> Arc<DormantDemandGate> {
-        let mut state = self.state.lock().expect("peer link session slot poisoned");
+        let mut state = crate::lock_poison::lock(&self.state);
         let gate = match &*state {
             PeerLinkState::Draining { gate, .. } => {
-                *gate.deadline.lock().expect("gate deadline poisoned") = Some(deadline);
+                *crate::lock_poison::lock(&gate.deadline) = Some(deadline);
                 Arc::clone(gate)
             }
             _ => Arc::new(DormantDemandGate::new(
@@ -8985,7 +8962,7 @@ impl PeerLinkHandle {
     }
 
     fn enter_draining(&self, capacity: usize) {
-        let mut state = self.state.lock().expect("peer link session slot poisoned");
+        let mut state = crate::lock_poison::lock(&self.state);
         if let PeerLinkState::Active { handle, generation } = &*state {
             *state = PeerLinkState::Draining {
                 handle: handle.clone(),
@@ -8998,7 +8975,7 @@ impl PeerLinkHandle {
 
     fn is_draining(&self) -> bool {
         matches!(
-            &*self.state.lock().expect("peer link session slot poisoned"),
+            &*crate::lock_poison::lock(&self.state),
             PeerLinkState::Draining { .. }
         )
     }
@@ -9007,7 +8984,7 @@ impl PeerLinkHandle {
     /// Rotation keeps the same generation so outstanding work can be matched
     /// to the session that carried it.
     fn draining_generation(&self) -> Option<u64> {
-        match &*self.state.lock().expect("peer link session slot poisoned") {
+        match &*crate::lock_poison::lock(&self.state) {
             PeerLinkState::Draining { generation, .. }
             | PeerLinkState::Active { generation, .. } => Some(*generation),
             _ => None,
@@ -9015,7 +8992,7 @@ impl PeerLinkHandle {
     }
 
     fn current(&self) -> Option<SessionHandle> {
-        match &*self.state.lock().expect("peer link session slot poisoned") {
+        match &*crate::lock_poison::lock(&self.state) {
             PeerLinkState::Active { handle, .. } | PeerLinkState::Draining { handle, .. } => {
                 Some(handle.clone())
             }
@@ -9025,7 +9002,7 @@ impl PeerLinkHandle {
 
     fn notify_demand(&self) {
         if let PeerLinkState::Dormant(gate) =
-            &*self.state.lock().expect("peer link session slot poisoned")
+            &*crate::lock_poison::lock(&self.state)
         {
             gate.demand.notify_one();
         }
@@ -9079,7 +9056,7 @@ impl PeerLinkHandle {
             let changed = Arc::clone(&self.changed);
             let notified = changed.notified();
             let snapshot = {
-                let state = self.state.lock().expect("peer link session slot poisoned");
+                let state = crate::lock_poison::lock(&self.state);
                 match &*state {
                     PeerLinkState::Down => PeerLinkSnapshot::Down,
                     PeerLinkState::Active { handle, generation }
@@ -9131,7 +9108,7 @@ impl PeerLinkHandle {
                     // nothing. If the link is draining, the loop parks the call
                     // until a successor is ready or the call's wait budget expires.
                     let enqueue = std::future::poll_fn(|cx| {
-                        let state = self.state.lock().expect("peer link session slot poisoned");
+                        let state = crate::lock_poison::lock(&self.state);
                         let current = match &*state {
                             PeerLinkState::Active {
                                 generation: active, ..
@@ -9198,7 +9175,7 @@ impl PeerLinkHandle {
                         );
                     }
                     gate.demand.notify_one();
-                    let gate_deadline = *gate.deadline.lock().expect("gate deadline poisoned");
+                    let gate_deadline = *crate::lock_poison::lock(&gate.deadline);
                     let effective_deadline = gate_deadline.map_or(wait_deadline, |deadline| {
                         std::cmp::min(wait_deadline, deadline)
                     });
@@ -13444,9 +13421,7 @@ impl PeerLink {
 
     #[cfg(test)]
     fn has_pending_provider_retry(&self) -> bool {
-        self.provider_reconcile_retry
-            .lock()
-            .expect("provider reconcile retry lock poisoned")
+        crate::lock_poison::lock(&self.provider_reconcile_retry)
             .pending
             .as_ref()
             .is_some_and(|pending| pending.retry_at.is_some())
@@ -13707,9 +13682,7 @@ impl PeerLink {
     }
 
     fn clear_pending_provider_reconcile(&self) {
-        self.provider_reconcile_retry
-            .lock()
-            .expect("provider reconcile retry lock poisoned")
+        crate::lock_poison::lock(&self.provider_reconcile_retry)
             .pending = None;
         self.provider_reconcile_wake.notify_one();
     }
@@ -19032,9 +19005,7 @@ impl PeerSession {
                     #[cfg(test)]
                     forwarder.wait_before_inline_output().await;
                     #[cfg(test)]
-                    self.forwarder_output_attempt_order
-                        .lock()
-                        .expect("output attempt order lock poisoned")
+                    crate::lock_poison::lock(&self.forwarder_output_attempt_order)
                         .push(output.effect.seq);
                     self.enqueue_inline_forwarder_output(forwarder, outputs, output)
                         .await;
@@ -19866,10 +19837,7 @@ impl ProviderSet {
         modules: &[RemoteModule],
     ) -> ProviderReconcileStage {
         #[cfg(test)]
-        self.reconcile_generations
-            .lock()
-            .expect("provider reconcile generation lock poisoned")
-            .push(generation);
+        crate::lock_poison::lock(&self.reconcile_generations).push(generation);
         let roster_version = self.admission.roster_version();
         if roster_version != self.roster.0 {
             self.invalidate_roster(
@@ -39961,9 +39929,7 @@ mod tests {
         .await
         .expect("cancelled attached registration was not retired");
         assert_eq!(
-            link.providers
-                .lock()
-                .expect("provider set lock poisoned")
+            crate::lock_poison::lock(&link.providers)
                 .as_ref()
                 .expect("provider set must be restored")
                 .last_applied_generation,
@@ -39996,9 +39962,7 @@ mod tests {
         link.reconcile_providers(7, vec![module.clone()]).await;
         assert_eq!(link.provider_registration_attempts(), 1);
         assert_eq!(
-            link.providers
-                .lock()
-                .expect("provider set lock poisoned")
+            crate::lock_poison::lock(&link.providers)
                 .as_ref()
                 .expect("provider set must remain installed")
                 .last_applied_generation,
@@ -47522,18 +47486,14 @@ mod n1_identity_tests {
         let bound = bound.map(|id| MachineId::parse(id).unwrap());
         rdv_cli_begin_pairing_ceremony_for_machine(
             &store_path(root),
-            &peer.to_hex(),
+            peer,
             unix_now_ms() + 600_000,
             bound.as_ref(),
         )
         .unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_for_machine(
-                &store_path(root),
-                &peer.to_hex(),
-                bound.as_ref()
-            )
-            .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_for_machine(&store_path(root), peer, bound.as_ref())
+                .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
     }

@@ -102,10 +102,10 @@ fn now() -> u64 {
 }
 fn pair(store: &Path, peer: PublicKey, class: &str) {
     let id = (class == "computer").then(|| MachineId::parse(ID).unwrap());
-    rdv_cli_begin_pairing_ceremony_for_machine(store, &peer.to_hex(), now() + 600_000, id.as_ref())
+    rdv_cli_begin_pairing_ceremony_for_machine(store, peer, now() + 600_000, id.as_ref())
         .unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_device(store, &peer.to_hex(), id.as_ref(), class)
+        rdv_cli_confirm_pairing_ceremony_for_device(store, peer, id.as_ref(), class)
             .unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );

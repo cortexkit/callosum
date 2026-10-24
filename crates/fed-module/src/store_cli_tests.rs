@@ -37,9 +37,9 @@ fn raw(path: &Path) -> rusqlite::Connection {
 }
 
 fn pair(path: &Path, peer: PublicKey, class: &str) {
-    rdv_cli_begin_pairing_ceremony(path, &peer.to_hex(), i64::MAX as u64).unwrap();
+    rdv_cli_begin_pairing_ceremony(path, peer, i64::MAX as u64).unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_device(path, &peer.to_hex(), None, class).unwrap(),
+        rdv_cli_confirm_pairing_ceremony_for_device(path, peer, None, class).unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
 }
@@ -47,8 +47,8 @@ fn pair(path: &Path, peer: PublicKey, class: &str) {
 #[test]
 fn deleting_a_pairing_window_removes_its_ceremony_in_the_same_transaction() {
     let (_dir, path) = migrated_store("delete-window");
-    let peer = peer_key().to_hex();
-    rdv_cli_begin_pairing_ceremony(&path, &peer, i64::MAX as u64).unwrap();
+    let peer = peer_key();
+    rdv_cli_begin_pairing_ceremony(&path, peer, i64::MAX as u64).unwrap();
     // Make the second of the two deletes fail. Done atomically, the first
     // must roll back with it.
     raw(&path)
@@ -58,7 +58,7 @@ fn deleting_a_pairing_window_removes_its_ceremony_in_the_same_transaction() {
         )
         .unwrap();
 
-    let error = rdv_cli_delete_pairing_window(&path, &peer).unwrap_err();
+    let error = rdv_cli_delete_pairing_window(&path, peer).unwrap_err();
 
     assert!(
         error.to_string().contains("ceremony delete refused"),
@@ -67,7 +67,7 @@ fn deleting_a_pairing_window_removes_its_ceremony_in_the_same_transaction() {
     let windows: i64 = raw(&path)
         .query_row(
             "SELECT COUNT(*) FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
-            [&peer],
+            [peer.to_hex()],
             |row| row.get(0),
         )
         .unwrap();
@@ -127,7 +127,7 @@ fn join_ack_request_skips_a_notice_acknowledged_while_it_runs() {
 fn a_journal_repair_failure_after_commit_still_reports_the_grant() {
     let (dir, path) = migrated_store("repair-after-commit");
     let peer = peer_key();
-    rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), i64::MAX as u64).unwrap();
+    rdv_cli_begin_pairing_ceremony(&path, peer, i64::MAX as u64).unwrap();
     // The journal is parsed only after the grant commits, to decide whether a
     // Repair record is owed; a malformed line makes that step fail.
     fs::write(
@@ -137,7 +137,7 @@ fn a_journal_repair_failure_after_commit_still_reports_the_grant() {
     .unwrap();
 
     let outcome =
-        rdv_cli_confirm_pairing_ceremony_for_device(&path, &peer.to_hex(), None, "phone").unwrap();
+        rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, "phone").unwrap();
 
     assert!(
         matches!(
@@ -162,9 +162,9 @@ fn a_confirmation_that_declares_no_class_keeps_the_stored_class() {
     let peer = peer_key();
     pair(&path, peer, "phone");
 
-    rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), i64::MAX as u64).unwrap();
+    rdv_cli_begin_pairing_ceremony(&path, peer, i64::MAX as u64).unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony(&path, &peer.to_hex()).unwrap(),
+        rdv_cli_confirm_pairing_ceremony(&path, peer).unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
 

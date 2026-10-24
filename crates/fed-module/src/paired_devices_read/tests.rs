@@ -68,15 +68,12 @@ impl Fixture {
 
     fn pair(&self, key: PublicKey, class: Option<DeviceClass>) {
         let path = self.root.join("store.db");
-        rdv_cli_begin_pairing_ceremony(&path, &key.to_hex(), i64::MAX as u64).unwrap();
+        rdv_cli_begin_pairing_ceremony(&path, key, i64::MAX as u64).unwrap();
         let outcome = match class {
-            Some(class) => rdv_cli_confirm_pairing_ceremony_for_device(
-                &path,
-                &key.to_hex(),
-                None,
-                class.as_str(),
-            ),
-            None => rdv_cli_confirm_pairing_ceremony(&path, &key.to_hex()),
+            Some(class) => {
+                rdv_cli_confirm_pairing_ceremony_for_device(&path, key, None, class.as_str())
+            }
+            None => rdv_cli_confirm_pairing_ceremony(&path, key),
         };
         assert_eq!(outcome.unwrap(), RdvPairingConfirmationOutcome::Granted);
     }

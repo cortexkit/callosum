@@ -7338,7 +7338,7 @@ mod tests {
             .unwrap();
         rdv_cli_upsert_pairing_window(
             &root.join("store.db"),
-            &peer.to_hex(),
+            peer,
             unix_now_ms().saturating_add(60_000),
         )
         .unwrap();
@@ -7397,12 +7397,12 @@ mod tests {
         // tree should not keep one available.
         rdv_cli_begin_pairing_ceremony(
             &root.join("store.db"),
-            &peer.to_hex(),
+            peer,
             unix_now_ms().saturating_add(60_000),
         )
         .unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony(&root.join("store.db"), &peer.to_hex()).unwrap(),
+            rdv_cli_confirm_pairing_ceremony(&root.join("store.db"), peer).unwrap(),
             RdvPairingConfirmationOutcome::Granted,
         );
 

@@ -173,7 +173,7 @@ async fn session_with_full_peer_channel(
             .unwrap();
         rdv_cli_upsert_pairing_window(
             &root.join("store.db"),
-            &peer.to_hex(),
+            peer,
             unix_now_ms().saturating_add(60_000),
         )
         .unwrap();
