@@ -57,6 +57,16 @@ impl Phone {
         relay: bool,
         kind: Option<&str>,
     ) -> Self {
+        Self::open_with_claims(context, phone, relay, kind, &HelloAnnouncement::default()).await
+    }
+
+    async fn open_with_claims(
+        context: &SessionPreparation,
+        phone: &DeviceKeypair,
+        relay: bool,
+        kind: Option<&str>,
+        claims: &HelloAnnouncement,
+    ) -> Self {
         let (mut stream, mut server) = tokio::io::duplex(1 << 20);
         let pinned = [phone.public()];
         let (noise, server_noise) = tokio::join!(
@@ -64,9 +74,9 @@ impl Phone {
             respond(&mut server, &context.shared.keypair, &pinned),
         );
         let mut noise = noise.unwrap();
-        let ours = params("phone-share", INC_B, &[FEATURE_MGMT_V1], 1000);
+        let ours = params("fed-computer:impostor", INC_B, &[FEATURE_MGMT_V1], 1000);
         let mut hello: serde_json::Value = serde_json::from_slice(
-            &fed_core::session::encode_hello(&ours, &HelloAnnouncement::default()),
+            &fed_core::session::encode_hello(&ours, claims),
         )
         .unwrap();
         if let Some(kind) = kind {
@@ -176,6 +186,43 @@ async fn dispatched(dispatch: &ConsumerDispatchShared, count: usize) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
+    let impostor = DeviceKeypair::generate().unwrap().public();
+    let claims = HelloAnnouncement {
+        machine_id: Some(uuid::Uuid::new_v4().simple().to_string()),
+        key_record: Some(KeyRecord::new([(
+            "vault_transfer_x25519".into(),
+            fed_core::frame::VersionedKey::new(impostor.to_hex(), 99),
+        )]).unwrap()),
+        key_record_seen: Some(fed_core::frame::KeyRecordSeen::new([("msgsig_ed25519".into(), 99)]).unwrap()),
+    };
+    let hello = params("reserved:claustrum fed-computer:impostor callosum-self", INC_B, &[FEATURE_MGMT_V1], 1000);
+    let raw = encode_frame(&fed_core::session::encode_hello(&hello, &claims), &[]).unwrap();
+    let mut harness = Harness::new_with_phone_hello(&[FEATURE_MGMT_V1], false, PhoneHello::Raw(raw)).await;
+    assert_eq!(harness.negotiated.peer_announcement, claims);
+    assert_eq!(harness.peer_public, harness.phone_keypair.public());
+    assert_ne!(harness.peer_public, impostor);
+    let (context, session, _events, dispatch) = context(&mut harness);
+    let identity = peer_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir());
+    for (class, label) in [(Some(DeviceClass::Computer), "computer"), (Some(DeviceClass::Phone), "phone"), (Some(DeviceClass::Sim), "sim"), (None, "unknown")] {
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = class;
+        harness.admission.lock_state().roster_entry = Some(entry);
+        let expected = format!("fed-{label}:{}", harness.peer_public.fingerprint());
+        assert_eq!(identity().harness, expected);
+        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir())().harness, expected);
+        let mut phone = Phone::open_with_claims(&context, &harness.phone_keypair, false, Some("share"), &claims).await;
+        phone.ready().await;
+        let frame = phone.call(&share_id(dispatch.dispatched_calls() as u64 + 1), "messages.send").await;
+        assert!(matches!(frame.header, FedHeader::ShareResult { kind: ShareResultKind::Response, .. }), "{frame:?}");
+        assert_eq!(dispatch.dispatched_identities().last().unwrap().harness, expected);
+        phone.send(&fed_core::session::bye_header(BYE_SHARE_DONE, "done"), &[]).await;
+    }
+    drop(session);
+    harness.cleanup();
 }
 
 #[test]
