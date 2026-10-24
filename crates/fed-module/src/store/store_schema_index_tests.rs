@@ -4,14 +4,10 @@ use rusqlite::{types::Value, Connection, StatementStatus};
 // Read the SQL literals from the implementation, not copies of its queries.
 // Excluding the migration chain avoids treating shipped DDL as live statements.
 fn implementation_sql() -> Vec<String> {
-    let source = include_str!("store.rs");
+    let source = crate::store::SOURCE;
     let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
-    let (head, tail) = source.split_once("const MIGRATIONS:").unwrap();
-    let tail = tail
-        .split_once("fn upsert_registry_platform_tx(")
-        .unwrap()
-        .1;
-    let source = crate::source_scan::without_comments(&format!("{head}{tail}"));
+    let source = source.replace(include_str!("migrations.rs"), "");
+    let source = crate::source_scan::without_comments(&source);
     let bytes = source.as_bytes();
     let mut strings = Vec::new();
     let mut i = 0;

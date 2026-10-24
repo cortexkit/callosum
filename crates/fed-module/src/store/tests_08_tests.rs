@@ -1,0 +1,83 @@
+
+    #[cfg(test)]
+
+    #[test]
+    fn wan_reachability_verdict_round_trip_preserves_distinct_columns() {
+        let dir = temp_dir("wan-reachability-verdict-round-trip");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let expected = WanReachabilityVerdictRow {
+            fingerprint: [0x31; 32],
+            verdict: WanReachabilityVerdict::UnreachableFromProbeVantage,
+            observed_ip: "203.0.113.47".to_string(),
+            port: 41_237,
+            verified_unix_ms: 1_789_123_456_701,
+            expires_unix_ms: 1_789_209_856_799,
+        };
+
+        store.wan_upsert_reachability_verdict(&expected).unwrap();
+        assert_eq!(
+            store
+                .wan_reachability_verdict(&expected.fingerprint)
+                .unwrap(),
+            Some(expected.clone())
+        );
+
+        let replacement = WanReachabilityVerdictRow {
+            verdict: WanReachabilityVerdict::Reachable,
+            observed_ip: "198.51.100.29".to_string(),
+            port: 52_019,
+            verified_unix_ms: 1_789_123_499_003,
+            expires_unix_ms: 1_789_123_499_007,
+            ..expected
+        };
+        store.wan_upsert_reachability_verdict(&replacement).unwrap();
+        assert_eq!(
+            store
+                .wan_reachability_verdict(&replacement.fingerprint)
+                .unwrap(),
+            Some(replacement)
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[cfg(test)]
+
+    #[test]
+    fn authority_store_refuses_an_over_limit_boot_population_without_truncating() {
+        let (dir, raw_store) = v26_schema_store("authority-boot-row-bound");
+        raw_store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "WITH RECURSIVE rows(value) AS (
+                         VALUES(0)
+                         UNION ALL
+                         SELECT value + 1 FROM rows WHERE value < 100000
+                     )
+                     INSERT INTO device_binding
+                         (peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms)
+                     SELECT printf('peer-%06d', value), 'account', 0, 0, 0, 1 FROM rows;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot_error = raw_store
+            .with_conn(authority_boot_snapshot_conn)
+            .expect_err("the boot snapshot must refuse rather than truncate");
+        assert!(
+            snapshot_error
+                .to_string()
+                .contains("device_binding has 100001 rows"),
+            "unexpected snapshot-bound error: {snapshot_error}"
+        );
+        drop(raw_store);
+
+        let error = FedStore::open(&descriptor(&dir))
+            .err()
+            .expect("an over-limit authority population must fail store open");
+        assert!(
+            error.to_string().contains("device_binding has 100001 rows"),
+            "unexpected boot-bound error: {error}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }

@@ -272,7 +272,7 @@ impl FedStore {
 }
 
 #[cfg(test)]
-#[path = "share_store_tests.rs"]
+#[path = "../share_store_tests.rs"]
 mod tests;
 
 impl FedStore {
