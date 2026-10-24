@@ -1,0 +1,248 @@
+use super::*;
+use crate::subc::scripted_daemon::{self, reply, ScriptedDaemon, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+use subc_control::{ClientControlRequest, ClientControlResponse};
+use subc_protocol::{Frame, FrameType};
+
+const QUERY_METHODS: [&str; 2] = ["push.sender_keys", "ask.list_pending_for_user"];
+
+async fn next_route_open(daemon: &mut ScriptedDaemon) -> Frame {
+    let open = daemon.next_of(FrameType::Request).await;
+    assert_eq!(open.header.channel, 0, "the query is not sent before open");
+    let control: ClientControlRequest = serde_json::from_slice(&open.body).unwrap();
+    assert!(matches!(control, ClientControlRequest::RouteOpen { .. }));
+    open
+}
+
+fn accept_route(daemon: &ScriptedDaemon, open: &Frame, channel: u16, epoch: u32) {
+    daemon.send(reply(
+        FrameType::Response,
+        0,
+        0,
+        open.header.corr,
+        serde_json::to_vec(&ClientControlResponse::RouteOpen {
+            route_channel: channel,
+            route_epoch: epoch,
+        })
+        .unwrap(),
+    ));
+}
+
+fn answer_query(daemon: &ScriptedDaemon, request: &Frame) -> Vec<u8> {
+    let document: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(document["params"], json!({}));
+    let method = document["method"].as_str().unwrap();
+    assert!(QUERY_METHODS.contains(&method));
+    let body = serde_json::to_vec(&json!({"method": method, "answer": "new-instance"})).unwrap();
+    daemon.send(reply(
+        FrameType::Response,
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        body.clone(),
+    ));
+    body
+}
+
+async fn management_queries_complete_after_restart(resend: bool) {
+    let (consumer, mut daemon) =
+        scripted_daemon::start_with_manual_route_opens("management-restart").await;
+    consumer.spawn_control_push_logger();
+    let identity = subc_protocol::BindIdentity::new(
+        std::env::current_dir().unwrap(),
+        "fed".to_string(),
+        "management-restart-test".to_string(),
+    );
+    let dispatch = Arc::new(crate::subc::PeerDispatch::new(
+        Arc::clone(&consumer),
+        identity,
+    ));
+    let profile = profile_with_expose(
+        r#"{"module":"quota","operation":"push.sender_keys"},
+           {"module":"quota","operation":"ask.list_pending_for_user"}"#,
+    );
+    let (store, dir) = temp_store("management-restart");
+    let mut catalog = management_catalog(1, WireOpKind::Query);
+    catalog.modules[0].management.as_mut().unwrap().operations = QUERY_METHODS
+        .iter()
+        .map(|method| ManagementOp {
+            name: (*method).to_string(),
+            kind: WireOpKind::Query,
+        })
+        .collect();
+    let (fwd, mut rx, _, _catalog) = catalog_forwarder(
+        dispatch,
+        Arc::new(RingAdmission::new()),
+        Arc::clone(&store),
+        4,
+        true,
+        catalog,
+    );
+    let query = |seq: u64, method: &str| {
+        let mut inbound = management_call(seq, "quota", method);
+        // Keep the peer deadline outside the hang guard: a missing SDK completion
+        // must fail the test, rather than return a deadline terminal as success.
+        inbound.deadline_ms = 300_000;
+        inbound.authority_snapshot.static_expose =
+            Arc::from(QUERY_METHODS.map(|operation| ExposeEntry::Operation {
+                module: "quota".to_string(),
+                operation: operation.to_string(),
+            }));
+        inbound
+    };
+    if resend {
+        fwd.on_call(&profile.peers[0], query(10, QUERY_METHODS[0]))
+            .await;
+        let open = next_route_open(&mut daemon).await;
+        accept_route(&daemon, &open, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH);
+        let seed = daemon.next_of(FrameType::Request).await;
+        assert_eq!(seed.header.channel, FIRST_ROUTE_CHANNEL);
+        let answer = answer_query(&daemon, &seed);
+        let terminal = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
+            .await
+            .expect("the seed query completes")
+            .unwrap();
+        assert_eq!(terminal.body, answer);
+    }
+    daemon.send(reply(
+        FrameType::Push,
+        0,
+        0,
+        0,
+        serde_json::to_vec(&json!({
+            "op": "route.closing",
+            "module_id": "quota",
+            "channels": [FIRST_ROUTE_CHANNEL],
+            "terminal": false
+        }))
+        .unwrap(),
+    ));
+    for (index, method) in QUERY_METHODS.iter().enumerate() {
+        fwd.on_call(&profile.peers[0], query(index as u64 + 1, method))
+            .await;
+    }
+    let mut first_reopen = None;
+    if resend {
+        let first = daemon.next_of(FrameType::Request).await;
+        let second = daemon.next_of(FrameType::Request).await;
+        for request in [&first, &second] {
+            assert_eq!(request.header.channel, FIRST_ROUTE_CHANNEL);
+            assert_eq!(request.header.epoch, ROUTE_EPOCH);
+        }
+        let dropped_before = consumer.dropped_frame_counts();
+        for (index, request) in [&first, &second].into_iter().enumerate() {
+            daemon.send(reply(
+                FrameType::Error,
+                request.header.channel,
+                request.header.epoch,
+                request.header.corr,
+                serde_json::to_vec(&json!({
+                    "code": "module_reloading", "message": "draining before delivery"
+                }))
+                .unwrap(),
+            ));
+            if index == 0 {
+                // The reopen proves the first refusal has invalidated the old
+                // handle before the daemon sends the other pending call's refusal.
+                first_reopen = Some(next_route_open(&mut daemon).await);
+                eprintln!(
+                    "first old-route refusal triggered route.open; second refusal follows: {}",
+                    std::str::from_utf8(&second.body).unwrap()
+                );
+            }
+        }
+        daemon.send(reply(
+            FrameType::Goodbye,
+            FIRST_ROUTE_CHANNEL,
+            ROUTE_EPOCH,
+            0,
+            Vec::new(),
+        ));
+        // A PONG is an event-driven reader barrier: all preceding frames on
+        // this socket have passed through the SDK's demultiplexer.
+        daemon.send(reply(FrameType::Ping, 0, 0, 991, Vec::new()));
+        let pong = daemon.next_of(FrameType::Pong).await;
+        assert_eq!(pong.header.corr, 991);
+        eprintln!(
+            "SDK reader processed second refusal and GOODBYE; dropped route frames={}",
+            consumer
+                .dropped_frame_counts()
+                .since(dropped_before)
+                .route_frames
+        );
+    }
+    for code in ["module_reloading", "module_reloading", "module_warming"] {
+        let open = match first_reopen.take() {
+            Some(open) => open,
+            None => next_route_open(&mut daemon).await,
+        };
+        eprintln!("route.open corr={} refused {code}", open.header.corr);
+        daemon.send(reply(
+            FrameType::Error,
+            0,
+            0,
+            open.header.corr,
+            serde_json::to_vec(&json!({"code": code, "message": "restarting"})).unwrap(),
+        ));
+    }
+    let open = next_route_open(&mut daemon).await;
+    let channel = FIRST_ROUTE_CHANNEL + 1;
+    let epoch = ROUTE_EPOCH + 1;
+    accept_route(&daemon, &open, channel, epoch);
+    eprintln!(
+        "route.open corr={} accepted channel={channel} epoch={epoch}",
+        open.header.corr
+    );
+
+    let mut methods = Vec::new();
+    let mut effects = Vec::new();
+    for _ in QUERY_METHODS {
+        let request = daemon.next_of(FrameType::Request).await;
+        assert_eq!(request.header.channel, channel);
+        assert_eq!(request.header.epoch, epoch);
+        eprintln!(
+            "REQUEST written channel={} epoch={} corr={} body={}",
+            request.header.channel,
+            request.header.epoch,
+            request.header.corr,
+            std::str::from_utf8(&request.body).unwrap()
+        );
+        methods.push(
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        answer_query(&daemon, &request);
+        let terminal = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
+            .await
+            .expect("the reply after restart reaches the peer without its deadline")
+            .unwrap();
+        let method = QUERY_METHODS[terminal.effect.seq as usize - 1];
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&terminal.body).unwrap(),
+            json!({"method": method, "answer": "new-instance"})
+        );
+        eprintln!(
+            "query effect={} completed after restart",
+            terminal.effect.seq
+        );
+        effects.push(terminal.effect.seq);
+    }
+    methods.sort();
+    assert_eq!(methods, [QUERY_METHODS[1], QUERY_METHODS[0]]);
+    effects.sort();
+    assert_eq!(effects, [1, 2]);
+    assert!(rx.try_recv().is_err(), "one terminal per query");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn management_query_completes_after_route_open_restart_refusals() {
+    management_queries_complete_after_restart(false).await;
+}
+
+#[tokio::test]
+#[ignore = "subc-client-rs: second module_reloading refusal on an invalidated route is dropped (consumer.rs:4626-4644, 5724-5727); un-ignore after the SDK fix"]
+async fn management_queries_resend_after_old_route_drain_refusal() {
+    management_queries_complete_after_restart(true).await;
+}
