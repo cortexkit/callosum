@@ -1733,11 +1733,16 @@ impl LocalDispatch for PeerDispatch {
     }
 }
 
-#[cfg(test)]
 /// A daemon stand-in on a real loopback socket, for tests that need the real
 /// SDK consumer between callosum and a module: it authenticates the
 /// consumer, answers `route.open` and `Ping`, hands every other frame the
 /// consumer sends to the test, and writes whatever frames the test gives it.
+///
+/// Its tests `include!` whole test files into `forwarder.rs` and
+/// `subscription.rs`, so a `#[cfg(test)]` gate here would leave those files
+/// unable to name the stand-in. It is gated on the feature the integration
+/// tests turn on instead, and a production build compiles none of it.
+#[cfg(any(test, feature = "fault-hooks"))]
 pub(crate) mod scripted_daemon {
     use std::{path::PathBuf, sync::Arc, time::Duration};
 
