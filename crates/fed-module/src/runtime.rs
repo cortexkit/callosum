@@ -255,6 +255,14 @@ pub fn new_catalog_watch() -> watch::Sender<CatalogWatchValue> {
     watch::channel(None).0
 }
 
+/// Where the authority boot projection stands.
+///
+/// `AuthorityLocked` and `Failed` are set from a boot snapshot and from a
+/// failed boot read. The org plane is deliberately unwired, so the read finds
+/// no rows and neither fires yet; the boot read stays in the shipped build
+/// per the owner's ruling.
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthorityBootStatus {
     Loading,
@@ -263,6 +271,11 @@ pub(crate) enum AuthorityBootStatus {
     Failed(String),
 }
 
+/// How one authority axis stands.
+///
+/// Only the test accessors report it: the admission path asks `usable`
+/// instead, so a production build constructs none of these variants.
+// org plane deliberately unwired; boot read kept per owner ruling
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthorityAxisStatus {
@@ -280,6 +293,17 @@ struct RuntimeAuthorityAxis {
 }
 
 impl RuntimeAuthorityAxis {
+    /// Whether this axis admits: the tier admits and the axis has been
+    /// refreshed since it was booted.
+    fn usable(self) -> bool {
+        self.admits && self.fresh
+    }
+}
+
+impl RuntimeAuthorityAxis {
+    /// The one way an axis is built, at boot and in a test alike.
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     fn booted(generation: u64, admits: bool) -> Self {
         Self {
             generation,
@@ -288,6 +312,8 @@ impl RuntimeAuthorityAxis {
         }
     }
 
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     fn status(self) -> AuthorityAxisStatus {
         if !self.admits {
             AuthorityAxisStatus::Fenced
@@ -305,8 +331,15 @@ struct AuthorityDomainState {
     accounts: HashMap<(String, String), RuntimeAuthorityAxis>,
     devices: HashMap<(String, String), RuntimeAuthorityAxis>,
     local_orgs: HashMap<String, RuntimeAuthorityAxis>,
+    /// Both of these are filled only from a boot snapshot. The org plane is
+    /// deliberately unwired, so the snapshot they come from is always empty;
+    /// the boot read stays in the shipped build per the owner's ruling.
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     org_floors: HashMap<String, u64>,
     regressions: HashMap<String, AuthorityRegressionLatch>,
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     legacy_unattributed_fence: Option<u64>,
 }
 
@@ -334,6 +367,14 @@ pub struct AuthorityDomains {
 }
 
 impl AuthorityDomains {
+    /// The domain state the store's durable authority rows describe.
+    ///
+    /// The org plane is deliberately unwired: nothing writes those rows yet,
+    /// so this read finds none and every org-domain admission below stays
+    /// shut. It is the boot read that will start carrying rows once the plane
+    /// is switched on, so it stays in the shipped build.
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reconstruct(store: &FedStore) -> Arc<Self> {
         let authority = Arc::new(Self::default());
         match store.authority_boot_snapshot() {
@@ -357,6 +398,8 @@ impl AuthorityDomains {
         authority
     }
 
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     fn install_boot_snapshot(&self, snapshot: AuthorityBootSnapshot) {
         let mut next = AuthorityDomainState::default();
         for account in snapshot.accounts {
@@ -403,6 +446,8 @@ impl AuthorityDomains {
         *state = next;
     }
 
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     fn fail_boot(&self, error: String) {
         let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
             tracing::error!(target: "runtime",
@@ -417,122 +462,6 @@ impl AuthorityDomains {
         tracing::error!(target: "runtime",
             "durable authority reconstruction failed; org admission remains closed: {error}"
         );
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn boot_status(&self) -> AuthorityBootStatus {
-        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
-            return AuthorityBootStatus::Failed("authority domain lock is poisoned".into());
-        };
-        state.boot_status.clone()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn org_floor(&self, org: &str) -> Option<u64> {
-        let state = crate::lock_poison::lock_or_refuse_read(&self.state).ok()?;
-        state.org_floors.get(org).copied()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn regression_latch(&self, org: &str) -> Option<AuthorityRegressionLatch> {
-        let state = crate::lock_poison::lock_or_refuse_read(&self.state).ok()?;
-        state.regressions.get(org).cloned()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn local_axis_status(&self, org: &str) -> AuthorityAxisStatus {
-        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
-            return AuthorityAxisStatus::Stale;
-        };
-        state
-            .local_orgs
-            .get(org)
-            .copied()
-            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn account_axis_status(&self, org: &str, account: &str) -> AuthorityAxisStatus {
-        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
-            return AuthorityAxisStatus::Stale;
-        };
-        state
-            .accounts
-            .get(&(org.to_string(), account.to_string()))
-            .copied()
-            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn device_axis_status(
-        &self,
-        peer_static: &str,
-        account: &str,
-    ) -> AuthorityAxisStatus {
-        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
-            return AuthorityAxisStatus::Stale;
-        };
-        state
-            .devices
-            .get(&(peer_static.to_string(), account.to_string()))
-            .copied()
-            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn mark_local_fresh(&self, org: &str, generation: u64) -> bool {
-        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
-            return false;
-        };
-        let Some(axis) = state.local_orgs.get_mut(org) else {
-            return false;
-        };
-        if axis.generation != generation {
-            return false;
-        }
-        axis.fresh = true;
-        true
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn mark_account_fresh(&self, org: &str, account: &str, generation: u64) -> bool {
-        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
-            return false;
-        };
-        let Some(axis) = state
-            .accounts
-            .get_mut(&(org.to_string(), account.to_string()))
-        else {
-            return false;
-        };
-        if axis.generation != generation {
-            return false;
-        }
-        axis.fresh = true;
-        true
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn mark_device_fresh(
-        &self,
-        peer_static: &str,
-        account: &str,
-        generation: u64,
-    ) -> bool {
-        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
-            return false;
-        };
-        let Some(axis) = state
-            .devices
-            .get_mut(&(peer_static.to_string(), account.to_string()))
-        else {
-            return false;
-        };
-        if axis.generation != generation {
-            return false;
-        }
-        axis.fresh = true;
-        true
     }
 
     pub(crate) fn snapshot(
@@ -554,7 +483,7 @@ impl AuthorityDomains {
             .get(&(peer_static.to_string(), account.to_string()))?;
         if [local, account_axis, device]
             .into_iter()
-            .any(|axis| axis.status() != AuthorityAxisStatus::Usable)
+            .any(|axis| !axis.usable())
         {
             return None;
         }
@@ -569,6 +498,124 @@ impl AuthorityDomains {
     }
 }
 
+/// What a unit test can ask of the domain state directly, plus what the boot
+/// read above leaves resting on a test-only caller.
+///
+/// `boot_status`, `org_floor`, `regression_latch`, `local_axis_status`,
+/// `account_axis_status`, `device_axis_status` and the three `mark_*_fresh`
+/// writers have no production caller: production reads the state through
+/// `snapshot` and the admission gate. They exist so a test can set up one axis
+/// and assert on another, so one `#[cfg(test)]` seals the whole `impl`.
+#[cfg(test)]
+impl AuthorityDomains {
+    pub(crate) fn boot_status(&self) -> AuthorityBootStatus {
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityBootStatus::Failed("authority domain lock is poisoned".into());
+        };
+        state.boot_status.clone()
+    }
+
+    pub(crate) fn org_floor(&self, org: &str) -> Option<u64> {
+        let state = crate::lock_poison::lock_or_refuse_read(&self.state).ok()?;
+        state.org_floors.get(org).copied()
+    }
+
+    pub(crate) fn regression_latch(&self, org: &str) -> Option<AuthorityRegressionLatch> {
+        let state = crate::lock_poison::lock_or_refuse_read(&self.state).ok()?;
+        state.regressions.get(org).cloned()
+    }
+
+    pub(crate) fn local_axis_status(&self, org: &str) -> AuthorityAxisStatus {
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityAxisStatus::Stale;
+        };
+        state
+            .local_orgs
+            .get(org)
+            .copied()
+            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
+    }
+
+    pub(crate) fn account_axis_status(&self, org: &str, account: &str) -> AuthorityAxisStatus {
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityAxisStatus::Stale;
+        };
+        state
+            .accounts
+            .get(&(org.to_string(), account.to_string()))
+            .copied()
+            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
+    }
+
+    pub(crate) fn device_axis_status(
+        &self,
+        peer_static: &str,
+        account: &str,
+    ) -> AuthorityAxisStatus {
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityAxisStatus::Stale;
+        };
+        state
+            .devices
+            .get(&(peer_static.to_string(), account.to_string()))
+            .copied()
+            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
+    }
+
+    pub(crate) fn mark_local_fresh(&self, org: &str, generation: u64) -> bool {
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            return false;
+        };
+        let Some(axis) = state.local_orgs.get_mut(org) else {
+            return false;
+        };
+        if axis.generation != generation {
+            return false;
+        }
+        axis.fresh = true;
+        true
+    }
+
+    pub(crate) fn mark_account_fresh(&self, org: &str, account: &str, generation: u64) -> bool {
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            return false;
+        };
+        let Some(axis) = state
+            .accounts
+            .get_mut(&(org.to_string(), account.to_string()))
+        else {
+            return false;
+        };
+        if axis.generation != generation {
+            return false;
+        }
+        axis.fresh = true;
+        true
+    }
+
+    pub(crate) fn mark_device_fresh(
+        &self,
+        peer_static: &str,
+        account: &str,
+        generation: u64,
+    ) -> bool {
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            return false;
+        };
+        let Some(axis) = state
+            .devices
+            .get_mut(&(peer_static.to_string(), account.to_string()))
+        else {
+            return false;
+        };
+        if axis.generation != generation {
+            return false;
+        }
+        axis.fresh = true;
+        true
+    }
+}
+
 /// Everything shared by all peers of one fed-module process.
 pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
@@ -578,7 +625,8 @@ pub struct Shared {
     pub roster: Arc<RosterAuthority>,
     /// Shared local account/org membership authority consumed by every peer.
     pub local_membership: Arc<LocalMembershipAuthority>,
-    /// Durable org-domain authority, reconstructed while its admission gate is closed.
+    /// Durable org-domain authority. Its admission gate stays closed while
+    /// this holds the default (not-ready) state.
     pub authority_domains: Arc<AuthorityDomains>,
     pub catalog: CatalogClient,
     /// Retained catalog sender. It lives here so dropping the poller cannot make

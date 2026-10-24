@@ -41,6 +41,7 @@ mod share_coexistence;
 mod source_scan;
 mod sqlite_memstatus;
 mod std_lock_interop;
+mod test_support_guards;
 mod two_daemon_e2e;
 mod wan_acceptance;
 mod wan_mutating;

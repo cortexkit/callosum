@@ -2768,6 +2768,134 @@ fn run_trust_import_after_empty_check_hook(store_directory: &Path) {
     }
 }
 
+/// Test points inside a trust import, keyed by the store directory the import
+/// is writing, so a test arms only the directory it owns.
+///
+/// A hook returns the fault an import must report, or `None` to import
+/// normally.
+#[cfg(test)]
+type TrustImportFaultHook =
+    (std::path::PathBuf, Box<dyn FnOnce() -> Option<StoreError> + Send + 'static>);
+
+/// Armed by [`arm_trust_import_fault`]: runs once, after the target store has
+/// taken its lease and before the import reads anything from it.
+#[cfg(test)]
+static TRUST_IMPORT_AFTER_LEASE_HOOK: Mutex<Option<TrustImportFaultHook>> = Mutex::new(None);
+
+/// Armed by [`arm_trust_import_fault`]: runs once, after the import's
+/// transaction has committed and before the post-commit verification reads the
+/// store back.
+#[cfg(test)]
+static TRUST_IMPORT_AFTER_COMMIT_HOOK: Mutex<Option<TrustImportFaultHook>> = Mutex::new(None);
+
+/// Where in an import [`arm_trust_import_fault`] arms the fault.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrustImportFaultPoint {
+    /// While this import holds the target store's lease.
+    AfterLease,
+    /// After this import's transaction committed.
+    AfterCommit,
+}
+
+/// Arm one fault for the import that next writes `store_directory`.
+#[cfg(test)]
+pub(crate) fn arm_trust_import_fault(
+    store_directory: &Path,
+    point: TrustImportFaultPoint,
+    fault: impl FnOnce() -> Option<StoreError> + Send + 'static,
+) {
+    let slot = match point {
+        TrustImportFaultPoint::AfterLease => &TRUST_IMPORT_AFTER_LEASE_HOOK,
+        TrustImportFaultPoint::AfterCommit => &TRUST_IMPORT_AFTER_COMMIT_HOOK,
+    };
+    let mut pending = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(
+        pending.is_none(),
+        "an import fault is already armed for {}",
+        store_directory.display()
+    );
+    *pending = Some((store_directory.to_path_buf(), Box::new(fault)));
+}
+
+/// Run the armed fault for `store_directory` at `point`, if there is one.
+#[cfg(test)]
+fn run_trust_import_fault(
+    slot: &Mutex<Option<TrustImportFaultHook>>,
+    store_directory: &Path,
+) -> Option<StoreError> {
+    let hook = {
+        let mut pending = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending
+            .as_ref()
+            .is_some_and(|(directory, _)| directory == store_directory)
+        {
+            pending.take()
+        } else {
+            None
+        }
+    }?;
+    (hook.1)()
+}
+
+/// The peers whose roster-retirement journal gets a test point armed by
+/// [`arm_roster_retirement_before_commit_fault`].
+#[cfg(test)]
+static ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Arm the fault between a roster retirement's journal append and its commit
+/// for the next retirement of `peer_pubkey_hex`.
+#[cfg(test)]
+pub(crate) fn arm_roster_retirement_before_commit_fault(peer_pubkey_hex: &str) {
+    ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(peer_pubkey_hex.to_owned());
+}
+
+/// Fail the retirement of `peer_pubkey_hex` with the armed fault, if one is.
+#[cfg(test)]
+fn run_roster_retirement_before_commit_hook(peer_pubkey_hex: &str) -> Result<(), StoreError> {
+    let armed = {
+        let mut peers = ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        peers
+            .iter()
+            .position(|peer| peer == peer_pubkey_hex)
+            .map(|index| peers.remove(index))
+    };
+    match armed {
+        Some(_) => Err(StoreError::Backend(
+            "injected fault after journal append and before commit".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Set by [`arm_pairing_before_commit_fault`].
+#[cfg(test)]
+static PAIRING_BEFORE_COMMIT_FAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Fail the next pairing confirmation between its ceremony bookkeeping and its
+/// commit, so a test can check that the failed attempt left the window, the
+/// ceremony and the roster as they were.
+#[cfg(test)]
+pub(crate) fn arm_pairing_before_commit_fault() {
+    PAIRING_BEFORE_COMMIT_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a pairing fault is armed, consuming it.
+#[cfg(test)]
+fn run_pairing_before_commit_hook() -> bool {
+    PAIRING_BEFORE_COMMIT_FAULT.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Import a validated trust document into a never-served canonical store directory.
 ///
 /// `local_machine_id` is the importing machine's id from the daemon's file, or
@@ -2797,34 +2925,6 @@ pub fn import_trust_document(
         store_directory,
         Some(OsStr::new(own_lease_filename.as_str())),
     )?;
-    // Test-only fault injection, compiled in only by test builds and the
-    // `fault-hooks` feature. The window
-    // this fences is between preflight_target's read and FedStore::open taking
-    // the lease, and a test cannot hit it from outside because both happen
-    // inside this call. The integration test sets this to a peer key and
-    // expects the import to refuse under the write handle rather than commit.
-    #[cfg(any(test, feature = "fault-hooks"))]
-    if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_PAIR_BEFORE_LEASE") {
-        let peer = peer.to_string_lossy().into_owned();
-        let racer = FedStore::open(&trust_store_descriptor(&store_path))?;
-        racer.store.with_conn(|connection| {
-            // A pending row, not a verified one: the gate keys on the table
-            // being non-empty rather than on the row granting trust, so this
-            // proves the same thing without the seam minting trust.
-            // `every_verified_trust_mint_is_enumerated` scans the file's
-            // production half, which a block gated on the `fault-hooks`
-            // feature is part of, and would refuse a verified mint here.
-            connection.execute(
-                "INSERT INTO roster
-                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
-                 VALUES (?1, 'local_pending', 1, '0')",
-                [peer.as_str()],
-            )?;
-            Ok(())
-        })?;
-        drop(racer);
-    }
-
     let descriptor = trust_store_descriptor(&store_path);
     let store = FedStore::open(&descriptor).map_err(|error| match error {
         StoreError::Lease(_) => trust_error(format!(
@@ -2832,6 +2932,13 @@ pub fn import_trust_document(
         )),
         other => other,
     })?;
+    // A test point while this import holds the target's lease: whatever it
+    // does with the store, it happens before the import reads or writes it.
+    #[cfg(test)]
+    if let Some(fault) = run_trust_import_fault(&TRUST_IMPORT_AFTER_LEASE_HOOK, store_directory) {
+        return Err(fault);
+    }
+
     // Pairing holds this same journal lock through its roster commit. Keeping
     // it until this import is verified prevents a pairing row from appearing
     // between the empty-target check and the imported snapshot's commit.
@@ -2910,24 +3017,12 @@ pub fn import_trust_document(
         Ok((reapplied, retired_keys))
     })?;
 
-    // Test-only fault injection, compiled in only by test builds and the
-    // `fault-hooks` feature: the only way
-    // to prove the post-commit verification below is load-bearing is to hand
-    // it a store that is inconsistent AFTER commit, and there is no public
-    // seam between commit and verify. The integration test sets this to a
-    // peer key and expects the import to exit non-zero naming that peer.
-    #[cfg(any(test, feature = "fault-hooks"))]
-    if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY") {
-        let peer = peer.to_string_lossy();
-        store.store.with_conn(|connection| {
-            connection.execute(
-                "UPDATE rdv_tombstone_summary
-                    SET history_revision = history_revision + 1
-                  WHERE peer_pubkey_hex = ?1",
-                [peer.as_ref()],
-            )?;
-            Ok(())
-        })?;
+    // The window between the commit below and the verification that follows
+    // has no public seam, so a test arms one here: whatever it changes in the
+    // committed store must make the verification refuse the import.
+    #[cfg(test)]
+    if let Some(fault) = run_trust_import_fault(&TRUST_IMPORT_AFTER_COMMIT_HOOK, store_directory) {
+        return Err(fault);
     }
 
     drop(store);
@@ -3294,6 +3389,12 @@ pub struct AuthorityRegressionLatch {
 }
 
 /// Minimal account state retained by runtime boot reconstruction.
+///
+/// The org plane is deliberately unwired, so the boot read that builds these
+/// finds no rows today. The read and these records stay in the shipped build
+/// per the owner's ruling.
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthorityBootAccount {
     pub(crate) org: String,
@@ -3304,6 +3405,8 @@ pub(crate) struct AuthorityBootAccount {
 }
 
 /// Durable authority input consumed exactly once while runtime admission is closed.
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthorityBootSnapshot {
     pub(crate) accounts: Vec<AuthorityBootAccount>,
@@ -4409,8 +4512,8 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     };
 
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
-    #[cfg(any(test, feature = "fault-hooks"))]
-    if std::env::var_os("CK_CALLOSUM_TEST_FAULT_REPAIR_BEFORE_COMMIT").is_some() {
+    #[cfg(test)]
+    if run_pairing_before_commit_hook() {
         return Err(StoreError::Backend(
             "injected pairing fault before commit".into(),
         ));
@@ -4607,16 +4710,12 @@ pub fn rdv_cli_retire_roster_entry(
                     },
                 )?;
 
-                // Test-only fault injection, compiled in only by test builds and the
-                // `fault-hooks` feature: prove the journal
-                // append and fsync must occur before SQLite transaction commit so a crash
-                // between them leaves an extra journal entry rather than a lost retirement.
-                #[cfg(any(test, feature = "fault-hooks"))]
-                if std::env::var_os("CK_CALLOSUM_TEST_FAULT_RETIRE_BEFORE_COMMIT").is_some() {
-                    return Err(StoreError::Backend(
-                        "injected fault after journal append and before commit".into(),
-                    ));
-                }
+                // Prove the journal append and fsync must occur before the
+                // commit: the fault fires in that window, so a crash between
+                // the two leaves an extra journal entry rather than a lost
+                // retirement.
+                #[cfg(test)]
+                run_roster_retirement_before_commit_hook(peer_pubkey_hex)?;
 
                 RosterRetirementOutcome::Retired
             }
@@ -5215,7 +5314,7 @@ pub struct FedStore {
     audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     audit_append_wake_rows: std::sync::atomic::AtomicU64,
     relay_retention: Mutex<RelayRetentionSchedule>,
-    #[cfg(any(test, feature = "fault-hooks"))]
+    #[cfg(feature = "fault-hooks")]
     fault_hooks: FaultHooks,
     #[cfg(test)]
     durable_transaction_commits: AtomicUsize,
@@ -5387,7 +5486,7 @@ impl FedStore {
             audit_prune_wake: Mutex::new(None),
             audit_append_wake_rows: std::sync::atomic::AtomicU64::new(0),
             relay_retention: Mutex::new(RelayRetentionSchedule::default()),
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             fault_hooks: FaultHooks::default(),
             #[cfg(test)]
             durable_transaction_commits: AtomicUsize::new(0),
@@ -5470,6 +5569,8 @@ impl FedStore {
     ///
     /// This is intentionally a boot-only aggregate rather than a general table
     /// enumeration surface (`F12-BOOT-BEFORE-ADMIT`).
+    // org plane deliberately unwired; boot read kept per owner ruling
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn authority_boot_snapshot(&self) -> Result<AuthorityBootSnapshot, StoreError> {
         self.store.with_conn(authority_boot_snapshot_conn)
     }
@@ -6055,7 +6156,7 @@ impl FedStore {
     pub fn roster_entries(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
         #[cfg(test)]
         self.roster_entries_reads.fetch_add(1, Ordering::SeqCst);
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RosterRead) {
             return Err(StoreError::Backend(
                 "fault hook rejected roster read".to_string(),
@@ -6068,7 +6169,7 @@ impl FedStore {
     pub fn roster_entry(&self, peer: PublicKey) -> Result<Option<RosterEntry>, StoreError> {
         #[cfg(test)]
         self.roster_entry_reads.fetch_add(1, Ordering::SeqCst);
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RosterRead) {
             return Err(StoreError::Backend(
                 "fault hook rejected roster read".to_string(),
@@ -6379,7 +6480,7 @@ impl FedStore {
         &self,
         peer: PublicKey,
     ) -> Result<Option<DurableExposureRecord>, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::ExposureRead) {
             return Err(StoreError::Backend(
                 "fault hook rejected exposure read".to_string(),
@@ -6424,7 +6525,7 @@ impl FedStore {
         let authority_generation =
             decimal_sql_value(record.authority_generation, "authority_generation")?;
         let peer_hex = peer.to_hex();
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::ExposureCas) {
             return Err(StoreError::Backend(
                 "fault hook rejected exposure CAS".to_string(),
@@ -6472,7 +6573,7 @@ impl FedStore {
     /// pre-restart state with non-zero generations) so restart-reload tests
     /// can assert the in-memory reconstruction preserves the persisted
     /// generations. Not available outside test/feature builds.
-    #[cfg(any(test, feature = "fault-hooks"))]
+    #[cfg(feature = "fault-hooks")]
     pub fn exposure_record_set_for_test(
         &self,
         peer: PublicKey,
@@ -6524,7 +6625,7 @@ impl FedStore {
         peer: PublicKey,
         mut entry: RosterEntry,
     ) -> Result<RosterEntry, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RosterCommit) {
             return Err(StoreError::Backend(
                 "fault hook rejected roster commit".to_string(),
@@ -6625,7 +6726,7 @@ impl FedStore {
         peer: PublicKey,
         mut entry: RosterEntry,
     ) -> Result<(RosterEntry, DurableExposureRecord), StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RosterCommit) {
             return Err(StoreError::Backend(
                 "fault hook rejected roster commit".to_string(),
@@ -6657,7 +6758,7 @@ impl FedStore {
         mut desired: RosterEntry,
         expected_predecessor: Option<&RosterEntry>,
     ) -> Result<RosterCasCommit, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RosterCommit) {
             return Err(StoreError::Backend(
                 "fault hook rejected roster commit".to_string(),
@@ -6975,7 +7076,7 @@ impl FedStore {
                 entries.push((peer, entry));
             }
 
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self
                 .fault_hooks
                 .fail(FaultPoint::BeforeRosterResyncBulkCommit)
@@ -7182,7 +7283,7 @@ impl FedStore {
         names: &[(PublicKey, &str)],
         binding: Option<&str>,
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self
             .fault_hooks
             .fail(FaultPoint::RdvApplyAuthoritativeSnapshot)
@@ -7315,7 +7416,7 @@ impl FedStore {
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
         let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
             row;
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvApplyAuthoritativeRow) {
             return Err(StoreError::Backend(
                 "fault hook rejected authoritative registry row".into(),
@@ -7372,6 +7473,10 @@ impl FedStore {
     }
 
     /// Load the locally persisted rendezvous candidate overlay for one peer.
+    ///
+    /// Unit tests only: production needs the receipt-time anchors beside each
+    /// candidate, which `rdv_candidates_with_timing` returns.
+    #[cfg(test)]
     pub fn rdv_candidates(&self, peer_pubkey: PublicKey) -> Result<Vec<Candidate>, StoreError> {
         self.rdv_candidates_with_timing(peer_pubkey)
             .map(|rows| rows.into_iter().map(|(candidate, _)| candidate).collect())
@@ -7593,7 +7698,7 @@ impl FedStore {
             local_grant_received_at_ms,
             "relay grant local receipt timestamp",
         )?;
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
             return Err(StoreError::Backend(
                 "fault injected at relay-attempt stamp write".to_string(),
@@ -7636,7 +7741,7 @@ impl FedStore {
             receipt_to_dial_monotonic_ms,
             "relay receipt-to-dial monotonic interval",
         )?;
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
             return Err(StoreError::Backend(
                 "fault injected at relay-attempt stamp write".to_string(),
@@ -7674,7 +7779,7 @@ impl FedStore {
         local_at_ms: u64,
     ) -> Result<(), StoreError> {
         let local_at_ms = decimal_sql_value(local_at_ms, "relay setup local timestamp")?;
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
             return Err(StoreError::Backend(
                 "fault injected at relay-attempt stamp write".to_string(),
@@ -7723,7 +7828,7 @@ impl FedStore {
                     relay_close_stage.as_deref().map(bounded_relay_attempt_text),
                 ),
             };
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
             return Err(StoreError::Backend(
                 "fault injected at relay-attempt stamp write".to_string(),
@@ -8038,7 +8143,7 @@ impl FedStore {
         &self,
         record: &LocalTombstoneRecord,
     ) -> Result<TombstoneAppend, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvAppendTombstone) {
             return Err(StoreError::Backend(
                 "fault hook rejected rendezvous tombstone append".to_string(),
@@ -8126,7 +8231,7 @@ impl FedStore {
                     .map(DecimalString::as_str),
             ],
         )?;
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         self.fault_hooks
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
@@ -8352,7 +8457,7 @@ impl FedStore {
         &self,
         pubkey: PublicKey,
     ) -> Result<Option<RdvSupersessionState>, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
+        #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvSupersessionRead) {
             return Err(StoreError::Backend(
                 "fault injected before rdv supersession read".to_string(),
@@ -8464,7 +8569,7 @@ impl FedStore {
         })
     }
 
-    #[cfg(any(test, feature = "fault-hooks"))]
+    #[cfg(feature = "fault-hooks")]
     pub fn fault_hooks(&self) -> &FaultHooks {
         &self.fault_hooks
     }
@@ -8636,7 +8741,7 @@ impl FedStore {
             self.audit_writer_lock_acquisitions
                 .fetch_add(1, Ordering::SeqCst);
             append_audit_rows_tx(transaction, events)?;
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self.fault_hooks.fail(FaultPoint::BeforeAuditBatchCommit) {
                 return Err(fault_error(FaultPoint::BeforeAuditBatchCommit));
             }
@@ -8658,7 +8763,7 @@ impl FedStore {
     /// would stall every other store write. Pruning verifies incrementally
     /// through `verify_audit_rows_through` instead. Exposing this to
     /// operators would first need a batched walk.
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn verify_audit_chain(&self) -> Result<AuditChainState, StoreError> {
         self.store.with_conn(|conn| {
             // The store mutex serializes this connection today; the explicit
@@ -9102,7 +9207,7 @@ impl FedStore {
             // Crash-atomicity fault hook: arming this point between the DELETE
             // and the UPSERT makes the transaction fail, so rollback leaves the
             // rows and checkpoint exactly as before — the co-commit invariant.
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self
                 .fault_hooks
                 .fail(FaultPoint::BeforeAuditPruneCheckpointUpsert)
@@ -10073,7 +10178,7 @@ impl FedStore {
                     reservation_i64,
                 ],
             )?;
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self
                 .fault_hooks
                 .fail(FaultPoint::AfterLedgerAdmitRowBeforeCounter)
@@ -10126,7 +10231,7 @@ impl FedStore {
                     )?;
                 }
             }
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
             }
@@ -10225,7 +10330,7 @@ impl FedStore {
                 if stored_kind == kind && stored_body == body && stored_binary == binary {
                     accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
                     append_audit_rows_tx(conn, audit)?;
-                    #[cfg(any(test, feature = "fault-hooks"))]
+                    #[cfg(feature = "fault-hooks")]
                     if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                         return Err(fault_error(FaultPoint::BeforeLedgerCommit));
                     }
@@ -10306,7 +10411,7 @@ impl FedStore {
             if changed != 1 {
                 return Err(counter_error("admitted row changed during ledger_record"));
             }
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self
                 .fault_hooks
                 .fail(FaultPoint::AfterLedgerRecordRowBeforeCounter)
@@ -10317,7 +10422,7 @@ impl FedStore {
                 update_usage_row(conn, peer_fp, next_usage)?;
             }
             append_audit_rows_tx(conn, audit)?;
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
             }
@@ -10893,7 +10998,7 @@ impl FedStore {
                 }
             }
 
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if totals.row_count > 0
                 && self
                     .fault_hooks
@@ -10902,7 +11007,7 @@ impl FedStore {
                 return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
             }
             release_pruned_usage(&transaction, peer_fp, usage, &totals)?;
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
             }
@@ -10939,6 +11044,11 @@ impl FedStore {
     /// pruning must never remove a row the watermark has not passed
     /// (fed-wire §8.8, retention rule). Rows released only by a confirmed
     /// range are left to [`Self::ledger_prune_due`].
+    ///
+    /// Unit tests only: their fixtures age a row past the grace without a
+    /// retention pass. Production prunes through `ledger_prune_due` and the
+    /// retention worker.
+    #[cfg(test)]
     pub fn ledger_prune(
         &self,
         peer_fp: &str,
@@ -10977,7 +11087,7 @@ impl FedStore {
                 !quota_exempt,
             )?;
 
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if pruned.row_count > 0
                 && self
                     .fault_hooks
@@ -11000,7 +11110,7 @@ impl FedStore {
                     meta.expired_floor_seq.expect("just set expired floor"),
                 )?;
             }
-            #[cfg(any(test, feature = "fault-hooks"))]
+            #[cfg(feature = "fault-hooks")]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
             }
@@ -11679,7 +11789,7 @@ fn drain_orphan_releases(
         }
     }
 
-    #[cfg(any(test, feature = "fault-hooks"))]
+    #[cfg(feature = "fault-hooks")]
     if released_bytes > 0
         && _store
             .fault_hooks
@@ -12317,6 +12427,8 @@ fn validate_authority_account_shape(standing: &AuthorityAccountStanding) -> rusq
     Ok(())
 }
 
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 fn authority_boot_snapshot_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<AuthorityBootSnapshot> {
@@ -12424,6 +12536,8 @@ fn authority_boot_snapshot_conn(
     })
 }
 
+// org plane deliberately unwired; boot read kept per owner ruling
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_authority_boot_key(value: &str, name: &'static str) -> rusqlite::Result<()> {
     validate_authority_key(value, name)
         .map_err(|error| authority_corruption(format!("invalid {name} at boot: {error}")))
@@ -12826,7 +12940,7 @@ fn authority_legacy_unattributed_fence_conn(
 }
 
 fn authority_fault_after_account_write(_store: &FedStore) -> rusqlite::Result<()> {
-    #[cfg(any(test, feature = "fault-hooks"))]
+    #[cfg(feature = "fault-hooks")]
     if _store
         .fault_hooks
         .fail(FaultPoint::AuthorityAfterAccountBeforeOrgFloor)
@@ -12837,7 +12951,7 @@ fn authority_fault_after_account_write(_store: &FedStore) -> rusqlite::Result<()
 }
 
 fn authority_fault_after_local_write(_store: &FedStore) -> rusqlite::Result<()> {
-    #[cfg(any(test, feature = "fault-hooks"))]
+    #[cfg(feature = "fault-hooks")]
     if _store
         .fault_hooks
         .fail(FaultPoint::AuthorityAfterLocalBeforeOrgFloor)
@@ -12848,7 +12962,7 @@ fn authority_fault_after_local_write(_store: &FedStore) -> rusqlite::Result<()> 
 }
 
 fn authority_fault_after_regression_write(_store: &FedStore) -> rusqlite::Result<()> {
-    #[cfg(any(test, feature = "fault-hooks"))]
+    #[cfg(feature = "fault-hooks")]
     if _store
         .fault_hooks
         .fail(FaultPoint::AuthorityAfterRegressionBeforeCommit)
@@ -13261,7 +13375,7 @@ fn counter_error(message: &str) -> rusqlite::Error {
     domain_error(StoreDomain::ServingLedger, message)
 }
 
-#[cfg(any(test, feature = "fault-hooks"))]
+#[cfg(feature = "fault-hooks")]
 fn fault_error(point: FaultPoint) -> rusqlite::Error {
     rusqlite::Error::InvalidParameterName(format!("fault injected at {point:?}"))
 }
@@ -15266,7 +15380,7 @@ fn hash_row(prev_hash: &str, event: &AuditEvent, hash_version: i64) -> String {
     hex::encode(hasher.finalize())
 }
 
-#[cfg(any(test, feature = "fault-hooks"))]
+#[cfg(feature = "fault-hooks")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FaultPoint {
     AfterIntentFsyncBeforeSend,
@@ -15303,7 +15417,7 @@ pub enum FaultPoint {
     AuthorityAfterRegressionBeforeCommit,
 }
 
-#[cfg(any(test, feature = "fault-hooks"))]
+#[cfg(feature = "fault-hooks")]
 #[derive(Default)]
 pub struct FaultHooks {
     registry: Mutex<std::collections::HashSet<FaultPoint>>,
@@ -15311,7 +15425,7 @@ pub struct FaultHooks {
     callbacks: Mutex<std::collections::HashMap<FaultPoint, Box<dyn FnOnce() + Send + 'static>>>,
 }
 
-#[cfg(any(test, feature = "fault-hooks"))]
+#[cfg(feature = "fault-hooks")]
 impl FaultHooks {
     pub fn arm(&self, point: FaultPoint) {
         crate::lock_poison::lock(&self.registry).insert(point);
