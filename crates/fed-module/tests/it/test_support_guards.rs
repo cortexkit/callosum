@@ -31,12 +31,15 @@ use std::path::{Path, PathBuf};
 
 use crate::source_scan::{strip_comments, test_only_mask};
 
-/// Names that exist only so tests can drive production code.
+/// Names that exist only for tests: a test seam, or an item marked
+/// `#[allow(dead_code)]` so a production build stops warning about a test-only
+/// use that it no longer compiles.
 const SEAMS: &[&str] = &[
     "scripted_daemon",
     "ScriptedCatalogResult",
     "DispatchTestHooks",
     "CK_CALLOSUM_TEST_",
+    "allow(dead_code)",
 ];
 
 
@@ -168,7 +171,9 @@ fn production_cover(source: &Source, test_files: &BTreeSet<String>) -> Vec<bool>
 /// `true` where the text is not compiled into a production build. Two
 /// attributes do that: `#[cfg(test)]`, and any `#[cfg(... feature =
 /// "fault-hooks" ...)]`. The feature is off in every production build, so this
-/// guard reads the second as the first.
+/// guard reads the second as the first. `#[allow(dead_code)]` does not gate
+/// compilation, so an item marked with it stays in the scan: the mark is
+/// itself one of the names it looks for.
 fn not_compiled_cover(code: &[char], in_literal: &[bool]) -> Vec<bool> {
     let mut cover = test_only_mask(code, in_literal);
     // The shared skipper above only looks for `#[cfg(test)]`, so each combined

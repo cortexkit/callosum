@@ -272,7 +272,9 @@ pub(crate) enum AuthorityBootStatus {
     Failed(String),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// How one authority axis stands. Test-only: the admission path asks the
+/// boolean question directly, and only the test accessors report a status.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthorityAxisStatus {
     Missing,
@@ -289,6 +291,17 @@ struct RuntimeAuthorityAxis {
 }
 
 impl RuntimeAuthorityAxis {
+    /// Whether this axis admits: the tier admits and the axis has been
+    /// refreshed since it was booted.
+    fn usable(self) -> bool {
+        self.admits && self.fresh
+    }
+}
+
+/// The test side of an axis: how it stands, spelled out per tier, and the one
+/// way a test builds one. No production path starts an axis from a snapshot.
+#[cfg(test)]
+impl RuntimeAuthorityAxis {
     fn status(self) -> AuthorityAxisStatus {
         if !self.admits {
             AuthorityAxisStatus::Fenced
@@ -298,12 +311,7 @@ impl RuntimeAuthorityAxis {
             AuthorityAxisStatus::Usable
         }
     }
-}
 
-/// The one way a test builds an axis; no production path starts an axis from
-/// a snapshot.
-#[cfg(test)]
-impl RuntimeAuthorityAxis {
     fn booted(generation: u64, admits: bool) -> Self {
         Self {
             generation,
@@ -374,8 +382,7 @@ impl AuthorityDomains {
             .get(&(peer_static.to_string(), account.to_string()))?;
         if [local, account_axis, device]
             .into_iter()
-            .any(|axis| axis.status() != AuthorityAxisStatus::Usable)
-        {
+            .any(|axis| !axis.usable())        {
             return None;
         }
         Some(OrgAuthoritySnapshot {
