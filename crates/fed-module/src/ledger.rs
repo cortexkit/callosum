@@ -240,7 +240,12 @@ impl LedgerRetention {
     }
 
     pub fn note_watermark(&self, watermark: &fed_core::frame::EffectRef) {
-        let has_queued_orphans = self.store.has_queued_orphan_releases(&self.peer_fp);
+        // A refused read (tier 2, poisoned queue) is treated as "queued": the
+        // write below is idempotent, and skipping it could lose a release.
+        let has_queued_orphans = self
+            .store
+            .has_queued_orphan_releases(&self.peer_fp)
+            .unwrap_or(true);
         let cached = self
             .confirmed_watermarks
             .lock()
@@ -518,8 +523,22 @@ impl EffectAdmission for LedgerAdmission {
         })
     }
 
-    fn abandon_admitted(&self, peer_fp: &str, effect: &fed_core::frame::EffectRef) {
-        self.store.abandon_admitted(peer_fp, effect);
+    /// Queue the orphan, and say whether the queue took it. A poisoned queue
+    /// is tier 2 in `lock_poison`, so the store refuses and this reports it;
+    /// the durable admitted row stays and recovery releases it later.
+    fn abandon_admitted(&self, peer_fp: &str, effect: &fed_core::frame::EffectRef) -> bool {
+        match self.store.abandon_admitted(peer_fp, effect) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(target: "ledger",
+                    "serving ledger orphan release refused for {}:{}: {}",
+                    effect.incarnation,
+                    effect.seq,
+                    error
+                );
+                false
+            }
+        }
     }
 
     fn settle(
@@ -971,8 +990,8 @@ mod tests {
             )
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
-        store.abandon_admitted(peer_fp, &orphan);
-        assert!(store.has_queued_orphan_releases(peer_fp));
+        store.abandon_admitted(peer_fp, &orphan).unwrap();
+        assert!(store.has_queued_orphan_releases(peer_fp).unwrap());
         assert_eq!(store.queued_orphan_releases(peer_fp), 1);
         assert_eq!(store.ledger_usage(peer_fp).unwrap().reserved_bytes, 9);
         let commits_before = store.durable_transaction_commit_count();
@@ -980,7 +999,7 @@ mod tests {
         retention.note_watermark(&watermark);
 
         assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
-        assert!(!store.has_queued_orphan_releases(peer_fp));
+        assert!(!store.has_queued_orphan_releases(peer_fp).unwrap());
         assert_eq!(store.queued_orphan_releases(peer_fp), 0);
         assert_eq!(store.ledger_usage(peer_fp).unwrap().reserved_bytes, 0);
 
@@ -1529,7 +1548,7 @@ mod tests {
             )
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
-        store.abandon_admitted(peer_fp, &effect);
+        store.abandon_admitted(peer_fp, &effect).unwrap();
         let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 10);
         let retention = make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability));
         let commits = store.durable_transaction_commit_count();

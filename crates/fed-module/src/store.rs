@@ -9703,11 +9703,9 @@ impl FedStore {
     /// Append an epoch poison alarm. Poison history is intentionally never
     /// deleted.
     ///
-    /// The alarm is durable before the in-memory epoch cache is updated, and a
-    /// poisoned cache must not block a new alarm: the cache is a projection of
-    /// this table, so its guard is recovered (see `lock_poison`) and the alarm
-    /// recorded. Both reads of the cache do the same, so a poisoned cache never
-    /// turns a durable poison into an admitted mutation.
+    /// The epoch cache decides whether a mutation may be admitted, so it is
+    /// tier 2 in `lock_poison`: a poisoned cache keeps refusing to change, and
+    /// its reads keep it fail-closed, exactly as before that policy existed.
     pub fn poison_peer_epoch(
         &self,
         peer_fp: &str,
@@ -9728,7 +9726,14 @@ impl FedStore {
             )?;
             Ok(())
         })?;
-        crate::lock_poison::lock(&self.poisoned_epochs)
+        // Tier 2 (see lock_poison): a cache that may be missing an alarm must
+        // not be trusted, so a poisoned one keeps its refusal. The alarm is
+        // already durable, and recovery retries the call.
+        self.poisoned_epochs
+            .lock()
+            .map_err(|_| {
+                StoreError::Backend("epoch cache poisoned; durable poison retained".into())
+            })?
             .entry(peer_fp.to_string())
             .or_default()
             .insert(peer_ledger_epoch.to_string());
@@ -9736,16 +9741,27 @@ impl FedStore {
     }
 
     pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {
-        crate::lock_poison::lock(&self.poisoned_epochs)
-            .get(peer_fp)
-            .is_some_and(|peer_epochs| peer_epochs.contains(peer_ledger_epoch))
+        // Tier 2: a poisoned cache reports every epoch as poisoned, so a missed
+        // alarm can only refuse a mutation, never admit a duplicate.
+        self.poisoned_epochs.lock().map_or(true, |epochs| {
+            epochs
+                .get(peer_fp)
+                .is_some_and(|peer_epochs| peer_epochs.contains(peer_ledger_epoch))
+        })
     }
 
     pub fn poisoned_peer_epochs(&self) -> Result<Vec<(String, String)>, StoreError> {
-        Ok(crate::lock_poison::lock(&self.poisoned_epochs)
-            .iter()
-            .flat_map(|(peer, epochs)| epochs.iter().map(|epoch| (peer.clone(), epoch.clone())))
-            .collect())
+        self.poisoned_epochs
+            .lock()
+            .map(|epochs| {
+                epochs
+                    .iter()
+                    .flat_map(|(peer, epochs)| {
+                        epochs.iter().map(|epoch| (peer.clone(), epoch.clone()))
+                    })
+                    .collect()
+            })
+            .map_err(|_| StoreError::Backend("epoch cache poisoned; reload the store".into()))
     }
 
     /// Read one origin incarnation's serving-side ledger metadata.
@@ -9834,27 +9850,35 @@ impl FedStore {
 
     /// Queue an admitted row for release by the next existing ledger transaction.
     /// The key-only set makes repeated abandonment and an already-drained row no-ops.
-    pub fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-        crate::lock_poison::lock(&self.orphan_releases).insert(LedgerKey {
-            peer_fp: peer_fp.to_string(),
-            incarnation: effect.incarnation.clone(),
-            seq: effect.seq,
-        });
+    ///
+    /// Tier 2 in `lock_poison`: the queue decides which ledger rows a
+    /// transaction releases, so a poisoned queue keeps the old refusal. The
+    /// durable rows are untouched; recovery releases them again.
+    pub fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) -> Result<(), StoreError> {
+        crate::lock_poison::lock_or_refuse(&self.orphan_releases)
+            .map_err(|_| StoreError::Backend("orphan release queue poisoned".into()))?
+            .insert(LedgerKey {
+                peer_fp: peer_fp.to_string(),
+                incarnation: effect.incarnation.clone(),
+                seq: effect.seq,
+            });
+        Ok(())
     }
 
     /// True if this peer has any queued orphan releases awaiting drainage.
     /// O(log n) existence check over the peer-contiguous range (`LedgerKey`
     /// orders by `peer_fp` first), not a full scan.
-    pub(crate) fn has_queued_orphan_releases(&self, peer_fp: &str) -> bool {
+    pub(crate) fn has_queued_orphan_releases(&self, peer_fp: &str) -> Result<bool, StoreError> {
         let start = LedgerKey {
             peer_fp: peer_fp.to_string(),
             incarnation: String::new(),
             seq: 0,
         };
-        crate::lock_poison::lock(&self.orphan_releases)
+        Ok(crate::lock_poison::lock_or_refuse(&self.orphan_releases)
+            .map_err(|_| StoreError::Backend("orphan release queue poisoned".into()))?
             .range(start..)
             .next()
-            .is_some_and(|key| key.peer_fp == peer_fp)
+            .is_some_and(|key| key.peer_fp == peer_fp))
     }
 
     #[cfg(test)]
@@ -9901,7 +9925,7 @@ impl FedStore {
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<LedgerAdmitResult, StoreError> {
         let admitted_ms = now_unix_ms();
-        let release_keys = self.pending_release_keys(peer_fp);
+        let release_keys = self.pending_release_keys(peer_fp)?;
         let result = self.store.with_conn(|conn| {
             let transaction = rusqlite::Transaction::new_unchecked(
                 conn,
@@ -10113,7 +10137,7 @@ impl FedStore {
             })
         })?;
         if result.committed {
-            self.acknowledge_releases(&release_keys);
+            self.acknowledge_releases(&release_keys)?;
             #[cfg(test)]
             self.durable_transaction_commits
                 .fetch_add(1, Ordering::SeqCst);
@@ -10155,7 +10179,9 @@ impl FedStore {
         audit: &[AuditEvent],
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
         let recorded_ms = now_unix_ms();
-        let release_keys = self.pending_release_keys(peer_fp);
+        let release_keys = self
+            .pending_release_keys(peer_fp)
+            .map_err(LedgerRecordError::Store)?;
         let mut state_error = None;
         let result = with_write_transaction(self, |conn| {
             drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
@@ -10302,7 +10328,14 @@ impl FedStore {
             return Err(error);
         }
         let result = result.map_err(LedgerRecordError::Store)?;
-        self.acknowledge_releases(&release_keys);
+        // The outcome is already durable. A refused acknowledgement leaves the
+        // queue entry, and the next ledger transaction releases an already
+        // released row as a no-op, so a poisoned queue is logged, not raised.
+        if let Err(error) = self.acknowledge_releases(&release_keys) {
+            tracing::error!(target: "store",
+                "orphan release acknowledgement refused for {peer_fp}: {error}"
+            );
+        }
         if !audit.is_empty() {
             self.notify_audit_append(audit.len() as u64);
         }
@@ -10749,7 +10782,7 @@ impl FedStore {
         pending_ms: u64,
         maintenance: RetentionMaintenance,
     ) -> Result<LedgerRetentionResult, StoreError> {
-        let release_keys = self.pending_release_keys(peer_fp);
+        let release_keys = self.pending_release_keys(peer_fp)?;
         let should_write = self.store.with_conn(|conn| {
             if !release_keys.is_empty() {
                 return Ok(true);
@@ -10887,7 +10920,13 @@ impl FedStore {
             })
         })?;
         if matches!(result, LedgerRetentionResult::Committed { .. }) {
-            self.acknowledge_releases(&release_keys);
+            // Already durable: a refused acknowledgement is logged, and the
+            // duplicate release the next pass attempts is a no-op.
+            if let Err(error) = self.acknowledge_releases(&release_keys) {
+                tracing::error!(target: "store",
+                    "orphan release acknowledgement refused for {peer_fp}: {error}"
+                );
+            }
         }
         Ok(result)
     }
@@ -10907,7 +10946,7 @@ impl FedStore {
         up_to_seq: u64,
         retention_grace_ms: u64,
     ) -> Result<Option<u64>, StoreError> {
-        let release_keys = self.pending_release_keys(peer_fp);
+        let release_keys = self.pending_release_keys(peer_fp)?;
         let result = with_write_transaction(self, |conn| {
             drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
             let mut meta = query_ledger_meta(conn, peer_fp, incarnation)?.unwrap_or_default();
@@ -10968,7 +11007,12 @@ impl FedStore {
             Ok(pruned.high_seq)
         });
         if result.is_ok() {
-            self.acknowledge_releases(&release_keys);
+            // Already durable: same as above, logged rather than raised.
+            if let Err(error) = self.acknowledge_releases(&release_keys) {
+                tracing::error!(target: "store",
+                    "orphan release acknowledgement refused for {peer_fp}: {error}"
+                );
+            }
         }
         result
     }
@@ -10978,18 +11022,21 @@ impl FedStore {
         peer_fp: &str,
         apply: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let release_keys = self.pending_release_keys(peer_fp);
+        let release_keys = self.pending_release_keys(peer_fp)?;
         let result = with_write_transaction(self, |transaction| {
             drain_orphan_releases(self, transaction, peer_fp, &release_keys)?;
             apply(transaction)
         });
         if result.is_ok() {
-            self.acknowledge_releases(&release_keys);
+            self.acknowledge_releases(&release_keys)?;
         }
         result
     }
 
-    fn pending_release_keys(&self, peer_fp: &str) -> Vec<LedgerKey> {
+    /// Tier 2 in `lock_poison`: these keys tell `drain_orphan_releases` which
+    /// ledger rows this transaction may release, so a poisoned queue keeps the
+    /// old refusal instead of recovering a possibly stale list.
+    fn pending_release_keys(&self, peer_fp: &str) -> Result<Vec<LedgerKey>, StoreError> {
         let start = LedgerKey {
             peer_fp: peer_fp.to_string(),
             incarnation: String::new(),
@@ -10997,21 +11044,24 @@ impl FedStore {
         };
         // LedgerKey orders by peer_fp first, so one peer's keys are contiguous
         // in the orphan-release BTreeSet.
-        crate::lock_poison::lock(&self.orphan_releases)
+        Ok(crate::lock_poison::lock_or_refuse(&self.orphan_releases)
+            .map_err(|_| StoreError::Backend("orphan release queue poisoned".into()))?
             .range(start..)
             .take_while(|key| key.peer_fp == peer_fp)
             .cloned()
-            .collect()
+            .collect())
     }
 
-    fn acknowledge_releases(&self, released: &[LedgerKey]) {
+    fn acknowledge_releases(&self, released: &[LedgerKey]) -> Result<(), StoreError> {
         if released.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut queued = crate::lock_poison::lock(&self.orphan_releases);
+        let mut queued = crate::lock_poison::lock_or_refuse(&self.orphan_releases)
+            .map_err(|_| StoreError::Backend("orphan release queue poisoned".into()))?;
         for key in released {
             queued.remove(key);
         }
+        Ok(())
     }
 }
 
@@ -15529,7 +15579,7 @@ mod tests {
                 incarnation: "orphan-incarnation".into(),
                 seq,
             };
-            store.abandon_admitted("peer", &effect);
+            store.abandon_admitted("peer", &effect).unwrap();
         }
         let count = prepared_actions(
             &store,
@@ -16763,18 +16813,10 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A poisoned epoch cache is recovered, not refused: the cache projects
-    /// the durable `peer_epoch_poison` table, so reading it through the
-    /// recovered guard still reports every recorded poison (admission stays
-    /// closed) and a new alarm is still recorded durably.
-    ///
-    /// This test previously asserted the opposite for the in-memory cache
-    /// (`poisoned_peer_epochs` returning `Err`, `poison_peer_epoch` refusing).
-    /// The single lock-poison policy replaced "fail while poisoned" with
-    /// "recover and continue" across the module's lock helpers, so the
-    /// assertions now pin the recovered behaviour. A cache that lost its
-    /// entries would still fail this test: "peer"/"epoch" would no longer read
-    /// as poisoned.
+    /// The epoch cache decides admission, so it is tier 2 in `lock_poison`: a
+    /// poisoned cache refuses to change, reports every epoch as poisoned and
+    /// refuses the listing. Nothing panics, and the durable alarms survive a
+    /// restart, where the cache is rebuilt from the table.
     #[test]
     fn poisoned_epoch_cache_fails_closed_without_panicking() {
         let dir = temp_dir("poisoned-cache");
@@ -16788,14 +16830,11 @@ mod tests {
         }));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert!(store.is_peer_epoch_poisoned("peer", "epoch"));
-            assert!(!store.is_peer_epoch_poisoned("other-peer", "unknown"));
-            assert_eq!(
-                store.poisoned_peer_epochs().unwrap(),
-                vec![("peer".to_string(), "epoch".to_string())]
-            );
-            store
+            assert!(store.is_peer_epoch_poisoned("unknown", "unknown"));
+            assert!(store.poisoned_peer_epochs().is_err());
+            assert!(store
                 .poison_peer_epoch("peer", "second", "new fact")
-                .unwrap();
+                .is_err());
             assert!(store.is_peer_epoch_poisoned("peer", "second"));
         }));
         assert!(
@@ -21890,7 +21929,7 @@ mod tests {
             )
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
-        store.abandon_admitted(peer_fp, &effect);
+        store.abandon_admitted(peer_fp, &effect).unwrap();
         store
             .ledger_note_confirmed_watermark(
                 peer_fp,
@@ -21935,11 +21974,11 @@ mod tests {
             seq: 1,
         };
 
-        assert!(!store.has_queued_orphan_releases("peer-b"));
-        store.abandon_admitted("peer-b", &effect);
-        assert!(store.has_queued_orphan_releases("peer-b"));
-        assert!(!store.has_queued_orphan_releases("peer-a"));
-        assert!(!store.has_queued_orphan_releases("peer-c"));
+        assert!(!store.has_queued_orphan_releases("peer-b").unwrap());
+        store.abandon_admitted("peer-b", &effect).unwrap();
+        assert!(store.has_queued_orphan_releases("peer-b").unwrap());
+        assert!(!store.has_queued_orphan_releases("peer-a").unwrap());
+        assert!(!store.has_queued_orphan_releases("peer-c").unwrap());
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
@@ -21981,16 +22020,16 @@ mod tests {
                 incarnation: "bbx-1".to_string(),
                 seq: 1,
             },
-        );
+        ).unwrap();
         store.abandon_admitted(
             "cc",
             &EffectRef {
                 incarnation: "cc-1".to_string(),
                 seq: 1,
             },
-        );
+        ).unwrap();
 
-        let actual = store.pending_release_keys("bb");
+        let actual = store.pending_release_keys("bb").unwrap();
         let expected = BTreeSet::from([
             LedgerKey {
                 peer_fp: "bb".to_string(),
@@ -22716,7 +22755,7 @@ mod tests {
             )
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
-        store.abandon_admitted("peer-orphan-rollback", &orphan);
+        store.abandon_admitted("peer-orphan-rollback", &orphan).unwrap();
         let refused = EffectRef {
             incarnation: orphan.incarnation.clone(),
             seq: 2,

@@ -1,28 +1,63 @@
-//! One poison policy for the module's runtime and store lock helpers.
+//! The volume's poison policy for `std` locks, in two tiers.
 //!
-//! A `std` mutex or read/write lock is poisoned once a thread panics while
-//! holding it. These locks guard caches and projection state whose fields are
-//! either replaced as a whole or carry their own fences, so refusing every
-//! later access would only turn one failed thread into a dead daemon: the
-//! federation module keeps serving and the fence decides what is safe.
+//! A mutex is poisoned once a thread panics while holding it. What to do next
+//! depends on what the lock guards, so there are two tiers of helper and every
+//! call site is visibly making one of the two choices.
 //!
-//! The rule everywhere is therefore *recover and continue*: a store or runtime
-//! cache that holds no safety decision recovers the data with `into_inner` and
-//! keeps using it. Poison still triggers whatever fail-closed reaction the
-//! lock's owner documents — for example the peer admission state publishes its
-//! closed mutation gate — and the recovered guard is used after that.
+//! **Tier 1 — recover and continue.** Caches and bookkeeping whose loss or
+//! staleness cannot widen what a peer may do: the counter mint, wake flags,
+//! the relay-retention schedule, health readiness, retry-task slots and test
+//! hooks. A guard that panicked may have left one of these half-updated, and
+//! refusing every later access would turn one failed thread into a dead
+//! daemon. [`lock`] and [`write`] recover the data with `into_inner` and keep
+//! using it.
 //!
-//! The helpers here exist so the choice is stated in one place and every
-//! caller is visibly making the same one.
+//! **Tier 2 — fail closed.** Locks whose contents decide admission or safety:
+//! the epoch-poison cache, the ledger orphan-release queue, the peer admission
+//! gate, authority domains, and anything that feeds effective-verification,
+//! exposure or tombstone checks. Recovering one of these could trust state the
+//! store does not hold — a missed epoch alarm would let a duplicate mutation
+//! replay — so the refusal the code had before this policy stays exactly as it
+//! was. The `lock_or_refuse*` helpers hand that poison back, and the caller
+//! keeps its existing refusal branch (an admission gate that closes, a
+//! `false`, an `Err` it already returned, a logged refusal after a commit).
+//!
+//! When a call site is not clearly tier 1, it is tier 2.
 
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
-/// Lock `lock`, recovering the guard from a poisoned mutex.
+/// Tier 1: lock `lock`, recovering the guard from a poisoned mutex.
 pub fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Write-lock `lock`, recovering the guard from a poisoned read/write lock.
+/// Tier 1 for a read/write lock: write-lock `lock`, recovering the guard from
+/// a poisoned lock.
 pub fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Tier 2: lock `lock`, handing a poisoned mutex back to the caller.
+/// Recovering the guard is the dangerous choice for safety state, so the
+/// caller decides what its existing refusal means.
+pub fn lock_or_refuse<T>(lock: &Mutex<T>) -> Result<MutexGuard<'_, T>, PoisonError<MutexGuard<'_, T>>> {
+    lock.lock()
+}
+
+/// Tier 2 for a read/write lock: write-lock `lock`, handing a poisoned lock
+/// back to the caller.
+pub fn lock_or_refuse_write<T>(
+    lock: &RwLock<T>,
+) -> Result<RwLockWriteGuard<'_, T>, PoisonError<RwLockWriteGuard<'_, T>>> {
+    lock.write()
+}
+
+/// Tier 2 for a read/write lock: read-lock `lock`, handing a poisoned lock
+/// back to the caller.
+pub fn lock_or_refuse_read<T>(
+    lock: &RwLock<T>,
+) -> Result<RwLockReadGuard<'_, T>, PoisonError<RwLockReadGuard<'_, T>>> {
+    lock.read()
 }

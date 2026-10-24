@@ -53,8 +53,8 @@ impl EffectAdmission for PureAdmitGate {
             .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
     }
 
-    fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-        self.inner.abandon_admitted(peer_fp, effect);
+    fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) -> bool {
+        self.inner.abandon_admitted(peer_fp, effect)
     }
 
     fn settle(

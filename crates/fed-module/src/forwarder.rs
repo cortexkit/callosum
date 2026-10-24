@@ -462,7 +462,14 @@ pub trait EffectAdmission: Send + Sync + 'static {
     }
 
     /// Queue a definitive orphan for release in the next existing ledger transaction.
-    fn abandon_admitted(&self, _peer_fp: &str, _effect: &EffectRef) {}
+    ///
+    /// `false` means the orphan queue refused the batch (it is tier 2 in
+    /// `lock_poison`). The caller still hands its terminal to the peer; the
+    /// durable admitted rows stay, and recovery releases them through a later
+    /// ledger transaction, so nothing is recorded as sent.
+    fn abandon_admitted(&self, _peer_fp: &str, _effect: &EffectRef) -> bool {
+        true
+    }
 
     /// Durable settlement before the forwarder can externalize a terminal.
     /// The forwarder calls it only for ledgered calls: a pure call's terminal
@@ -1110,6 +1117,19 @@ impl Drop for PendingOwnerGuard {
         if self.precommit.release() {
             self.admission.abandon_admitted(&self.peer_fp, &self.effect);
         }
+    }
+}
+
+/// The orphan queue refused a release (tier 2 in `lock_poison`). The terminal
+/// still reaches the peer and the admitted row stays durable, so this is a log
+/// line, not an error the caller acts on.
+fn log_refused_abandon(queued: bool, effect: &EffectRef) {
+    if !queued {
+        tracing::error!(target: "forwarder",
+            "serving ledger orphan release queue refused the release of {}:{}",
+            effect.incarnation,
+            effect.seq
+        );
     }
 }
 
@@ -1901,7 +1921,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                     let owner_alive = blocking_precommit.commit();
                     failure_guard.committed();
                     if !owner_alive || !matches!(result.decision, AdmissionDecision::Admit) {
-                        admission.abandon_admitted(&peer_fingerprint, &late_effect);
+                        if !admission.abandon_admitted(&peer_fingerprint, &late_effect) {
+                            tracing::error!(target: "forwarder",
+                                "serving ledger orphan release queue refused the release of {}:{}",
+                                late_effect.incarnation,
+                                late_effect.seq
+                            );
+                        }
                     }
                     if !matches!(result.decision, AdmissionDecision::Admit) {
                         return Err(
@@ -2630,8 +2656,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                             (outcome_code, detail.as_deref()),
                             started.elapsed().as_millis() as u64,
                         ) {
-                            settlement_admission
-                                .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect);
+                            if !settlement_admission
+                                .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect)
+                            {
+                                tracing::error!(target: "forwarder",
+                                    "serving ledger orphan release queue refused the release of {}:{}",
+                                    settlement_effect.incarnation,
+                                    settlement_effect.seq
+                                );
+                            }
                             tracing::error!(target: "forwarder",
                                 "forwarder settle failed for {}:{}: {error}",
                                 settlement_effect.incarnation,
@@ -2651,8 +2684,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                     } else {
                         audit.append_allowed();
-                        settlement_admission
-                            .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect);
+                        if !settlement_admission
+                            .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect)
+                        {
+                            tracing::error!(target: "forwarder",
+                                "serving ledger orphan release queue refused the release of {}:{}",
+                                settlement_effect.incarnation,
+                                settlement_effect.seq
+                            );
+                        }
                     }
                     (frame, settled)
                 })
@@ -2681,7 +2721,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove_owner(&effect);
-                        admission.abandon_admitted(&peer_fingerprint, &effect);
+                        if !admission.abandon_admitted(&peer_fingerprint, &effect) {
+                            tracing::error!(target: "forwarder",
+                                "serving ledger orphan release queue refused the release of {}:{}",
+                                effect.incarnation,
+                                effect.seq
+                            );
+                        }
                         let frame = control_terminal(
                             &effect,
                             FED_DISPATCH_AMBIGUOUS,
@@ -2758,7 +2804,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         (outcome_code, detail.as_deref()),
                                         started.elapsed().as_millis() as u64,
                                     ) {
-                                        admission.abandon_admitted(&peer_fingerprint, &effect);
+                                        if !admission.abandon_admitted(&peer_fingerprint, &effect) {
+                                            tracing::error!(target: "forwarder",
+                                                "serving ledger orphan release queue refused the release of {}:{}",
+                                                effect.incarnation,
+                                                effect.seq
+                                            );
+                                        }
                                         tracing::error!(target: "forwarder",
                                             "late serving ledger settle failed for {}:{}: {error}",
                                             effect.incarnation,
@@ -2768,7 +2820,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 }
                                 Some(DispatchFrame::Ambiguous) | None => {
                                     audit.append_allowed();
-                                    admission.abandon_admitted(&peer_fingerprint, &effect);
+                                    if !admission.abandon_admitted(&peer_fingerprint, &effect) {
+                                        tracing::error!(target: "forwarder",
+                                            "serving ledger orphan release queue refused the release of {}:{}",
+                                            effect.incarnation,
+                                            effect.seq
+                                        );
+                                    }
                                 }
                             }
                         })
@@ -2794,7 +2852,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 &call_name,
                                 payload_len,
                             );
-                            admission.abandon_admitted(&peer_fingerprint, &effect);
+                            log_refused_abandon(
+                                admission.abandon_admitted(&peer_fingerprint, &effect),
+                                &effect,
+                            );
                         })
                         .await
                         {
@@ -2835,7 +2896,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove_owner(&effect);
-                    admission.abandon_admitted(&peer_fingerprint, &effect);
+                    log_refused_abandon(
+                        admission.abandon_admitted(&peer_fingerprint, &effect),
+                        &effect,
+                    );
                 })
                 .await
                 {
@@ -4372,8 +4436,8 @@ mod tests {
                 .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
         }
 
-        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-            self.inner.abandon_admitted(peer_fp, effect);
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) -> bool {
+            self.inner.abandon_admitted(peer_fp, effect)
         }
 
         fn settle(
@@ -4421,8 +4485,8 @@ mod tests {
             result
         }
 
-        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-            self.inner.abandon_admitted(peer_fp, effect);
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) -> bool {
+            self.inner.abandon_admitted(peer_fp, effect)
         }
 
         fn settle(
@@ -4493,8 +4557,8 @@ mod tests {
                 .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
         }
 
-        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-            self.inner.abandon_admitted(peer_fp, effect);
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) -> bool {
+            self.inner.abandon_admitted(peer_fp, effect)
         }
 
         fn settle(
@@ -4610,9 +4674,10 @@ mod tests {
             result
         }
 
-        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-            self.inner.abandon_admitted(peer_fp, effect);
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) -> bool {
+            let queued = self.inner.abandon_admitted(peer_fp, effect);
             let _ = self.abandoned.send(());
+            queued
         }
 
         fn settle(
@@ -4686,8 +4751,8 @@ mod tests {
                 .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
         }
 
-        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
-            self.inner.abandon_admitted(peer_fp, effect);
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) -> bool {
+            self.inner.abandon_admitted(peer_fp, effect)
         }
 
         fn settle(
@@ -9317,7 +9382,7 @@ mod tests {
         let effect = call.effect.clone();
         forwarder.on_call(peer, call).await;
         wait_for_live_reservation(&store, &effect).await;
-        store.abandon_admitted("fp", &effect);
+        store.abandon_admitted("fp", &effect).unwrap();
         store
             .ledger_note_confirmed_watermark("fp", &effect)
             .unwrap();

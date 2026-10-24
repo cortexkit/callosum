@@ -392,11 +392,24 @@ impl AuthorityDomains {
             AuthorityBootStatus::Ready
         };
 
-        *crate::lock_poison::write(&self.state) = next;
+        // Tier 2: these domains decide org admission, so a poisoned lock keeps
+        // failing closed. The snapshot stays exactly as it was.
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            tracing::error!(target: "runtime",
+                "authority domain lock is poisoned; org admission remains closed"
+            );
+            return;
+        };
+        *state = next;
     }
 
     fn fail_boot(&self, error: String) {
-        let mut state = crate::lock_poison::write(&self.state);
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            tracing::error!(target: "runtime",
+                "authority domain lock is poisoned; org admission remains closed: {error}"
+            );
+            return;
+        };
         *state = AuthorityDomainState {
             boot_status: AuthorityBootStatus::Failed(error.clone()),
             ..AuthorityDomainState::default()
@@ -408,39 +421,29 @@ impl AuthorityDomains {
 
     #[allow(dead_code)]
     pub(crate) fn boot_status(&self) -> AuthorityBootStatus {
-        self.state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .boot_status
-            .clone()
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityBootStatus::Failed("authority domain lock is poisoned".into());
+        };
+        state.boot_status.clone()
     }
 
     #[allow(dead_code)]
     pub(crate) fn org_floor(&self, org: &str) -> Option<u64> {
-        self.state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .org_floors
-            .get(org)
-            .copied()
+        let state = crate::lock_poison::lock_or_refuse_read(&self.state).ok()?;
+        state.org_floors.get(org).copied()
     }
 
     #[allow(dead_code)]
     pub(crate) fn regression_latch(&self, org: &str) -> Option<AuthorityRegressionLatch> {
-        self.state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .regressions
-            .get(org)
-            .cloned()
+        let state = crate::lock_poison::lock_or_refuse_read(&self.state).ok()?;
+        state.regressions.get(org).cloned()
     }
 
     #[cfg(test)]
     pub(crate) fn local_axis_status(&self, org: &str) -> AuthorityAxisStatus {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityAxisStatus::Stale;
+        };
         state
             .local_orgs
             .get(org)
@@ -450,10 +453,9 @@ impl AuthorityDomains {
 
     #[cfg(test)]
     pub(crate) fn account_axis_status(&self, org: &str, account: &str) -> AuthorityAxisStatus {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityAxisStatus::Stale;
+        };
         state
             .accounts
             .get(&(org.to_string(), account.to_string()))
@@ -467,10 +469,9 @@ impl AuthorityDomains {
         peer_static: &str,
         account: &str,
     ) -> AuthorityAxisStatus {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(state) = crate::lock_poison::lock_or_refuse_read(&self.state) else {
+            return AuthorityAxisStatus::Stale;
+        };
         state
             .devices
             .get(&(peer_static.to_string(), account.to_string()))
@@ -480,7 +481,9 @@ impl AuthorityDomains {
 
     #[allow(dead_code)]
     pub(crate) fn mark_local_fresh(&self, org: &str, generation: u64) -> bool {
-        let mut state = crate::lock_poison::write(&self.state);
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            return false;
+        };
         let Some(axis) = state.local_orgs.get_mut(org) else {
             return false;
         };
@@ -493,7 +496,9 @@ impl AuthorityDomains {
 
     #[allow(dead_code)]
     pub(crate) fn mark_account_fresh(&self, org: &str, account: &str, generation: u64) -> bool {
-        let mut state = crate::lock_poison::write(&self.state);
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            return false;
+        };
         let Some(axis) = state
             .accounts
             .get_mut(&(org.to_string(), account.to_string()))
@@ -514,7 +519,9 @@ impl AuthorityDomains {
         account: &str,
         generation: u64,
     ) -> bool {
-        let mut state = crate::lock_poison::write(&self.state);
+        let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
+            return false;
+        };
         let Some(axis) = state
             .devices
             .get_mut(&(peer_static.to_string(), account.to_string()))
@@ -534,10 +541,7 @@ impl AuthorityDomains {
         account: &str,
         peer_static: &str,
     ) -> Option<OrgAuthoritySnapshot> {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = crate::lock_poison::lock_or_refuse_read(&self.state).ok()?;
         if state.boot_status != AuthorityBootStatus::Ready || state.regressions.contains_key(org) {
             return None;
         }
