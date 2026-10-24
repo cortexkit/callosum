@@ -5,7 +5,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"
     },
     "refusal": {
@@ -19,7 +19,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "ab"
     },
     "refusal": {
@@ -33,7 +33,7 @@
       "environment": "other",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -61,7 +61,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ=",
+      "sealed_payload_base64": "AgICAgICAgICAg=",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -75,7 +75,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ-_",
+      "sealed_payload_base64": "AgICAgICAgIC-_",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -103,12 +103,12 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+      "sealed_payload_base64": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
       "code": "fed_bad_request",
-      "message": "params.sealed_payload_base64 exceeds 2097 decoded bytes"
+      "message": "params.sealed_payload_base64 exceeds 2105 decoded bytes"
     }
   },
   {
@@ -117,7 +117,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "other",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -131,7 +131,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -145,7 +145,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -159,7 +159,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -173,7 +173,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -187,7 +187,7 @@
       "environment": "sandbox",
       "interruption_level": "passive",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -201,7 +201,7 @@
       "environment": "sandbox",
       "interruption_level": "time-sensitive",
       "kind": "retraction",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -215,7 +215,7 @@
       "environment": "sandbox",
       "interruption_level": "time-sensitive",
       "kind": "resolved",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -228,7 +228,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -242,7 +242,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -255,7 +255,7 @@
       "collapse_id": "thread:1",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -269,7 +269,7 @@
       "environment": null,
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -282,7 +282,7 @@
       "collapse_id": "thread:1",
       "environment": "sandbox",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -296,7 +296,7 @@
       "environment": "sandbox",
       "interruption_level": null,
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -309,7 +309,7 @@
       "collapse_id": "thread:1",
       "environment": "sandbox",
       "interruption_level": "active",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -323,7 +323,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": null,
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
     },
     "refusal": {
@@ -364,7 +364,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ=="
+      "sealed_payload_base64": "AgICAgICAgICAg=="
     },
     "refusal": {
       "code": "fed_bad_request",
@@ -377,7 +377,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": null
     },
     "refusal": {
@@ -391,7 +391,7 @@
       "environment": "sandbox",
       "interruption_level": "active",
       "kind": "delivery",
-      "sealed_payload_base64": "AQ==",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
       "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab",
       "title": "forbidden"
     },

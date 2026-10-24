@@ -490,7 +490,7 @@ JSON body** of an alert notification: `aps`, custom top-level keys, key names an
 JSON syntax all count, so the sealed blob's own cap cannot bound it. (VoIP pushes
 are allowed 5120; this surface sends alert and background pushes, not VoIP.)
 
-A maximum-size v1 blob base64s to 2796 bytes, which leaves about 1300 of the
+A maximum-size v2 blob base64s to 2808 bytes, which leaves about 1280 of the
 4096 bytes for the rest of the JSON. The fixed alert title and body use a small,
 constant part of that, and producers cannot add text to it. The whole-body check remains defence in depth for future payload
 versions and envelope changes.
@@ -517,7 +517,7 @@ is specified in the payload document rather than here.
 **This surface cannot enforce the normative cap.** It sees only sealed bytes, so
 its cap is necessarily a *derived* number.
 
-**Version `0x01`: the derived cap is 2097 bytes.** Overhead is **49 bytes**,
+**Retired version `0x01`: the former derived cap was 2097 bytes.** Overhead is **49 bytes**,
 MEASURED against the shipped sealer at three plaintext sizes (1 → 50, 100 → 149,
 2048 → 2097) rather than computed from the primitives on paper. It is constant
 across sizes because the mode is unauthenticated-sender HPKE with a fixed-length
@@ -534,8 +534,11 @@ sealed is specified with the sealer in core, not here; this surface checks only
 the layout above and forwards the frame unchanged. A maximum-size v2 frame
 base64s to 2808 bytes.
 
-**Version `0x01` remains accepted until the phone build that no longer opens v1
-ships; from then on it is refused as an unknown version.**
+**Version `0x01` is refused by `callosum.push_submit` as an unknown version.**
+The local refusal is `fed_bad_request` with message
+`params.sealed_payload_base64 has unknown version`, before any network I/O,
+including at the former 2097-byte cap. The current iOS beta client already
+refuses v1; the rendezvous cutover follows the local refusal.
 
 An earlier revision of this section said 2112 and 64 bytes of overhead. That was
 an estimate written before the format froze, and it was wrong in the permissive
@@ -1555,7 +1558,7 @@ HTTP client used for the device read.
 The local request is `{"method":"callosum.push_submit","params":{...}}`.
 Params are exactly `target_x25519_pubkey_hex` (64 lowercase hex), `environment`
 (`sandbox` or `production`), `sealed_payload_base64` (nonempty standard base64,
-optional padding; decoded, either version 1 at most 2,097 bytes, or version 2
+optional padding; decoded, version 2 only,
 at least 10 and at most 2,105 bytes — the version byte, an 8-byte sender key
 id, then the encapsulated key and ciphertext; see §4.1), `kind` (`delivery`,
 `thread_update`, `retraction`, `resolved`), `collapse_id` (1–64 printable ASCII
@@ -1563,11 +1566,12 @@ bytes), and `interruption_level` (`active` or `time-sensitive`). Silent kinds
 `retraction` and `resolved` cannot use `time-sensitive`. Invalid params return
 `fed_bad_request`, naming the field, before any HTTP request. Sealed-payload
 refusals read `params.sealed_payload_base64 has unknown version` for any first
-byte other than 1 or 2, `params.sealed_payload_base64 is too short for version 2`,
+byte other than 2 (including retired version 1), `params.sealed_payload_base64 is too short for version 2`,
 or `params.sealed_payload_base64 exceeds N decoded bytes`, where N is the cap of
 the frame's version. Callosum checks only the frame's version byte and decoded
-length; it never opens the frame, and forwards `sealed_payload_base64` unchanged. Version 1 is still accepted until
-the phone build without v1 support ships, and is refused after that. The HTTP JSON
+length; it never opens the frame, and forwards `sealed_payload_base64` unchanged.
+Version 1 is refused with the same code and message as every unknown version,
+regardless of its length. The HTTP JSON
 contains exactly those six fields, with the target renamed `x25519_pubkey_hex`;
 there are no `title` or `body` fields.
 
@@ -1603,5 +1607,17 @@ first eight hex characters of the target fingerprint, never payload or token.
 Local-operation vectors live in `test-vectors/push-submit/`.
 `worker-replies.json` vendors the exact route replies produced in cortexkit-cloud;
 the generated `responses.json` holds only callosum-produced outcomes, and
-`sealed-versions.json` holds the version 1 and version 2 size boundaries. This
-contract is published as `push-submit-vectors-v2.1` after review.
+`sealed-versions.json` holds retired version 1 refusals and the version 2 size
+boundaries. This contract is to be published as `push-submit-vectors-v3.0`
+after review and dependency confirmation; generation does not create the tag.
+
+## Changelog
+
+- **`push-submit-vectors-v3.0`:** `callosum.push_submit` now refuses sealed-push
+  envelope v1 as `fed_bad_request` / `params.sealed_payload_base64 has unknown version`
+  before network I/O. The current iOS beta client no longer opens v1, so accepting
+  it locally would forward a push the receiver cannot use. Accepted requests and
+  non-version validation cases now use v2; the 2048-byte plaintext limit and v2
+  framing boundaries are unchanged. Authentic cloud `worker-replies.json` bytes
+  are unchanged pending regeneration from the live rendezvous route by the
+  cortexkit-cloud maintainers.

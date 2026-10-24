@@ -4,7 +4,7 @@
     "environment": "sandbox",
     "interruption_level": "active",
     "kind": "delivery",
-    "sealed_payload_base64": "AQ==",
+    "sealed_payload_base64": "AgICAgICAgICAg==",
     "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
   },
   {
@@ -12,7 +12,7 @@
     "environment": "sandbox",
     "interruption_level": "active",
     "kind": "thread_update",
-    "sealed_payload_base64": "AQ==",
+    "sealed_payload_base64": "AgICAgICAgICAg==",
     "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
   },
   {
@@ -20,7 +20,7 @@
     "environment": "sandbox",
     "interruption_level": "active",
     "kind": "retraction",
-    "sealed_payload_base64": "AQ==",
+    "sealed_payload_base64": "AgICAgICAgICAg==",
     "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
   },
   {
@@ -28,7 +28,7 @@
     "environment": "sandbox",
     "interruption_level": "active",
     "kind": "resolved",
-    "sealed_payload_base64": "AQ==",
+    "sealed_payload_base64": "AgICAgICAgICAg==",
     "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
   }
 ]

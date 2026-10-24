@@ -16,12 +16,19 @@ The file's SHA-256 is
 `responses.json` now contains only callosum-produced transport outcomes and
 non-200 HTTP mappings, not synthetic worker outcomes.
 `sealed-versions.json` contains named sealed-payload frames at each version's
-size boundaries: version 1 accepted at its 2097-byte cap and refused at 2098;
+size boundaries: retired version 1 refused at 1, 2096, 2097 (its former cap),
+and 2098 bytes, always with the unknown-version refusal;
 version 2 (version byte, 8-byte sender key id, then encapsulated key and
 ciphertext) accepted at its 2105-byte cap and refused at 2106, accepted at its
 10-byte minimum and refused at 9; and version 3 refused. Each entry records its
 `name`, `decoded_len` and `op_request`, plus either the `worker_body` the op
 forwards or the `refusal` it returns before any HTTP request.
+Accepted requests and non-version validation cases use v2 frames; malformed
+base64 and v2 length-refusal cases deliberately violate their named constraints.
+The worker-reply passthrough test sends v2 requests but is payload-independent:
+it compares response status and bytes, not ciphertext. `worker-replies.json`
+remains unchanged until the cortexkit-cloud maintainers regenerate it from the
+live route.
 
 The other JSON files are generated, not hand-authored. Regenerate with:
 
@@ -37,16 +44,22 @@ conservative non-200 classification with a 64 KiB HTTP 200 reply cap), and
 `push-submit-vectors-v2.1` (adds `sealed-versions.json` for sealed-payload
 version 2; in `refusals.json` the one-byte `Ag==` payload, a version 2 frame,
 now reads `is too short for version 2` instead of `has unknown version`; other
-files unchanged). Tags are immutable: a change to any file is a new tag. Tags
+files unchanged), and `push-submit-vectors-v3.0` (retires v1 with the same local
+refusal as an unknown version and regenerates producer requests and validation
+cases on v2; worker replies and transport responses unchanged).
+Tags are immutable: a change to any file is a new tag. Tags
 are published after review; generating vectors does not create a tag.
 
-SHA-256 of each file at `push-submit-vectors-v2.1`:
+The `push-submit-vectors-v3.0` tag is pending review and dependency confirmation;
+it is not created by this change.
+
+SHA-256 of each file for `push-submit-vectors-v3.0`:
 
 | File | SHA-256 |
 | --- | --- |
-| `accepted.json` | `c0944887a1563351a503cf33bb56765e7597d512f46c736be83cf597a07f5658` |
-| `refusals.json` | `c2b0b09a590a7547224caa14db7b0b745ef24f6462c7d49befe574e3d18a6b13` |
-| `requests.json` | `19240911a6727b99c253e612aba24e516d035db161cc2b976ece1a8f8d61f9d9` |
+| `accepted.json` | `14d43959c785fdec81ce784605d763d80592830d78b8fd7951f97507f0593ea5` |
+| `refusals.json` | `1ed700633d6ad31dfbf7a0b99c57365d6140c7b8ed5dec634dd2bee3586bd6ea` |
+| `requests.json` | `6767336acbe78d68f121a66deede79a3849539bc4d52dc8c04dc52bd478c019b` |
 | `responses.json` | `522535c4e16a80d6b332fc7ae851fea26b255c9ce918a3587e9121743266b759` |
-| `sealed-versions.json` | `13fe0394a1ca2166785c8b884a0cb38de3a4bf2ae9a04e7c96de9dff3e25433d` |
+| `sealed-versions.json` | `18ce774c0fbfdb8b2da84893c5a238002ce79162868ae1ab28109455a88efd5b` |
 | `worker-replies.json` | `8370693b9520ff80cab48d2e469457f5bc352ac2eae414b9fb41ec497789a891` |

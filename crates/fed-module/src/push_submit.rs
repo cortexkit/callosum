@@ -11,11 +11,8 @@ use subc_protocol::Principal;
 
 const PUSH_SUBMIT_CALLER: &str = "prefrontal-core";
 const PUSH_SUBMIT_REPLY_LIMIT: usize = 64 * 1024;
-/// Largest decoded version 1 frame: 2048 plaintext bytes plus the measured
-/// 49 bytes of sealing overhead (docs/push-wire.md, section 4.1).
-const SEALED_PAYLOAD_V1_MAX_BYTES: usize = 2097;
-/// Version 2 inserts an 8-byte sender key id after the version byte, so its
-/// largest decoded frame is the version 1 cap plus those 8 bytes.
+/// Largest decoded version 2 frame: 2048 plaintext bytes plus the measured
+/// 49 bytes of sealing overhead and the 8-byte sender key id.
 const SEALED_PAYLOAD_V2_MAX_BYTES: usize = 2105;
 const SEALED_PAYLOAD_V2_KEY_ID_BYTES: usize = 8;
 /// Smallest decoded version 2 frame: the version byte, the sender key id and at
@@ -100,10 +97,9 @@ fn request_value(value: &Value) -> Result<Value, String> {
     if decoded.is_empty() {
         return Err("params.sealed_payload_base64 must be non-empty standard base64".into());
     }
-    // The cap depends on the version byte because each version has its own
-    // fixed framing overhead around the same 2048-byte plaintext cap.
+    // Only version 2 carries the sender key id required by the push receiver.
+    // Refuse retired versions before any credential lookup or network request.
     let limit = match decoded[0] {
-        1 => SEALED_PAYLOAD_V1_MAX_BYTES,
         2 if decoded.len() < SEALED_PAYLOAD_V2_MIN_BYTES => {
             return Err("params.sealed_payload_base64 is too short for version 2".into());
         }
@@ -323,7 +319,7 @@ mod tests {
     use std::time::Duration;
 
     fn params() -> Value {
-        json!({"target_x25519_pubkey_hex":"ab".repeat(32),"environment":"sandbox","sealed_payload_base64":"AQ==","kind":"delivery","collapse_id":"thread:1","interruption_level":"active"})
+        json!({"target_x25519_pubkey_hex":"ab".repeat(32),"environment":"sandbox","sealed_payload_base64":STANDARD.encode([2; 10]),"kind":"delivery","collapse_id":"thread:1","interruption_level":"active"})
     }
     fn body(params: Value) -> Vec<u8> {
         serde_json::to_vec(&json!({"method":PUSH_SUBMIT_OPERATION,"params":params})).unwrap()
@@ -339,12 +335,12 @@ mod tests {
             ("target_x25519_pubkey_hex", json!("ab")),
             ("environment", json!("other")),
             ("sealed_payload_base64", json!("")),
-            ("sealed_payload_base64", json!("AQ=")),
-            ("sealed_payload_base64", json!("AQ-_")),
+            ("sealed_payload_base64", json!("AgICAgICAgICAg=")),
+            ("sealed_payload_base64", json!("AgICAgICAgIC-_")),
             ("sealed_payload_base64", json!("Ag==")),
             (
                 "sealed_payload_base64",
-                json!(STANDARD.encode(vec![1; 2098])),
+                json!(STANDARD.encode(vec![2; 2106])),
             ),
             ("kind", json!("other")),
             ("collapse_id", json!("")),
@@ -384,9 +380,15 @@ mod tests {
     fn push_submit_exact_validation_boundaries() {
         let mut p = params();
         p["collapse_id"] = json!("x".repeat(64));
-        p["sealed_payload_base64"] = json!(STANDARD.encode(vec![1; 2097]));
+        p["sealed_payload_base64"] = json!(STANDARD.encode(vec![2; 2105]));
         assert!(request(&body(p)).is_ok());
-        for encoded in ["AQ", "AQ==", "AR==", "AQE", "AQE="] {
+        for encoded in [
+            "AgICAgICAgICAg",
+            "AgICAgICAgICAg==",
+            "AgICAgICAgICAh==",
+            "AgICAgICAgICAgI",
+            "AgICAgICAgICAgI=",
+        ] {
             let mut p = params();
             p["sealed_payload_base64"] = json!(encoded);
             assert!(request(&body(p)).is_ok(), "{encoded}");
@@ -402,11 +404,13 @@ mod tests {
         p["sealed_payload_base64"] = json!(STANDARD.encode(payload));
         p
     }
-    /// Named sealed frames at each version's size boundaries. The generated
+    /// Named sealed frames at the retired v1 sizes and current v2 boundaries. The generated
     /// `sealed-versions.json` vectors are built from exactly these frames.
     fn sealed_version_cases() -> Vec<(&'static str, Vec<u8>)> {
         vec![
-            ("v1_accepted_at_cap", vec![1; 2097]),
+            ("v1_refused_one_byte", vec![1; 1]),
+            ("v1_refused_below_cap", vec![1; 2096]),
+            ("v1_refused_at_cap", vec![1; 2097]),
             ("v1_refused_over_cap", vec![1; 2098]),
             ("v2_accepted_at_cap", vec![2; 2105]),
             ("v2_refused_over_cap", vec![2; 2106]),
@@ -415,22 +419,38 @@ mod tests {
             ("version_3_refused", vec![3; 10]),
         ]
     }
+    #[tokio::test]
+    async fn push_submit_sealed_v1_at_old_cap_is_refused_before_network() {
+        let root = temp_dir("submit-v1-refused");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reader = test_push_device_reader(
+            &format!("ws://{}/v1/ws", listener.local_addr().unwrap()),
+            &root,
+        );
+        for len in [2097, 1, 2096, 2098] {
+            let op_body = body(sealed_params(&vec![1; len]));
+            let principal = caller();
+            let refusal = tokio::select! {
+                result = handle(Some(&reader), Some(&principal), &op_body) => result,
+                _ = listener.accept() => panic!("v1 length {len} must be refused before network"),
+            };
+            match refusal {
+                HandlerOutcome::Error { code, message } => {
+                    assert_eq!(code, "fed_bad_request", "v1 length {len}");
+                    assert_eq!(message, "params.sealed_payload_base64 has unknown version");
+                }
+                other => panic!("v1 length {len} must be refused before network: {other:?}"),
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
     // The caps below are the literal numbers from docs/push-wire.md, not the
     // constants, so changing a constant alone fails these tests.
-    #[test]
-    fn push_submit_sealed_v1_cap_boundaries() {
-        for len in [2096, 2097] {
-            assert!(
-                request(&body(sealed_params(&vec![1; len]))).is_ok(),
-                "v1 sealed payload cap is 2097 decoded bytes: {len} must be accepted"
-            );
-        }
-        assert_eq!(
-            request(&body(sealed_params(&[1; 2098]))).err().as_deref(),
-            Some("params.sealed_payload_base64 exceeds 2097 decoded bytes"),
-            "v1 sealed payload cap is 2097 decoded bytes: 2098 must be refused"
-        );
-    }
     #[test]
     fn push_submit_sealed_v2_cap_boundaries() {
         for len in [2104, 2105] {
@@ -473,7 +493,7 @@ mod tests {
                     .err()
                     .as_deref(),
                 Some("params.sealed_payload_base64 has unknown version"),
-                "only sealed payload versions 1 and 2 are known: version {version} must be refused"
+                "only sealed payload version 2 is accepted: version {version} must be refused"
             );
         }
     }

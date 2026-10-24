@@ -12,7 +12,7 @@ fn valid_params() -> Value {
     json!({
         "target_x25519_pubkey_hex": "ab".repeat(32),
         "environment": "sandbox",
-        "sealed_payload_base64": "AQ==",
+        "sealed_payload_base64": "AgICAgICAgICAg==",
         "kind": "delivery",
         "collapse_id": "thread:1",
         "interruption_level": "active",
