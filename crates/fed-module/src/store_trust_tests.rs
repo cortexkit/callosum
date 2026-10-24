@@ -431,3 +431,49 @@ fn pairing_rows(store: &FedStore) -> Vec<(String, String)> {
         })
         .unwrap()
 }
+
+/// A pairing whose commit fails must not write the Repair record that would
+/// cancel an earlier Retire: the import of an old or a post-retirement trust
+/// document must both keep the retired peer out.
+#[test]
+fn failed_repair_does_not_unretire_an_old_trust_document() {
+    let source = temp_dir("failed-repair-source");
+    let path = source.join("store.db");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let peer_hex = peer.to_hex();
+    let entry = store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    let old = export_trust_document(&path).unwrap().bytes;
+    rdv_cli_retire_roster_entry(&path, &peer_hex, entry.roster_version, false).unwrap();
+    let post_retirement = export_trust_document(&path).unwrap().bytes;
+
+    rdv_cli_begin_pairing_ceremony(&path, peer, now_unix_ms() + 600_000).unwrap();
+    arm_pairing_before_commit_fault();
+    let failed = rdv_cli_confirm_pairing_ceremony(&path, peer).unwrap_err();
+    assert_eq!(
+        failed.to_string(),
+        "storage backend: injected pairing fault before commit"
+    );
+    let source_store = FedStore::open(&descriptor(&source))
+        .expect("store must be openable after the failed pairing");
+    assert!(source_store.roster_entry(peer).unwrap().is_none());
+    drop(source_store);
+
+    for (name, bytes) in [("old", old), ("post", post_retirement)] {
+        let target = temp_dir(&format!("failed-repair-{name}"));
+        std::fs::copy(
+            source.join("roster-retirements.jsonl"),
+            target.join("roster-retirements.jsonl"),
+        )
+        .unwrap();
+        import_trust_document(&bytes, &target, None).unwrap();
+        let restored = FedStore::open(&descriptor(&target)).unwrap();
+        assert!(
+            restored.roster_entry(peer).unwrap().is_none(),
+            "a failed Repair must not suppress retirement in the {name} document"
+        );
+    }
+}
