@@ -69,7 +69,6 @@ const ALLOWED_UNUSED: &[(&str, &str)] = &[
     ("src/store.rs", "validate_authority_boot_key"),
 ];
 
-
 /// One shipped source file.
 struct Source {
     /// The name the module tree refers to it by; an `include!` names its
@@ -107,7 +106,11 @@ fn load_sources() -> Vec<Source> {
             if path.is_dir() {
                 walk(root, &path, out);
             } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-                let relative = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 out.push(Source {
                     name: path.file_name().unwrap().to_string_lossy().into_owned(),
                     path: relative,
@@ -181,7 +184,10 @@ fn test_files(sources: &[Source]) -> BTreeSet<String> {
 
 /// The string an `include!("...")` names, from `text` starting at the macro.
 fn include_target(text: &str) -> Option<String> {
-    let rest = text.strip_prefix("include!(")?.trim_start().strip_prefix('"')?;
+    let rest = text
+        .strip_prefix("include!(")?
+        .trim_start()
+        .strip_prefix('"')?;
     Some(rest[..rest.find('"')?].to_owned())
 }
 
@@ -299,12 +305,7 @@ fn group_end(code: &[char], open: usize) -> usize {
 /// marker line and running down through the attribute lines to the first line
 /// that is not an attribute, so `#[derive(...)]` between the marker and the
 /// type is fine while an exemption that never names its item is not.
-fn is_allowed_unused(
-    path: &str,
-    raw_lines: &[&str],
-    code_lines: &[&str],
-    index: usize,
-) -> bool {
+fn is_allowed_unused(path: &str, raw_lines: &[&str], code_lines: &[&str], index: usize) -> bool {
     // The marker stands on its own line (rustfmt moves a trailing comment off
     // an attribute), directly above the attribute that carries the allowance.
     // Accept it at the marker's line or at the attribute's line.
@@ -345,9 +346,11 @@ fn declares_an_item(line: &str) -> bool {
         .or_else(|| trimmed.strip_prefix("pub "))
         .unwrap_or(trimmed);
     let rest = rest.strip_prefix("async ").unwrap_or(rest);
-    ["fn ", "struct ", "enum ", "static ", "const ", "mod ", "type "]
-        .iter()
-        .any(|keyword| rest.starts_with(keyword))
+    [
+        "fn ", "struct ", "enum ", "static ", "const ", "mod ", "type ",
+    ]
+    .iter()
+    .any(|keyword| rest.starts_with(keyword))
 }
 
 /// 1-based line numbers of seam declarations that a production build of their

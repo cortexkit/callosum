@@ -2774,8 +2774,10 @@ fn run_trust_import_after_empty_check_hook(store_directory: &Path) {
 /// A hook returns the fault an import must report, or `None` to import
 /// normally.
 #[cfg(test)]
-type TrustImportFaultHook =
-    (std::path::PathBuf, Box<dyn FnOnce() -> Option<StoreError> + Send + 'static>);
+type TrustImportFaultHook = (
+    std::path::PathBuf,
+    Box<dyn FnOnce() -> Option<StoreError> + Send + 'static>,
+);
 
 /// Armed by [`arm_trust_import_fault`]: runs once, after the target store has
 /// taken its lease and before the import reads anything from it.
@@ -2809,9 +2811,7 @@ pub(crate) fn arm_trust_import_fault(
         TrustImportFaultPoint::AfterLease => &TRUST_IMPORT_AFTER_LEASE_HOOK,
         TrustImportFaultPoint::AfterCommit => &TRUST_IMPORT_AFTER_COMMIT_HOOK,
     };
-    let mut pending = slot
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut pending = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(
         pending.is_none(),
         "an import fault is already armed for {}",
@@ -2827,9 +2827,7 @@ fn run_trust_import_fault(
     store_directory: &Path,
 ) -> Option<StoreError> {
     let hook = {
-        let mut pending = slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pending = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if pending
             .as_ref()
             .is_some_and(|(directory, _)| directory == store_directory)
