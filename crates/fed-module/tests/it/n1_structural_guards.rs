@@ -22,28 +22,28 @@ const ALLOWED: &[(&str, &str)] = &[
     // name and record through. The runtime's `serve_peer_keys` applies the
     // serving gate to what this returns, and itself names neither
     // `peer_facts` nor `peer_machine_id`.
-    ("store.rs", "learned_facts_read"),
+    ("roster.rs", "learned_facts_read"),
     // The session writer that records a peer's key record and name conflict.
-    ("store.rs", "record_session_facts_with_barrier"),
+    ("roster.rs", "record_session_facts_with_barrier"),
     // Schema: the migration that creates the column and the table.
-    ("store.rs", "MIGRATIONS"),
+    ("migrations.rs", "MIGRATIONS"),
     // The pairing ceremony: its column probe for a store migrated before the
     // column existed, the clone check, and the grant that writes the binding
     // and clears the facts.
-    ("store.rs", "refuse_pre_ceremony_schema"),
+    ("pairing_cli.rs", "refuse_pre_ceremony_schema"),
     // Operator backfill displays the binding and compares it at the write.
-    ("store.rs", "roster_cli_class_binding"),
-    ("store.rs", "roster_cli_set_class"),
-    ("store.rs", "refuse_machine_id_clone_tx"),
-    ("store.rs", "roster_cli_compare_and_grant_tx"),
+    ("pairing_cli.rs", "roster_cli_class_binding"),
+    ("pairing_cli.rs", "roster_cli_set_class"),
+    ("pairing_cli.rs", "refuse_machine_id_clone_tx"),
+    ("pairing_cli.rs", "roster_cli_compare_and_grant_tx"),
     // Removal: both delete the row's facts with the row.
-    ("store.rs", "rdv_cli_retire_roster_entry"),
-    ("store.rs", "roster_delete"),
+    ("pairing_cli.rs", "rdv_cli_retire_roster_entry"),
+    ("roster.rs", "roster_delete"),
     // Trust export, import and validation: the column spec, exporting a
     // backup older than the column, and the per-document duplicate check.
     ("store.rs", "TRUST_TABLES"),
-    ("store.rs", "export_table_rows"),
-    ("store.rs", "validate_trust_document"),
+    ("trust.rs", "export_table_rows"),
+    ("trust.rs", "validate_trust_document"),
     // A test that seeds a bound machine id with raw SQL. Its file is included
     // from a `#[cfg(test)]` module in runtime.rs, which this per-file scan
     // cannot see, so it is listed by name.

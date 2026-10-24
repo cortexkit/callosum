@@ -835,7 +835,8 @@ mod tests {
         let delegated = "pub async fn run_listener() {\n    let permit = limits.try_acquire();\n    run_listener_with_pairing_limits();\n}\nasync fn run_listener_with_pairing_limits() {\n    admit_inbound();\n}\n";
         assert_eq!(run_listener_admission(delegated), (true, true));
 
-        let (admits, takes_own_permit) = run_listener_admission(include_str!("runtime.rs"));
+        let (admits, takes_own_permit) =
+            run_listener_admission(include_str!("runtime/listener.rs"));
         assert!(
             admits,
             "run_listener must admit connections through admit_inbound"

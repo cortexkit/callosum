@@ -55,18 +55,18 @@ const ALLOWED_UNUSED: &[(&str, &str)] = &[
     ("src/lock_poison.rs", "lock_or_refuse_write"),
     ("src/runtime.rs", "AuthorityBootStatus"),
     ("src/runtime.rs", "AuthorityAxisStatus"),
-    ("src/runtime.rs", "booted"),
-    ("src/runtime.rs", "status"),
+    ("src/runtime/authority.rs", "booted"),
+    ("src/runtime/authority.rs", "status"),
     ("src/runtime.rs", "org_floors"),
     ("src/runtime.rs", "legacy_unattributed_fence"),
-    ("src/runtime.rs", "reconstruct"),
-    ("src/runtime.rs", "install_boot_snapshot"),
-    ("src/runtime.rs", "fail_boot"),
+    ("src/runtime/authority.rs", "reconstruct"),
+    ("src/runtime/authority.rs", "install_boot_snapshot"),
+    ("src/runtime/authority.rs", "fail_boot"),
     ("src/store.rs", "AuthorityBootAccount"),
     ("src/store.rs", "AuthorityBootSnapshot"),
-    ("src/store.rs", "authority_boot_snapshot"),
-    ("src/store.rs", "authority_boot_snapshot_conn"),
-    ("src/store.rs", "validate_authority_boot_key"),
+    ("src/store/authority.rs", "authority_boot_snapshot"),
+    ("src/store/authority.rs", "authority_boot_snapshot_conn"),
+    ("src/store/authority.rs", "validate_authority_boot_key"),
 ];
 
 /// One shipped source file.
@@ -484,7 +484,7 @@ fn the_owner_ruling_exemption_is_narrow() {
         "pub fn reconstruct(store: &FedStore) -> Arc<Self> {",
     ];
     assert!(
-        is_allowed_unused("src/runtime.rs", &direct, &direct, 0),
+        is_allowed_unused("src/runtime/authority.rs", &direct, &direct, 0),
         "a named item with the reasoned marker is exempt"
     );
     let derived = [
@@ -501,7 +501,7 @@ fn the_owner_ruling_exemption_is_narrow() {
         "pub fn reconstruct(store: &FedStore) -> Arc<Self> {",
     ];
     assert!(
-        !is_allowed_unused("src/runtime.rs", &unmarked, &unmarked, 0),
+        !is_allowed_unused("src/runtime/authority.rs", &unmarked, &unmarked, 0),
         "an allowance without the reasoned marker is not exempt"
     );
     let unnamed = [marked.as_str(), "pub fn something_else() {"];

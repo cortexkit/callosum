@@ -463,7 +463,7 @@ fn probe_preface_accept_path_contains_zero_write_calls() {
     let planted = "async fn inspect_listener_stream() {\n    stream.write_all(b\"probe\").await;\n    respond(stream);\n    return Ok(None);\n}\n/// The WAN listener";
     assert_eq!(preface_write_calls(preface_helper(planted)), vec![".write"]);
 
-    let helper = preface_helper(include_str!("../src/runtime.rs"));
+    let helper = preface_helper(include_str!("../src/runtime/listener.rs"));
 
     assert_eq!(helper.matches("respond(").count(), 1);
     assert!(helper.contains("return Ok(None);"));

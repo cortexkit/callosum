@@ -105,8 +105,9 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
             "own vault routes must use only the self-bind constructor, never a bare fed harness"
         );
     }
-    let runtime =
-        production_text(&std::fs::read_to_string(root.join("fed-module/src/runtime.rs")).unwrap());
+    let runtime = production_text(
+        &std::fs::read_to_string(root.join("fed-module/src/runtime/peer_session.rs")).unwrap(),
+    );
     assert_eq!(compact(&function(&runtime, "stamped_peer_harness")), "fnstamped_peer_harness(peer:&Peer,entry:Option<&RosterEntry>)->String{device_class_harness(entry.and_then(|entry|entry.device_class),&peer.public_key)}");
     assert_eq!(compact(&function(&runtime, "device_class_harness")), "fndevice_class_harness(class:Option<DeviceClass>,key:&PublicKey)->String{let(class,fingerprint)=device_class_identity(class,key);format!(\"fed-{class}:{fingerprint}\")}");
     let peer = compact(&function(&runtime, "peer_bind_identity"));
