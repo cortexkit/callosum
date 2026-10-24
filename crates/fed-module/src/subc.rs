@@ -1257,7 +1257,7 @@ impl ConsumerDispatchShared {
 fn own_key_bind_identity(data_dir: &Path) -> BindIdentity {
     BindIdentity::new(
         data_dir.to_path_buf(),
-        "fed".to_string(),
+        "callosum-self".to_string(),
         "callosum-own-key-record".to_string(),
     )
 }

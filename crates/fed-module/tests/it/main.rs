@@ -42,5 +42,6 @@ mod source_scan;
 mod sqlite_memstatus;
 mod std_lock_interop;
 mod two_daemon_e2e;
+mod vault_transport_guards;
 mod wan_acceptance;
 mod wan_mutating;
