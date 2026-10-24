@@ -2628,130 +2628,6 @@ struct SessionSubscriptionAuthority {
     session_generation: u64,
 }
 
-impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority {
-    fn snapshot(&self) -> DispatchAuthoritySnapshot {
-        DispatchAuthoritySnapshot {
-            session_generation: self.session_generation,
-            ..self.admission.authority_snapshot()
-        }
-    }
-
-    fn serving_gate_open(&self) -> bool {
-        !self.admission.membership_refused() && !self.admission.is_rotating()
-    }
-
-    fn still_exposed(
-        &self,
-        peer: &Peer,
-        module: &str,
-        op: &str,
-        snapshot: &DispatchAuthoritySnapshot,
-    ) -> bool {
-        // The call path's final-start fence. Its guard counts a running
-        // dispatch for the drain; a subscription is not one, so it is
-        // released at once.
-        self.admission
-            .final_start(peer, CallSurfaceKind::Management, module, op, snapshot)
-            .is_some()
-    }
-
-    fn membership_refused(&self) -> bool {
-        self.admission.membership_refused()
-    }
-
-    fn device_class(&self) -> Option<&'static str> {
-        self.admission
-            .roster_entry()
-            .and_then(|entry| entry.device_class)
-            .map(DeviceClass::as_str)
-    }
-
-    fn session_gone(&self) -> bool {
-        let _local_barrier = self.admission.local_membership.admission_barrier();
-        let local = self.admission.local_membership.gate();
-        let state = self.admission.lock_state();
-        let current = state.session.as_ref().is_some_and(|session| {
-            session.generation == self.session_generation && !session.fence.is_cancelled()
-        });
-        state.tombstoned || local.hard_fenced || !current
-    }
-
-    fn changed(&self) -> futures_util::future::BoxFuture<'_, ()> {
-        // Exposure and roster changes announce themselves on
-        // `catalog_authority_changed`. A local membership downgrade is only
-        // announced on the gate's `changed`, which also wakes for every
-        // dispatch guard, so a gate wake counts only when membership flipped.
-        let mut authority = Box::pin(self.admission.catalog_authority_changed.notified());
-        authority.as_mut().enable();
-        let refused = self.admission.membership_refused();
-        Box::pin(async move {
-            loop {
-                let gate = self.admission.changed.notified();
-                tokio::pin!(gate);
-                gate.as_mut().enable();
-                if self.admission.membership_refused() != refused {
-                    return;
-                }
-                tokio::select! {
-                    () = &mut authority => return,
-                    () = gate => {}
-                }
-            }
-        })
-    }
-}
-
-/// Build one session's subscription relay, with production watch routes.
-fn session_subscription_relay(
-    shared: &Arc<Shared>,
-    peer: &Arc<Peer>,
-    negotiated: &NegotiatedSession,
-    handle: &SessionHandle,
-    admission: &Arc<PeerAdmission>,
-    session_generation: u64,
-) -> Arc<crate::subscription::SubscriptionRelay> {
-    let routes = Arc::new(crate::subscription::PeerWatchRoutes::new(
-        Arc::clone(&shared.dispatch),
-        watch_bind_identity(peer, Arc::clone(admission), shared.store.data_dir()),
-    ));
-    session_subscription_relay_with_routes(
-        shared,
-        peer,
-        negotiated,
-        handle,
-        admission,
-        session_generation,
-        routes,
-    )
-}
-
-fn session_subscription_relay_with_routes(
-    shared: &Arc<Shared>,
-    peer: &Arc<Peer>,
-    negotiated: &NegotiatedSession,
-    handle: &SessionHandle,
-    admission: &Arc<PeerAdmission>,
-    session_generation: u64,
-    routes: Arc<dyn crate::subscription::WatchRoutes>,
-) -> Arc<crate::subscription::SubscriptionRelay> {
-    crate::subscription::SubscriptionRelay::new(crate::subscription::RelayParts {
-        peer: Arc::clone(peer),
-        incarnation: negotiated.peer_incarnation.clone(),
-        peer_max_body_bytes: negotiated.peer_max_body_bytes,
-        wire: Arc::new(handle.clone()),
-        store: Arc::clone(&shared.store),
-        authority: Arc::new(SessionSubscriptionAuthority {
-            admission: Arc::clone(admission),
-            session_generation,
-        }),
-        drain: Arc::clone(shared.health.serving_drain()),
-        catalog: shared.catalog_tx.subscribe(),
-        limits: Arc::clone(shared.health.serving_subscriptions()),
-        health: Arc::clone(&shared.health),
-        routes,
-    })
-}
-
 const PROVIDER_REGISTRATION_CONCURRENCY: usize = 4;
 
 /// The re-export provider set: one loopback provider connection per
@@ -30482,3 +30358,6 @@ use rendezvous::*;
 mod session_preparation;
 #[cfg(test)]
 use session_preparation::*;
+
+mod subscriptions;
+use subscriptions::*;
