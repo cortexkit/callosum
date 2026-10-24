@@ -249,6 +249,19 @@ fn share_capacity_preserves_app_slot_and_counts_live_permits_not_rows() {
 }
 
 #[tokio::test]
+async fn consumed_share_is_refused_not_exposed_before_dispatch() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let (context, session, _events, dispatch) = context(&mut harness);
+    let mut phone = Phone::open(&context, &harness.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    phone.send(&share_call_header(&share_id(1), "claustrum").unwrap(), br#"{"method":"credential.public_key","params":{}}"#).await;
+    error(&phone.next().await, "fed_not_exposed", true);
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    drop(session);
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn share_coexists_with_ordinary_subscription_without_admission_or_health_changes() {
     let mut harness =
         Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;

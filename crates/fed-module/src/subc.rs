@@ -1626,6 +1626,10 @@ impl Drop for PendingCancelGuard {
 
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
+    fn permits_module(&self, module: &str) -> bool {
+        peer_route_permits_module(module, &(self.identity)())
+    }
+
     async fn call(
         &self,
         effect: &fed_core::frame::EffectRef,
@@ -1635,6 +1639,9 @@ impl LocalDispatch for PeerDispatch {
         framed: bool,
     ) -> DispatchOutcome {
         let identity = (self.identity)();
+        if !peer_route_permits_module(module, &identity) {
+            return DispatchOutcome::NotExposed;
+        }
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -1730,6 +1737,81 @@ impl LocalDispatch for PeerDispatch {
                 effect.seq
             ),
         }
+    }
+}
+
+/// Check the exact identity passed to subc, not an earlier roster snapshot.
+pub(crate) fn peer_route_permits_module(module: &str, identity: &BindIdentity) -> bool {
+    !fed_core::profile::CONSUMED_SERVICES.contains(&module)
+        || identity.harness.starts_with("fed-computer:")
+}
+
+#[cfg(test)]
+mod consumed_route_tests {
+    use super::*;
+    use crate::subscription::{PeerWatchRoutes, WatchRoutes};
+
+    #[tokio::test]
+    async fn consumed_routes_require_computer_harness_before_any_module_send() {
+        let inner = ConsumerDispatchShared::disconnected();
+        inner.set_scripted_outcome(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        });
+        for harness in [
+            "",
+            "fed",
+            "callosum-self",
+            "fed-phone:abc",
+            "fed-sim:abc",
+            "fed-unknown:abc",
+        ] {
+            let identity = BindIdentity::new(".", harness, "test");
+            let dispatch = PeerDispatch::new(Arc::clone(&inner), identity.clone());
+            let routes =
+                PeerWatchRoutes::new(Arc::clone(&inner), Arc::new(move || identity.clone()));
+            assert!(!dispatch.permits_module("claustrum"));
+            assert!(!routes.permits_module("claustrum"));
+            assert!(matches!(
+                dispatch
+                    .call(
+                        &fed_core::frame::EffectRef {
+                            incarnation: "test".into(),
+                            seq: 1
+                        },
+                        "claustrum",
+                        CallSurfaceKind::Management,
+                        vec![],
+                        false
+                    )
+                    .await,
+                DispatchOutcome::NotExposed
+            ));
+            assert!(
+                matches!(routes.subscribe("claustrum", vec![], Some("computer")).await, Err(code) if code == "fed_not_exposed")
+            );
+            assert_eq!(inner.dispatched_calls(), 0);
+            assert!(dispatch.permits_module("messages"));
+        }
+        let identity = BindIdentity::new(".", "fed-computer:abc", "test");
+        let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
+        assert!(dispatch.permits_module("claustrum"));
+        assert!(matches!(
+            dispatch
+                .call(
+                    &fed_core::frame::EffectRef {
+                        incarnation: "test".into(),
+                        seq: 2
+                    },
+                    "claustrum",
+                    CallSurfaceKind::Management,
+                    vec![],
+                    false
+                )
+                .await,
+            DispatchOutcome::Response { .. }
+        ));
+        assert_eq!(inner.dispatched_calls(), 1);
     }
 }
 

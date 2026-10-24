@@ -274,6 +274,8 @@ impl SurfaceDispatch for ManagementSurface {
 /// wrapper (fed-wire §8.5 taxonomy).
 #[derive(Debug, Clone)]
 pub enum DispatchOutcome {
+    /// The peer route failed the consumed-service harness fence; nothing was sent.
+    NotExposed,
     /// The module answered; bytes and its BINARY flag relay verbatim as `k:"response"`.
     Response { body: Vec<u8>, binary: bool },
     /// The module emitted an Error frame. Bodies relay verbatim unless the
@@ -363,6 +365,9 @@ impl serde::Serialize for HostRefusalReason {
 /// them on a separate watch route, and callosum originates none (§8.1).
 #[async_trait::async_trait]
 pub trait LocalDispatch: Send + Sync + 'static {
+    fn permits_module(&self, module: &str) -> bool {
+        !fed_core::profile::CONSUMED_SERVICES.contains(&module)
+    }
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
     /// the forwarder drops it when it abandons the dispatch -- a pure call on
@@ -1649,6 +1654,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .canonicalize(&call.body)
                 .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
         };
+        if !self.dispatch.permits_module(&call.module) {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                "fed_not_exposed",
+                "consumed services require a computer peer route",
+            ));
+        }
         if !peer.configured_module(
             &call.module,
             &call.authority_snapshot.static_expose,
@@ -3468,6 +3480,15 @@ fn dispatch_outcome_to_frame(
     ledgered: bool,
 ) -> DispatchFrame {
     let (frame, outcome_code, detail) = match outcome {
+        DispatchOutcome::NotExposed => (
+            OutboundCallFrame::error(
+                effect,
+                "fed_not_exposed",
+                "consumed services require a computer peer route",
+            ),
+            "fed_not_exposed",
+            None,
+        ),
         DispatchOutcome::Response {
             body: bytes,
             binary,
@@ -5382,6 +5403,29 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn consumed_unary_is_refused_not_exposed_before_dispatch() {
+        let (store, dir) = temp_store("consumed-harness");
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
+        let (forwarder, mut output) = forwarder(Arc::clone(&dispatch), store, 8);
+        let profile = test_peer();
+        forwarder
+            .on_call(
+                &profile.peers[0],
+                management_call(1, "claustrum", "credential.public_key"),
+            )
+            .await;
+        assert_eq!(
+            error_code(&recv_frame(&mut output, "consumed-service refusal").await),
+            "fed_not_exposed"
+        );
+        assert!(dispatch.observed().is_empty());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn error_message(frame: &OutboundCallFrame) -> String {
