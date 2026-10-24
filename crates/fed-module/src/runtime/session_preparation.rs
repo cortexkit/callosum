@@ -1,0 +1,398 @@
+use super::*;
+
+impl SessionPreparation {
+    pub(super) fn peer(&self) -> &Peer {
+        &self.peer
+    }
+
+    #[cfg(test)]
+    async fn wait_before_hello(&self) {
+        let wait = self
+            .before_hello
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    /// This machine's hello identity fields toward this peer: its machine id
+    /// when the daemon supplied one, the version it holds of each of the
+    /// peer's kinds (read through the one accessor), and its own keys, less
+    /// each kind this peer has echoed at a version above the one served (N1
+    /// design §3.3).
+    async fn local_announcement(&self) -> HelloAnnouncement {
+        let shared = Arc::clone(&self.shared);
+        let peer = self.peer().clone();
+        let admission = Arc::clone(&self.admission);
+        tokio::task::spawn_blocking(move || {
+            Self::build_local_announcement(&shared, &peer, &admission)
+        })
+        .await
+        .expect("hello identity read task panicked")
+    }
+
+    fn build_local_announcement(
+        shared: &Shared,
+        peer: &Peer,
+        admission: &PeerAdmission,
+    ) -> HelloAnnouncement {
+        let machine_id = match shared.store.machine_id() {
+            Ok(id) => id.map(|id| id.as_str().to_string()),
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "could not read this machine's id; the hello to {} omits it: {error}",
+                    peer.name
+                );
+                None
+            }
+        };
+        // The stored record is bounded exactly as a hello's is, so its kinds
+        // and versions always fit a `key_record_seen`.
+        let key_record_seen = serve_peer_keys(&shared.store, peer.public_key, admission)
+            .and_then(|keys| keys.key_record)
+            .and_then(|record| {
+                KeyRecordSeen::new(
+                    record
+                        .keys()
+                        .iter()
+                        .map(|(kind, key)| (kind.clone(), key.version)),
+                )
+                .ok()
+            });
+        let fingerprint = peer.public_key.fingerprint();
+        let key_record = shared.health.own_key_record().and_then(|record| {
+            record.retain(|kind, key| {
+                !shared
+                    .health
+                    .withholds_key_from(&fingerprint, kind, key.version)
+            })
+        });
+        HelloAnnouncement {
+            machine_id,
+            key_record,
+            key_record_seen,
+        }
+    }
+
+    /// Act on the peer's hello identity fields: its echo, then its machine id
+    /// and keys through the session writer. Nothing here can refuse the
+    /// session; a contradiction is reported on health and the session goes on.
+    async fn record_peer_announcement(
+        &self,
+        captured_ceremony_counter: Option<i64>,
+        announced: &HelloAnnouncement,
+    ) {
+        let shared = Arc::clone(&self.shared);
+        let peer = self.peer().clone();
+        let admission = Arc::clone(&self.admission);
+        let announced = announced.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::record_peer_announcement_blocking(
+                &shared,
+                &peer,
+                &admission,
+                captured_ceremony_counter,
+                &announced,
+            )
+        })
+        .await
+        .expect("peer hello facts publication task panicked");
+    }
+
+    pub(super) fn record_peer_announcement_blocking(
+        shared: &Shared,
+        peer: &Peer,
+        admission: &PeerAdmission,
+        captured_ceremony_counter: Option<i64>,
+        announced: &HelloAnnouncement,
+    ) {
+        let fingerprint = peer.public_key.fingerprint();
+        // Only a verified peer's echo counts: anything else could raise the
+        // alarm without ever having been sent a record.
+        if admission.effective_verified() {
+            let own = shared.health.own_key_record();
+            if let Some(echoed) = &announced.key_record_seen {
+                for (kind, version) in echoed.versions() {
+                    // A kind this machine serves nothing of is not compared:
+                    // see `observe_key_record_echo`.
+                    let served = own
+                        .as_ref()
+                        .and_then(|own| own.get(kind))
+                        .map(|key| key.version);
+                    if let Some(served) = served.filter(|served| *version > *served) {
+                        tracing::warn!(target: "runtime",
+                            "peer {} ({fingerprint}) holds version {version} of this machine's \
+                             {kind} key, above the version this machine serves ({served}); \
+                             withholding {kind} from that peer from its next session",
+                            peer.name
+                        );
+                    }
+                }
+            }
+            shared.health.observe_key_record_echo(
+                &fingerprint,
+                &peer.name,
+                announced.key_record_seen.as_ref(),
+                own.as_ref(),
+            );
+        }
+        let Some(captured) = captured_ceremony_counter else {
+            return;
+        };
+        match shared
+            .store
+            .record_session_facts(peer.public_key, captured, announced, unix_now_ms())
+        {
+            Ok(SessionFactsOutcome::Applied {
+                name_conflict,
+                keys,
+            }) => {
+                if let Some(conflict) = &name_conflict {
+                    tracing::warn!(target: "runtime",
+                        "peer {} ({fingerprint}) announced machine id {} but was paired as {}; \
+                         its name is withheld until it is re-paired",
+                        peer.name,
+                        conflict.announced,
+                        conflict.bound
+                    );
+                    shared.health.observe_machine_id_conflict(
+                        &fingerprint,
+                        &peer.name,
+                        &conflict.bound,
+                        &conflict.announced,
+                    );
+                }
+                for (kind, outcome) in keys.iter().filter(|(_, outcome)| outcome.warns()) {
+                    let detail = format!("{outcome:?}");
+                    tracing::warn!(target: "runtime",
+                        "peer {} ({fingerprint}) announced a {kind} key contradicting the stored \
+                         one: {detail}",
+                        peer.name
+                    );
+                    shared.health.observe_key_record_warning(
+                        &fingerprint,
+                        &peer.name,
+                        kind,
+                        detail,
+                    );
+                }
+                if name_conflict.is_none() && keys.values().all(|outcome| !outcome.warns()) {
+                    shared.health.clear_record_fact_alerts(&fingerprint);
+                }
+            }
+            Ok(SessionFactsOutcome::Skipped(reason)) => {
+                tracing::debug!(target: "runtime",
+                    "facts announced by {} were not recorded: {reason:?}",
+                    peer.name
+                );
+            }
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "recording the facts announced by {} failed: {error}",
+                    peer.name
+                );
+            }
+        }
+    }
+
+    pub(super) async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
+        let peer = self.peer();
+        if !self.admission.new_session_allowed() {
+            return None;
+        }
+        if ConnectionManager::is_tombstoned_async(&self.shared.store, peer, &self.admission).await {
+            return None;
+        }
+        let ours = HelloParams {
+            max_subscriptions: peer.max_subscriptions,
+            max_body_bytes: peer.max_body_bytes,
+            max_in_flight: peer.max_in_flight,
+            keepalive_interval_ms: peer.keepalive_interval_ms,
+            incarnation: self.shared.store.incarnation().to_string(),
+            ledger_epoch: self.shared.store.ledger_epoch().to_string(),
+            device_name: hostname(),
+            features: SUPPORTED_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .chain(
+                    self.shared
+                        .store
+                        .share_ready()
+                        .then(|| fed_core::session::FEATURE_SHARE_V1.to_string()),
+                )
+                .collect(),
+            connection_attempt_id: raw.local_attempt_id.clone(),
+        };
+        // Captured BEFORE the peer's hello is read, so every fact this session
+        // writes was announced after the capture. A pairing ceremony between
+        // here and the write moves the counter, and the write is skipped.
+        let store = Arc::clone(&self.shared.store);
+        let peer_key = peer.public_key;
+        let captured_ceremony_counter = match tokio::task::spawn_blocking(move || {
+            store.roster_ceremony_counter(peer_key)
+        })
+        .await
+        .expect("ceremony counter read task panicked")
+        {
+            Ok(counter) => counter,
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "could not capture the ceremony counter of {}; this session records no facts: {error}",
+                    peer.name
+                );
+                None
+            }
+        };
+        let announce = self.local_announcement().await;
+
+        #[cfg(test)]
+        self.wait_before_hello().await;
+        let negotiated = match exchange_hello_announcing(
+            &mut raw.stream,
+            &mut raw.noise,
+            &ours,
+            &announce,
+        )
+        .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(target: "runtime", "hello with {} failed: {e}", peer.name);
+                // A refusal the peer can act on (limits or version) is told to
+                // it before the close, so it reads as a build mismatch rather
+                // than an unreachable peer. The session closes either way.
+                log_undelivered_bye(
+                    &peer.name,
+                    send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &e)
+                        .await
+                        .map(|_| ()),
+                );
+                return None;
+            }
+        };
+
+        if negotiated.peer_session_kind == fed_core::share::SessionKind::Share {
+            share_serving::prepare(self, raw, negotiated, ours).await;
+            return None;
+        }
+
+        // One line per completed hello, so an operator can match a peer's own
+        // record of a session (by time and fingerprint) to what this side
+        // settled. The features are the ones the runtime acts on, not the raw
+        // lists either hello carried.
+        tracing::info!(target: "runtime",
+            "hello with {} ({}) settled features [{}]; {}; attempt ours={} theirs={}",
+            peer.name,
+            &peer.public_key.fingerprint()[..8],
+            settled_features(&negotiated).join(", "),
+            raw.remote_endpoint,
+            raw.local_attempt_id.as_deref().unwrap_or("-"),
+            negotiated.peer_connection_attempt_id.as_deref().unwrap_or("-"),
+        );
+
+        if !self.admission.new_session_allowed() {
+            return None;
+        }
+        if matches!(
+            self.admission.roster_entry().map(|entry| entry.provenance),
+            Some(Provenance::OrgGrant(OrgMembership::Member))
+        ) {
+            if let Err(error) = self.shared.catalog.ensure_admission_facts_relay().await {
+                tracing::warn!(target: "runtime",
+                    "org-member admission-facts capability probe for {} failed: {error}",
+                    peer.name
+                );
+                if matches!(
+                    error,
+                    crate::subc::CatalogClientError::IncompatibleDaemon(_)
+                        | crate::subc::CatalogClientError::MissingCapability(_)
+                ) {
+                    log_undelivered_bye(
+                        &peer.name,
+                        send_bye_bounded(
+                            &mut raw.stream,
+                            &mut raw.noise,
+                            INCOMPATIBLE_DAEMON_BYE,
+                            "admission-facts relay capability is required",
+                        )
+                        .await,
+                    );
+                }
+                return None;
+            }
+        }
+        let peer_fp = peer.public_key.fingerprint();
+        let store = Arc::clone(&self.shared.store);
+        let unsettled =
+            tokio::task::spawn_blocking(move || store.send_log_has_unsettled_for_peer(&peer_fp))
+                .await
+                .expect("send-log feature-stability read task panicked");
+        match unsettled {
+            Ok(true) if !negotiated.peer_supports_effects() => {
+                tracing::warn!(target: "runtime",
+                    "peer {} omitted effects-v1 while unsettled mutating effects exist",
+                    peer.name
+                );
+                log_undelivered_bye(
+                    &peer.name,
+                    send_bye_bounded(
+                        &mut raw.stream,
+                        &mut raw.noise,
+                        "fed_feature_downgrade",
+                        "effects-v1 is required while mutating effects are unsettled",
+                    )
+                    .await,
+                );
+                return None;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(target: "runtime", "send-log feature-stability check failed: {e}");
+                return None;
+            }
+        }
+        self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement)
+            .await;
+
+        let local_is_initiator = raw.noise.is_initiator();
+        let candidate = SessionCandidate {
+            connection_attempt_id_hex: if local_is_initiator {
+                raw.local_attempt_id.clone()
+            } else {
+                negotiated.peer_connection_attempt_id.clone()
+            },
+            initiator_pubkey: if local_is_initiator {
+                self.shared.keypair.public()
+            } else {
+                peer.public_key
+            },
+        };
+
+        Some(PreparedSession {
+            stream: raw.stream,
+            noise: raw.noise,
+            negotiated,
+            ours,
+            candidate,
+            source: raw.source,
+            carrier: raw.carrier,
+        })
+    }
+}
+
+/// The display name this daemon announces in its hello. Read from the OS, not
+/// from `$HOSTNAME`: that variable is a shell convenience that launchd and
+/// systemd never set for a supervised process, so an env read announced
+/// "unknown-device" on every session from a daemon whose host had a name.
+/// The value is display-only on the wire (fed-wire 5.1), which is exactly why
+/// the wrong value produced no failure anywhere to notice it by.
+pub(super) fn hostname() -> String {
+    hostname::get()
+        .ok()
+        .map(|h| h.to_string_lossy().into_owned())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "unknown-device".to_string())
+}
