@@ -21996,7 +21996,8 @@ mod tests {
                     incarnation: format!("aa-{seq}"),
                     seq,
                 },
-            );
+            )
+            .unwrap();
         }
         for seq in 1..=3 {
             store.abandon_admitted(
@@ -22005,7 +22006,8 @@ mod tests {
                     incarnation: format!("bb-{seq}"),
                     seq,
                 },
-            );
+            )
+            .unwrap();
         }
         store.abandon_admitted(
             "bb0",
@@ -22013,7 +22015,8 @@ mod tests {
                 incarnation: "bb0-1".to_string(),
                 seq: 1,
             },
-        );
+        )
+        .unwrap();
         store
             .abandon_admitted(
                 "bbx",

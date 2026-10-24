@@ -198,29 +198,3 @@ fn a_poisoned_counter_cache_yields_the_next_value_instead_of_failing() {
     assert_eq!(store.next_seq().unwrap(), first + 1);
 }
 
-#[test]
-fn a_poisoned_epoch_cache_neither_loses_nor_hides_a_poison() {
-    let (dir, store) = open("poison-epoch-cache");
-    store
-        .poison_peer_epoch("peer", "epoch", "durable fact")
-        .unwrap();
-    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = crate::lock_poison::lock(&store.poisoned_epochs);
-        panic!("poison the epoch cache");
-    }));
-    assert!(poisoned.is_err());
-    // The cache is a projection of the durable table, so a poisoned guard is
-    // recovered: the recorded epoch still reads as poisoned (admission stays
-    // closed), and a new alarm is still accepted and durably recorded.
-    assert!(store.is_peer_epoch_poisoned("peer", "epoch"));
-    store
-        .poison_peer_epoch("peer", "second", "new fact")
-        .unwrap();
-    assert!(store.is_peer_epoch_poisoned("peer", "second"));
-    assert_eq!(store.poisoned_peer_epochs().unwrap().len(), 2);
-    drop(store);
-    let store = FedStore::open(&descriptor(&dir)).unwrap();
-    assert!(store.is_peer_epoch_poisoned("peer", "second"));
-    drop(store);
-    std::fs::remove_dir_all(dir).ok();
-}

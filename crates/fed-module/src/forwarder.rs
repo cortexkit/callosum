@@ -1921,13 +1921,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                     let owner_alive = blocking_precommit.commit();
                     failure_guard.committed();
                     if !owner_alive || !matches!(result.decision, AdmissionDecision::Admit) {
-                        if !admission.abandon_admitted(&peer_fingerprint, &late_effect) {
-                            tracing::error!(target: "forwarder",
-                                "serving ledger orphan release queue refused the release of {}:{}",
-                                late_effect.incarnation,
-                                late_effect.seq
-                            );
-                        }
+                        log_refused_abandon(
+                            admission.abandon_admitted(&peer_fingerprint, &late_effect),
+                            &late_effect,
+                        );
                     }
                     if !matches!(result.decision, AdmissionDecision::Admit) {
                         return Err(
