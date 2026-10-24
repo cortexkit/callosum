@@ -1,0 +1,1016 @@
+use super::*;
+
+impl Default for HealthState {
+    fn default() -> Self {
+        Self {
+            peers: std::sync::Mutex::new(HashMap::new()),
+            audit_chain_broken: std::sync::Mutex::new(None),
+            audit_oldest_retained_ms: std::sync::Mutex::new(None),
+            profile: std::sync::Mutex::new(None),
+            rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
+            candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
+            wan_port_mapping: std::sync::Mutex::new((
+                crate::wan_mapping::MappingState::Unsupported,
+                None,
+            )),
+            catalog_modules: std::sync::Mutex::new(HashMap::new()),
+            last_successful_poll_ms: AtomicU64::new(0),
+            unverified_offers_dropped: AtomicU64::new(0),
+            own_key_record: std::sync::RwLock::new(Arc::new(NoOwnKeyRecord)),
+            identity_alerts: std::sync::Mutex::new(IdentityAlerts::default()),
+            serving_drain: crate::forwarder::ServingDrain::new(),
+            serving_subscriptions: crate::subscription::SubscriptionLimits::new(),
+            #[cfg(test)]
+            sender_catalog_suppression_log_events: AtomicU64::new(0),
+            #[cfg(test)]
+            before_profile_snapshot: StdMutex::new(None),
+        }
+    }
+}
+
+impl TunnelState {
+    fn from_label(label: String) -> Self {
+        match label.as_str() {
+            "dialing" => Self::Dialing,
+            "awaiting_dial" => Self::AwaitingDial,
+            "established" => Self::Established,
+            "dormant" => Self::Dormant,
+            "unpaired" => Self::Unpaired,
+            "fed_suspended" => Self::FedSuspended,
+            value if value.starts_with("closed:") => Self::Closed(label),
+            _ => Self::Other(label),
+        }
+    }
+
+    fn as_label(&self) -> &str {
+        match self {
+            Self::Dialing => "dialing",
+            Self::AwaitingDial => "awaiting_dial",
+            Self::Established => "established",
+            Self::Dormant => "dormant",
+            Self::Unpaired => "unpaired",
+            Self::FedSuspended => "fed_suspended",
+            Self::Closed(label) => label,
+            Self::Other(label) => label,
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        matches!(self, Self::Established | Self::Dormant)
+    }
+
+    fn is_neutral(&self) -> bool {
+        matches!(self, Self::AwaitingDial | Self::Unpaired)
+    }
+}
+
+impl serde::Serialize for TunnelState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_label())
+    }
+}
+
+pub(super) fn serialize_last_seen<S: serde::Serializer>(
+    timestamp: &Arc<AtomicU64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let value = timestamp.load(Ordering::Relaxed);
+    serde::Serialize::serialize(&((value != 0).then_some(value)), serializer)
+}
+
+impl HealthState {
+    pub(super) fn last_seen_observer_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+    ) -> Arc<AtomicU64> {
+        if let Some(entry) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_key)
+        {
+            return Arc::clone(&entry.last_seen_unix_ms);
+        }
+        self.set_for_peer(peer_key, peer_name, "awaiting_dial");
+        Arc::clone(
+            &self
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&peer_key)
+                .expect("health entry is seeded before observing last-seen")
+                .last_seen_unix_ms,
+        )
+    }
+
+    #[cfg(test)]
+    fn test_peer_key_from_name(peer_name: &str) -> PublicKey {
+        use std::hash::{Hash, Hasher};
+
+        let mut bytes = [0; 32];
+        for chunk in 0..4 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (chunk, peer_name).hash(&mut hasher);
+            bytes[chunk * 8..(chunk + 1) * 8].copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+        PublicKey::try_from_bytes(bytes).expect("hashed test key is not small-order")
+    }
+
+    /// The process's serving drain state (see [`crate::forwarder::ServingDrain`]).
+    pub fn serving_drain(&self) -> &Arc<crate::forwarder::ServingDrain> {
+        &self.serving_drain
+    }
+
+    /// The process's per-peer subscription limits.
+    pub(crate) fn serving_subscriptions(&self) -> &Arc<crate::subscription::SubscriptionLimits> {
+        &self.serving_subscriptions
+    }
+
+    pub fn set_for_peer(&self, peer_key: PublicKey, peer_name: &str, tunnel: impl Into<String>) {
+        self.set_with_deadline_for_peer(peer_key, peer_name, tunnel, None, None);
+    }
+
+    #[cfg(test)]
+    pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
+        self.set_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, tunnel);
+    }
+
+    pub(super) fn set_established_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        carrier: CarrierKind,
+    ) {
+        self.set_with_deadline_for_peer(
+            peer_key,
+            peer_name,
+            "established",
+            None,
+            Some(carrier.health_label()),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_established(&self, peer_name: &str, carrier: CarrierKind) {
+        self.set_established_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, carrier);
+    }
+
+    pub(crate) fn set_dormant_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        deadline: Instant,
+    ) {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let now_ms = unix_now_ms();
+        self.set_with_deadline_for_peer(
+            peer_key,
+            peer_name,
+            "dormant",
+            Some(now_ms.saturating_add(remaining_ms)),
+            None,
+        );
+    }
+
+    #[cfg(test)]
+    pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
+        self.set_dormant_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            deadline,
+        );
+    }
+
+    fn set_with_deadline_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        tunnel: impl Into<String>,
+        deadline_unix_ms: Option<u64>,
+        carrier: Option<&'static str>,
+    ) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let tunnel = TunnelState::from_label(tunnel.into());
+        let last_seen_unix_ms = peers
+            .get(&peer_key)
+            .map(|entry| Arc::clone(&entry.last_seen_unix_ms))
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        let poisoned_ledger_epoch = peers
+            .get(&peer_key)
+            .and_then(|entry| entry.poisoned_ledger_epoch.clone());
+        let catalog_refusal_reason = peers
+            .get(&peer_key)
+            .and_then(|entry| entry.catalog_refusal_reason.clone());
+        let ledger_capacity = peers
+            .get(&peer_key)
+            .and_then(|entry| entry.ledger_capacity.clone());
+        let catalog_sender_suppressed = peers
+            .get(&peer_key)
+            .map(|entry| entry.catalog_sender_suppressed)
+            .unwrap_or(false);
+        let authority_gate = peers
+            .get(&peer_key)
+            .and_then(|entry| entry.authority_gate.clone());
+        // Subscriptions outlive tunnel transitions in health: the live count
+        // tracks subscriptions that still exist, and the end counters cover the
+        // whole process lifetime.
+        let (subscriptions_live, subscription_ends_lagged, subscription_ends_module_restarted) =
+            peers.get(&peer_key).map_or((0, 0, 0), |entry| {
+                (
+                    entry.subscriptions_live,
+                    entry.subscription_ends_lagged,
+                    entry.subscription_ends_module_restarted,
+                )
+            });
+        let (gate_closed, gate_closed_reason) = match &authority_gate {
+            Some(MutationGateState::Open) => (false, None),
+            Some(MutationGateState::Closed(reason)) => (true, Some(reason.to_string())),
+            None => (
+                tunnel != TunnelState::Established,
+                (tunnel != TunnelState::Established).then(|| tunnel.as_label().to_string()),
+            ),
+        };
+        peers.insert(
+            peer_key,
+            PeerHealthEntry {
+                name: peer_name.to_string(),
+                gate_closed_reason,
+                gate_closed,
+                poisoned_ledger_epoch,
+                catalog_refusal_reason,
+                ledger_capacity,
+                subscriptions_live,
+                subscription_ends_lagged,
+                subscription_ends_module_restarted,
+                catalog_sender_suppressed,
+                authority_gate,
+                tunnel,
+                carrier,
+                since_unix_ms: unix_now_ms(),
+                last_seen_unix_ms,
+                deadline_unix_ms,
+            },
+        );
+    }
+
+    pub(super) fn set_gate_closed_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        reason: impl Into<GateCloseReason>,
+    ) {
+        let reason = reason.into();
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
+            entry.authority_gate = Some(MutationGateState::Closed(reason.clone()));
+            entry.gate_closed = true;
+            entry.gate_closed_reason = Some(reason.to_string());
+        }
+    }
+
+    pub(super) fn set_gate_open_for_peer(&self, peer_key: PublicKey, peer_name: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
+            entry.authority_gate = Some(MutationGateState::Open);
+            entry.gate_closed = false;
+            entry.gate_closed_reason = None;
+        }
+    }
+
+    pub(super) fn set_poisoned_epoch_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        epoch: Option<String>,
+    ) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.name = peer_name.to_string();
+            entry.poisoned_ledger_epoch = epoch;
+            if entry.poisoned_ledger_epoch.is_some() {
+                entry.authority_gate =
+                    Some(MutationGateState::Closed(GateCloseReason::poisoned_epoch()));
+                entry.gate_closed = true;
+                entry.gate_closed_reason = Some("peer ledger epoch is poisoned".to_string());
+            }
+        }
+    }
+
+    /// Count a subscription that just opened for `peer_key`.
+    pub(crate) fn subscription_opened_for_peer(&self, peer_key: PublicKey) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.subscriptions_live = entry.subscriptions_live.saturating_add(1);
+        }
+    }
+
+    /// Count the end of an open subscription of `peer_key`. `lagged` ends
+    /// (the peer reads notices too slowly) and `module_restarted` ends (the
+    /// local module lost the subscription) are also counted, so an operator
+    /// can see which side struggles.
+    pub(crate) fn subscription_ended_for_peer(&self, peer_key: PublicKey, reason: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.subscriptions_live = entry.subscriptions_live.saturating_sub(1);
+            match reason {
+                crate::subscription::END_LAGGED => {
+                    entry.subscription_ends_lagged =
+                        entry.subscription_ends_lagged.saturating_add(1);
+                }
+                crate::subscription::END_MODULE_RESTARTED => {
+                    entry.subscription_ends_module_restarted =
+                        entry.subscription_ends_module_restarted.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn set_catalog_refusal_for_peer(&self, peer_key: PublicKey, reason: Option<String>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.catalog_refusal_reason = reason;
+        }
+    }
+
+    pub(super) fn enter_catalog_sender_suppression_for_peer(
+        &self,
+        peer_key: PublicKey,
+        reason: String,
+    ) -> bool {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = peers.get_mut(&peer_key) else {
+            return false;
+        };
+        let entering = !entry.catalog_sender_suppressed;
+        entry.catalog_sender_suppressed = true;
+        entry.catalog_refusal_reason = Some(reason);
+        entering
+    }
+
+    pub(super) fn leave_catalog_sender_suppression_for_peer(&self, peer_key: PublicKey) -> bool {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = peers.get_mut(&peer_key) else {
+            return false;
+        };
+        if !entry.catalog_sender_suppressed {
+            return false;
+        }
+        entry.catalog_sender_suppressed = false;
+        if entry
+            .catalog_refusal_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("catalog_sender_suppression:"))
+        {
+            entry.catalog_refusal_reason = None;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_sender_catalog_suppression_log(&self) {
+        self.sender_catalog_suppression_log_events
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn sender_catalog_suppression_log_count(&self) -> u64 {
+        self.sender_catalog_suppression_log_events
+            .load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_ledger_capacity_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        quota_bytes: u64,
+        reservation_bytes: u64,
+        local_execution_target: u64,
+    ) {
+        let guaranteed = quota_bytes.checked_div(reservation_bytes).unwrap_or(0);
+        let ratio = if reservation_bytes == 0 {
+            0.0
+        } else {
+            quota_bytes as f64 / reservation_bytes as f64
+        };
+        let mut warnings = Vec::new();
+        if reservation_bytes > quota_bytes {
+            warnings.push("peer_body_cap_exceeds_ledger_byte_quota".to_string());
+            tracing::warn!(target: "runtime",
+                "peer {peer_name} body cap {reservation_bytes} exceeds ledger byte quota {quota_bytes}"
+            );
+        }
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer_key) {
+            entry.ledger_capacity = Some(LedgerCapacityHealth {
+                quota_bytes,
+                reservation_bytes,
+                capacity_ratio: ratio,
+                guaranteed_concurrent_admissions: guaranteed,
+                local_execution_target,
+                reservation_full_observed: false,
+                warnings,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_ledger_capacity(
+        &self,
+        peer_name: &str,
+        quota_bytes: u64,
+        reservation_bytes: u64,
+        local_execution_target: u64,
+    ) {
+        self.set_ledger_capacity_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            quota_bytes,
+            reservation_bytes,
+            local_execution_target,
+        );
+    }
+
+    fn observe_reservation_driven_ledger_full_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+    ) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(capacity) = peers
+            .get_mut(&peer_key)
+            .and_then(|entry| entry.ledger_capacity.as_mut())
+        else {
+            return;
+        };
+        capacity.reservation_full_observed = true;
+        if capacity.guaranteed_concurrent_admissions < capacity.local_execution_target
+            && !capacity
+                .warnings
+                .iter()
+                .any(|warning| warning == "observed_reservation_pressure_below_execution_target")
+        {
+            capacity
+                .warnings
+                .push("observed_reservation_pressure_below_execution_target".to_string());
+            tracing::warn!(target: "runtime",
+                "peer {peer_name} observed reservation-driven fed_ledger_full with capacity {} below local execution target {}",
+                capacity.guaranteed_concurrent_admissions,
+                capacity.local_execution_target
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_reservation_driven_ledger_full(&self, peer_name: &str) {
+        self.observe_reservation_driven_ledger_full_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+        );
+    }
+
+    pub(super) fn ledger_quota_observer(
+        self: &Arc<Self>,
+        peer_key: PublicKey,
+        peer_name: &str,
+    ) -> Arc<dyn LedgerQuotaObserver> {
+        Arc::new(HealthLedgerQuotaObserver {
+            health: Arc::clone(self),
+            peer_key,
+            peer_name: peer_name.to_string(),
+        })
+    }
+
+    pub(super) fn reserve_catalog_modules(
+        self: &Arc<Self>,
+        peer_fp: &str,
+        candidate_modules: usize,
+    ) -> Result<CatalogReservation, CatalogCapViolation> {
+        let mut modules = self
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let previous = modules.get(peer_fp).copied();
+        let current_total: usize = modules.values().copied().sum();
+        let observed = current_total
+            .saturating_sub(previous.unwrap_or(0))
+            .saturating_add(candidate_modules);
+        if observed > CLASS_B_TOTAL_MODULES {
+            return Err(CatalogCapViolation {
+                dimension: "total_modules",
+                observed,
+                limit: CLASS_B_TOTAL_MODULES,
+            });
+        }
+        modules.insert(peer_fp.to_string(), candidate_modules);
+        Ok(CatalogReservation {
+            health: Arc::clone(self),
+            peer_fp: peer_fp.to_string(),
+            previous,
+            committed: false,
+        })
+    }
+
+    pub(super) fn release_catalog_modules(&self, peer_fp: &str) {
+        self.catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(peer_fp);
+    }
+
+    #[cfg(test)]
+    pub(super) fn catalog_module_total(&self) -> usize {
+        self.catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .copied()
+            .sum()
+    }
+
+    pub fn set_profile(&self, path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) {
+        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(
+            ProfileHealthGauge::new(path, boot_bytes, own_public_key),
+        ));
+    }
+
+    pub fn install_exposure_applier(&self, applier: Arc<RendezvousRuntime>) {
+        if let Some(gauge) = self
+            .profile
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            gauge.install_applier(applier);
+        }
+    }
+
+    pub(super) fn expose_profiles(&self) -> Option<Vec<(String, usize, usize)>> {
+        let gauge = self
+            .profile
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .cloned()?;
+        Some(gauge.expose_profiles())
+    }
+
+    #[cfg(test)]
+    pub(super) fn reconcile_profile_now_for_test(&self) {
+        if let Some(gauge) = self
+            .profile
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            gauge.reconcile_now();
+        }
+    }
+
+    fn profile_snapshot(&self) -> Option<crate::profile_health::ProfileHealthReport> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_profile_snapshot.lock().unwrap().take() {
+            hook();
+        }
+        crate::lock_poison::lock(&self.profile)
+            .as_ref()
+            .map(|gauge| gauge.check())
+    }
+
+    pub async fn report_async(self: &Arc<Self>) -> ((bool, bool), serde_json::Value) {
+        // Health reads no longer wait for a profile apply, but the snapshot
+        // still takes several std mutexes, so keep it off the async workers.
+        let health = Arc::clone(self);
+        tokio::task::spawn_blocking(move || (health.status(), health.snapshot()))
+            .await
+            .expect("health snapshot task panicked")
+    }
+
+    pub fn set_rendezvous(&self, status: RendezvousHealth) {
+        *crate::lock_poison::lock(&self.rendezvous) = status;
+    }
+
+    pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
+        *self
+            .candidate_publication
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = status;
+    }
+
+    pub fn set_wan_port_mapping(
+        &self,
+        state: crate::wan_mapping::MappingState,
+        reachability: Option<crate::wan_mapping::WanReachabilityReport>,
+    ) {
+        *self
+            .wan_port_mapping
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = (state, reachability);
+    }
+
+    pub(super) fn set_last_successful_poll_ms(&self, timestamp_ms: u64) {
+        self.last_successful_poll_ms
+            .store(timestamp_ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn observe_unverified_offer_drop(&self) {
+        self.unverified_offers_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Replace the source of this machine's own key record.
+    pub fn set_own_key_record_source(&self, source: Arc<dyn OwnKeyRecordSource>) {
+        *crate::lock_poison::write(&self.own_key_record) = source;
+    }
+
+    pub(super) fn own_key_record(&self) -> Option<KeyRecord> {
+        self.own_key_record
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .current()
+    }
+
+    pub(super) fn identity_alerts(&self) -> std::sync::MutexGuard<'_, IdentityAlerts> {
+        self.identity_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Record a peer's `key_record_seen` echo (N1 design §3.3), kind by kind.
+    ///
+    /// An echo for a kind is compared only while this machine serves that
+    /// kind. A kind echoed above the served version alarms and is withheld
+    /// from that peer only; one echoed at or below it, or absent from a
+    /// present echo (the peer holds none of it), clears that peer's entry for
+    /// the kind. A kind this machine serves nothing of (the vault is down, or
+    /// does not hold it) is neither above nor an alarm: it is not being
+    /// announced, so there is nothing to withhold, and the failed vault read
+    /// already logs why. Rotating above the echo would not help there, so the
+    /// alarm's advice would be wrong. Any entry already held for such a kind
+    /// is left as it was. An absent echo changes nothing.
+    pub(super) fn observe_key_record_echo(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        echoed: Option<&KeyRecordSeen>,
+        own: Option<&KeyRecord>,
+    ) {
+        let Some(echoed) = echoed else {
+            return;
+        };
+        let mut alerts = self.identity_alerts();
+        let previous = alerts
+            .key_record_echoes
+            .get(fingerprint)
+            .map(|(_, kinds)| kinds.clone())
+            .unwrap_or_default();
+        let mut next: BTreeMap<String, u64> = BTreeMap::new();
+        for (kind, version) in echoed.versions() {
+            match own.and_then(|own| own.get(kind)) {
+                Some(served) => {
+                    if *version > served.version {
+                        next.insert(kind.clone(), *version);
+                    }
+                }
+                None => {
+                    if let Some(held) = previous.get(kind) {
+                        next.insert(kind.clone(), *held);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            alerts.key_record_echoes.remove(fingerprint);
+        } else {
+            alerts
+                .key_record_echoes
+                .insert(fingerprint.to_string(), (peer_name.to_string(), next));
+        }
+    }
+
+    /// Whether this machine's `kind` key at `own_version` is withheld from the
+    /// peer with this fingerprint, because that peer echoed a higher version
+    /// of that kind.
+    pub(super) fn withholds_key_from(
+        &self,
+        fingerprint: &str,
+        kind: &str,
+        own_version: u64,
+    ) -> bool {
+        self.identity_alerts()
+            .key_record_echoes
+            .get(fingerprint)
+            .and_then(|(_, kinds)| kinds.get(kind))
+            .is_some_and(|echoed| *echoed > own_version)
+    }
+
+    pub(super) fn observe_machine_id_conflict(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        bound: &str,
+        announced: &str,
+    ) {
+        self.identity_alerts().machine_id_conflicts.insert(
+            fingerprint.to_string(),
+            (
+                peer_name.to_string(),
+                bound.to_string(),
+                announced.to_string(),
+            ),
+        );
+    }
+
+    pub(super) fn observe_key_record_warning(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        kind: &str,
+        detail: String,
+    ) {
+        self.identity_alerts().key_record_warnings.insert(
+            (fingerprint.to_string(), kind.to_string()),
+            (peer_name.to_string(), detail),
+        );
+    }
+
+    pub(super) fn clear_record_fact_alerts(&self, fingerprint: &str) {
+        let mut alerts = self.identity_alerts();
+        alerts.machine_id_conflicts.remove(fingerprint);
+        alerts
+            .key_record_warnings
+            .retain(|(peer_fingerprint, _), _| peer_fingerprint != fingerprint);
+    }
+
+    pub(super) fn remove_peer_identity_alerts(&self, fingerprint: &str) {
+        let mut alerts = self.identity_alerts();
+        alerts.key_record_echoes.remove(fingerprint);
+        alerts.machine_id_conflicts.remove(fingerprint);
+        alerts
+            .key_record_warnings
+            .retain(|(peer_fingerprint, _), _| peer_fingerprint != fingerprint);
+    }
+
+    pub(super) fn identity_alerts_snapshot(&self) -> serde_json::Value {
+        let alerts = self.identity_alerts();
+        // One entry per (peer, kind) with that peer's own echoed version, not
+        // a maximum: one hostile inflated echo must not set the remediation
+        // target for the honest ones.
+        let echoes: Vec<serde_json::Value> = alerts
+            .key_record_echoes
+            .iter()
+            .flat_map(|(fingerprint, (peer, kinds))| {
+                kinds.iter().map(move |(kind, echoed)| {
+                    serde_json::json!({
+                        "peer": peer,
+                        "fingerprint": fingerprint,
+                        "kind": kind,
+                        "n": echoed.to_string(),
+                    })
+                })
+            })
+            .collect();
+        let conflicts: Vec<serde_json::Value> = alerts
+            .machine_id_conflicts
+            .iter()
+            .map(|(fingerprint, (peer, bound, announced))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "bound": bound,
+                    "announced": announced,
+                })
+            })
+            .collect();
+        let warnings: Vec<serde_json::Value> = alerts
+            .key_record_warnings
+            .iter()
+            .map(|((fingerprint, kind), (peer, detail))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "kind": kind,
+                    "detail": detail,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "key_record_echoes": echoes,
+            "machine_id_conflicts": conflicts,
+            "key_record_warnings": warnings,
+        })
+    }
+
+    fn serialized_peers(&self) -> serde_json::Value {
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut name_counts = HashMap::<&str, usize>::new();
+        for entry in peers.values() {
+            *name_counts.entry(&entry.name).or_default() += 1;
+        }
+
+        let mut rows = peers
+            .iter()
+            .map(|(peer_key, entry)| {
+                (
+                    peer_key.fingerprint(),
+                    entry.name.clone(),
+                    serde_json::to_value(entry).expect("peer health entries serialize"),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut snapshot = serde_json::Map::new();
+        for (fingerprint, name, entry) in rows {
+            let report_key = if name_counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
+                format!("{name}#{fingerprint}")
+            } else {
+                name
+            };
+            snapshot.insert(report_key, entry);
+        }
+        serde_json::Value::Object(snapshot)
+    }
+
+    pub(super) fn peer_snapshot(&self, peer_key: PublicKey) -> serde_json::Value {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_key)
+            .map(|entry| serde_json::to_value(entry).expect("peer health entries serialize"))
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Snapshot for the health.check metrics payload.
+    pub fn snapshot(&self) -> serde_json::Value {
+        let profile = self.profile_snapshot();
+        let mut audit = self
+            .audit_chain_broken
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}))
+            .unwrap_or_else(|| serde_json::json!({}));
+        // Retention removes a positional prefix. Report the age of its first
+        // retained row, null for no retained row, and zero after clock rollback.
+        audit["effective_retention_ms"] = self
+            .audit_oldest_retained_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|stamp| unix_now_ms().saturating_sub(stamp))
+            .into();
+        let peers = self.serialized_peers();
+        let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
+        let candidate_publication = *self
+            .candidate_publication
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (wan_port_mapping, wan_reachability) = self
+            .wan_port_mapping
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
+        let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
+        // `ledgered_in_flight` is the Busy gauge the manifest declares. The
+        // daemon reads each declared gauge as an unsigned integer at the top
+        // level of this object and waits for it to read 0 before it ends a
+        // drain, so it must stay a top-level number under exactly this name.
+        serde_json::json!({
+            "ledgered_in_flight": self.serving_drain.ledgered_in_flight(),
+            "draining": self.serving_drain.is_draining(),
+            "peers": peers,
+            "profile": profile,
+            "audit": audit,
+            "rendezvous": rendezvous,
+            "candidate_publication": candidate_publication,
+            "wan_port_mapping": wan_port_mapping,
+            "wan_reachability": wan_reachability,
+            "last_successful_poll_ms": last_successful_poll_ms,
+            "unverified_offers_dropped": unverified_offers_dropped,
+            "identity": self.identity_alerts_snapshot(),
+        })
+    }
+
+    /// Overall status is derived from per-peer tunnel, rendezvous,
+    /// candidate-publication, and profile health. Peer tunnels are classified three ways:
+    /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial` | `unpaired`), and
+    /// DOWN (all other states, including `dialing`, `fed_suspended`, `closed:<reason>`).
+    ///
+    /// - Failing (first bool): every configured peer is non-available AND at
+    ///   least one is genuinely DOWN. With no configured peers, a refused
+    ///   rendezvous also makes the status Failing. Peers parked in
+    ///   `awaiting_dial` and `unpaired` peers are NEUTRAL, not down: an
+    ///   accept-only peer (e.g. a phone that dials in) sits in `awaiting_dial`
+    ///   while it waits for the remote to dial, and a rendezvous-discovered
+    ///   account device with no local pairing is not expected to connect yet.
+    ///   Reporting a failure for either state would confuse normal waiting with
+    ///   a broken connection. `dialing` and
+    ///   `closed:<reason>` DO count as down, so neutrality here does not mask
+    ///   an unreachable dial-capable peer. Note that `dialing` means an attempt
+    ///   is in progress, not that one failed: a peer whose candidate will not
+    ///   answer (a sleeping phone with a relay candidate still published) sits
+    ///   in `dialing` across retries, so a node whose only peers are asleep
+    ///   reports Failing. That is harmless while the supervisor only reports
+    ///   Failing; it would restart callosum for a remote device's sleep if
+    ///   `on_failing` were ever set to restart.
+    /// - Degraded (second bool): any DOWN peer, any `dormant` peer (dormant
+    ///   is deliberately first-class degraded), a refused rendezvous, candidate
+    ///   publication that cannot enumerate local interfaces, or a profile that
+    ///   drifted, became unreadable, or holds an exposure edit the live
+    ///   applier has not accepted (`deferred`) after boot.
+    ///   `awaiting_dial` and `unpaired` peers do not count toward degraded: an
+    ///   idle listener or unpaired account device with no failed or dormant
+    ///   tunnels reports Ok, with each tunnel state visible in the metrics.
+    pub fn status(&self) -> (bool, bool) {
+        let profile_down = self
+            .profile_snapshot()
+            .is_some_and(|profile| profile.status.degrades_health());
+        let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
+        let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
+        let candidate_publication = *self
+            .candidate_publication
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let candidate_publication_down = matches!(
+            candidate_publication,
+            CandidatePublicationHealth::CannotEnumerate
+        );
+        let wan_port_mapping_down = matches!(
+            self.wan_port_mapping
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .0,
+            crate::wan_mapping::MappingState::Lost { degraded: true, .. }
+        );
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let total = peers.len();
+        let available = peers.values().filter(|p| p.tunnel.is_available()).count();
+        let down = peers
+            .values()
+            .filter(|p| !p.tunnel.is_available() && !p.tunnel.is_neutral())
+            .count();
+        let dormant = peers.values().any(|p| p.tunnel == TunnelState::Dormant);
+        // The first echo above what this machine can open is enough: it is
+        // how a machine restored from an old backup learns it.
+        let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
+        let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
+        let degraded = down > 0
+            || dormant
+            || rendezvous_down
+            || candidate_publication_down
+            || wan_port_mapping_down
+            || profile_down
+            || key_record_echoed
+            || self
+                .audit_chain_broken
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+        (all_down, degraded)
+    }
+}
+
+impl LedgerQuotaObserver for HealthLedgerQuotaObserver {
+    fn observe_reservation_driven_full(&self) {
+        self.health
+            .observe_reservation_driven_ledger_full_for_peer(self.peer_key, &self.peer_name);
+    }
+}
+
+impl CatalogReservation {
+    pub(super) fn commit(mut self, actual_modules: usize) {
+        let mut modules = self
+            .health
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if actual_modules == 0 {
+            modules.remove(&self.peer_fp);
+        } else {
+            modules.insert(self.peer_fp.clone(), actual_modules);
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for CatalogReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut modules = self
+            .health
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = self.previous {
+            modules.insert(self.peer_fp.clone(), previous);
+        } else {
+            modules.remove(&self.peer_fp);
+        }
+    }
+}
