@@ -157,7 +157,7 @@ fn response(outcome: HandlerOutcome) -> Value {
 }
 
 #[tokio::test]
-async fn only_daemon_stamped_occipital_is_allowed() {
+async fn only_daemon_stamped_occipital_or_claustrum_is_allowed() {
     let fixture = Fixture::new();
     let runtime = fixture.runtime();
     assert_eq!(
@@ -182,6 +182,19 @@ async fn only_daemon_stamped_occipital_is_allowed() {
             "fed_not_authorized",
         );
     }
+}
+
+#[tokio::test]
+async fn daemon_stamped_claustrum_can_read_pairing_identities() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let principal = Principal::Reserved {
+        module_id: "claustrum".into(),
+    };
+    assert_eq!(
+        response(handle_value(Some(&runtime), Some(&principal), &request()).await),
+        json!({"devices": []})
+    );
 }
 
 #[tokio::test]

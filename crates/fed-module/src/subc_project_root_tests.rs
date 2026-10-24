@@ -9,6 +9,6 @@ fn own_vault_identity_uses_the_store_directory() {
         std::fs::canonicalize(&f.dir).unwrap(),
         "own vault routes must use the store directory"
     );
-    assert_eq!(identity.harness, "fed");
+    assert_eq!(identity.harness, "callosum-self");
     assert_eq!(identity.session, "callosum-own-key-record");
 }

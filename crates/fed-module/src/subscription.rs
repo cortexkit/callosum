@@ -481,6 +481,9 @@ pub(crate) trait ModuleWatch: Send + 'static {
 /// The peer's watch routes to local modules.
 #[async_trait::async_trait]
 pub(crate) trait WatchRoutes: Send + Sync + 'static {
+    fn permits_module(&self, module: &str) -> bool {
+        !fed_core::profile::CONSUMED_SERVICES.contains(&module)
+    }
     /// Open using the requested class, returning the class actually bound.
     /// Production routes derive it from their live bind identity instead of
     /// assuming the caller's earlier authority read is still current.
@@ -522,6 +525,9 @@ impl PeerWatchRoutes {
 
 #[async_trait::async_trait]
 impl WatchRoutes for PeerWatchRoutes {
+    fn permits_module(&self, module: &str) -> bool {
+        crate::subc::peer_route_permits_module(module, &(self.identity)())
+    }
     async fn subscribe(
         &self,
         module: &str,
@@ -529,6 +535,9 @@ impl WatchRoutes for PeerWatchRoutes {
         _device_class: Option<&'static str>,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
+        if !crate::subc::peer_route_permits_module(module, &identity) {
+            return Err(FED_NOT_EXPOSED.to_string());
+        }
         let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
             Some("fed-phone") => Some("phone"),
             Some("fed-sim") => Some("sim"),
@@ -1106,6 +1115,9 @@ impl SubscriptionRelay {
         if self.closing.load(Ordering::Acquire) {
             return Err(FED_TARGET_UNAVAILABLE);
         }
+        if !self.routes.permits_module(module) {
+            return Err(FED_NOT_EXPOSED);
+        }
         let static_expose = &snapshot.static_expose;
         let org_grant = snapshot.org_grant_exposure.as_deref();
         // A module named by either the static profile or the org grant is
@@ -1198,7 +1210,12 @@ impl SubscriptionRelay {
                 // The module's own refusal is not relayed, only that the
                 // target could not take the subscription.
                 if self.take_pending(id) {
-                    self.refuse(id, &module, &op, FED_TARGET_UNAVAILABLE).await;
+                    let code = if error == FED_NOT_EXPOSED {
+                        FED_NOT_EXPOSED
+                    } else {
+                        FED_TARGET_UNAVAILABLE
+                    };
+                    self.refuse(id, &module, &op, code).await;
                 }
                 return;
             }
@@ -2705,6 +2722,18 @@ mod tests {
         fixture.subscribe_to(1, "other", WATCH, BODY).await;
         fixture
             .expect_refused_undispatched(1, FED_UNKNOWN_MODULE)
+            .await;
+        fixture.cleanup();
+    }
+
+    #[tokio::test]
+    async fn consumed_subscribe_is_refused_not_exposed_before_dispatch() {
+        let mut fixture = Fixture::new(8);
+        fixture
+            .subscribe_to(1, "claustrum", "auth.watch_scoped", b"{}")
+            .await;
+        fixture
+            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
             .await;
         fixture.cleanup();
     }

@@ -14,7 +14,7 @@ pub(crate) struct PairedDevice {
     pairing_id: String,
 }
 
-/// Only the daemon-stamped occipital principal may read interface approval identities.
+/// Only the daemon-attested interface and vault modules may read pairing identities.
 pub async fn handle_value(
     runtime: Option<&Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
@@ -30,10 +30,13 @@ pub async fn handle_value(
             message: "callosum.paired_devices_read requires empty object params".into(),
         };
     }
-    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "occipital") {
+    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "occipital" || module_id == "claustrum")
+    {
         return HandlerOutcome::Error {
             code: "fed_not_authorized".into(),
-            message: "callosum.paired_devices_read requires reserved:occipital".into(),
+            message:
+                "callosum.paired_devices_read requires reserved:occipital or reserved:claustrum"
+                    .into(),
         };
     }
     let Some(runtime) = runtime.cloned() else {

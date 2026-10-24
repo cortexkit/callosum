@@ -299,6 +299,10 @@ async fn call(
         }
     };
     let method = canonical.name;
+    let identity = peer_bind_identity(&peer, Arc::clone(&admission), shared.store.data_dir());
+    if !crate::subc::peer_route_permits_module(&module, &identity()) {
+        return Ok(ShareReply::error("fed_not_exposed", true));
+    }
     let digest = request_digest(&module, &canonical.bytes);
     let peer_fp = peer.public_key.fingerprint();
     let store = Arc::clone(&shared.store);
@@ -382,7 +386,7 @@ async fn call(
     };
     let dispatch = Arc::new(PeerDispatch::with_identity_provider(
         Arc::clone(&shared.dispatch),
-        peer_bind_identity(&peer, Arc::clone(&admission), store.data_dir()),
+        identity,
     ));
     let effect = fed_core::frame::EffectRef {
         incarnation: id.clone(),
@@ -418,6 +422,9 @@ async fn call(
                 result = &mut future => Some(result),
             };
             match outcome {
+                Some(crate::forwarder::DispatchOutcome::NotExposed) => {
+                    ("not_run", ShareReply::error("fed_not_exposed", true))
+                }
                 // share-v1's result frame has no binary marker (fed-wire
                 // §8.10), so a module's binary flag does not travel on a share
                 // reply. The shareable operations reply with JSON.

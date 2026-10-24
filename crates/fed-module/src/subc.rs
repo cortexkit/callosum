@@ -1257,7 +1257,7 @@ impl ConsumerDispatchShared {
 fn own_key_bind_identity(data_dir: &Path) -> BindIdentity {
     BindIdentity::new(
         data_dir.to_path_buf(),
-        "fed".to_string(),
+        "callosum-self".to_string(),
         "callosum-own-key-record".to_string(),
     )
 }
@@ -1370,6 +1370,7 @@ pub const VAULT_MODULE_ID: &str = "claustrum";
 /// The vault credential holding this machine's message-signing key. It has
 /// no host part: each machine has its own vault.
 pub const MSGSIG_CREDENTIAL_ID: &str = "signing:msgsig";
+pub const VAULT_TRANSFER_CREDENTIAL_ID: &str = "kem:vault-transfer:1";
 /// How long one vault operation may take before the read gives up.
 pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -1382,16 +1383,23 @@ pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 /// announced under the other key's version. A disagreement is retried once;
 /// a second one fails the read, and the next refresh tries again.
 pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(String, u64), String> {
+    read_own_public_key(vault, MSGSIG_CREDENTIAL_ID).await
+}
+
+pub(crate) async fn read_own_public_key(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+) -> Result<(String, u64), String> {
     for _ in 0..2 {
-        let before = vault_record_version(vault).await?;
-        let public = vault_public_key(vault).await?;
-        let after = vault_record_version(vault).await?;
+        let before = vault_record_version(vault, credential_id).await?;
+        let public = vault_public_key(vault, credential_id).await?;
+        let after = vault_record_version(vault, credential_id).await?;
         if before == after {
             return Ok((public, after));
         }
     }
     Err(format!(
-        "{MSGSIG_CREDENTIAL_ID} was rotated while it was being read, twice"
+        "{credential_id} was rotated while it was being read, twice"
     ))
 }
 
@@ -1401,10 +1409,11 @@ pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(Str
 async fn vault_operation(
     vault: &dyn LocalManagementCall,
     method: &str,
+    credential_id: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let body = serde_json::to_vec(&serde_json::json!({
         "method": method,
-        "params": { "credential_id": MSGSIG_CREDENTIAL_ID },
+        "params": { "credential_id": credential_id },
     }))
     .expect("vault request serialization cannot fail");
     let response = vault
@@ -1422,7 +1431,7 @@ async fn vault_operation(
             .get("code")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("<no code>");
-        return Err(format!("{method} refused {MSGSIG_CREDENTIAL_ID}: {code}"));
+        return Err(format!("{method} refused {credential_id}: {code}"));
     }
     Ok(result.clone())
 }
@@ -1431,11 +1440,14 @@ async fn vault_operation(
 /// wire's bound of 2^63-1. Anything else (absent, as the vault answers for a
 /// credential it will not describe to this caller, negative, fractional, a
 /// string) is refused rather than announced.
-async fn vault_record_version(vault: &dyn LocalManagementCall) -> Result<u64, String> {
-    let status = vault_operation(vault, "credential.status").await?;
+async fn vault_record_version(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+) -> Result<u64, String> {
+    let status = vault_operation(vault, "credential.status", credential_id).await?;
     let version = status.get("record_version").ok_or_else(|| {
         format!(
-            "credential.status names no record_version for {MSGSIG_CREDENTIAL_ID}: the \
+            "credential.status names no record_version for {credential_id}: the \
              credential is missing or this module holds no read grant on it"
         )
     })?;
@@ -1447,8 +1459,11 @@ async fn vault_record_version(vault: &dyn LocalManagementCall) -> Result<u64, St
         })
 }
 
-async fn vault_public_key(vault: &dyn LocalManagementCall) -> Result<String, String> {
-    let key = vault_operation(vault, "credential.public_key").await?;
+async fn vault_public_key(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+) -> Result<String, String> {
+    let key = vault_operation(vault, "credential.public_key", credential_id).await?;
     key.get("public_key_hex")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
@@ -1626,6 +1641,10 @@ impl Drop for PendingCancelGuard {
 
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
+    fn permits_module(&self, module: &str) -> bool {
+        peer_route_permits_module(module, &(self.identity)())
+    }
+
     async fn call(
         &self,
         effect: &fed_core::frame::EffectRef,
@@ -1635,6 +1654,9 @@ impl LocalDispatch for PeerDispatch {
         framed: bool,
     ) -> DispatchOutcome {
         let identity = (self.identity)();
+        if !peer_route_permits_module(module, &identity) {
+            return DispatchOutcome::NotExposed;
+        }
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -1733,6 +1755,80 @@ impl LocalDispatch for PeerDispatch {
     }
 }
 
+/// Check the exact identity passed to subc, not an earlier roster snapshot.
+pub(crate) fn peer_route_permits_module(module: &str, identity: &BindIdentity) -> bool {
+    !fed_core::profile::CONSUMED_SERVICES.contains(&module)
+        || identity.harness.starts_with("fed-computer:")
+}
+
+#[cfg(test)]
+mod consumed_route_tests {
+    use super::*;
+    use crate::subscription::{PeerWatchRoutes, WatchRoutes};
+
+    #[tokio::test]
+    async fn consumed_routes_require_computer_harness_before_any_module_send() {
+        let inner = ConsumerDispatchShared::disconnected();
+        inner.set_scripted_outcome(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        });
+        for harness in [
+            "",
+            "fed",
+            "callosum-self",
+            "fed-phone:abc",
+            "fed-sim:abc",
+            "fed-unknown:abc",
+        ] {
+            let identity = BindIdentity::new(".", harness, "test");
+            let dispatch = PeerDispatch::new(Arc::clone(&inner), identity.clone());
+            let routes =
+                PeerWatchRoutes::new(Arc::clone(&inner), Arc::new(move || identity.clone()));
+            assert!(!dispatch.permits_module("claustrum"));
+            assert!(!routes.permits_module("claustrum"));
+            assert!(matches!(
+                dispatch
+                    .call(
+                        &fed_core::frame::EffectRef {
+                            incarnation: "test".into(),
+                            seq: 1
+                        },
+                        "claustrum",
+                        CallSurfaceKind::Management,
+                        vec![],
+                        false
+                    )
+                    .await,
+                DispatchOutcome::NotExposed
+            ));
+            assert!(
+                matches!(routes.subscribe("claustrum", vec![], Some("computer")).await, Err(code) if code == "fed_not_exposed")
+            );
+            assert_eq!(inner.dispatched_calls(), 0);
+            assert!(dispatch.permits_module("messages"));
+        }
+        let identity = BindIdentity::new(".", "fed-computer:abc", "test");
+        let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
+        assert!(dispatch.permits_module("claustrum"));
+        assert!(matches!(
+            dispatch
+                .call(
+                    &fed_core::frame::EffectRef {
+                        incarnation: "test".into(),
+                        seq: 2
+                    },
+                    "claustrum",
+                    CallSurfaceKind::Management,
+                    vec![],
+                    false
+                )
+                .await,
+            DispatchOutcome::Response { .. }
+        ));
+        assert_eq!(inner.dispatched_calls(), 1);
+    }
+}
 /// A daemon stand-in on a real loopback socket, for tests that need the real
 /// SDK consumer between callosum and a module: it authenticates the
 /// consumer, answers `route.open` and `Ping`, hands every other frame the

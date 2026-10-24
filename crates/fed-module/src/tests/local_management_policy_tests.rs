@@ -66,7 +66,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.push_device_read", "reserved:prefrontal-core"),
         ("callosum.push_targets_read", "reserved:prefrontal-core"),
         ("callosum.push_submit", "reserved:prefrontal-core"),
-        ("callosum.paired_devices_read", "reserved:occipital"),
+        (
+            "callosum.paired_devices_read",
+            "reserved:occipital or reserved:claustrum",
+        ),
     ];
     let source = include_str!("../main.rs");
     let structure = super::super::source_scan::code(source);
