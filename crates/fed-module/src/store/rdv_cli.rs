@@ -1,0 +1,313 @@
+use super::*;
+
+impl WanReachabilityVerdict {
+    pub(super) fn as_sql(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::UnreachableFromProbeVantage => "unreachable_from_probe_vantage",
+        }
+    }
+
+    pub(super) fn from_sql(value: &str) -> rusqlite::Result<Self> {
+        match value {
+            "reachable" => Ok(Self::Reachable),
+            "unreachable_from_probe_vantage" => Ok(Self::UnreachableFromProbeVantage),
+            other => Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                format!("unknown WAN reachability verdict '{other}'").into(),
+            )),
+        }
+    }
+}
+
+pub(super) fn row_to_wan_reachability_verdict(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<WanReachabilityVerdictRow> {
+    let fingerprint: Vec<u8> = row.get(0)?;
+    let fingerprint: [u8; 32] = fingerprint.try_into().map_err(|value: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            format!(
+                "WAN reachability fingerprint is {} bytes, expected 32",
+                value.len()
+            )
+            .into(),
+        )
+    })?;
+    let verdict: String = row.get(1)?;
+    let port = nonnegative_i64(row.get(3)?, "wan_reachability_verdicts.port")?;
+    Ok(WanReachabilityVerdictRow {
+        fingerprint,
+        verdict: WanReachabilityVerdict::from_sql(&verdict)?,
+        observed_ip: row.get(2)?,
+        port: u16::try_from(port).map_err(|_| {
+            rusqlite::Error::IntegralValueOutOfRange(3, i64::try_from(port).unwrap_or(i64::MAX))
+        })?,
+        verified_unix_ms: nonnegative_i64(row.get(4)?, "verified_unix_ms")?,
+        expires_unix_ms: nonnegative_i64(row.get(5)?, "wan_reachability_verdicts.expires_unix_ms")?,
+    })
+}
+
+pub(super) fn row_to_tombstone_predicate(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<TombstonePredicateRow> {
+    Ok(TombstonePredicateRow {
+        history_exists: row.get::<_, i64>(0)? != 0,
+        summary_exists: row.get::<_, i64>(1)? != 0,
+        revision_exists: row.get::<_, i64>(2)? != 0,
+        maximum: row.get(3)?,
+        permanent: row.get(4)?,
+        summary_revision: row.get(5)?,
+        history_revision: row.get(6)?,
+        superseded_through: row.get(7)?,
+    })
+}
+
+pub(super) fn row_to_tombstone_summary(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<TombstoneSummarySqlRow> {
+    Ok(TombstoneSummarySqlRow {
+        history_exists: row.get::<_, i64>(0)? != 0,
+        summary_exists: row.get::<_, i64>(1)? != 0,
+        revision_exists: row.get::<_, i64>(2)? != 0,
+        classification: row.get(3)?,
+        maximum: row.get(4)?,
+        max_enrollment_id: row.get(5)?,
+        legacy_enrollment_id: row.get(6)?,
+        validation_failure: row.get(7)?,
+        permanent: row.get(8)?,
+        summary_revision: row.get(9)?,
+        history_revision: row.get(10)?,
+    })
+}
+
+/// Read join notices from a separate CLI process without taking the daemon's
+/// single-writer lease. The daemon has already applied the `fed` migrations.
+pub fn rdv_cli_join_notices(path: &Path) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {
+    let conn = open_read_only_store(path)?;
+    let mut statement = conn
+        .prepare(
+            "SELECT join_event_id, device_pubkey, device_name, platform,
+                    issued_at_ms, acked_at_ms
+             FROM rdv_join_notices ORDER BY length(issued_at_ms) ASC, issued_at_ms ASC, join_event_id ASC",
+        )
+        .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(DeviceJoinedNoticeRow {
+                join_event_id: row.get(0)?,
+                device_pubkey: row.get(1)?,
+                device_name: row.get(2)?,
+                platform: row.get(3)?,
+                issued_at_ms: row.get(4)?,
+                acked_at_ms: row
+                    .get::<_, Option<i64>>(5)?
+                    .map(|value| nonnegative_i64(value, "acked_at_ms"))
+                    .transpose()?,
+            })
+        })
+        .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
+    Ok(rows)
+}
+
+/// A withdrawal removes display hints but must not erase the reason pairing
+/// was refused. Consult durable bans before reporting an unknown fingerprint.
+pub fn rdv_cli_pairing_fingerprint_unavailable(
+    path: &Path,
+    fingerprint: &str,
+) -> Result<bool, StoreError> {
+    let conn = open_daemon_migrated_store_read_only(path)?;
+    let mut statement = conn.prepare(
+        "SELECT peer_pubkey_hex FROM roster WHERE provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved')
+         UNION SELECT x25519_pubkey_hex FROM rdv_tombstones",
+    ).map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?;
+    let keys = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?;
+    for hex in keys {
+        let key = PublicKey::from_hex(&hex)
+            .map_err(|error| StoreError::Backend(format!("invalid banned key: {error}")))?;
+        if key.fingerprint() != fingerprint {
+            continue;
+        }
+        let revoked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1 AND provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved'))",
+            [&hex], |row| row.get(0),
+        ).map_err(|error| StoreError::Backend(format!("read pairing ban: {error}")))?;
+        return Ok(revoked
+            || rdv_is_tombstoned_conn(&conn, &hex).map_err(|error| {
+                StoreError::Backend(format!("read pairing tombstone: {error}"))
+            })?);
+    }
+    Ok(false)
+}
+
+/// Registry labels select a key to compare, not a key to trust. Only names
+/// present in the latest verified registry snapshot or delta are listed.
+pub fn rdv_cli_registry_pairing_devices(
+    path: &Path,
+) -> Result<Vec<RegistryPairingDevice>, StoreError> {
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
+    if !table_has_column(&conn, "rdv_registry_platform", "registry_name")? {
+        return Err(StoreError::Backend(
+            "registry names are unavailable; start the daemon once so it migrates and syncs the store, then re-run pairing".into(),
+        ));
+    }
+    // One read transaction, so the listing and every device's tombstone
+    // status come from the same snapshot even while the daemon writes.
+    let snapshot = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| StoreError::Backend(format!("begin registry device read: {error}")))?;
+    let mut statement = snapshot
+        .prepare(
+            "SELECT p.peer_pubkey_hex, p.registry_name, p.platform,
+                COALESCE(r.provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved'), 0)
+         FROM rdv_registry_platform p LEFT JOIN roster r USING (peer_pubkey_hex)
+         WHERE p.registry_name IS NOT NULL ORDER BY p.registry_name, p.peer_pubkey_hex",
+        )
+        .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Backend(format!("read registry devices: {error}")))?;
+    drop(statement);
+    rows.into_iter()
+        .map(|(hex, name, platform, revoked)| {
+            let public_key = PublicKey::from_hex(&hex)
+                .map_err(|error| StoreError::Backend(format!("invalid registry key: {error}")))?;
+            let unavailable = revoked
+                || rdv_is_tombstoned_conn(&snapshot, &hex).map_err(|error| {
+                    StoreError::Backend(format!("read registry tombstone: {error}"))
+                })?;
+            Ok(RegistryPairingDevice {
+                public_key,
+                name,
+                platform,
+                unavailable,
+            })
+        })
+        .collect()
+}
+
+/// Request all unacknowledged join events for a fingerprint from a separate
+/// CLI process. Only ACK-OUTBOX rows are written; receipt handling remains in
+/// the control session.
+pub fn rdv_cli_request_join_acks(
+    path: &Path,
+    fingerprint: &str,
+    requested_at_ms: u64,
+) -> Result<usize, StoreError> {
+    let mut conn = open_daemon_migrated_store(path)?;
+    // The control session marks notices acknowledged as receipts arrive. The
+    // selection and the outbox writes share one immediate transaction, and
+    // each write re-checks the notice is still unacknowledged, so an ack that
+    // lands while this runs cannot have its notice re-requested.
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin fed ack transaction: {error}")))?;
+    let rows = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT join_event_id, device_pubkey
+                 FROM rdv_join_notices WHERE acked_at_ms IS NULL ORDER BY join_event_id",
+            )
+            .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
+        rows
+    };
+    let mut requested = 0;
+    for (join_event_id, device_pubkey) in rows {
+        let Ok(pubkey) = PublicKey::from_hex(&device_pubkey) else {
+            continue;
+        };
+        if pubkey.fingerprint() == fingerprint {
+            requested += transaction
+                .execute(
+                    "INSERT OR IGNORE INTO rdv_ack_outbox (join_event_id, requested_at_ms)
+                     SELECT join_event_id, ?2 FROM rdv_join_notices
+                      WHERE join_event_id = ?1 AND acked_at_ms IS NULL",
+                    rusqlite::params![join_event_id, requested_at_ms],
+                )
+                .map_err(|error| StoreError::Backend(format!("write fed ack outbox: {error}")))?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit fed ack transaction: {error}")))?;
+    Ok(requested)
+}
+
+/// Open or replace one peer's pairing window from the separate CLI process.
+pub fn rdv_cli_upsert_pairing_window(
+    path: &Path,
+    peer: PublicKey,
+    expires_at_ms: u64,
+) -> Result<(), StoreError> {
+    let expires_at_ms = i64::try_from(expires_at_ms)
+        .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
+    let conn = open_daemon_migrated_store(path)?;
+    conn.execute(
+        "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
+         VALUES (?1, ?2)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
+        rusqlite::params![peer.to_hex(), expires_at_ms],
+    )
+    .map_err(|error| StoreError::Backend(format!("write fed pairing window: {error}")))?;
+    Ok(())
+}
+
+/// List roster rows from a separate CLI process without taking the daemon's
+/// single-writer lease. The daemon applies migrations before operators use this
+/// command, so this deliberately reads the durable schema as it stands.
+pub fn rdv_cli_roster_list(path: &Path) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+    let conn = open_read_only_store(path)?;
+    roster_entries_conn(&conn)
+        .map_err(|error| StoreError::Backend(format!("read roster list: {error}")))
+}
+
+/// Delete one peer's pairing window from the separate CLI process. The window
+/// and its ceremony go together in one transaction: a window left without its
+/// ceremony, or a ceremony without its window, is never visible.
+pub fn rdv_cli_delete_pairing_window(path: &Path, peer: PublicKey) -> Result<(), StoreError> {
+    let peer_pubkey_hex = peer.to_hex();
+    let mut conn = open_daemon_migrated_store(path)?;
+    refuse_pre_ceremony_schema(&conn)?;
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin pairing-window delete: {error}")))?;
+    transaction
+        .execute(
+            "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+        )
+        .map_err(|error| StoreError::Backend(format!("delete fed pairing window: {error}")))?;
+    transaction
+        .execute(
+            "DELETE FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+        )
+        .map_err(|error| StoreError::Backend(format!("delete pairing ceremony: {error}")))?;
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit pairing-window delete: {error}")))
+}
