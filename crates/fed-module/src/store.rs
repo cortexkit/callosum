@@ -16639,6 +16639,18 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A poisoned epoch cache is recovered, not refused: the cache projects
+    /// the durable `peer_epoch_poison` table, so reading it through the
+    /// recovered guard still reports every recorded poison (admission stays
+    /// closed) and a new alarm is still recorded durably.
+    ///
+    /// This test previously asserted the opposite for the in-memory cache
+    /// (`poisoned_peer_epochs` returning `Err`, `poison_peer_epoch` refusing).
+    /// The single lock-poison policy replaced "fail while poisoned" with
+    /// "recover and continue" across the module's lock helpers, so the
+    /// assertions now pin the recovered behaviour. A cache that lost its
+    /// entries would still fail this test: "peer"/"epoch" would no longer read
+    /// as poisoned.
     #[test]
     fn poisoned_epoch_cache_fails_closed_without_panicking() {
         let dir = temp_dir("poisoned-cache");
@@ -16652,11 +16664,14 @@ mod tests {
         }));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert!(store.is_peer_epoch_poisoned("peer", "epoch"));
-            assert!(store.is_peer_epoch_poisoned("unknown", "unknown"));
-            assert!(store.poisoned_peer_epochs().is_err());
-            assert!(store
+            assert!(!store.is_peer_epoch_poisoned("other-peer", "unknown"));
+            assert_eq!(
+                store.poisoned_peer_epochs().unwrap(),
+                vec![("peer".to_string(), "epoch".to_string())]
+            );
+            store
                 .poison_peer_epoch("peer", "second", "new fact")
-                .is_err());
+                .unwrap();
             assert!(store.is_peer_epoch_poisoned("peer", "second"));
         }));
         assert!(

@@ -1636,6 +1636,8 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     let mut loaded = load_profile(profile_path)?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
+    // The key is parsed once, by the profile loader, and the store takes it
+    // from here on: a pairing never re-reads the key as text.
     let peer_key = peer.public_key;
     let peer_name = peer.name.clone();
     let local_id = read_local_machine_id();
@@ -2766,6 +2768,10 @@ mod login_token_file;
 #[cfg(test)]
 #[path = "cli/hygiene_tests.rs"]
 mod hygiene_tests;
+
+#[cfg(test)]
+#[path = "cli_pairing_key_tests.rs"]
+mod pairing_key_tests;
 
 #[cfg(test)]
 mod audit_tests {

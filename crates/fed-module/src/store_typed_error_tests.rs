@@ -165,6 +165,26 @@ fn a_stored_negative_audit_value_fails_verification_as_a_read_error() {
 }
 
 #[test]
+fn an_audit_column_that_is_negative_fails_its_conversion() {
+    // The read side of the check: a stored negative cannot be what an append
+    // wrote, so it becomes a conversion failure naming the column.
+    let error = audit_row_value(-1, 1, "ts_unix_ms").unwrap_err();
+    assert!(
+        matches!(error, rusqlite::Error::FromSqlConversionFailure(1, _, _)),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("ts_unix_ms is negative"),
+        "{error}"
+    );
+    assert_eq!(audit_row_value(0, 1, "ts_unix_ms").unwrap(), 0);
+    assert_eq!(
+        audit_row_value(i64::MAX, 1, "ts_unix_ms").unwrap(),
+        i64::MAX as u64
+    );
+}
+
+#[test]
 fn a_poisoned_counter_cache_yields_the_next_value_instead_of_failing() {
     let (_dir, store) = open("poison-counter");
     let first = store.next_seq().unwrap();
