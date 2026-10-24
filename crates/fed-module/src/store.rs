@@ -21990,33 +21990,36 @@ mod tests {
         let store = FedStore::open(&descriptor(&dir)).unwrap();
 
         for seq in 1..=2 {
-            store.abandon_admitted(
-                "aa",
-                &EffectRef {
-                    incarnation: format!("aa-{seq}"),
-                    seq,
-                },
-            )
-            .unwrap();
+            store
+                .abandon_admitted(
+                    "aa",
+                    &EffectRef {
+                        incarnation: format!("aa-{seq}"),
+                        seq,
+                    },
+                )
+                .unwrap();
         }
         for seq in 1..=3 {
-            store.abandon_admitted(
-                "bb",
+            store
+                .abandon_admitted(
+                    "bb",
+                    &EffectRef {
+                        incarnation: format!("bb-{seq}"),
+                        seq,
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .abandon_admitted(
+                "bb0",
                 &EffectRef {
-                    incarnation: format!("bb-{seq}"),
-                    seq,
+                    incarnation: "bb0-1".to_string(),
+                    seq: 1,
                 },
             )
             .unwrap();
-        }
-        store.abandon_admitted(
-            "bb0",
-            &EffectRef {
-                incarnation: "bb0-1".to_string(),
-                seq: 1,
-            },
-        )
-        .unwrap();
         store
             .abandon_admitted(
                 "bbx",
