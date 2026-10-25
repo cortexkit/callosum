@@ -1129,8 +1129,10 @@
             .await;
         handoff_release_tx.send(()).unwrap();
 
-        let terminal = harness.next_peer_frame(Duration::from_secs(30)).await;
-        let bye = harness.next_peer_frame(Duration::from_secs(30)).await;
+        // The session's own keepalive timer can put a keepalive on the wire
+        // ahead of either frame on a loaded machine; skip only keepalives.
+        let terminal = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+        let bye = harness.next_peer_call_frame(Duration::from_secs(30)).await;
         assert!(timeout(Duration::from_secs(30), manager_task)
             .await
             .expect("soft membership close left the manager running")
@@ -1519,17 +1521,25 @@
     #[tokio::test]
     async fn soft_membership_drain_hands_terminal_to_wire_before_bye() {
         let (terminal, bye) = observed_soft_membership_terminal_and_bye().await;
-        assert!(matches!(
-            terminal.header,
-            FedHeader::CallFrame {
-                kind: CallFrameKind::Response,
-                ..
-            }
-        ));
-        assert!(matches!(
-            bye.header,
-            FedHeader::Bye { ref code, .. } if code == FED_SUSPENDED_BYE
-        ));
+        assert!(
+            matches!(
+                terminal.header,
+                FedHeader::CallFrame {
+                    kind: CallFrameKind::Response,
+                    ..
+                }
+            ),
+            "expected the call's response first, got {:?}",
+            terminal.header
+        );
+        assert!(
+            matches!(
+                bye.header,
+                FedHeader::Bye { ref code, .. } if code == FED_SUSPENDED_BYE
+            ),
+            "expected the suspension bye second, got {:?}",
+            bye.header
+        );
     }
     #[cfg(test)]
     #[tokio::test]
