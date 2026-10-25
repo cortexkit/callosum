@@ -325,13 +325,12 @@ fn locate_store(root: &Path) -> Option<PathBuf> {
         .map(|_| root.to_path_buf())
 }
 /// Open one session, call the probe, and return the route identity the
-/// local handler was bound with. Returns `None` when the daemon closes the
-/// connection during the Noise handshake: it refuses the peer's key in the
-/// window between a CLI pairing write and the roster poll that applies it.
+/// local handler was bound with. Retryable Noise I/O failures retain their
+/// actual error text rather than being mistaken for an observed identity.
 async fn observe_session_stamp(
     rig: &crate::common::serving_peer::ServingPeerRig,
     received: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-) -> Option<String> {
+) -> Result<String, String> {
     use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
     let dialled = ConformancePeer::try_dial(
         &rig.listen_addr,
@@ -352,7 +351,9 @@ async fn observe_session_stamp(
     .await;
     let mut peer = match dialled {
         Ok(peer) => peer,
-        Err((fed_core::transport::TransportError::Io(_), _)) => return None,
+        Err((error @ fed_core::transport::TransportError::Io(_), local)) => {
+            return Err(format!("Noise IK initiator: {error:?} (from {local:?})"));
+        }
         Err((error, local)) => panic!("Noise IK initiator: {error:?} (from {local:?})"),
     };
     peer.hello().await;
@@ -392,7 +393,7 @@ async fn observe_session_stamp(
         .unwrap()
         .unwrap();
     peer.bye("done").await;
-    Some(observed)
+    Ok(observed)
 }
 
 /// Open sessions until one is stamped `expected`. The daemon applies a CLI
@@ -407,14 +408,21 @@ async fn assert_session_stamp(
     expected: &str,
 ) {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let mut observed = None;
+    let mut last_dial_error = None;
     loop {
-        let observed = observe_session_stamp(rig, received).await;
-        if observed.as_deref() == Some(expected) {
-            return;
+        match observe_session_stamp(rig, received).await {
+            Ok(stamp) => {
+                if stamp == expected {
+                    return;
+                }
+                observed = Some(stamp);
+            }
+            Err(error) => last_dial_error = Some(error),
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "sessions still stamped {observed:?} (None: dial refused), not {expected:?}, after {TIMEOUT:?}"
+            "sessions still stamped {observed:?}, not {expected:?}, after {TIMEOUT:?}; last dial error: {last_dial_error:?}"
         );
         tokio::time::sleep(STAMP_POLL_PAUSE).await;
     }
