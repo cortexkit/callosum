@@ -463,21 +463,17 @@ fn ops_snapshot(count: usize, invalid: bool) -> Value {
     json!({ "modules": [management_module("peer_ops", operations)] })
 }
 
-/// §14c 16 — "64 surviving modules / 256 surviving tools / 256 surviving ops
-/// pass; N+1 in any dimension is whole-snapshot-rejected ... Survivor
-/// counting: a snapshot over the raw count but under the cap after
-/// drop-filtering passes." §7.2 Class A: "≤ **64** surviving modules per
-/// peer; ≤ **256** surviving tools per module; ≤ **256** surviving
-/// operations per module"; "A received violation is a §12 protocol
-/// violation", whose code §12 names `fed_protocol_violation`. Survivor
-/// counting follows §7.2 ("Caps count SURVIVORS (entries that pass the
-/// drop-filter above)") with the drop rules quoted from §7.1 on each builder.
+/// §14c 16: 64 surviving modules / 256 surviving tools / 256 surviving ops
+/// pass. N+1 modules or tools rejects the snapshot to protect local daemon
+/// registrations; N+1 operations drops only the offending module and keeps
+/// the session open. Caps count survivors after vocabulary filtering.
 ///
 /// The daemon's own exposure stays at `stub_echo`. Each dimension runs on its
 /// own session, all stimuli being peer-SENT snapshots (C21 `catalog_header`
 /// with test-built JSON bodies): the at-cap snapshot, then the drop-filter
 /// snapshot (cap + 1 raw entries, one of which the filter drops), then the
-/// N+1 snapshot, which must close typed. The ops dimension first asserts
+/// N+1 snapshot, which must close typed for modules/tools and remain usable
+/// for operations. The ops dimension first asserts
 /// from `NegotiatedSession` (C22) that `mgmt-v1` was negotiated (C12).
 ///
 /// NON-REFUSAL PROXY: the at-cap and drop-filter acceptance predicate is "no
@@ -490,8 +486,8 @@ fn ops_snapshot(count: usize, invalid: bool) -> Value {
 /// `crates/fed-module/src/reexport.rs` from 64 to 63; the at-cap module
 /// snapshot is then refused and this test fails. The other dimensions have
 /// their own breaks: `CLASS_A_TOOLS_PER_MODULE` 256 to 255 refuses the
-/// at-cap tool snapshot, and `CLASS_A_OPERATIONS_PER_MODULE` 256 to 257
-/// admits the N+1 operations snapshot; each fails this test.
+/// at-cap tool snapshot. Module-drop installation and the operations limit
+/// are asserted directly by the catalog translation and runtime unit tests.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14c_16_catalog_class_a() {
@@ -537,6 +533,11 @@ async fn serving_14c_16_catalog_class_a() {
         assert!(body.len() < CATALOG_BODY_CAP, "{dimension} N+1: body cap");
         generation += 1;
         peer.send_frame(&catalog_header(generation), &body).await;
+        if dimension == "operations" {
+            seq += 1;
+            exposed_call_succeeds(&mut peer, seq).await;
+            continue;
+        }
         assert_eq!(
             typed_close(&mut peer).await,
             PROTOCOL_VIOLATION,

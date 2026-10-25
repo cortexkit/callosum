@@ -3067,6 +3067,32 @@ mod tests {
     }
 
     #[test]
+    fn local_catalog_keeps_opaque_schema_numbers() {
+        let schema = serde_json::json!({
+            "type": "integer", "minimum": i64::MIN, "maximum": i64::MAX,
+            "fraction": -0.125, "unsigned": u64::MAX
+        });
+        let mut body = serde_json::json!({
+            "op": "catalog.list", "generation": 7, "subc_ops": [],
+            "modules": [CatalogEntry::new(
+                "opaque",
+                vec![tool_role(), management_role(Concurrency::Serial)],
+                vec![],
+            )],
+        });
+        body["modules"][0]["roles"][0]["tools"][0]["schema"] = schema.clone();
+        body["modules"][0]["roles"][1]["config_schema"] = schema.clone();
+        let ClientControlResponse::CatalogList { modules, .. } =
+            decode_catalog_response(&serde_json::to_vec(&body).unwrap()).unwrap()
+        else {
+            panic!("catalog.list response expected")
+        };
+        let local = local_module_from_catalog_entry(modules.into_iter().next().unwrap()).unwrap();
+        assert_eq!(local.tools[0].schema, schema);
+        assert_eq!(local.management.unwrap().config_schema, schema);
+    }
+
+    #[test]
     fn catalog_entry_missing_management_concurrency_is_serial() {
         let mut entry = serde_json::to_value(CatalogEntry::new(
             "quota",

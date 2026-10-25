@@ -1984,6 +1984,10 @@ mod tests {
     mod catalog_device_class_tests {
         include!("runtime/catalog_device_class_tests.rs");
     }
+
+    mod catalog_drop_tests {
+        include!("runtime/catalog_drop_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2164,6 +2168,7 @@ source_files!(
         "runtime/call_authority_fence_tests.rs",
         "runtime/call_receipt_deadline_tests.rs",
         "runtime/catalog_device_class_tests.rs",
+        "runtime/catalog_drop_tests.rs",
         "runtime/catalog_send_cap_tests.rs",
         "runtime/dial_planning_churn_tests.rs",
         "runtime/exposure_conformance.rs",

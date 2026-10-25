@@ -35,6 +35,9 @@ impl std::fmt::Display for CatalogCapViolation {
     }
 }
 
+// Translation has already dropped modules over the operations cap. Keep the
+// shared count check for outbound snapshots; the remaining receive-side caps
+// bound local daemon provider registrations and each provider's tool surface.
 pub(crate) fn validate_class_a(modules: &[RemoteModule]) -> Result<(), CatalogCapViolation> {
     validate_class_a_counts(
         modules.len(),

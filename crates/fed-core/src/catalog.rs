@@ -353,8 +353,8 @@ pub fn build_snapshot_with_exposure(
 ///   field → drop OPERATION (origin-side subscriptions are not supported),
 /// - unknown `concurrency` / bad module_id / invalid conditional tool shape /
 ///   non-object shape → drop MODULE,
-/// - duplicate module_ids / duplicate tool names / duplicate operation names
-///   in one module → reject the WHOLE snapshot.
+/// - duplicate module_ids (all copies) / duplicate tool or operation names /
+///   more than 256 surviving operations → drop MODULE, never the snapshot.
 pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError> {
     let doc = strict_json::parse(body).map_err(CatalogError::Json)?;
     let modules_raw = doc
@@ -362,23 +362,36 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
         .and_then(Value::as_array)
         .ok_or(CatalogError::MissingModules)?;
 
-    let mut seen_module_ids: HashSet<String> = HashSet::new();
+    // Count ids before surface filtering so an unusable duplicate cannot make
+    // another entry with the same id win by position.
+    let mut seen_module_ids = HashSet::new();
+    let mut duplicate_module_ids = HashSet::new();
+    for module_id in modules_raw
+        .iter()
+        .filter_map(|entry| entry.get("module_id").and_then(Value::as_str))
+    {
+        if !seen_module_ids.insert(module_id) {
+            duplicate_module_ids.insert(module_id);
+        }
+    }
     let mut modules = Vec::new();
 
-    for entry in modules_raw {
+    'module: for entry in modules_raw {
         let Some(obj) = entry.as_object() else {
+            log::warn!("catalog: dropping module entry: not an object");
             continue; // non-object module entry: drop module
         };
-        let Some(module_id) = obj.get("module_id").and_then(Value::as_str) else {
+        let Some(module_id) = obj
+            .get("module_id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_identifier(id))
+        else {
+            log::warn!("catalog: dropping module entry: invalid module_id");
             continue;
         };
-        if !valid_identifier(module_id) {
-            continue; // includes ':'-bearing, dotted, and oversized ids (§7.1)
-        }
-        if !seen_module_ids.insert(module_id.to_string()) {
-            return Err(CatalogError::DuplicateModule {
-                module_id: module_id.to_string(),
-            });
+        if duplicate_module_ids.contains(module_id) {
+            log::warn!("catalog: dropping module {module_id}: duplicate module_id");
+            continue;
         }
 
         let module_version = obj
@@ -391,6 +404,7 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
         let concurrency_present = obj.contains_key("concurrency");
         let (concurrency, tools) = if tools_present || concurrency_present {
             let Some(tools_raw) = obj.get("tools").and_then(Value::as_array) else {
+                log::warn!("catalog: dropping module {module_id}: tools is not an array");
                 continue;
             };
             let Some(concurrency) = obj
@@ -398,6 +412,7 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                 .and_then(Value::as_str)
                 .and_then(WireConcurrency::from_str)
             else {
+                log::warn!("catalog: dropping module {module_id}: missing or unknown concurrency");
                 continue; // concurrency is required with the tool surface
             };
             let mut seen_tool_names: HashSet<String> = HashSet::new();
@@ -413,10 +428,8 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                     continue;
                 }
                 if !seen_tool_names.insert(name.to_string()) {
-                    return Err(CatalogError::DuplicateTool {
-                        module_id: module_id.to_string(),
-                        tool: name.to_string(),
-                    });
+                    log::warn!("catalog: dropping module {module_id}: duplicate tool name {name}");
+                    continue 'module;
                 }
                 let Some(execution_mode) = tool_obj
                     .get("execution_mode")
@@ -465,10 +478,8 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                             continue;
                         }
                         if !seen_operations.insert(name.to_string()) {
-                            return Err(CatalogError::DuplicateOperation {
-                                module_id: module_id.to_string(),
-                                operation: name.to_string(),
-                            });
+                            log::warn!("catalog: dropping module {module_id}: duplicate operation name {name}");
+                            continue 'module;
                         }
                         if operation_obj.contains_key("delivery") {
                             continue;
@@ -484,6 +495,12 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                             name: name.to_string(),
                             kind,
                         });
+                    }
+                    if operations.len() > 256 {
+                        log::warn!(
+                            "catalog: dropping module {module_id}: more than 256 operations"
+                        );
+                        continue 'module;
                     }
                     if operations.is_empty() {
                         None
@@ -507,6 +524,7 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
         };
 
         if tools.is_empty() && management.is_none() {
+            log::warn!("catalog: dropping module {module_id}: no usable surface");
             continue;
         }
 
@@ -1294,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_module_ids_reject_the_whole_snapshot() {
+    fn duplicate_module_ids_drop_all_copies() {
         let body = br#"{
           "modules": [
             {"module_id": "m", "module_version": "1", "concurrency": "serial",
@@ -1303,16 +1321,11 @@ mod tests {
              "tools": [{"name": "b", "execution_mode": "pure", "schema": {}}]}
           ]
         }"#;
-        assert_eq!(
-            translate_snapshot(body),
-            Err(CatalogError::DuplicateModule {
-                module_id: "m".to_string()
-            })
-        );
+        assert!(translate_snapshot(body).unwrap().is_empty());
     }
 
     #[test]
-    fn duplicate_tool_names_reject_the_whole_snapshot() {
+    fn duplicate_tool_names_drop_the_module() {
         let body = br#"{
           "modules": [
             {"module_id": "m", "module_version": "1", "concurrency": "serial",
@@ -1322,17 +1335,11 @@ mod tests {
              ]}
           ]
         }"#;
-        assert_eq!(
-            translate_snapshot(body),
-            Err(CatalogError::DuplicateTool {
-                module_id: "m".to_string(),
-                tool: "a".to_string()
-            })
-        );
+        assert!(translate_snapshot(body).unwrap().is_empty());
     }
 
     #[test]
-    fn duplicate_operation_names_reject_the_whole_snapshot() {
+    fn duplicate_operation_names_drop_the_module() {
         let body = br#"{
           "modules": [
             {
@@ -1348,17 +1355,11 @@ mod tests {
             }
           ]
         }"#;
-        assert_eq!(
-            translate_snapshot(body),
-            Err(CatalogError::DuplicateOperation {
-                module_id: "m".to_string(),
-                operation: "usage.get".to_string()
-            })
-        );
+        assert!(translate_snapshot(body).unwrap().is_empty());
     }
 
     #[test]
-    fn duplicate_operation_names_reject_before_unknown_kind_filtering() {
+    fn duplicate_operation_names_drop_before_unknown_kind_filtering() {
         for operations in [
             r#"[
                 {"name": "usage.get", "kind": "query"},
@@ -1378,13 +1379,7 @@ mod tests {
                   }}]
                 }}"#
             );
-            assert_eq!(
-                translate_snapshot(body.as_bytes()),
-                Err(CatalogError::DuplicateOperation {
-                    module_id: "m".to_string(),
-                    operation: "usage.get".to_string(),
-                })
-            );
+            assert!(translate_snapshot(body.as_bytes()).unwrap().is_empty());
         }
     }
 
