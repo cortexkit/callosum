@@ -540,7 +540,8 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 **Management calls get the same discipline (r4).** For `surface:"management"`: strict-JSON parse of the body into the management contract — `method` (string, operation identifier rules incl. dots), `params` (object), flatten-map for unknown fields; parse failure → `fed_bad_call`. The step-1 refusals apply unchanged: a top-level `preset` (the management contract has none today; refusing it on both surfaces keeps a later contract version from opening the same hole) and any number that would not survive re-serialization exactly → `fed_bad_call`. Exposure check runs against the parsed `method` on the OPERATION axis of the profile allowlist (a string exposed as a tool name never admits a management method, and vice versa — the axes are disjoint by construction). Allowed → re-serialize and forward on a `RouteTarget::ManagementSurface` loopback route. The check-vs-use guarantee is identical to tools: checked object and executed object are the same value by construction.
 
 **Consumed services and the phone vault exception.** Modules callosum consumes
-are not exposable, except for these seven `claustrum` management operations:
+(`claustrum`) may expose static management operations to current roster computers,
+except for these seven phone-only management operations:
 `secret.phone_keys_register`, `secret.deposit_keys`, `secret.deposit`,
 `secret.approve`, `secret.list`, `secret.delete`, and `secret.revoke_grant`.
 Phones deposit sealed secrets and post signed approvals straight to the vault.
@@ -549,10 +550,14 @@ checks the current roster cache through its `fed-phone:<fingerprint>` identity;
 the forwarded harness is never `callosum-self`, the identity reserved for
 callosum's own vault calls. Computer, simulator, and unknown
 classes are refused for these operations, including after a phone is reclassed.
-Other vault operations and all vault tools remain unexposable with the existing
-profile-load refusal. The exception does not admit watches or share sessions:
-vault entries in `share_operations` are rejected at profile load. Existing
-computer-class module-route permission is unchanged and is not exposure authority.
+Other vault operations require a static profile assigned exclusively to roster
+computers. Startup, CLI load/save, and live profile reload validate those assignments;
+calls, subscriptions, and catalog generation recheck the current roster class.
+Simulators and unknown classes receive no vault operations. All vault tools and
+organization-grant vault exposures remain excluded. Phone operations do not admit
+watches or share sessions; all vault entries in `share_operations` are rejected at
+profile load. Computer-class module-route permission is not exposure authority,
+and the never-federate list still applies.
 
 **Framed management calls get the same discipline (r6.9).** For a `call` with `framed: true` the serving side, before any admission state exists, checks in this order:
 1. **Surface.** A framed call off the management surface (`surface:"tool"`) → `fed_payload_not_accepted`, before the body is read. Subscriptions and share calls cannot be framed at all: their headers are closed (§5.1), so a `framed` member there is a header-schema violation.
@@ -570,6 +575,7 @@ The framed refusals (`fed_bad_call` for steps 2–3, `fed_payload_not_accepted`,
 - The serving fed-module opens (or reuses) a loopback consumer route per (peer, module) with:
   - `BindIdentity` project_root is the absolute directory of callosum's opened store, never the process working directory or a profile value. Session is profile-authored. Harness is callosum-stamped as `fed-<class>:<peer fingerprint>` using the authenticated peer's live roster class: `fed-phone:` denotes an operator-declared phone, `fed-sim:` an operator-declared simulator, `fed-computer:` an operator-declared computer running callosum on any operating system (new pairings bind its machine id; this class was spelled `mac`, stamped `fed-mac:`, before store schema 49), and `fed-unknown:` a legacy NULL class. Fingerprints use the standard 32-character lowercase peer fingerprint. Nothing identity-like from the wire is consulted. Local operator gates admit only `fed-phone:`; simulators have same-user-accessible keys and do not convey operator authority. A profile still carrying `bind_identity.harness` fails to load with an error that callosum now sets it.
   - `consumer_identity` = the fed-module's own module id + launch nonce, so the local principal is `reserved:<fed-module-id>`.
+- Callosum's own vault reads and watches use the single self-bind constructor with harness exactly `callosum-self`, never a peer stamp. A vault re-export (`fed:<fp>:claustrum`) accepts binds and calls only from the daemon-attested `reserved:claustrum` principal, including after a reconnect.
 - Per-call `corr` on that route is allocated locally; the (effect ↔ route corr) mapping is serving-side state, never on the wire.
 - `deadline_ms` ∈ [1, 3 600 000] (1 h max — an unbounded deadline pins serving-side state; violation of the range is a §5.0 header-schema violation). It is enforced serving-side from receipt.
 - **Terminal-winner rule (normative, race-free):** per effect, the serving fed-module processes settlement events on one serialized path (monotonic clock); the FIRST of {loopback terminal frame arrives, deadline expires, cancel-abort, partition/shutdown} wins and produces the single terminal `call_frame`. Everything after the winner — including a loopback terminal that arrives one tick after a `fed_deadline` was emitted — is dropped for that effect (plus a loopback CANCEL for the abandoned corr when the winner was not the module's own terminal). Two implementations observing the same event order MUST emit the same terminal.
@@ -852,7 +858,7 @@ The one exception is a session that is gone: a closed session carries no frames,
 | 3 | `module` is configured for the peer | `fed_unknown_module` |
 | 4 | a local catalog is held and lists the module | `fed_target_unavailable` |
 | 5 | the peer's exposure is determinate | `fed_target_unavailable` |
-| 6 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything), is not on the never-federate list, and its module is not a consumed service | `fed_not_exposed` |
+| 6 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything) and is not on the never-federate list. A consumed service additionally requires static operation exposure, current roster class `computer`, and route harness `fed-computer:` (§8.4); the seven phone-only operations cannot be watched | `fed_not_exposed` |
 | 7 | `op` is a watch operation (§7.1) | `fed_not_exposed` |
 | 8 | the module's management concurrency is not `serial` (one held watch would take a serial module's only route credit) | `fed_not_exposed` |
 | 9 | the body is valid (above) | `fed_bad_call` |

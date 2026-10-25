@@ -539,6 +539,22 @@ impl HealthState {
         ));
     }
 
+    pub fn set_profile_with_computer_peers(
+        &self,
+        path: PathBuf,
+        boot_bytes: &[u8],
+        own_public_key: PublicKey,
+        is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
+    ) {
+        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Arc::new(ProfileHealthGauge::new_with_computer_peers(
+                path,
+                boot_bytes,
+                own_public_key,
+                is_computer,
+            )));
+    }
+
     pub fn install_exposure_applier(&self, applier: Arc<RendezvousRuntime>) {
         if let Some(gauge) = self
             .profile

@@ -54,7 +54,7 @@ pub const DEFAULT_AUDIT_MAX_ROWS: u64 = 500_000;
 pub const DEFAULT_MDNS_ADVERTISE: bool = true;
 pub const DEFAULT_WAN_PORT_MAPPING: bool = true;
 
-/// Consumed modules are not exposed except for the phone vault operations below.
+/// Modules callosum consumes: only static operations may be exposed, with live roster gates.
 pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 
 /// Phones deposit sealed secrets and post signed approvals straight to the vault.
@@ -72,16 +72,8 @@ fn exposable_module(module: &str) -> bool {
     !CONSUMED_SERVICES.contains(&module)
 }
 
-fn exposable_operation(module: &str, operation: &str) -> bool {
-    exposable_module(module)
-        || (module == "claustrum" && PHONE_VAULT_OPERATIONS.contains(&operation))
-}
-
-fn exposable_entry(entry: &ExposeEntry) -> bool {
-    match entry {
-        ExposeEntry::Tool { module, .. } => exposable_module(module),
-        ExposeEntry::Operation { module, operation } => exposable_operation(module, operation),
-    }
+fn exposable_operation_module(module: &str, org_grant: Option<&[ExposeEntry]>) -> bool {
+    exposable_module(module) || org_grant.is_none()
 }
 
 fn default_mdns_advertise() -> bool {
@@ -269,7 +261,7 @@ impl Peer {
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
         verified
-            && exposable_operation(module, operation)
+            && exposable_operation_module(module, org_grant_exposure)
             && effective_expose(org_grant_exposure, static_expose)
                 .iter()
                 .any(|entry| {
@@ -294,9 +286,14 @@ impl Peer {
         static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
-        effective_expose(org_grant_exposure, static_expose)
-            .iter()
-            .any(|entry| entry.module() == module && exposable_entry(entry))
+        exposable_operation_module(module, org_grant_exposure)
+            && effective_expose(org_grant_exposure, static_expose)
+                .iter()
+                .any(|entry| {
+                    entry.module() == module
+                        && (exposable_module(module)
+                            || matches!(entry, ExposeEntry::Operation { .. }))
+                })
     }
 
     /// Modules with at least one active exposed entry on either axis, derived
@@ -313,7 +310,11 @@ impl Peer {
         }
         effective_expose(org_grant_exposure, static_expose)
             .iter()
-            .filter(|entry| exposable_entry(entry))
+            .filter(|entry| {
+                exposable_module(entry.module())
+                    || (org_grant_exposure.is_none()
+                        && matches!(entry, ExposeEntry::Operation { .. }))
+            })
             .map(ExposeEntry::module)
             .collect()
     }
@@ -543,7 +544,7 @@ fn parse_federation_exposure_entries(
     }
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
-        push_expose_entry(&mut out, entry.module, entry.tool, entry.operation).map_err(
+        push_expose_entry(&mut out, entry.module, entry.tool, entry.operation, false).map_err(
             |fault| match fault {
                 ExposeEntryFault::ConsumedService { module } => {
                     FederationExposureError::ConsumedService { module }
@@ -617,12 +618,10 @@ fn push_expose_entry(
     module: String,
     tool: Option<String>,
     operation: Option<String>,
+    allow_consumed_operations: bool,
 ) -> Result<(), ExposeEntryFault> {
     if !exposable_module(&module)
-        && !(tool.is_none()
-            && operation
-                .as_deref()
-                .is_some_and(|op| exposable_operation(&module, op)))
+        && !(allow_consumed_operations && tool.is_none() && operation.is_some())
     {
         return Err(ExposeEntryFault::ConsumedService { module });
     }
@@ -913,8 +912,14 @@ fn parse_share_operations(value: Option<&serde_json::Value>) -> Result<Vec<Expos
         if CONSUMED_SERVICES.contains(&module) {
             return Err("invalid or duplicate share operation".into());
         }
-        push_expose_entry(&mut result, module.into(), None, Some(operation.into()))
-            .map_err(|_| "invalid or duplicate share operation".to_string())?;
+        push_expose_entry(
+            &mut result,
+            module.into(),
+            None,
+            Some(operation.into()),
+            true,
+        )
+        .map_err(|_| "invalid or duplicate share operation".to_string())?;
     }
     Ok(result)
 }
@@ -933,6 +938,17 @@ impl Profile {
     /// device key's public half.
     ///
     pub fn parse(raw: &str, own_public_key: PublicKey) -> Result<Self, ProfileError> {
+        Self::parse_with_computer_peers(raw, own_public_key, |_| false)
+    }
+
+    /// Roster classes are local authority, never profile or hello claims. Unknown
+    /// peers fail closed when assigned consumed operations other than the phone
+    /// allowlist. Phone operations retain their separate live phone-only gate.
+    pub fn parse_with_computer_peers(
+        raw: &str,
+        own_public_key: PublicKey,
+        is_computer: impl Fn(PublicKey) -> bool,
+    ) -> Result<Self, ProfileError> {
         let doc = crate::strict_json::parse(raw.as_bytes())
             .map_err(|e| ProfileError::Parse(e.to_string()))?;
         let raw: RawProfile =
@@ -966,8 +982,8 @@ impl Profile {
                             detail: format!("{entry}: {error}"),
                         })
                     })?;
-                push_expose_entry(&mut expose, entry.module, entry.tool, entry.operation).map_err(
-                    |fault| {
+                push_expose_entry(&mut expose, entry.module, entry.tool, entry.operation, true)
+                    .map_err(|fault| {
                         fail(match fault {
                             ExposeEntryFault::ConsumedService { module } => {
                                 ExposeProfileErrorKind::ConsumedService { module }
@@ -1003,8 +1019,7 @@ impl Profile {
                                 })
                             }
                         })
-                    },
-                )?;
+                    })?;
             }
             let share =
                 parse_share_operations(value.get("share_operations")).map_err(|detail| {
@@ -1063,6 +1078,19 @@ impl Profile {
                 .as_ref()
                 .map(|name| share_operations[name].clone())
                 .unwrap_or_default();
+
+            if let Some(entry) = expose.iter().chain(&peer_share_operations).find(|entry| {
+                CONSUMED_SERVICES.contains(&entry.module())
+                    && !matches!(entry, ExposeEntry::Operation { operation, .. }
+                            if PHONE_VAULT_OPERATIONS.contains(&operation.as_str()))
+            }) {
+                if !is_computer(public_key) {
+                    return Err(fail(PeerErrorKind::ConsumedServiceRequiresComputer {
+                        module: entry.module().into(),
+                        profile: expose_profile.clone().unwrap_or_default(),
+                    }));
+                }
+            }
 
             if peer.legacy_verified.is_some() {
                 return Err(fail(PeerErrorKind::LegacyVerified));
@@ -1546,6 +1574,10 @@ pub enum ProfileError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerErrorKind {
+    ConsumedServiceRequiresComputer {
+        module: String,
+        profile: String,
+    },
     Key(String),
     LegacyExpose,
     UnknownExposeProfile {
@@ -1638,6 +1670,7 @@ impl fmt::Display for ProfileError {
 impl fmt::Display for PeerErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ConsumedServiceRequiresComputer { module, profile } => write!(f, "consumed service '{module}' in expose_profile '{profile}' requires roster class computer"),
             Self::Key(e) => write!(f, "{e}"),
             Self::LegacyExpose => write!(f, "per-peer expose is no longer accepted; use expose_profile"),
             Self::UnknownExposeProfile { name } => write!(f, "unknown expose_profile '{name}'"),
@@ -1707,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn phone_vault_profile_allows_only_the_seven_operations() {
+    fn phone_vault_profile_allows_the_seven_without_computer_authority() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
         for operation in PHONE_VAULT_OPERATIONS {
@@ -1720,26 +1753,36 @@ mod tests {
                 .exposed_modules(true, &peer.expose, None)
                 .contains("claustrum"));
         }
-        for entry in [
-            serde_json::json!({"module":"claustrum", "operation":"secret.read"}),
-            serde_json::json!({"module":"claustrum", "tool":"secret.deposit"}),
-        ] {
-            doc["expose_profiles"]["phone"]["expose"] = serde_json::json!([entry]);
-            assert!(matches!(
-                Profile::parse(&doc.to_string(), own_key()),
-                Err(ProfileError::ExposeProfile {
-                    kind: ExposeProfileErrorKind::ConsumedService { .. },
-                    ..
-                })
-            ));
-        }
+        doc["expose_profiles"]["phone"]["expose"] =
+            serde_json::json!([{"module":"claustrum", "operation":"secret.read"}]);
+        assert!(matches!(
+            Profile::parse(&doc.to_string(), own_key()),
+            Err(ProfileError::Peer {
+                kind: PeerErrorKind::ConsumedServiceRequiresComputer { .. },
+                ..
+            })
+        ));
+        assert!(Profile::parse_with_computer_peers(&doc.to_string(), own_key(), |_| true).is_ok());
+        doc["expose_profiles"]["phone"]["expose"] =
+            serde_json::json!([{"module":"claustrum", "tool":"secret.deposit"}]);
+        assert!(matches!(
+            Profile::parse_with_computer_peers(&doc.to_string(), own_key(), |_| true),
+            Err(ProfileError::ExposeProfile {
+                kind: ExposeProfileErrorKind::ConsumedService { .. },
+                ..
+            })
+        ));
     }
 
     #[test]
     fn phone_vault_operations_cannot_be_shared() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
-        for operation in PHONE_VAULT_OPERATIONS {
+        for operation in PHONE_VAULT_OPERATIONS
+            .iter()
+            .copied()
+            .chain(["credential.public_key"])
+        {
             doc["expose_profiles"]["phone"]["share_operations"] =
                 serde_json::json!([{"module":"claustrum", "operation":operation}]);
             let error = Profile::parse(&doc.to_string(), own_key()).unwrap_err();
@@ -1948,7 +1991,7 @@ mod tests {
             .push(serde_json::json!({"module": "claustrum", "operation": "read"}));
         let error = Profile::parse(&doc.to_string(), own_key()).unwrap_err();
         assert!(
-            matches!(&error, ProfileError::ExposeProfile { profile, kind: ExposeProfileErrorKind::ConsumedService { module } } if profile == "phone" && module == "claustrum")
+            matches!(&error, ProfileError::Peer { kind: PeerErrorKind::ConsumedServiceRequiresComputer { module, .. }, .. } if module == "claustrum")
         );
         assert!(error.to_string().contains("phone") && error.to_string().contains("claustrum"));
         doc["expose_profiles"]["phone"]["expose"]
@@ -1956,6 +1999,60 @@ mod tests {
             .unwrap()
             .pop();
         assert!(Profile::parse(&doc.to_string(), own_key()).is_ok());
+    }
+
+    #[test]
+    fn consumed_operations_require_every_assigned_peer_to_be_a_roster_computer() {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        doc["expose_profiles"]["phone"]["expose"] =
+            serde_json::json!([{"module":"claustrum","operation":"credential.public_key"}]);
+        let parsed =
+            Profile::parse_with_computer_peers(&doc.to_string(), own_key(), |_| true).unwrap();
+        let peer = &parsed.peers[0];
+        assert!(peer.exposes_operation(
+            "claustrum",
+            "credential.public_key",
+            true,
+            &peer.expose,
+            None
+        ));
+        assert!(!peer.exposes_operation(
+            "claustrum",
+            "credential.public_key",
+            true,
+            &peer.expose,
+            Some(&[])
+        ));
+        assert!(!peer.exposes_tool(
+            "claustrum",
+            "credential.public_key",
+            true,
+            &peer.expose,
+            None
+        ));
+        assert!(Profile::parse(&doc.to_string(), own_key())
+            .unwrap_err()
+            .to_string()
+            .contains("roster class computer"));
+        let first_key = peer.public_key;
+        let mut second = doc["peers"][0].clone();
+        second["name"] = serde_json::json!("non-computer");
+        second["public_key_hex"] = serde_json::json!("cc".repeat(32));
+        doc["peers"].as_array_mut().unwrap().push(second);
+        let error =
+            Profile::parse_with_computer_peers(&doc.to_string(), own_key(), |key| key == first_key)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("non-computer")
+                && error.contains("claustrum")
+                && error.contains("computer"),
+            "{error}"
+        );
+        doc["expose_profiles"]["phone"]["expose"] =
+            serde_json::json!([{"module":"claustrum","tool":"read"}]);
+        assert!(Profile::parse_with_computer_peers(&doc.to_string(), own_key(), |_| true).is_err());
     }
 
     #[test]

@@ -80,6 +80,16 @@ impl PeerAdmission {
         {
             return Err("fed_not_exposed");
         }
+        if fed_core::profile::CONSUMED_SERVICES.contains(&module)
+            && (fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&method)
+                || state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class)
+                    != Some(DeviceClass::Computer))
+        {
+            return Err("fed_not_exposed");
+        }
         if !peer.configured_module(
             module,
             &state.static_expose,

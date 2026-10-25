@@ -395,7 +395,7 @@ fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), C
     let profile_name = require_flag(profile_name, "--profile")?;
     let module = require_flag(module, "--module")?;
     let axis = parse_axis(tool, operation)?;
-    let mut loaded = load_profile(path)?;
+    let mut loaded = load_profile_at_store(path, store_path.clone())?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     if !loaded.profile.expose_profiles.contains_key(&profile_name) {
         return Err(CliError::new(
@@ -404,7 +404,7 @@ fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), C
         ));
     }
     let peers = referencing_peers(&loaded.profile, &profile_name);
-    let statuses = peer_verification_statuses(store_path, &peers, "expose")?;
+    let statuses = peer_verification_statuses(store_path.clone(), &peers, "expose")?;
     let expose = loaded.document["expose_profiles"][profile_name.as_str()]["expose"]
         .as_array_mut()
         .expect("validated expose profile has an array");
@@ -424,7 +424,7 @@ fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), C
         }
         _ => unreachable!("action checked by dispatcher"),
     }
-    write_validated_profile(path, &loaded.document, loaded.own_public_key)?;
+    write_validated_profile_at_store(path, &loaded.document, loaded.own_public_key, store_path)?;
     for (name, verified) in statuses {
         println!("{name} verified={verified}");
     }
@@ -458,7 +458,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     }
     let peer_name = require_flag(peer_name, "--peer")?;
     let profile_name = require_flag(profile_name, "--profile")?;
-    let mut loaded = load_profile(path)?;
+    let mut loaded = load_profile_at_store(path, store_path.clone())?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
     if !loaded.profile.expose_profiles.contains_key(&profile_name) {
@@ -467,13 +467,13 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
             format!("undefined expose profile '{profile_name}'"),
         ));
     }
-    let statuses = peer_verification_statuses(store_path, &[peer], "peer set-profile")?;
+    let statuses = peer_verification_statuses(store_path.clone(), &[peer], "peer set-profile")?;
     if !statuses[0].1 {
         return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; open a pairing window on both machines, compare the code printed when each window opens, then confirm before changing exposure")));
     }
     find_peer_object_mut(&mut loaded.document, &peer_name)?
         .insert("expose_profile".to_string(), Value::String(profile_name));
-    write_validated_profile(path, &loaded.document, loaded.own_public_key)
+    write_validated_profile_at_store(path, &loaded.document, loaded.own_public_key, store_path)
 }
 
 fn referencing_peers<'a>(profile: &'a Profile, name: &str) -> Vec<&'a fed_core::profile::Peer> {
@@ -576,7 +576,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
         }
     }
 
-    let mut loaded = load_profile(profile_path)?;
+    let mut loaded = load_profile_at_store(profile_path, store_path.clone())?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
     let mut code = verification_code(loaded.own_public_key, peer.public_key);
@@ -1385,7 +1385,7 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
     let store_path = resolve_store_path(store_path)
         .ok_or_else(|| CliError::usage("set-class requires --store or FED_STORE_PATH"))?;
     let loaded = std::env::var_os(FED_PROFILE_ENV)
-        .map(|path| load_profile(Path::new(&path)))
+        .map(|path| load_profile_at_store(Path::new(&path), Some(store_path.clone())))
         .transpose()?;
     let name_for = |key| {
         loaded
@@ -1633,7 +1633,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             format!("pair requires --store <store-path> or {FED_STORE_PATH_ENV}"),
         )
     })?;
-    let mut loaded = load_profile(profile_path)?;
+    let mut loaded = load_profile_at_store(profile_path, Some(store_path.clone()))?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
     // The key is parsed once, by the profile loader, and the store takes it
@@ -1897,10 +1897,78 @@ fn new_peer_value(
 }
 
 fn load_profile(path: &Path) -> Result<LoadedProfile, CliError> {
-    load_profile_with_reader(path, |path| fs::read_to_string(path))
+    load_profile_at_store(path, None)
 }
 
+fn computer_peers(
+    store: Option<PathBuf>,
+) -> Result<std::collections::HashSet<PublicKey>, CliError> {
+    let Some(store) = resolve_store_path(store) else {
+        return Ok(Default::default());
+    };
+    let entries = rdv_cli_roster_list(&store).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not read roster classes: {error}"),
+        )
+    })?;
+    Ok(entries
+        .into_iter()
+        .filter(|(_, entry)| entry.device_class == Some(crate::roster::DeviceClass::Computer))
+        .map(|(key, _)| key)
+        .collect())
+}
+
+fn load_profile_at_store(path: &Path, store: Option<PathBuf>) -> Result<LoadedProfile, CliError> {
+    let store = resolve_store_path(store);
+    let mut loaded =
+        load_profile_with_reader_at_store(path, |path| fs::read_to_string(path), store.clone())?;
+    loaded.store_path = store;
+    Ok(loaded)
+}
+
+fn parse_profile_at_store(
+    raw: &str,
+    own: PublicKey,
+    store: Option<PathBuf>,
+) -> Result<Profile, String> {
+    // Validate the complete document before any store access, so malformed peer
+    // keys keep their existing zero-store refusal. Only consumed assignments need classes.
+    let profile =
+        Profile::parse_with_computer_peers(raw, own, |_| true).map_err(|e| e.to_string())?;
+    let has_consumed = profile.peers.iter().any(|peer| {
+        peer.expose
+            .iter()
+            .chain(&peer.share_operations)
+            .any(|entry| {
+                let module = match entry {
+                    fed_core::profile::ExposeEntry::Tool { module, .. }
+                    | fed_core::profile::ExposeEntry::Operation { module, .. } => module,
+                };
+                fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
+            })
+    });
+    if !has_consumed {
+        return Ok(profile);
+    }
+    let computers = computer_peers(store).map_err(|e| e.to_string())?;
+    Profile::parse_with_computer_peers(raw, own, |key| computers.contains(&key))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
 fn load_profile_with_reader<R>(path: &Path, mut read: R) -> Result<LoadedProfile, CliError>
+where
+    R: FnMut(&Path) -> std::io::Result<String>,
+{
+    load_profile_with_reader_at_store(path, &mut read, None)
+}
+
+fn load_profile_with_reader_at_store<R>(
+    path: &Path,
+    mut read: R,
+    store: Option<PathBuf>,
+) -> Result<LoadedProfile, CliError>
 where
     R: FnMut(&Path) -> std::io::Result<String>,
 {
@@ -1914,7 +1982,7 @@ where
     // confirmation cannot verify a peer key swapped in through the same path.
     let document = Value::Object(parse_json_object(&raw, path, "profile")?);
     let own_public_key = load_profile_public_key(path, &document)?;
-    let profile = Profile::parse(&raw, own_public_key).map_err(|e| {
+    let profile = parse_profile_at_store(&raw, own_public_key, store).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!("profile '{}' is invalid: {e}", path.display()),
@@ -1924,6 +1992,7 @@ where
         document,
         profile,
         own_public_key,
+        store_path: None,
     })
 }
 
@@ -1959,10 +2028,28 @@ fn write_validated_profile(
     document: &Value,
     own_public_key: PublicKey,
 ) -> Result<(), CliError> {
+    write_validated_profile_at_store(path, document, own_public_key, None)
+}
+
+fn write_loaded_profile(path: &Path, loaded: &LoadedProfile) -> Result<(), CliError> {
+    write_validated_profile_at_store(
+        path,
+        &loaded.document,
+        loaded.own_public_key,
+        loaded.store_path.clone(),
+    )
+}
+
+fn write_validated_profile_at_store(
+    path: &Path,
+    document: &Value,
+    own_public_key: PublicKey,
+    store: Option<PathBuf>,
+) -> Result<(), CliError> {
     let rendered = serde_json::to_string_pretty(document)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("profile serialization failed: {e}")))?
         + "\n";
-    Profile::parse(&rendered, own_public_key).map_err(|e| {
+    parse_profile_at_store(&rendered, own_public_key, store).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!(
@@ -2421,6 +2508,7 @@ struct LoadedProfile {
     document: Value,
     profile: Profile,
     own_public_key: PublicKey,
+    store_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -2513,6 +2601,66 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expose_consumed_operations_uses_explicit_store_class_for_load_and_save() {
+        for class in [Some("computer"), Some("phone"), Some("sim"), None] {
+            let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+            let store = fixture.dir.join("store.db");
+            let own = DeviceKeypair::generate().unwrap();
+            let key_path = fixture.dir.join("device.key");
+            own.save(&key_path).unwrap();
+            let peer = DeviceKeypair::generate().unwrap().public();
+            crate::store::rdv_cli_begin_pairing_ceremony(&store, peer, i64::MAX as u64).unwrap();
+            match class {
+                Some(class) => {
+                    crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                        &store, peer, None, class,
+                    )
+                    .unwrap();
+                }
+                None => {
+                    crate::store::rdv_cli_confirm_pairing_ceremony(&store, peer).unwrap();
+                }
+            }
+            let path = fixture.dir.join("profile.json");
+            let original = serde_json::json!({
+                "device_key_path":key_path,"expose_profiles":{"shared":{"expose":[]}},
+                "peers":[{"name":"peer","public_key_hex":peer.to_hex(),"expose_profile":"shared","bind_identity":{"project_root":".","session":"s"}}]
+            }).to_string();
+            fs::write(&path, &original).unwrap();
+            let result = run(vec![
+                "expose".into(),
+                "add".into(),
+                path.clone().into_os_string(),
+                "--profile".into(),
+                "shared".into(),
+                "--module".into(),
+                "claustrum".into(),
+                "--operation".into(),
+                "credential.public_key".into(),
+                "--store".into(),
+                store.clone().into_os_string(),
+            ]);
+            if class == Some("computer") {
+                result.unwrap();
+                let loaded = load_profile_at_store(&path, Some(store)).unwrap();
+                assert_eq!(
+                    loaded.profile.peers[0].expose,
+                    vec![fed_core::profile::ExposeEntry::Operation {
+                        module: "claustrum".into(),
+                        operation: "credential.public_key".into()
+                    }]
+                );
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("roster class computer"));
+                assert_eq!(fs::read_to_string(path).unwrap(), original);
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]

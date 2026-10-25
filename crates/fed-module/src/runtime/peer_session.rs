@@ -1385,11 +1385,32 @@ impl PeerSession {
         }
         #[cfg(test)]
         self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
+        let class = authority.device_class;
+        let static_expose: Vec<_> = authority
+            .static_expose
+            .iter()
+            .filter(|entry| match entry {
+                ExposeEntry::Tool { module, .. } => {
+                    !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
+                }
+                ExposeEntry::Operation { module, operation } => {
+                    !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
+                        || if fed_core::profile::PHONE_VAULT_OPERATIONS
+                            .contains(&operation.as_str())
+                        {
+                            class == Some(DeviceClass::Phone)
+                        } else {
+                            class == Some(DeviceClass::Computer)
+                        }
+                }
+            })
+            .cloned()
+            .collect();
         let body_value = build_snapshot_with_exposure(
             &local.modules,
             self.peer(),
             authority.effective_verified && !authority.exposure_indeterminate,
-            &authority.static_expose,
+            &static_expose,
             authority.org_grant_exposure.as_deref(),
             self.negotiated.peer_supports_mgmt(),
             self.negotiated.peer_supports_subscriptions(),
