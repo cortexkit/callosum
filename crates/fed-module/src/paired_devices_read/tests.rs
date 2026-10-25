@@ -28,6 +28,7 @@ use std::path::PathBuf;
 struct Fixture {
     root: PathBuf,
     store: Arc<FedStore>,
+    keypair: Arc<DeviceKeypair>,
 }
 
 impl Fixture {
@@ -51,7 +52,26 @@ impl Fixture {
             drop(conn);
             store = Arc::new(FedStore::open(&desc).unwrap());
         }
-        Self { root, store }
+        let path = root.join("device.key");
+        std::fs::write(
+            &path,
+            br#"{
+            "private_key_hex": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+            "public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        }"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let keypair = Arc::new(DeviceKeypair::load(&path).unwrap());
+        Self {
+            root,
+            store,
+            keypair,
+        }
     }
 
     fn close(mut self) -> PathBuf {
@@ -59,10 +79,12 @@ impl Fixture {
     }
 
     fn reopen(self) -> Self {
+        let keypair = Arc::clone(&self.keypair);
         let root = self.close();
         Self {
             store: Arc::new(FedStore::open(&descriptor(&root)).unwrap()),
             root,
+            keypair,
         }
     }
 
@@ -79,7 +101,7 @@ impl Fixture {
     }
 
     fn runtime(&self) -> Arc<RendezvousRuntime> {
-        let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+        let keypair = Arc::clone(&self.keypair);
         let profile = Profile::parse(
             r#"{"device_key_path":"unused","peers":[]}"#,
             keypair.public(),
@@ -157,12 +179,55 @@ fn response(outcome: HandlerOutcome) -> Value {
 }
 
 #[tokio::test]
+async fn self_key_is_the_serving_identity() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let reply = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
+    let public = fixture.keypair.public();
+    assert_eq!(reply["self"]["static_public_key_hex"], public.to_hex());
+    assert_eq!(
+        reply["self"]["static_public_key_hex"],
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    );
+    let served =
+        PublicKey::from_hex(reply["self"]["static_public_key_hex"].as_str().unwrap()).unwrap();
+    assert_eq!(served.fingerprint(), public.fingerprint());
+    assert_eq!(served.fingerprint(), "300c9c9603b92a4b39ed3958bf924011");
+}
+
+#[tokio::test]
+async fn missing_serving_identity_refuses_the_whole_reply() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    assert_eq!(
+        response(handle_value(Some(&runtime), None, Some(&caller()), &request()).await),
+        json!({"code": "fed_not_ready", "message": "device identity is not available"}),
+    );
+}
+
+#[tokio::test]
 async fn only_daemon_stamped_occipital_or_claustrum_is_allowed() {
     let fixture = Fixture::new();
     let runtime = fixture.runtime();
     assert_eq!(
-        response(handle_value(Some(&runtime), Some(&caller()), &request()).await),
-        json!({"devices": []}),
+        response(
+            handle_value(
+                Some(&runtime),
+                Some(&fixture.keypair),
+                Some(&caller()),
+                &request()
+            )
+            .await
+        ),
+        json!({"devices": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
     );
     for principal in [
         None,
@@ -178,7 +243,15 @@ async fn only_daemon_stamped_occipital_or_claustrum_is_allowed() {
         let mut forged = request();
         forged["principal"] = json!({"reserved": "occipital"});
         assert_eq!(
-            response(handle_value(Some(&runtime), principal.as_ref(), &forged).await)["code"],
+            response(
+                handle_value(
+                    Some(&runtime),
+                    Some(&fixture.keypair),
+                    principal.as_ref(),
+                    &forged
+                )
+                .await
+            )["code"],
             "fed_not_authorized",
         );
     }
@@ -192,8 +265,16 @@ async fn daemon_stamped_claustrum_can_read_pairing_identities() {
         module_id: "claustrum".into(),
     };
     assert_eq!(
-        response(handle_value(Some(&runtime), Some(&principal), &request()).await),
-        json!({"devices": []})
+        response(
+            handle_value(
+                Some(&runtime),
+                Some(&fixture.keypair),
+                Some(&principal),
+                &request()
+            )
+            .await
+        ),
+        json!({"devices": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}})
     );
 }
 
@@ -210,13 +291,14 @@ async fn params_must_be_exactly_an_empty_object() {
         let mut value = request();
         value["params"] = params;
         assert_eq!(
-            response(handle_value(None, Some(&caller()), &value).await)["code"],
+            response(handle_value(None, None, Some(&caller()), &value).await)["code"],
             "fed_bad_request",
         );
     }
     assert_eq!(
         response(
             handle_value(
+                None,
                 None,
                 Some(&caller()),
                 &json!({"method": PAIRED_DEVICES_READ_OPERATION})
@@ -226,7 +308,7 @@ async fn params_must_be_exactly_an_empty_object() {
         "fed_bad_request",
     );
     assert_eq!(
-        response(handle_value(None, Some(&caller()), &request()).await)["code"],
+        response(handle_value(None, None, Some(&caller()), &request()).await)["code"],
         "fed_not_ready"
     );
 }
@@ -343,6 +425,7 @@ fn pairing_id_changes_across_trust_import_even_when_counter_repeats() {
     fixture.pair(peer, Some(DeviceClass::Phone));
     let original_id = fixture.devices()[0].pairing_id.clone();
     let original_incarnation = fixture.store.incarnation().to_string();
+    let keypair = Arc::clone(&fixture.keypair);
     let root = fixture.close();
     let exported = export_trust_document(&root.join("store.db")).unwrap();
     let imported_root = root.join("imported");
@@ -350,6 +433,7 @@ fn pairing_id_changes_across_trust_import_even_when_counter_repeats() {
     let imported = Fixture {
         store: Arc::new(FedStore::open(&descriptor(&imported_root)).unwrap()),
         root: imported_root,
+        keypair,
     };
     assert_ne!(imported.store.incarnation(), original_incarnation);
     assert_eq!(
@@ -382,15 +466,39 @@ async fn each_read_observes_unpair_and_repair_without_a_roster_poll() {
     let runtime = fixture.runtime();
     let peer = key(14);
     fixture.pair(peer, Some(DeviceClass::Phone));
-    let first = response(handle_value(Some(&runtime), Some(&caller()), &request()).await);
+    let first = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
     assert_eq!(first["devices"].as_array().unwrap().len(), 1);
     fixture.store.roster_delete(peer).unwrap();
     assert_eq!(
-        response(handle_value(Some(&runtime), Some(&caller()), &request()).await),
-        json!({"devices": []}),
+        response(
+            handle_value(
+                Some(&runtime),
+                Some(&fixture.keypair),
+                Some(&caller()),
+                &request()
+            )
+            .await
+        ),
+        json!({"devices": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
     );
     fixture.pair(peer, Some(DeviceClass::Computer));
-    let second = response(handle_value(Some(&runtime), Some(&caller()), &request()).await);
+    let second = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
     assert_eq!(second["devices"][0]["class"], "computer");
     assert_ne!(
         first["devices"][0]["pairing_id"],
@@ -405,7 +513,7 @@ async fn vectors_match_production() {
     let mut cases = Vec::new();
     cases.push(json!({
         "name": "empty", "request": request(),
-        "reply": response(handle_value(Some(&runtime), Some(&caller()), &request()).await),
+        "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await),
     }));
     let mut peers = Vec::new();
     for (byte, class) in [
@@ -419,7 +527,7 @@ async fn vectors_match_production() {
     }
     cases.push(json!({
         "name": "all_classes", "request": request(), "peers": peers,
-        "reply": response(handle_value(Some(&runtime), Some(&caller()), &request()).await),
+        "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await),
     }));
     for (name, principal, value) in [
         ("wrong_caller", Some(Principal::Direct), request()),
@@ -435,7 +543,7 @@ async fn vectors_match_production() {
         ),
     ] {
         cases.push(json!({"name": name, "request": value,
-            "reply": response(handle_value(Some(&runtime), principal.as_ref(), &value).await)}));
+            "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), principal.as_ref(), &value).await)}));
     }
     let generated = format!(
         "{}\n",

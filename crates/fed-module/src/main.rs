@@ -1169,6 +1169,12 @@ impl ModuleHandler for FedModuleHandler {
                     )
                     .await
                 } else if request.method == PAIRED_DEVICES_READ_OPERATION {
+                    let keypair = self
+                        .state
+                        .device_keypair
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
                     let runtime = self
                         .state
                         .peer_keys
@@ -1177,6 +1183,7 @@ impl ModuleHandler for FedModuleHandler {
                         .clone();
                     paired_devices_read::handle_value(
                         runtime.as_ref(),
+                        keypair.as_deref(),
                         caller.as_ref(),
                         &request.value,
                     )
@@ -1709,6 +1716,9 @@ fn validate_target_x25519_pubkey_hex(value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod push_target_key_tests;
+
+#[cfg(test)]
+mod peer_keys_vectors_tests;
 
 fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
     let value: Value = serde_json::from_slice(body)

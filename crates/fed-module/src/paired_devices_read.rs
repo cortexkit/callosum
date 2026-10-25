@@ -1,6 +1,6 @@
 use crate::{runtime::RendezvousRuntime, store::FedStore, PAIRED_DEVICES_READ_OPERATION};
 use cortexkit_store::StoreError;
-use fed_core::identity::PublicKey;
+use fed_core::identity::{DeviceKeypair, PublicKey};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ pub(crate) struct PairedDevice {
 /// Only the daemon-attested interface and vault modules may read pairing identities.
 pub async fn handle_value(
     runtime: Option<&Arc<RendezvousRuntime>>,
+    keypair: Option<&DeviceKeypair>,
     caller: Option<&Principal>,
     value: &Value,
 ) -> HandlerOutcome {
@@ -45,6 +46,12 @@ pub async fn handle_value(
             message: "peer runtimes are not ready yet".into(),
         };
     };
+    let Some(keypair) = keypair else {
+        return HandlerOutcome::Error {
+            code: "fed_not_ready".into(),
+            message: "device identity is not available".into(),
+        };
+    };
     let read = tokio::task::spawn_blocking(move || runtime.paired_devices_read()).await;
     let read = match read {
         Ok(Ok(devices)) => Ok(devices),
@@ -59,7 +66,11 @@ pub async fn handle_value(
     };
     match read {
         Ok(devices) => HandlerOutcome::Response(
-            serde_json::to_vec(&serde_json::json!({"devices": devices})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "devices": devices,
+                "self": {"static_public_key_hex": keypair.public().to_hex()},
+            }))
+            .unwrap(),
         ),
         Err(()) => HandlerOutcome::Error {
             code: "fed_target_unavailable".into(),

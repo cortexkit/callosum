@@ -1497,7 +1497,7 @@ peer exposure list names it.
 | `fed.effect_status` | Any local caller (local effect-status consumers) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
-| `callosum.peer_keys_read` | Any local caller; `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
+| `callosum.peer_keys_read` | Any local caller; params ignored; peer key records with `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
@@ -1505,7 +1505,7 @@ peer exposure list names it.
 | `callosum.push_device_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |
-| `callosum.paired_devices_read` | `reserved:occipital or reserved:claustrum` only | Never federated |
+| `callosum.paired_devices_read` | `reserved:occipital or reserved:claustrum` only; returns paired devices and this computer's serving static public key in `self` | Never federated |
 
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
@@ -1514,6 +1514,8 @@ the body is validated; `push_targets_read` reports that lookup as an item error.
 daemon attests the opener as `reserved:claustrum`. Other kinds, including
 `msgsig_ed25519` and unknown future kinds, retain their existing visibility.
 If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
+Generated responses and the not-ready refusal live in
+`test-vectors/peer-keys/cases.json`.
 
 ## Local approval identity discovery: `callosum.paired_devices_read`
 
@@ -1524,8 +1526,15 @@ principals receive `fed_not_authorized`; missing, non-object or non-empty params
 receive `fed_bad_request`. Caller fields in JSON convey no authority. A peer
 call is refused with `fed_not_exposed`, even when the operation is exposed.
 
-The reply is `{"devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
-"pairing_id":"<opaque string>"},...]}`, sorted by fingerprint. Class
+The reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
+"devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
+"pairing_id":"<opaque string>"},...]}`, with devices sorted by fingerprint.
+`self.static_public_key_hex` is the X25519 Noise static public key served by
+this computer and pinned by peers at pairing. Its computer fingerprint is the
+first 16 bytes of SHA-256 over the decoded 32-byte key, encoded as 32 lowercase
+hex characters; a typed `fed-computer:<fingerprint>` can be checked against it.
+If the serving identity is unavailable, the operation refuses rather than
+omitting `self`. Class
 is `phone`, `sim`, `computer`, or `unknown` for an unclassified roster entry. Class
 and fingerprint use the same derivation as the `fed-<class>:<fingerprint>` route
 harness. Only effectively verified peers appear: pending, revoked, suspended,

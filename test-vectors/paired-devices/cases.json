@@ -4,7 +4,10 @@
     {
       "name": "empty",
       "reply": {
-        "devices": []
+        "devices": [],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        }
       },
       "request": {
         "method": "callosum.paired_devices_read",
@@ -49,7 +52,10 @@
             "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
             "pairing_id": "11111111-2222-4333-8444-555555555555:4"
           }
-        ]
+        ],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        }
       },
       "request": {
         "method": "callosum.paired_devices_read",
