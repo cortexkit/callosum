@@ -645,10 +645,13 @@
         );
         let task = tokio::spawn(session.run(events));
         harness.send_call_body(99_002, call_body("pure")).await;
-        timeout(Duration::from_secs(1), signal).await.unwrap();
+        // Both waits below are hang guards only: the barrier failure path
+        // writes the ledger on the blocking pool, which can take seconds
+        // on a loaded build server.
+        timeout(Duration::from_secs(30), signal).await.unwrap();
         tokio::time::sleep(Duration::from_millis(25)).await;
         harness.send_peer_bye("startup-failed").await;
-        timeout(Duration::from_secs(1), task)
+        timeout(Duration::from_secs(30), task)
             .await
             .unwrap()
             .unwrap();
