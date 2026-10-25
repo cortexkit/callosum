@@ -1,0 +1,494 @@
+//! Rendezvous computer transcripts from CLOUD's device-approval design, revision 2, §14.
+//!
+//! These builders encode bytes, not authorization decisions. Callers must still bind the
+//! fields to stored challenge context and check eligibility, expiry and single use.
+
+use std::{fmt, str::FromStr};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use ed25519_dalek::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+/// A field failed the canonical grammar, or a tuple has incompatible members.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Ulid,
+    Hex,
+    Ed25519Key,
+    X25519Key,
+    Decimal,
+    PositiveDecimal,
+    Nonce,
+    Roster,
+    ActorKeyId,
+    Predecessor,
+    RemovalKind,
+    RotationRoster,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid device-approval field: {self:?}")
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Ulid(String);
+
+impl FromStr for Ulid {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        if s.len() != 26
+            || !matches!(s.as_bytes()[0], b'0'..=b'7')
+            || !s.bytes().all(|b| ALPHABET.contains(&b))
+        {
+            return Err(Error::Ulid);
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hex32(String);
+
+impl FromStr for Hex32 {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Error::Hex);
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl Hex32 {
+    fn bytes(&self) -> [u8; 32] {
+        hex::decode(&self.0)
+            .expect("validated hex")
+            .try_into()
+            .expect("32 bytes")
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Ed25519PublicKey(Hex32);
+
+impl FromStr for Ed25519PublicKey {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let hex: Hex32 = s.parse()?;
+        let key = VerifyingKey::from_bytes(&hex.bytes()).map_err(|_| Error::Ed25519Key)?;
+        if key.is_weak() {
+            return Err(Error::Ed25519Key);
+        }
+        Ok(Self(hex))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct X25519PublicKey(Hex32);
+
+impl FromStr for X25519PublicKey {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let hex: Hex32 = s.parse()?;
+        crate::identity::PublicKey::from_hex(s).map_err(|_| Error::X25519Key)?;
+        Ok(Self(hex))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Decimal(u64);
+
+impl TryFrom<u64> for Decimal {
+    type Error = Error;
+    fn try_from(value: u64) -> Result<Self, Error> {
+        if value > 9_007_199_254_740_991 {
+            return Err(Error::Decimal);
+        }
+        Ok(Self(value))
+    }
+}
+
+impl FromStr for Decimal {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(Error::Decimal);
+        }
+        s.parse::<u64>().map_err(|_| Error::Decimal)?.try_into()
+    }
+}
+
+/// State versions and approval/owner generations must be positive; lifecycle generations may be zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PositiveDecimal(Decimal);
+
+impl FromStr for PositiveDecimal {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let value: Decimal = s.parse()?;
+        if value.0 == 0 {
+            return Err(Error::PositiveDecimal);
+        }
+        Ok(Self(value))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Nonce(String);
+
+impl FromStr for Nonce {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let bytes = URL_SAFE_NO_PAD.decode(s).map_err(|_| Error::Nonce)?;
+        if bytes.len() != 32 || URL_SAFE_NO_PAD.encode(&bytes) != s {
+            return Err(Error::Nonce);
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Roster {
+    Rendezvous,
+    Machine,
+}
+
+impl FromStr for Roster {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        match s {
+            "rendezvous" => Ok(Self::Rendezvous),
+            "machine" => Ok(Self::Machine),
+            _ => Err(Error::Roster),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComputerActorKeyId;
+
+impl FromStr for ComputerActorKeyId {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if s == "-" {
+            Ok(Self)
+        } else {
+            Err(Error::ActorKeyId)
+        }
+    }
+}
+
+/// The roster determines the identifier grammar, including for predecessors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeviceId {
+    Rendezvous(X25519PublicKey),
+    Machine(Ulid),
+}
+
+impl DeviceId {
+    pub fn parse(roster: Roster, id: &str) -> Result<Self, Error> {
+        match roster {
+            Roster::Rendezvous => Ok(Self::Rendezvous(id.parse()?)),
+            Roster::Machine => Ok(Self::Machine(id.parse()?)),
+        }
+    }
+
+    fn roster(&self) -> &'static str {
+        match self {
+            Self::Rendezvous(_) => "rendezvous",
+            Self::Machine(_) => "machine",
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Rendezvous(key) => &key.0 .0,
+            Self::Machine(id) => &id.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Predecessor {
+    Addition,
+    Replacement {
+        device: DeviceId,
+        approval_generation: PositiveDecimal,
+        fingerprint: Hex32,
+    },
+}
+
+impl Predecessor {
+    pub fn parse(
+        roster: Roster,
+        device: &str,
+        generation: &str,
+        fingerprint: &str,
+    ) -> Result<Self, Error> {
+        match (device == "-", generation == "-", fingerprint == "-") {
+            (true, true, true) => Ok(Self::Addition),
+            (false, false, false) => Ok(Self::Replacement {
+                device: DeviceId::parse(roster, device)?,
+                approval_generation: generation.parse()?,
+                fingerprint: fingerprint.parse()?,
+            }),
+            _ => Err(Error::Predecessor),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Challenge {
+    pub id: Ulid,
+    pub nonce: Nonce,
+    pub expires_at_ms: Decimal,
+}
+
+/// Exact UTF-8 bytes; signatures use these bytes directly, not their SHA-256.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Transcript(String);
+
+impl Transcript {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+    pub fn sha256_hex(&self) -> String {
+        hex::encode(Sha256::digest(self.as_bytes()))
+    }
+    pub fn verify(
+        &self,
+        key: &VerifyingKey,
+        signature: &Signature,
+    ) -> Result<(), ed25519_dalek::SignatureError> {
+        key.verify_strict(self.as_bytes(), signature)
+    }
+}
+
+fn transcript(fields: &[&str]) -> Transcript {
+    Transcript(fields.join("|"))
+}
+
+pub struct Fingerprint {
+    pub x25519: X25519PublicKey,
+    pub ed25519: Ed25519PublicKey,
+}
+
+impl Fingerprint {
+    pub fn build(&self) -> Transcript {
+        transcript(&[
+            "ck-device-fingerprint-v1",
+            "rendezvous",
+            &self.x25519.0 .0,
+            &self.ed25519.0 .0,
+        ])
+    }
+
+    pub fn fingerprint_hex(&self) -> String {
+        self.build().sha256_hex()
+    }
+
+    pub fn code(&self) -> String {
+        let digest = Sha256::digest(self.build().as_bytes());
+        let number = u64::from_be_bytes(digest[..8].try_into().expect("eight digest bytes"))
+            % 1_000_000_000_000;
+        let digits = format!("{number:012}");
+        format!("{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ApprovalAction {
+    Approve,
+    Cancel,
+}
+
+pub struct Approval {
+    pub account: Ulid,
+    pub lifecycle_generation: Decimal,
+    pub target: DeviceId,
+    pub enrollment_id: Ulid,
+    pub enrollment_version: PositiveDecimal,
+    pub target_key_fingerprint: Hex32,
+    pub predecessor: Predecessor,
+    pub approver: X25519PublicKey,
+    pub approver_generation: PositiveDecimal,
+    pub actor_key_id: ComputerActorKeyId,
+    pub challenge: Challenge,
+}
+
+impl Approval {
+    pub fn build(&self, action: ApprovalAction) -> Result<Transcript, Error> {
+        let tag = match action {
+            ApprovalAction::Approve => "ck-device-approval-v1",
+            ApprovalAction::Cancel => "ck-device-cancel-v1",
+        };
+        let (predecessor_id, generation, fingerprint) = match &self.predecessor {
+            Predecessor::Addition => ("-", "-".to_owned(), "-"),
+            Predecessor::Replacement {
+                device,
+                approval_generation,
+                fingerprint,
+            } => {
+                if device.roster() != self.target.roster() {
+                    return Err(Error::Predecessor);
+                }
+                (
+                    device.id(),
+                    approval_generation.0 .0.to_string(),
+                    fingerprint.0.as_str(),
+                )
+            }
+        };
+        Ok(transcript(&[
+            tag,
+            "account.cortexkit.io",
+            &self.account.0,
+            &self.lifecycle_generation.0.to_string(),
+            self.target.roster(),
+            &self.enrollment_id.0,
+            &self.enrollment_version.0 .0.to_string(),
+            self.target.id(),
+            &self.target_key_fingerprint.0,
+            predecessor_id,
+            &generation,
+            fingerprint,
+            "rendezvous",
+            &self.approver.0 .0,
+            &self.approver_generation.0 .0.to_string(),
+            "-",
+            &self.challenge.id.0,
+            &self.challenge.nonce.0,
+            &self.challenge.expires_at_ms.0.to_string(),
+        ]))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PossessionPurpose {
+    Collect,
+    Refresh,
+    Withdraw,
+}
+
+pub struct Possession {
+    pub account: Ulid,
+    pub lifecycle_generation: Decimal,
+    pub enrollment_id: Ulid,
+    pub enrollment_version: PositiveDecimal,
+    pub target_approval_generation: PositiveDecimal,
+    pub owner_generation: PositiveDecimal,
+    pub target_key_fingerprint: Hex32,
+    pub challenge: Challenge,
+}
+
+impl Possession {
+    pub fn build(&self, purpose: PossessionPurpose) -> Transcript {
+        let tag = match purpose {
+            PossessionPurpose::Collect => "ck-device-collect-v1",
+            PossessionPurpose::Refresh => "ck-device-refresh-v1",
+            PossessionPurpose::Withdraw => "ck-device-withdraw-v1",
+        };
+        transcript(&[
+            tag,
+            "account.cortexkit.io",
+            &self.account.0,
+            &self.lifecycle_generation.0.to_string(),
+            &self.enrollment_id.0,
+            &self.enrollment_version.0 .0.to_string(),
+            &self.target_approval_generation.0 .0.to_string(),
+            &self.owner_generation.0 .0.to_string(),
+            &self.target_key_fingerprint.0,
+            &self.challenge.id.0,
+            &self.challenge.nonce.0,
+            &self.challenge.expires_at_ms.0.to_string(),
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemovalKind {
+    Revoke,
+    RotateToken,
+}
+
+impl FromStr for RemovalKind {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        match s {
+            "revoke" => Ok(Self::Revoke),
+            "rotate-token" => Ok(Self::RotateToken),
+            _ => Err(Error::RemovalKind),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum RemovalAction {
+    Authorize,
+    Cancel,
+}
+
+pub struct Removal {
+    pub account: Ulid,
+    pub lifecycle_generation: Decimal,
+    pub removal_id: Ulid,
+    pub removal_version: PositiveDecimal,
+    pub kind: RemovalKind,
+    pub target: DeviceId,
+    pub target_approval_generation: PositiveDecimal,
+    pub target_key_fingerprint: Hex32,
+    pub actor: X25519PublicKey,
+    pub actor_approval_generation: PositiveDecimal,
+    pub actor_key_id: ComputerActorKeyId,
+    pub challenge: Challenge,
+}
+
+impl Removal {
+    pub fn build(&self, action: RemovalAction) -> Result<Transcript, Error> {
+        if self.kind == RemovalKind::RotateToken && matches!(self.target, DeviceId::Machine(_)) {
+            return Err(Error::RotationRoster);
+        }
+        let tag = match action {
+            RemovalAction::Authorize => "ck-device-removal-authorize-v1",
+            RemovalAction::Cancel => "ck-device-removal-cancel-v1",
+        };
+        let kind = match self.kind {
+            RemovalKind::Revoke => "revoke",
+            RemovalKind::RotateToken => "rotate-token",
+        };
+        Ok(transcript(&[
+            tag,
+            "account.cortexkit.io",
+            &self.account.0,
+            &self.lifecycle_generation.0.to_string(),
+            &self.removal_id.0,
+            &self.removal_version.0 .0.to_string(),
+            kind,
+            self.target.roster(),
+            self.target.id(),
+            &self.target_approval_generation.0 .0.to_string(),
+            &self.target_key_fingerprint.0,
+            "rendezvous",
+            &self.actor.0 .0,
+            &self.actor_approval_generation.0 .0.to_string(),
+            "-",
+            &self.challenge.id.0,
+            &self.challenge.nonce.0,
+            &self.challenge.expires_at_ms.0.to_string(),
+        ]))
+    }
+}
+
+#[cfg(test)]
+mod tests;
