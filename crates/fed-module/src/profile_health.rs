@@ -127,6 +127,7 @@ struct ReconcileControl {
 struct ProfileHealthState {
     path: PathBuf,
     own_public_key: PublicKey,
+    is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
     reconcile: Mutex<ReconcileState>,
     published: Mutex<PublishedProfileHealth>,
     applier: Mutex<Option<Arc<dyn ExposureApplier>>>,
@@ -337,7 +338,21 @@ pub(crate) fn expose_profile_summaries(profile: &Profile) -> Vec<(String, usize,
 
 impl ProfileHealthGauge {
     pub(crate) fn new(path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) -> Self {
-        let state = Arc::new(ProfileHealthState::new(path, boot_bytes, own_public_key));
+        Self::new_with_computer_peers(path, boot_bytes, own_public_key, Arc::new(|_| false))
+    }
+
+    pub(crate) fn new_with_computer_peers(
+        path: PathBuf,
+        boot_bytes: &[u8],
+        own_public_key: PublicKey,
+        is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
+    ) -> Self {
+        let state = Arc::new(ProfileHealthState::new(
+            path,
+            boot_bytes,
+            own_public_key,
+            is_computer,
+        ));
         let stop = Arc::new((Mutex::new(ReconcileControl::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
         let worker_stop = Arc::clone(&stop);
@@ -437,16 +452,23 @@ impl Drop for ProfileHealthGauge {
 }
 
 impl ProfileHealthState {
-    pub(crate) fn new(path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) -> Self {
-        let baseline = Profile::parse(
+    pub(crate) fn new(
+        path: PathBuf,
+        boot_bytes: &[u8],
+        own_public_key: PublicKey,
+        is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
+    ) -> Self {
+        let baseline = Profile::parse_with_computer_peers(
             std::str::from_utf8(boot_bytes).expect("validated boot profile is UTF-8"),
             own_public_key,
+            |key| is_computer(key),
         )
         .expect("boot profile was validated at startup");
         log_unused(&baseline);
         Self {
             path,
             own_public_key,
+            is_computer,
             published: Mutex::new(PublishedProfileHealth {
                 report: ProfileHealthReport::current(),
                 expose_profiles: expose_profile_summaries(&baseline),
@@ -507,8 +529,12 @@ impl ProfileHealthState {
         }
         let profile = match std::str::from_utf8(&bytes)
             .map_err(|e| e.to_string())
-            .and_then(|text| Profile::parse(text, self.own_public_key).map_err(|e| e.to_string()))
-        {
+            .and_then(|text| {
+                Profile::parse_with_computer_peers(text, self.own_public_key, |key| {
+                    (self.is_computer)(key)
+                })
+                .map_err(|e| e.to_string())
+            }) {
             Err(error) => {
                 return ProfileHealthReport::unreadable(format!(
                     "could not parse profile '{}': {error}",
@@ -678,6 +704,51 @@ mod tests {
         assert_eq!(
             gauge
                 .check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 3)
+                .status,
+            ProfileHealthStatus::Current
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn consumed_profile_reload_uses_current_roster_class() {
+        let boot = serde_json::json!({
+            "device_key_path":"key", "expose_profiles":{"computer":{"expose":[]}},
+            "peers":[{"name":"member","public_key_hex":"11".repeat(32),"expose_profile":"computer","bind_identity":{"project_root":".","session":"s"}}]
+        });
+        let boot = serde_json::to_vec(&boot).unwrap();
+        let (path, now) = temp_profile("consumed-class-reload", &boot);
+        let computer = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let resolver = Arc::clone(&computer);
+        let gauge = ProfileHealthGauge::new_with_computer_peers(
+            path.clone(),
+            &boot,
+            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+            Arc::new(move |_| resolver.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        gauge.install_applier(Arc::new(TestApplier(Mutex::new(true))));
+        let mut edited: serde_json::Value = serde_json::from_slice(&boot).unwrap();
+        edited["expose_profiles"]["computer"]["expose"] =
+            serde_json::json!([{"module":"claustrum","operation":"credential.public_key"}]);
+        std::fs::write(&path, edited.to_string()).unwrap();
+        assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
+        computer.store(false, std::sync::atomic::Ordering::SeqCst);
+        edited["expose_profiles"]["computer"]["expose"][0]["operation"] =
+            serde_json::json!("credential.status");
+        std::fs::write(&path, edited.to_string()).unwrap();
+        let rejected = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL);
+        assert_eq!(rejected.status, ProfileHealthStatus::Unreadable);
+        let message = rejected.error.unwrap();
+        assert!(
+            message.contains("member")
+                && message.contains("computer")
+                && message.contains("claustrum"),
+            "{message}"
+        );
+        computer.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            gauge
+                .check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 2)
                 .status,
             ProfileHealthStatus::Current
         );

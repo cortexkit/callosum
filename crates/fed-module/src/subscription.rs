@@ -1115,7 +1115,14 @@ impl SubscriptionRelay {
         if self.closing.load(Ordering::Acquire) {
             return Err(FED_TARGET_UNAVAILABLE);
         }
-        if !self.routes.permits_module(module) {
+        if !self.routes.permits_module(module)
+            || (fed_core::profile::CONSUMED_SERVICES.contains(&module)
+                && if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&op) {
+                    self.authority.device_class() != Some("phone")
+                } else {
+                    self.authority.device_class() != Some("computer")
+                })
+        {
             return Err(FED_NOT_EXPOSED);
         }
         let static_expose = &snapshot.static_expose;
@@ -2083,6 +2090,9 @@ pub(crate) mod test_support {
 
     #[async_trait::async_trait]
     impl WatchRoutes for ScriptedRoutes {
+        fn permits_module(&self, _module: &str) -> bool {
+            true
+        }
         async fn subscribe(
             &self,
             module: &str,
@@ -2423,7 +2433,12 @@ mod tests {
             }}"#,
             serde_json::to_string(expose).unwrap()
         );
-        Arc::new(Profile::parse(&json, own).unwrap().peers.remove(0))
+        Arc::new(
+            Profile::parse_with_computer_peers(&json, own, |_| true)
+                .unwrap()
+                .peers
+                .remove(0),
+        )
     }
 
     fn module(id: &str, ops: &[(&str, Option<&str>)], concurrency: WireConcurrency) -> LocalModule {
@@ -2737,6 +2752,35 @@ mod tests {
             .expect_refused_undispatched(1, FED_NOT_EXPOSED)
             .await;
         fixture.cleanup();
+    }
+
+    #[tokio::test]
+    async fn consumed_subscribe_requires_current_computer_class_even_with_static_exposure() {
+        for class in [Some("computer"), Some("phone"), Some("sim"), None] {
+            let expose = vec![operation("claustrum", "auth.watch_scoped")];
+            let peer = peer(&expose, 8);
+            let authority = ScriptedAuthority::verified(expose);
+            authority.set_device_class(class);
+            let local = catalog(vec![module(
+                "claustrum",
+                &[("auth.watch_scoped", Some("watch"))],
+                WireConcurrency::ModuleManaged,
+            )]);
+            let mut fixture = Fixture::session(peer, SubscriptionLimits::new(), authority, local);
+            fixture
+                .subscribe_to(1, "claustrum", "auth.watch_scoped", b"{}")
+                .await;
+            if class == Some("computer") {
+                fixture.expect_open(1).await;
+                assert_eq!(fixture.routes.requests().len(), 1);
+                fixture.relay.close_session().await;
+            } else {
+                fixture
+                    .expect_refused_undispatched(1, FED_NOT_EXPOSED)
+                    .await;
+            }
+            fixture.cleanup();
+        }
     }
 
     // Admission check 4: no local catalog, or one without the module, refuses.

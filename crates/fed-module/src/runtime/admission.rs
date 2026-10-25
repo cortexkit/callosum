@@ -1597,7 +1597,16 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();
-        if !Self::session_admission_open_locked(&state, &local, snapshot)
+        // Phone-only vault operations keep their operation-level identity check
+        // at the route boundary; other consumed operations require a computer here.
+        if (fed_core::profile::CONSUMED_SERVICES.contains(&module)
+            && !fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
+            && state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class)
+                != Some(DeviceClass::Computer))
+            || !Self::session_admission_open_locked(&state, &local, snapshot)
             || snapshot.exposure_indeterminate
             || state.capability_generation != snapshot.capability_generation
             || !Self::effective_verified_locked(&state)

@@ -262,6 +262,80 @@ async fn consumed_share_is_refused_not_exposed_before_dispatch() {
 }
 
 #[tokio::test]
+async fn consumed_operations_recheck_current_class_at_final_start_and_share_dispatch() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let (context, session, _events, dispatch) = context(&mut harness);
+    let exposure = ExposeEntry::Operation {
+        module: "claustrum".into(),
+        operation: "credential.public_key".into(),
+    };
+    harness.admission.lock_state().static_expose = vec![
+        exposure.clone(),
+        ExposeEntry::Operation {
+            module: "claustrum".into(),
+            operation: "secret.deposit".into(),
+        },
+    ].into();
+    harness.admission.lock_state().share_operations = vec![exposure].into();
+    let mut phone = Phone::open(&context, &harness.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    let snapshot = harness.admission.authority_snapshot();
+    let local = sender_local_catalog(1, vec![sender_local_module(
+        "claustrum".into(), vec![],
+        vec!["credential.public_key".into(), "secret.deposit".into()],
+    )]);
+    for (index, class) in [
+        Some(DeviceClass::Computer), Some(DeviceClass::Phone), Some(DeviceClass::Sim), None,
+    ].into_iter().enumerate() {
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = class;
+        harness.admission.lock_state().roster_entry = Some(entry);
+        let current = harness.admission.authority_snapshot();
+        assert_eq!(current.authority_generation, snapshot.authority_generation);
+        assert_eq!(current.capability_generation, snapshot.capability_generation);
+        assert_eq!(
+            harness.admission.final_start(
+                &session.peer, CallSurfaceKind::Management, "claustrum",
+                "credential.public_key", &snapshot,
+            ).is_some(),
+            class == Some(DeviceClass::Computer),
+        );
+        phone.send(
+            &share_call_header(&share_id(index as u64 + 1), "claustrum").unwrap(),
+            br#"{"method":"credential.public_key","params":{}}"#,
+        ).await;
+        let result = phone.next().await;
+        if class == Some(DeviceClass::Computer) {
+            assert!(matches!(result.header, FedHeader::ShareResult {
+                kind: ShareResultKind::Response, ..
+            }), "{result:?}");
+        } else {
+            error(&result, "fed_not_exposed", true);
+        }
+        let mut last_sent = None;
+        session.send_snapshot(&local, &mut last_sent).await;
+        let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
+        let modules = body["modules"].as_array().unwrap();
+        if matches!(class, Some(DeviceClass::Computer | DeviceClass::Phone)) {
+            assert_eq!(modules[0]["module_id"], "claustrum");
+            let operations = modules[0]["management"]["operations"].as_array().unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0]["name"], if class == Some(DeviceClass::Computer) {
+                "credential.public_key"
+            } else {
+                "secret.deposit"
+            });
+        } else {
+            assert!(modules.is_empty());
+        }
+    }
+    assert_eq!(dispatch.dispatched_calls(), 1);
+    assert!(dispatch.dispatched_identities()[0].harness.starts_with("fed-computer:"));
+    drop(session);
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn share_coexists_with_ordinary_subscription_without_admission_or_health_changes() {
     let mut harness =
         Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;

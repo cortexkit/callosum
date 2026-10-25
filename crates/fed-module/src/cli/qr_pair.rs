@@ -102,7 +102,7 @@ pub(crate) fn open_window(
     if !matches!(class, "phone" | "sim") {
         return Err(CliError::usage("class must be phone or sim"));
     }
-    let loaded = load_profile(profile)?;
+    let loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     registry_pair::validate_exposure(&loaded, group)?;
     let credential = loaded.profile.rendezvous.as_ref().ok_or_else(|| failure("no account device list; enroll with rendezvous, or use ck callosum pair with the typed code"))?;
     let hints =
@@ -279,7 +279,7 @@ fn confirm_window_with_output(
     output: &mut impl Write,
 ) -> Result<bool, CliError> {
     let key = row.peer.ok_or_else(|| failure("pending device missing"))?;
-    let mut loaded = load_profile(profile)?;
+    let mut loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     let device = RegistryPairingDevice {
         public_key: key,
         name: row
@@ -301,7 +301,7 @@ fn confirm_window_with_output(
     let granted = qr_cli_confirm(store, row.id, typed, unix_now_ms()).map_err(failure);
     // The profile is not transactional with SQLite. As in typed registry pairing,
     // publish a pending peer first, commit trust, then remove only our marker.
-    let mut latest = load_profile(profile)?;
+    let mut latest = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     let peers = peers_array_mut(&mut latest.document)?;
     if matches!(
         granted,
@@ -320,7 +320,7 @@ fn confirm_window_with_output(
             peer["public_key_hex"].as_str() != Some(&key.to_hex()) || peer.get(PENDING).is_none()
         });
     }
-    write_validated_profile(profile, &latest.document, latest.own_public_key)?;
+    write_loaded_profile(profile, &latest)?;
     match granted? {
         RdvPairingConfirmationOutcome::Granted => Ok(true),
         RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason } => {

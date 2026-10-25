@@ -1882,7 +1882,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                         &effect,
                         &call,
                         &canonical.name,
-                        "fed_admission_fenced",
+                        if self
+                            .dispatch
+                            .permits_call(&call.module, surface_kind, &canonical.name)
+                        {
+                            "fed_admission_fenced"
+                        } else {
+                            "fed_not_exposed"
+                        },
                         "authority changed before ledger admission",
                     )
                     .await,
@@ -2296,7 +2303,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                         &effect,
                         &call,
                         &canonical.name,
-                        "fed_admission_fenced",
+                        if self
+                            .dispatch
+                            .permits_call(&call.module, surface_kind, &canonical.name)
+                        {
+                            "fed_admission_fenced"
+                        } else {
+                            "fed_not_exposed"
+                        },
                         "authority changed before dispatch",
                     )
                     .await,

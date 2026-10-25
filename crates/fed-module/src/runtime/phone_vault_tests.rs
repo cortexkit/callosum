@@ -140,6 +140,26 @@ async fn phone_vault_computer_refused_before_dispatch() {
 }
 
 #[tokio::test]
+async fn computer_exposed_to_secret_deposit_is_refused() {
+    let mut peer = VaultPeer::new(Some(DeviceClass::Computer), true).await;
+    assert_refused(&peer.call(1, "secret.deposit").await);
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+    peer.cleanup();
+}
+
+#[tokio::test]
+async fn phone_exposed_to_transfer_operation_is_refused() {
+    let mut peer = VaultPeer::new(Some(DeviceClass::Phone), true).await;
+    peer.harness.admission.lock_state().static_expose = vec![ExposeEntry::Operation {
+        module: "claustrum".into(),
+        operation: "credential.public_key".into(),
+    }].into();
+    assert_refused(&peer.call(1, "credential.public_key").await);
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+    peer.cleanup();
+}
+
+#[tokio::test]
 async fn phone_vault_unlisted_operation_refused_before_dispatch() {
     let mut peer = VaultPeer::new(Some(DeviceClass::Phone), true).await;
     assert_refused(&peer.call(1, "secret.read").await);

@@ -92,7 +92,7 @@ fn execute(
     writer: &mut impl Write,
 ) -> Result<(), CliError> {
     require_terminal(&options, terminal)?;
-    let mut loaded = load_profile(profile_path)?;
+    let mut loaded = load_profile_at_store(profile_path, Some(store_path.to_path_buf()))?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let devices = rdv_cli_registry_pairing_devices(store_path).map_err(|error| {
         CliError::new(EXIT_FAILURE, format!("registry listing failed: {error}"))
@@ -328,7 +328,7 @@ pub(super) fn add_pending_with_marker(
     // a failed comparison cannot remove a manually configured peer.
     peer[marker] = serde_json::json!({"class": class});
     peers_array_mut(&mut loaded.document)?.push(peer);
-    write_validated_profile(path, &loaded.document, loaded.own_public_key)?;
+    write_loaded_profile(path, loaded)?;
     Ok(name)
 }
 
@@ -341,7 +341,7 @@ fn remove_pending(path: &Path, loaded: &mut LoadedProfile, key: PublicKey) -> Re
     peers_array_mut(&mut loaded.document)?.retain(|peer| {
         peer["public_key_hex"].as_str() != Some(&key.to_hex()) || peer.get(PENDING).is_none()
     });
-    write_validated_profile(path, &loaded.document, loaded.own_public_key)
+    write_loaded_profile(path, loaded)
 }
 
 fn cancel_owned_pending(
@@ -415,7 +415,7 @@ fn confirm_pending(
     peer.as_object_mut()
         .expect("validated peer object")
         .remove(PENDING);
-    write_validated_profile(path, &loaded.document, loaded.own_public_key)?;
+    write_loaded_profile(path, loaded)?;
     writeln!(writer, "Paired {}.", display_label(&name)).map_err(io_error)
 }
 
