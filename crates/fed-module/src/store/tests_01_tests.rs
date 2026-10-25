@@ -979,7 +979,7 @@
     #[test]
     fn compatibility_admission_is_absent_from_the_production_api() {
         let matcher = |source: &str| {
-            let compact = crate::source_scan::code(source)
+            let compact = crate::source_scan::code(&store_trust_source(source))
                 .split_whitespace()
                 .collect::<String>();
             compact.contains("pubfnledger_admit(")
@@ -997,10 +997,17 @@
         assert!(!matcher(
             "/* pub fn ledger_admit( */ let x = \"pub(crate) fn ledger_admit_reserved(\";"
         ));
-        let source = crate::source_scan::code(crate::store::SOURCE);
-        let production = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        for (tests, production) in crate::source_scan_context::source_after_test_modules(
+            "pub fn ledger_admit() {}",
+        ) {
+            assert!(!matcher(&tests), "test-only compatibility APIs must be ignored");
+            assert!(
+                matcher(&production),
+                "production compatibility APIs after test modules must remain visible"
+            );
+        }
         assert!(
-            !matcher(production),
+            !matcher(crate::store::SOURCE),
             "compatibility admission must not be available in the production API"
         );
     }

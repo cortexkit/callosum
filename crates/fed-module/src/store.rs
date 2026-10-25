@@ -1800,45 +1800,60 @@ pub use trust::import_trust_document;
 use trust::*;
 
 #[cfg(test)]
-pub(crate) const SOURCE: &str = concat!(
-    include_str!("store/audit.rs"),
-    "\n",
-    include_str!("store/authority.rs"),
-    "\n",
-    include_str!("store/core.rs"),
-    "\n",
-    include_str!("store/ledger.rs"),
-    "\n",
-    include_str!("store/migrations.rs"),
-    "\n",
-    include_str!("store/pairing_cli.rs"),
-    "\n",
-    include_str!("store/rdv_cli.rs"),
-    "\n",
-    include_str!("store/rendezvous.rs"),
-    "\n",
-    include_str!("store/roster.rs"),
-    "\n",
-    include_str!("store/send_log.rs"),
-    "\n",
-    include_str!("store/trust.rs"),
-    "\n",
-    include_str!("store.rs"),
-    "\n",
-    include_str!("store/tests_01_tests.rs"),
-    "\n",
-    include_str!("store/tests_02_tests.rs"),
-    "\n",
-    include_str!("store/tests_03_tests.rs"),
-    "\n",
-    include_str!("store/tests_04_tests.rs"),
-    "\n",
-    include_str!("store/tests_05_tests.rs"),
-    "\n",
-    include_str!("store/tests_06_tests.rs"),
-    "\n",
-    include_str!("store/tests_07_tests.rs"),
-    "\n",
-    include_str!("store/tests_08_tests.rs"),
-    "\n",
+macro_rules! source_files {
+    (production: [$($production:literal),* $(,)?], tests: [$($test:literal),* $(,)?] $(,)?) => {
+        pub(crate) const SOURCE_FILES: &[&str] = &[$($production,)* $($test,)*];
+        pub(crate) const SOURCE: &str = concat!(
+            $(include_str!($production), "\n",)*
+            include_str!("store.rs"),
+            // Included test files inherit the enclosing module's test gate.
+            // Preserve that gate when the source scanners read their text.
+            "\n#[cfg(test)]\nmod extracted_test_sources {\n",
+            $(include_str!($test), "\n",)*
+            "}\n",
+        );
+    };
+}
+
+#[cfg(test)]
+source_files!(
+    production: [
+        "store/audit.rs",
+        "store/authority.rs",
+        "store/core.rs",
+        "store/ledger.rs",
+        "store/migrations.rs",
+        "store/pairing.rs",
+        "store/pairing_cli.rs",
+        "store/rdv_cli.rs",
+        "store/read_summary.rs",
+        "store/rendezvous.rs",
+        "store/roster.rs",
+        "store/send_log.rs",
+        "store/share.rs",
+        "store/trust.rs",
+    ],
+    tests: [
+        "store/audit_read_summary_tests.rs",
+        "store/engram_catalog_tests_01_tests.rs",
+        "store/store_cli_tests.rs",
+        "store/store_device_class_tests.rs",
+        "store/store_import_gate_tests.rs",
+        "store/store_ledger_read_tests.rs",
+        "store/store_registry_cleanup_tests.rs",
+        "store/store_retention_tests.rs",
+        "store/store_schema_index_tests.rs",
+        "store/store_tombstone_tests.rs",
+        "store/store_tombstoned_many_tests.rs",
+        "store/store_trust_tests.rs",
+        "store/store_typed_error_tests.rs",
+        "store/tests_01_tests.rs",
+        "store/tests_02_tests.rs",
+        "store/tests_03_tests.rs",
+        "store/tests_04_tests.rs",
+        "store/tests_05_tests.rs",
+        "store/tests_06_tests.rs",
+        "store/tests_07_tests.rs",
+        "store/tests_08_tests.rs",
+    ],
 );

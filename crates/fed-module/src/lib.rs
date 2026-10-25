@@ -65,6 +65,13 @@ pub use admission::{
 mod source_scan;
 
 #[cfg(test)]
+#[path = "source_scan/context.rs"]
+mod source_scan_context;
+
+#[cfg(test)]
+mod split_module_source_tests;
+
+#[cfg(test)]
 mod logger_name_tests {
     /// Every source file that logs, paired with the one `tracing` target its
     /// lines are emitted under. The fleet logger turns a target into the

@@ -162,6 +162,11 @@
         sites.sort();
         sites
     }
+    #[cfg(test)]
+    fn store_trust_source(source: &str) -> String {
+        crate::source_scan_context::production_text(source)
+    }
+
     /// Enumerate every place that FORCES `Local(Verified)` -- writes it
     /// regardless of what the caller supplied -- and assert the set is closed.
     ///
@@ -198,12 +203,20 @@
         let deceptive = "fn real_mint(tx: &Tx) {\n/* fn decoy() {} */\n// #[cfg(test)]\ntx.execute(\"UPDATE roster SET provenance = 'local_verified'\");\n}";
         assert_eq!(verified_trust_mint_sites(deceptive), vec!["real_mint"]);
 
-        let source = crate::store::SOURCE;
-        let code = crate::source_scan::code(source);
-        let boundary = code
-            .find("\n#[cfg(test)]\nmod tests {")
-            .expect("test module boundary");
-        let sites = verified_trust_mint_sites(&source[..boundary]);
+        let forbidden = "fn forbidden_production(tx: &Tx) { tx.execute(\"UPDATE roster SET provenance = 'local_verified'\"); }";
+        for (tests, production) in crate::source_scan_context::source_after_test_modules(forbidden) {
+            assert!(
+                verified_trust_mint_sites(&store_trust_source(&tests)).is_empty(),
+                "trust mints inside test modules must not be scanned"
+            );
+            assert_eq!(
+                verified_trust_mint_sites(&store_trust_source(&production)),
+                vec!["forbidden_production"],
+                "production trust mints after test modules must remain visible"
+            );
+        }
+        let source = store_trust_source(crate::store::SOURCE);
+        let sites = verified_trust_mint_sites(&source);
 
         let mut expected = vec![
             // The shipped pairing grant's transaction body, reached only through

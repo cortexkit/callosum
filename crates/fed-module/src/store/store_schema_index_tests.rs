@@ -4,9 +4,12 @@ use rusqlite::{types::Value, Connection, StatementStatus};
 // Read the SQL literals from the implementation, not copies of its queries.
 // Excluding the migration chain avoids treating shipped DDL as live statements.
 fn implementation_sql() -> Vec<String> {
-    let source = crate::store::SOURCE;
-    let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+    implementation_sql_from(crate::store::SOURCE)
+}
+
+fn implementation_sql_from(source: &str) -> Vec<String> {
     let source = source.replace(include_str!("migrations.rs"), "");
+    let source = crate::source_scan_context::without_test_modules(&source);
     let source = crate::source_scan::without_comments(&source);
     let bytes = source.as_bytes();
     let mut strings = Vec::new();
@@ -193,6 +196,18 @@ fn v46_failure_rolls_back_indexes_and_can_retry() {
 
 #[test]
 fn all_send_log_statements_keep_their_plans_without_redundant_indexes() {
+    let forbidden = "fn forbidden_production() { let sql = \"SELECT forbidden_source_scan\"; }";
+    for (tests, production) in crate::source_scan_context::source_after_test_modules(forbidden) {
+        assert!(
+            implementation_sql_from(&tests).is_empty(),
+            "SQL inside test modules must not enter the inventory"
+        );
+        assert_eq!(
+            implementation_sql_from(&production),
+            vec!["SELECT forbidden_source_scan"],
+            "production SQL after test modules must remain visible"
+        );
+    }
     let (_dir, store) = v45_store("send-log-all-plans");
     store
         .with_conn(|conn| {

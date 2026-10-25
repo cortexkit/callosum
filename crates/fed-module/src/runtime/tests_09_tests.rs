@@ -1359,6 +1359,11 @@
         sites.sort();
         sites
     }
+    #[cfg(test)]
+    fn runtime_raw_write_sites(source: &str) -> Vec<String> {
+        production_raw_write_sites(&crate::source_scan_context::production_text(source))
+    }
+
     /// The runtime writes to a peer only through bounded writers in
     /// `fed_core::session`: a driven session's outbound queue, the deadlined
     /// hello exchange, and `send_bye_bounded` for a closing bye. A raw write
@@ -1379,7 +1384,19 @@
             "the raw-write scanner must find a planted production write and skip test-only code"
         );
 
-        let sites = production_raw_write_sites(crate::runtime::SOURCE);
+        let forbidden = "fn forbidden_production(stream: &mut S) { stream.send_all(&bytes); }";
+        for (tests, production) in crate::source_scan_context::source_after_test_modules(forbidden) {
+            assert!(
+                runtime_raw_write_sites(&tests).is_empty(),
+                "raw writes inside test modules must not be scanned"
+            );
+            assert_eq!(
+                runtime_raw_write_sites(&production),
+                vec!["forbidden_production: .send_all(".to_owned()],
+                "production raw writes after test modules must remain visible"
+            );
+        }
+        let sites = runtime_raw_write_sites(crate::runtime::SOURCE);
         let expected: Vec<String> = Vec::new();
         assert_eq!(
             sites, expected,
