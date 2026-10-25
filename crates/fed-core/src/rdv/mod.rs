@@ -2,6 +2,7 @@
 //! possession helpers, candidate hygiene, dial planning, and tombstone/session
 //! decision rules.
 
+pub mod device_approval;
 pub mod device_record;
 pub mod json;
 pub mod message;
