@@ -235,6 +235,19 @@ ck callosum expose add /etc/fed/serving-profile.json \
 Management exposure uses the same command with `--operation usage.get` instead
 of `--tool ...`.
 
+Consumed services remain unexposable except for seven `claustrum` management
+operations: `secret.phone_keys_register`, `secret.deposit_keys`, `secret.deposit`,
+`secret.approve`, `secret.list`, `secret.delete`, and `secret.revoke_grant`. Phones
+deposit sealed secrets and post signed approvals straight to the vault. Each
+operation must be exposed explicitly, and each call checks the current roster
+class: only `phone` may invoke these operations, never `computer`, `sim`, or an
+unknown class. Reclassifying a phone removes this access on its next call after
+the roster cache updates. Calls retain `fed-phone:<fingerprint>`, not
+`callosum-self` (the identity for callosum's own vault calls). Other vault
+operations and all vault tools remain unexposable;
+`share_operations` must not contain vault operations. This exception requires a
+vault version that accepts the phone operations before it is usable.
+
 Callosum uses the absolute directory of its opened store as every route's
 `project_root`, including its own vault and key-read routes. Legacy peer
 `bind_identity.project_root` values are ignored. CLI-created peers write only
