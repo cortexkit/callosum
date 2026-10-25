@@ -637,7 +637,9 @@ count, never act. **Enveloped types:** `registry_snapshot`,
 (Oracle 7 — accepts assert candidate state and are signed in v1),
 `device_joined`, `device_joined_receipt` (asserts backlog delivery
 state — A-C5), `resync_required` (asserts backlog validity — an
-unsigned resync would let a MITM force clients into snapshot churn).
+unsigned resync would let a MITM force clients into snapshot churn),
+`epoch_push` (asserts that the worker verified the CKCRED JWS it
+carries; §6.4.1).
 **Plain types** (no account-state assertion): `hello_challenge`,
 `relay_grant` (integrity: the grant is only usable with the device's
 own PoP; a forged grant fails at the relay), `refusal`, pongs.
