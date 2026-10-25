@@ -29,12 +29,25 @@ struct ReloadSession {
 
 impl ReloadSession {
     async fn start(org_grant: bool) -> Self {
-        let mut harness = Harness::new(&[
+        Self::start_with_module(org_grant, 60_000, None).await
+    }
+
+    async fn start_with_module(
+        org_grant: bool,
+        keepalive_ms: u64,
+        extra_module: Option<fed_core::catalog::LocalModule>,
+    ) -> Self {
+        let features = &[
             FEATURE_EFFECTS_V1,
             fed_core::session::FEATURE_EFFECTS_V2,
             FEATURE_MGMT_V1,
             fed_core::session::FEATURE_SUBSCRIBE_V1,
-        ])
+        ];
+        let mut harness = Harness::new_with_phone_hello(
+            &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1],
+            false,
+            PhoneHello::Params(params("peer", INC_B, features, keepalive_ms)),
+        )
         .await;
         harness
             .store
@@ -57,7 +70,10 @@ impl ReloadSession {
             session.authority_generation =
                 harness.admission.authority_snapshot().authority_generation;
         }
-        dispatch.set_scripted_outcome(DispatchOutcome::Response { body: b"{}".to_vec(), binary: false });
+        dispatch.set_scripted_outcome(DispatchOutcome::Response {
+            body: b"{}".to_vec(),
+            binary: false,
+        });
         let mut watches = sender_local_module(
             "quota".into(),
             vec![],
@@ -67,21 +83,20 @@ impl ReloadSession {
         for op in ["usage.watch", "removed.watch"] {
             watches.operation_delivery.insert(op.into(), "watch".into());
         }
+        let mut modules = vec![
+            sender_local_module(
+                "remote".into(),
+                vec!["mutate".into(), "kept".into(), "added".into()],
+                vec![],
+            ),
+            sender_local_module("gone".into(), vec!["read".into()], vec![]),
+            watches,
+        ];
+        modules.extend(extra_module);
         session
             .shared
             .catalog_tx
-            .send_replace(Some(Ok(Arc::new(sender_local_catalog(
-                7,
-                vec![
-                    sender_local_module(
-                        "remote".into(),
-                        vec!["mutate".into(), "kept".into(), "added".into()],
-                        vec![],
-                    ),
-                    sender_local_module("gone".into(), vec!["read".into()], vec![]),
-                    watches,
-                ],
-            )))));
+            .send_replace(Some(Ok(Arc::new(sender_local_catalog(7, modules)))));
         let routes = ScriptedRoutes::new();
         session.subscriptions = session_subscription_relay_with_routes(
             &session.shared,
@@ -217,6 +232,81 @@ impl ReloadSession {
             .unwrap();
         self.harness.cleanup();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn serial_management_watch_reload_keeps_reading_at_normal_keepalive_cadence() {
+    let mut astrocyte = sender_local_module(
+        "astrocyte".into(),
+        vec![],
+        vec![
+            "usage.cache.steps".into(),
+            "usage.steps.read".into(),
+            "usage.steps.subscribe".into(),
+        ],
+    );
+    astrocyte.management_concurrency = fed_core::catalog::WireConcurrency::Serial;
+    astrocyte
+        .operation_delivery
+        .insert("usage.steps.subscribe".into(), "watch".into());
+    let mut s = ReloadSession::start_with_module(false, 15_000, Some(astrocyte)).await;
+    s.open(1, "usage.watch").await;
+    let mut wide = base_exposure();
+    for operation in [
+        "usage.cache.steps",
+        "usage.steps.read",
+        "usage.steps.subscribe",
+    ] {
+        wide.push(ExposeEntry::Operation {
+            module: "astrocyte".into(),
+            operation: operation.into(),
+        });
+    }
+    s.apply(&wide);
+    let (_, catalog) = catalog_frame(s.harness.next_peer_catalog_frame().await);
+    let advertised = catalog["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["module_id"] == "astrocyte")
+        .expect("new management module must be advertised");
+    assert!(advertised["management"]["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|op| op["name"] == "usage.steps.subscribe" && op["delivery"] == "watch"));
+    let header = serde_json::to_vec(&serde_json::json!({
+        "type": "subscribe", "id": 2, "module": "astrocyte", "op": "usage.steps.subscribe"
+    }))
+    .unwrap();
+    send_peer_wire_frame(&mut s.harness, header, b"{}").await;
+    assert_eq!(
+        next_subscription_frame(&mut s.harness).await.header,
+        FedHeader::SubscriptionRefused {
+            id: 2,
+            code: "fed_not_exposed".into()
+        },
+        "serial management watch must be refused as fed_not_exposed"
+    );
+    for tick in 1..=8 {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        s.confirm().await;
+        if tick % 4 == 0 {
+            s.call(10 + tick, "remote", "kept", None).await;
+            s.assert_confirmed();
+            s.assert_watch_alive(0);
+            if tick == 4 {
+                wide.retain(|entry| !matches!(entry, ExposeEntry::Operation { operation, .. } if operation == "usage.steps.subscribe"));
+                s.apply(&wide);
+            }
+        }
+    }
+    assert_eq!(
+        s.routes.requests().len(),
+        1,
+        "the serial watch must never reach a module route"
+    );
+    s.finish().await;
 }
 
 #[tokio::test]
