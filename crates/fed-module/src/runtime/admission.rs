@@ -529,6 +529,10 @@ impl PeerAdmission {
         let state = self.lock_state();
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
+            device_class: state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class),
             org_grant_exposure: state.org_grant_exposure.clone(),
             static_expose: Arc::clone(&state.static_expose),
             exposure_indeterminate: state.exposure_indeterminate,
@@ -2507,6 +2511,10 @@ impl PeerAdmission {
         let local = self.local_membership.gate();
         let state = self.lock_state();
         let snapshot = DispatchAuthoritySnapshot {
+            device_class: state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class),
             effective_verified: Self::effective_verified_locked(&state),
             org_grant_exposure: state.org_grant_exposure.clone(),
             static_expose: Arc::clone(&state.static_expose),

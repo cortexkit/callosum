@@ -211,8 +211,9 @@ pub struct LocalTool {
 /// without negotiated `subscribe-v1`. An operation's `payload` declaration is
 /// shown only with negotiated `framed-calls-v1`, so every other session gets
 /// the same bytes as before payload declarations existed.
-// Each flag is one negotiated feature of the session; they stay separate
-// arguments so a call site names exactly which features it passes.
+/// `peer_is_computer` comes from the current local roster, not the peer's name
+/// or hello; only that class receives `management.config_schema` for re-export.
+// Feature and roster flags stay separate so call sites name each policy input.
 #[allow(clippy::too_many_arguments)]
 pub fn build_snapshot_with_exposure(
     local: &[LocalModule],
@@ -223,6 +224,7 @@ pub fn build_snapshot_with_exposure(
     peer_mgmt_v1: bool,
     peer_subscribe_v1: bool,
     peer_framed_calls_v1: bool,
+    peer_is_computer: bool,
 ) -> Value {
     let exposed_modules = peer.exposed_modules(verified, static_expose, org_grant_exposure);
     let mut modules = Vec::new();
@@ -300,10 +302,16 @@ pub fn build_snapshot_with_exposure(
                 if operations.is_empty() {
                     None
                 } else {
-                    Some(json!({
+                    let mut management = json!({
                         "operations": operations,
-                        "config_schema": surface.config_schema.clone(),
-                    }))
+                    });
+                    // Only computers re-export the schema into a local manifest.
+                    // Other clients need the operations, not module-authored
+                    // schema numbers that their strict fed JSON parser may reject.
+                    if peer_is_computer {
+                        management["config_schema"] = surface.config_schema.clone();
+                    }
+                    Some(management)
                 }
             })
         } else {
@@ -597,6 +605,7 @@ mod tests {
             peer_mgmt_v1,
             peer_subscribe_v1,
             false,
+            true,
         )
     }
 
@@ -689,6 +698,52 @@ mod tests {
     }
 
     #[test]
+    fn computer_class_gates_only_management_config_schema() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "tool": "stub_echo" }"#,
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+        ]);
+        let mut local = local_catalog();
+        local[0].management.as_mut().unwrap().config_schema =
+            json!({"minimum": 0, "maximum": 9_007_199_254_740_991_u64});
+        local[0].tools[0].schema = json!({"type": "integer", "minimum": -1});
+        let snapshot = |computer| {
+            build_snapshot_with_exposure(
+                &local,
+                &peer,
+                true,
+                &peer.expose,
+                None,
+                true,
+                true,
+                false,
+                computer,
+            )
+        };
+        let computer = snapshot(true);
+        let other = snapshot(false);
+        assert_eq!(
+            computer["modules"][0]["management"]["config_schema"],
+            local[0].management.as_ref().unwrap().config_schema
+        );
+        assert!(other["modules"][0]["management"]
+            .get("config_schema")
+            .is_none());
+        assert_eq!(
+            other["modules"][0]["tools"],
+            computer["modules"][0]["tools"]
+        );
+        assert_eq!(
+            other["modules"][0]["tools"][0]["schema"],
+            local[0].tools[0].schema
+        );
+        assert_eq!(
+            other["modules"][0]["management"]["operations"],
+            computer["modules"][0]["management"]["operations"]
+        );
+    }
+
+    #[test]
     fn dynamic_exposure_filters_each_capability_and_includes_org_only_modules() {
         let peer = peer_with_expose(&[
             r#"{ "module": "stub", "tool": "stub_hidden" }"#,
@@ -718,6 +773,7 @@ mod tests {
             true,
             false,
             false,
+            true,
         );
         let modules = snapshot["modules"].as_array().unwrap();
 
@@ -748,6 +804,7 @@ mod tests {
             true,
             false,
             false,
+            true,
         );
         assert!(empty["modules"].as_array().unwrap().is_empty());
         let peer = peer_with_expose(&[]);
@@ -764,6 +821,7 @@ mod tests {
             true,
             false,
             false,
+            true,
         );
         assert_eq!(snapshot["modules"][0]["tools"][0]["name"], "stub_echo");
     }
@@ -1006,6 +1064,7 @@ mod tests {
                 true,
                 false,
                 framed,
+                true,
             ))
             .unwrap()
         };
@@ -1032,6 +1091,7 @@ mod tests {
             None,
             false,
             false,
+            true,
             true,
         );
         assert_eq!(without_mgmt, json!({"modules": []}));

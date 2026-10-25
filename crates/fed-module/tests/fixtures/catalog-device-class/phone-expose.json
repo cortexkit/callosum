@@ -1,0 +1,334 @@
+[
+  {
+    "module": "prefrontal-core",
+    "operation": "ask.attachment_content"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "ask.get"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "ask.list_pending_for_user"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "ask.persist_answer"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "ask.request_clarification"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "ask.resolve_user_ask"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "athena.get_consult"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "athena.list_consults"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "athena.spec_status"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "attachment.append"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "attachment.begin"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "attachment.commit"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "attachment.status"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "board.state"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.list_for_user"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.post"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.invite"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.read_for_user"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.signal"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "session.attachment_thumbnail"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "session.enqueue_user_message"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "session.transcript_page"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "artifact.get"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "artifact.read"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.ack"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "session.display_read"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "session.attachment_full"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "work.delegations"
+  },
+  {
+    "module": "cingulate",
+    "operation": "consent.list_pending"
+  },
+  {
+    "module": "cingulate",
+    "operation": "consent.get"
+  },
+  {
+    "module": "cingulate",
+    "operation": "consent.answer"
+  },
+  {
+    "module": "entorhinal",
+    "operation": "agent.avatar_read"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "agent.fleet_residence"
+  },
+  {
+    "module": "entorhinal",
+    "operation": "agent.fleet_identity"
+  },
+  {
+    "module": "entorhinal",
+    "operation": "agent.where"
+  },
+  {
+    "module": "entorhinal",
+    "operation": "agent.where_many"
+  },
+  {
+    "module": "cingulate",
+    "operation": "permissions.list_all"
+  },
+  {
+    "module": "cingulate",
+    "operation": "permissions.revoke"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "board.versions"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "operator.file_status"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "operator.file_read"
+  },
+  {
+    "module": "entorhinal",
+    "operation": "agent.fleet_identity_watch"
+  },
+  {
+    "module": "entorhinal",
+    "operation": "agent.where_watch"
+  },
+  {
+    "module": "cingulate",
+    "operation": "consent.watch_pending"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "ask.watch_pending_for_user"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "agent.fleet_residence_watch"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "board.versions_watch"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "session.transcript_watch"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "session.display_watch"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.watch_for_user"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.posts_watch"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "push.sender_keys"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "push.sender_key_ack"
+  },
+  {
+    "module": "entorhinal",
+    "operation": "agent.sessions"
+  },
+  {
+    "module": "thalamus-harness",
+    "operation": "session.transcript_page"
+  },
+  {
+    "module": "thalamus-harness",
+    "operation": "session.transcript_watch"
+  },
+  {
+    "module": "thalamus-harness",
+    "operation": "session.display_read"
+  },
+  {
+    "module": "thalamus-harness",
+    "operation": "session.display_watch"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "agent.details"
+  },
+  {
+    "module": "insula",
+    "operation": "usage.get"
+  },
+  {
+    "module": "insula",
+    "operation": "usage.watch"
+  },
+  {
+    "module": "insula",
+    "operation": "usage.use_saved_reset"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "rooms.remove"
+  },
+  {
+    "module": "basal",
+    "operation": "flow.overview"
+  },
+  {
+    "module": "basal",
+    "operation": "flow.details"
+  },
+  {
+    "module": "basal",
+    "operation": "flow.uninstall"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "artifact.stat"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "artifact.read_range"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.create"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.round"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.get"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.list"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.watch"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.diff"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.set_state"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "review.respond"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "artifact.list"
+  },
+  {
+    "module": "prefrontal-core",
+    "operation": "work.graph"
+  },
+  {
+    "module": "thalamus-harness",
+    "operation": "session.details"
+  },
+  {
+    "module": "thalamus-harness",
+    "operation": "session.enqueue_user_message"
+  },
+  {
+    "module": "astrocyte",
+    "operation": "usage.cache.steps"
+  },
+  {
+    "module": "astrocyte",
+    "operation": "usage.steps.read"
+  },
+  {
+    "module": "astrocyte",
+    "operation": "usage.steps.subscribe"
+  }
+]

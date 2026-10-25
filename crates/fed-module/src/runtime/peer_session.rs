@@ -1394,6 +1394,7 @@ impl PeerSession {
             self.negotiated.peer_supports_mgmt(),
             self.negotiated.peer_supports_subscriptions(),
             self.negotiated.peer_supports_framed_calls(),
+            authority.device_class == Some(DeviceClass::Computer),
         );
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");

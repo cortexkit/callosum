@@ -289,6 +289,7 @@ fn assert_crash(
 
     let expected_served = entries(&crash.served_requests, "served_requests");
     let observation_snapshot = DispatchAuthoritySnapshot {
+        device_class: None,
         effective_verified: true,
         org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
         static_expose: static_expose.to_vec().into(),
@@ -570,6 +571,7 @@ async fn run_vector(vector: &TransitionVector) {
                 &static_expose,
             );
             let request_snapshot = DispatchAuthoritySnapshot {
+                device_class: None,
                 effective_verified: true,
                 org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
                 static_expose: static_expose.to_vec().into(),

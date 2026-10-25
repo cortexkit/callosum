@@ -178,6 +178,7 @@
             confirmed_watermark: None,
             peer_mgmt_v1: false,
             authority_snapshot: DispatchAuthoritySnapshot {
+                device_class: None,
                 effective_verified: true,
                 org_grant_exposure: None,
                 static_expose: peer.expose.clone().into(),

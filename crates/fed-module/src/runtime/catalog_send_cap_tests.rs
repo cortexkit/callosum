@@ -28,6 +28,7 @@ fn snapshot_len(session: &PeerSession, catalog: &LocalCatalog) -> usize {
         session.negotiated.peer_supports_mgmt(),
         session.negotiated.peer_supports_subscriptions(),
         session.negotiated.peer_supports_framed_calls(),
+        authority.device_class == Some(DeviceClass::Computer),
     );
     serde_json::to_vec(&body).unwrap().len()
 }

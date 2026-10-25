@@ -129,6 +129,10 @@ async fn the_catalog_payload_declaration_follows_negotiated_framed_calls() {
         let mut module = sender_local_module("upload".into(), vec![], vec!["chunk".into()]);
         module.operation_payload.insert("chunk".into(), 1_048_576);
         let mut harness = framed_harness(ours, phone).await;
+        // Keep the schema-inclusive byte assertions focused on payload negotiation.
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = Some(DeviceClass::Computer);
+        assert!(harness.admission.publish_roster_entry(entry));
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (session, _events, _dispatch, _link) =
             harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);

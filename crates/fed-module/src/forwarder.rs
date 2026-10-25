@@ -5026,6 +5026,7 @@ mod tests {
 
     fn test_authority_snapshot() -> DispatchAuthoritySnapshot {
         DispatchAuthoritySnapshot {
+            device_class: None,
             effective_verified: true,
             org_grant_exposure: None,
             static_expose: Arc::from([ExposeEntry::Tool {

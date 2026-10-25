@@ -1174,6 +1174,7 @@ pub(crate) struct AuthoritySnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DispatchAuthoritySnapshot {
     pub effective_verified: bool,
+    pub device_class: Option<DeviceClass>,
     pub org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     pub static_expose: Arc<[ExposeEntry]>,
     pub exposure_indeterminate: bool,
@@ -1979,6 +1980,10 @@ mod tests {
     include!("runtime/tests_12_tests.rs");
     include!("runtime/tests_13_tests.rs");
     include!("runtime/tests_14_tests.rs");
+
+    mod catalog_device_class_tests {
+        include!("runtime/catalog_device_class_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2158,6 +2163,7 @@ source_files!(
         "runtime/admission_internals_tests.rs",
         "runtime/call_authority_fence_tests.rs",
         "runtime/call_receipt_deadline_tests.rs",
+        "runtime/catalog_device_class_tests.rs",
         "runtime/catalog_send_cap_tests.rs",
         "runtime/dial_planning_churn_tests.rs",
         "runtime/exposure_conformance.rs",

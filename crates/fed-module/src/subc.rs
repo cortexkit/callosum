@@ -3183,3 +3183,7 @@ mod project_root_tests;
 #[cfg(test)]
 #[path = "subc_role_merge_tests.rs"]
 mod role_merge_tests;
+
+#[cfg(test)]
+#[path = "subc/catalog_device_class_tests.rs"]
+mod catalog_device_class_tests;

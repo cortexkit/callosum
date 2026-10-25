@@ -105,6 +105,10 @@ impl PeerAdmission {
         let share_generation = state.share_generation;
         // Build the captured generations under this same lock, not a later snapshot.
         let snapshot = DispatchAuthoritySnapshot {
+            device_class: state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class),
             effective_verified: true,
             org_grant_exposure: state.org_grant_exposure.clone(),
             static_expose: Arc::clone(&state.static_expose),

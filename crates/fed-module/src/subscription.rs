@@ -2145,6 +2145,7 @@ pub(crate) mod test_support {
         pub(crate) fn verified(static_expose: Vec<fed_core::profile::ExposeEntry>) -> Arc<Self> {
             Arc::new(Self {
                 current: StdMutex::new(DispatchAuthoritySnapshot {
+                    device_class: Some(crate::roster::DeviceClass::Phone),
                     effective_verified: true,
                     org_grant_exposure: None,
                     static_expose: static_expose.into(),
