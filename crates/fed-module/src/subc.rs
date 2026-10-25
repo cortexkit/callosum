@@ -1645,6 +1645,10 @@ impl LocalDispatch for PeerDispatch {
         peer_route_permits_module(module, &(self.identity)())
     }
 
+    fn permits_call(&self, module: &str, surface: CallSurfaceKind, name: &str) -> bool {
+        peer_route_permits_call(module, surface, name, &(self.identity)())
+    }
+
     async fn call(
         &self,
         effect: &fed_core::frame::EffectRef,
@@ -1654,7 +1658,22 @@ impl LocalDispatch for PeerDispatch {
         framed: bool,
     ) -> DispatchOutcome {
         let identity = (self.identity)();
-        if !peer_route_permits_module(module, &identity) {
+        let name = if module == "claustrum" {
+            let canonical = if framed {
+                crate::forwarder::canonicalize_framed_management_body(&body)
+            } else if surface == CallSurfaceKind::Management {
+                crate::forwarder::canonicalize_management_body(&body)
+            } else {
+                crate::forwarder::canonicalize_call_body(&body)
+            };
+            match canonical {
+                Ok(call) => call.name,
+                Err(_) => return DispatchOutcome::NotExposed,
+            }
+        } else {
+            String::new()
+        };
+        if !peer_route_permits_call(module, surface, &name, &identity) {
             return DispatchOutcome::NotExposed;
         }
         let target = match surface {
@@ -1761,10 +1780,132 @@ pub(crate) fn peer_route_permits_module(module: &str, identity: &BindIdentity) -
         || identity.harness.starts_with("fed-computer:")
 }
 
+fn peer_route_permits_call(
+    module: &str,
+    surface: CallSurfaceKind,
+    name: &str,
+    identity: &BindIdentity,
+) -> bool {
+    if module == "claustrum" {
+        if surface != CallSurfaceKind::Management {
+            return false;
+        }
+        if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name) {
+            return identity.harness.starts_with("fed-phone:");
+        }
+    }
+    peer_route_permits_module(module, identity)
+}
+
 #[cfg(test)]
 mod consumed_route_tests {
     use super::*;
     use crate::subscription::{PeerWatchRoutes, WatchRoutes};
+
+    #[tokio::test]
+    async fn phone_vault_framed_calls_use_the_same_operation_and_class_gate() {
+        let inner = ConsumerDispatchShared::disconnected();
+        inner.set_scripted_outcome(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        });
+        for (class, method, allowed) in [
+            ("phone", "secret.deposit", true),
+            ("phone", "secret.read", false),
+            ("sim", "secret.deposit", false),
+            ("computer", "secret.deposit", false),
+            ("unknown", "secret.deposit", false),
+        ] {
+            let dispatch = PeerDispatch::new(
+                Arc::clone(&inner),
+                BindIdentity::new(".", format!("fed-{class}:abc"), "test"),
+            );
+            let body = subc_protocol::framed_body::encode(
+                &serde_json::json!({"method":method,"params":{}}),
+                b"sealed secret",
+            )
+            .unwrap();
+            let outcome = dispatch
+                .call(
+                    &fed_core::frame::EffectRef {
+                        incarnation: "test".into(),
+                        seq: 1,
+                    },
+                    "claustrum",
+                    CallSurfaceKind::Management,
+                    body,
+                    true,
+                )
+                .await;
+            if allowed {
+                assert!(matches!(outcome, DispatchOutcome::Response { .. }));
+            } else {
+                assert!(matches!(outcome, DispatchOutcome::NotExposed));
+            }
+        }
+        assert_eq!(inner.dispatched_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn phone_vault_unlisted_operation_never_reaches_dispatch() {
+        let inner = ConsumerDispatchShared::disconnected();
+        inner.set_scripted_outcome(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        });
+        let dispatch = PeerDispatch::new(
+            Arc::clone(&inner),
+            BindIdentity::new(".", "fed-phone:abc", "test"),
+        );
+        assert!(matches!(
+            dispatch
+                .call(
+                    &fed_core::frame::EffectRef {
+                        incarnation: "test".into(),
+                        seq: 1
+                    },
+                    "claustrum",
+                    CallSurfaceKind::Management,
+                    br#"{"method":"secret.read","params":{}}"#.to_vec(),
+                    false,
+                )
+                .await,
+            DispatchOutcome::NotExposed
+        ));
+        assert_eq!(inner.dispatched_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn phone_vault_tools_never_reach_dispatch_for_any_class() {
+        let inner = ConsumerDispatchShared::disconnected();
+        inner.set_scripted_outcome(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        });
+        for class in ["phone", "computer", "sim", "unknown"] {
+            let dispatch = PeerDispatch::new(
+                Arc::clone(&inner),
+                BindIdentity::new(".", format!("fed-{class}:abc"), "test"),
+            );
+            assert!(!dispatch.permits_call("claustrum", CallSurfaceKind::Tool, "secret.deposit"));
+            assert!(matches!(
+                dispatch
+                    .call(
+                        &fed_core::frame::EffectRef {
+                            incarnation: "test".into(),
+                            seq: 1
+                        },
+                        "claustrum",
+                        CallSurfaceKind::Tool,
+                        br#"{"name":"secret.deposit","arguments":{}}"#.to_vec(),
+                        false,
+                    )
+                    .await,
+                DispatchOutcome::NotExposed
+            ));
+        }
+        assert_eq!(inner.dispatched_calls(), 0);
+    }
 
     #[tokio::test]
     async fn consumed_routes_require_computer_harness_before_any_module_send() {
@@ -1796,7 +1937,7 @@ mod consumed_route_tests {
                         },
                         "claustrum",
                         CallSurfaceKind::Management,
-                        vec![],
+                        br#"{"method":"secret.unlisted","params":{}}"#.to_vec(),
                         false
                     )
                     .await,
@@ -1820,7 +1961,7 @@ mod consumed_route_tests {
                     },
                     "claustrum",
                     CallSurfaceKind::Management,
-                    vec![],
+                    br#"{"method":"secret.unlisted","params":{}}"#.to_vec(),
                     false
                 )
                 .await,

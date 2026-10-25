@@ -1985,6 +1985,10 @@ mod tests {
         include!("runtime/catalog_device_class_tests.rs");
     }
 
+    mod phone_vault_tests {
+        include!("runtime/phone_vault_tests.rs");
+    }
+
     mod catalog_drop_tests {
         include!("runtime/catalog_drop_tests.rs");
     }
@@ -2196,6 +2200,7 @@ source_files!(
         "runtime/registry_batching_tests.rs",
         "runtime/registry_snapshot_tests.rs",
         "runtime/relay_manager_progress_tests.rs",
+        "runtime/phone_vault_tests.rs",
         "runtime/roster_notification_tests.rs",
         "runtime/roster_retry_coalescing_tests.rs",
         "runtime/runtime_cleanup_5k_tests.rs",

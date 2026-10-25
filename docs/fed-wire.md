@@ -539,6 +539,21 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 
 **Management calls get the same discipline (r4).** For `surface:"management"`: strict-JSON parse of the body into the management contract — `method` (string, operation identifier rules incl. dots), `params` (object), flatten-map for unknown fields; parse failure → `fed_bad_call`. The step-1 refusals apply unchanged: a top-level `preset` (the management contract has none today; refusing it on both surfaces keeps a later contract version from opening the same hole) and any number that would not survive re-serialization exactly → `fed_bad_call`. Exposure check runs against the parsed `method` on the OPERATION axis of the profile allowlist (a string exposed as a tool name never admits a management method, and vice versa — the axes are disjoint by construction). Allowed → re-serialize and forward on a `RouteTarget::ManagementSurface` loopback route. The check-vs-use guarantee is identical to tools: checked object and executed object are the same value by construction.
 
+**Consumed services and the phone vault exception.** Modules callosum consumes
+are not exposable, except for these seven `claustrum` management operations:
+`secret.phone_keys_register`, `secret.deposit_keys`, `secret.deposit`,
+`secret.approve`, `secret.list`, `secret.delete`, and `secret.revoke_grant`.
+Phones deposit sealed secrets and post signed approvals straight to the vault.
+Each operation must still appear in the peer's effective exposure, and each call
+checks the current roster cache through its `fed-phone:<fingerprint>` identity;
+the forwarded harness is never `callosum-self`, the identity reserved for
+callosum's own vault calls. Computer, simulator, and unknown
+classes are refused for these operations, including after a phone is reclassed.
+Other vault operations and all vault tools remain unexposable with the existing
+profile-load refusal. The exception does not admit watches or share sessions:
+vault entries in `share_operations` are rejected at profile load. Existing
+computer-class module-route permission is unchanged and is not exposure authority.
+
 **Framed management calls get the same discipline (r6.9).** For a `call` with `framed: true` the serving side, before any admission state exists, checks in this order:
 1. **Surface.** A framed call off the management surface (`surface:"tool"`) → `fed_payload_not_accepted`, before the body is read. Subscriptions and share calls cannot be framed at all: their headers are closed (§5.1), so a `framed` member there is a header-schema violation.
 2. **Framing.** Splits the body into head and payload per §8.1. A body shorter than 4 bytes, `head_len` of 0 or over 65 536, a `head_len` longer than the rest of the body, a head that is not JSON, or a head that is not an object → `fed_bad_call`, nothing forwarded.

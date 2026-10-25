@@ -368,6 +368,10 @@ pub trait LocalDispatch: Send + Sync + 'static {
     fn permits_module(&self, module: &str) -> bool {
         !fed_core::profile::CONSUMED_SERVICES.contains(&module)
     }
+    /// Recheck operation-level route authority using the current peer identity.
+    fn permits_call(&self, module: &str, _surface: CallSurfaceKind, _name: &str) -> bool {
+        self.permits_module(module)
+    }
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
     /// the forwarder drops it when it abandons the dispatch -- a pure call on
@@ -1654,11 +1658,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .canonicalize(&call.body)
                 .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
         };
-        if !self.dispatch.permits_module(&call.module) {
+        if !self
+            .dispatch
+            .permits_call(&call.module, surface_kind, &canonical.name)
+        {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 "fed_not_exposed",
-                "consumed services require a computer peer route",
+                "operation is not exposed to this peer",
             ));
         }
         if !peer.configured_module(
@@ -3992,7 +3999,7 @@ pub fn canonicalize_call_body(body: &[u8]) -> Result<CanonicalCall, String> {
     })
 }
 
-fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
+pub(crate) fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
     let (method, _, bytes) = checked_management_document(body)?;
     Ok(CanonicalCall {
         name: method,
@@ -4035,7 +4042,7 @@ fn checked_management_document(
 ///
 /// The codec's own JSON parse accepts duplicate keys, so the head's raw bytes
 /// are parsed again under the strict rules rather than trusting its value.
-fn canonicalize_framed_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
+pub(crate) fn canonicalize_framed_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
     use subc_protocol::framed_body;
 
     let (_, payload) = framed_body::decode(body).map_err(|e| format!("framed body: {e}"))?;

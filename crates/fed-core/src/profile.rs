@@ -54,11 +54,34 @@ pub const DEFAULT_AUDIT_MAX_ROWS: u64 = 500_000;
 pub const DEFAULT_MDNS_ADVERTISE: bool = true;
 pub const DEFAULT_WAN_PORT_MAPPING: bool = true;
 
-/// Modules whose services callosum consumes must never be exposed to peers.
+/// Consumed modules are not exposed except for the phone vault operations below.
 pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
+
+/// Phones deposit sealed secrets and post signed approvals straight to the vault.
+pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
+    "secret.phone_keys_register",
+    "secret.deposit_keys",
+    "secret.deposit",
+    "secret.approve",
+    "secret.list",
+    "secret.delete",
+    "secret.revoke_grant",
+];
 
 fn exposable_module(module: &str) -> bool {
     !CONSUMED_SERVICES.contains(&module)
+}
+
+fn exposable_operation(module: &str, operation: &str) -> bool {
+    exposable_module(module)
+        || (module == "claustrum" && PHONE_VAULT_OPERATIONS.contains(&operation))
+}
+
+fn exposable_entry(entry: &ExposeEntry) -> bool {
+    match entry {
+        ExposeEntry::Tool { module, .. } => exposable_module(module),
+        ExposeEntry::Operation { module, operation } => exposable_operation(module, operation),
+    }
 }
 
 fn default_mdns_advertise() -> bool {
@@ -246,7 +269,7 @@ impl Peer {
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
         verified
-            && exposable_module(module)
+            && exposable_operation(module, operation)
             && effective_expose(org_grant_exposure, static_expose)
                 .iter()
                 .any(|entry| {
@@ -271,10 +294,9 @@ impl Peer {
         static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
-        exposable_module(module)
-            && effective_expose(org_grant_exposure, static_expose)
-                .iter()
-                .any(|entry| entry.module() == module)
+        effective_expose(org_grant_exposure, static_expose)
+            .iter()
+            .any(|entry| entry.module() == module && exposable_entry(entry))
     }
 
     /// Modules with at least one active exposed entry on either axis, derived
@@ -291,8 +313,8 @@ impl Peer {
         }
         effective_expose(org_grant_exposure, static_expose)
             .iter()
+            .filter(|entry| exposable_entry(entry))
             .map(ExposeEntry::module)
-            .filter(|module| exposable_module(module))
             .collect()
     }
 }
@@ -582,7 +604,7 @@ enum ExposeEntryFault {
 
 /// Validate one decoded exposure entry and append it to `out`.
 ///
-/// Checks, in order: the module is not a consumed service, exactly one of
+/// Checks, in order: the consumed-service policy permits the entry, exactly one of
 /// `tool` / `operation` is set, the names follow the identifier rules for
 /// their axis, and the entry is not already in `out`.
 ///
@@ -596,7 +618,12 @@ fn push_expose_entry(
     tool: Option<String>,
     operation: Option<String>,
 ) -> Result<(), ExposeEntryFault> {
-    if !exposable_module(&module) {
+    if !exposable_module(&module)
+        && !(tool.is_none()
+            && operation
+                .as_deref()
+                .is_some_and(|op| exposable_operation(&module, op)))
+    {
         return Err(ExposeEntryFault::ConsumedService { module });
     }
     let entry = match (tool, operation) {
@@ -883,6 +910,9 @@ fn parse_share_operations(value: Option<&serde_json::Value>) -> Result<Vec<Expos
         let operation = object["operation"]
             .as_str()
             .ok_or("share operation must be a string")?;
+        if CONSUMED_SERVICES.contains(&module) {
+            return Err("invalid or duplicate share operation".into());
+        }
         push_expose_entry(&mut result, module.into(), None, Some(operation.into()))
             .map_err(|_| "invalid or duplicate share operation".to_string())?;
     }
@@ -1660,6 +1690,68 @@ impl Error for ProfileError {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phone_vault_operations_are_exactly_the_seven_management_names() {
+        assert_eq!(
+            PHONE_VAULT_OPERATIONS,
+            &[
+                "secret.phone_keys_register",
+                "secret.deposit_keys",
+                "secret.deposit",
+                "secret.approve",
+                "secret.list",
+                "secret.delete",
+                "secret.revoke_grant",
+            ]
+        );
+    }
+
+    #[test]
+    fn phone_vault_profile_allows_only_the_seven_operations() {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        for operation in PHONE_VAULT_OPERATIONS {
+            doc["expose_profiles"]["phone"]["expose"] =
+                serde_json::json!([{"module":"claustrum", "operation":operation}]);
+            let profile = Profile::parse(&doc.to_string(), own_key()).unwrap();
+            let peer = &profile.peers[0];
+            assert!(peer.exposes_operation("claustrum", operation, true, &peer.expose, None));
+            assert!(peer
+                .exposed_modules(true, &peer.expose, None)
+                .contains("claustrum"));
+        }
+        for entry in [
+            serde_json::json!({"module":"claustrum", "operation":"secret.read"}),
+            serde_json::json!({"module":"claustrum", "tool":"secret.deposit"}),
+        ] {
+            doc["expose_profiles"]["phone"]["expose"] = serde_json::json!([entry]);
+            assert!(matches!(
+                Profile::parse(&doc.to_string(), own_key()),
+                Err(ProfileError::ExposeProfile {
+                    kind: ExposeProfileErrorKind::ConsumedService { .. },
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn phone_vault_operations_cannot_be_shared() {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        for operation in PHONE_VAULT_OPERATIONS {
+            doc["expose_profiles"]["phone"]["share_operations"] =
+                serde_json::json!([{"module":"claustrum", "operation":operation}]);
+            let error = Profile::parse(&doc.to_string(), own_key()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid or duplicate share operation"),
+                "{error}"
+            );
+        }
+    }
+
     use super::*;
     use crate::identity::DeviceKeypair;
 
