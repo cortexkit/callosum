@@ -50,7 +50,7 @@ fn opener_waiter(
 #[test]
 fn seq_less_frame_before_the_barrier_leaves_sequencing_on() {
     let mut state = SessionState::new();
-    // An epoch_push carries no server_seq. It is processed, but it must not
+    // A signed payload without server_seq is processed, but it must not
     // switch gap and duplicate detection off for the rest of the session.
     assert_eq!(
         state.observe_server_frame(None, false, b"epoch-push"),

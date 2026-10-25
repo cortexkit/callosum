@@ -458,10 +458,9 @@ update grants no admission or trust authority.
 
    | frame kind | participates |
    | --- | --- |
-   | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`) | YES |
+   | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`, `epoch_push`) | YES |
    | `relay_grant` (plain, unsigned) | YES |
    | `refusal` (plain, unsigned) | YES |
-   | `epoch_push` | NO — see below |
    | `hello_challenge`, `relay_challenge`, `relay_ready` | NO (connection-scoped handshake frames) |
    | `pong` (the DO's WebSocket-layer auto-response to a text `ping`, sent outside the dispatcher at any time, even before the barrier) | NO |
 
@@ -469,10 +468,9 @@ update grants no admission or trust authority.
    and `refusal` are both unsigned and both allocate from the dispatch
    queue (`sendRefusal` enqueues an intent exactly as a grant does).
 
-   `epoch_push` is the sole dispatched kind that carries NO `server_seq`
-   — its payload is `{type, jws}` and nothing else (§6.4.1). A client that
-   reads the cursor at the envelope level rather than per payload kind
-   will fail on it.
+   `server_seq` sits inside each signed payload, not on the envelope, and
+   the worker sets it on every dispatched payload, `epoch_push` included
+   (§6.4.1). A client reads the cursor from the payload.
 
    A client that skips the cursor for a participating kind leaves
    `expected_next` un-advanced, so the NEXT frame reads as a gap and
@@ -561,8 +559,7 @@ update grants no admission or trust authority.
     `expected_next = snapshot.server_seq + 1`. A server_seq-carrying
     frame that arrives before the barrier breaks this rule: the client
     does not act on it, closes, and reconnects for a fresh barrier.
-    `epoch_push`, being outside the server_seq domain, neither seeds nor
-    advances the cursor wherever it arrives. The snapshot embedded in
+    The snapshot embedded in
     the enrollment HTTP response is CURSOR-INERT: it carries account
     state but is outside the server_seq domain (its server_seq field,
     if present, MUST be ignored for cursor purposes; only a control-WS
@@ -953,14 +950,15 @@ against the ≥5 s budget and the WAN RTT that dominates dialing), so the
 ### 6.4.1 `epoch_push` payload (normative)
 
 ```json
-{ "type": "epoch_push", "jws": "<compact CKCRED JWS>" }
+{ "type": "epoch_push", "jws": "<compact CKCRED JWS>", "server_seq": "<n>" }
 ```
 
-`jws` is the ONLY field. Unlike `registry_snapshot`, `registry_delta`,
-`tombstone`, `connect_offer`, `connect_accepted`, and `device_joined`,
-an `epoch_push` carries NO `server_seq` — a client that reads the
-sequence cursor at the envelope level will fail on it. Cursor advance is
-per-payload-kind.
+The payload is account-signed like every other enveloped type. The
+worker stores the backlog row as `{type, jws}` and sets `server_seq`
+when it dispatches the row, so a delivered `epoch_push` always carries
+the sequence it consumed, and the client advances its cursor as for any
+other signed payload. Earlier text here said `epoch_push` carried no
+`server_seq`; the deployed worker has always set it.
 
 The CKCRED JWS is carried verbatim and the worker verifies it against
 the account JWKS before fan-out, so a device MUST NOT attempt signature
