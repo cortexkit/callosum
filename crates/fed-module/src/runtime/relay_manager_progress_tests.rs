@@ -770,6 +770,7 @@ mod relay_manager_progress {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accepted_hello_does_not_block_outbound_activation() {
         let (fixture, mut manager) = idle_fixture();
+        let preparation_count = Arc::clone(&manager.test_preparation_count);
         let mut stalled = unanswered_hello(&fixture, false).await;
         let (stream, noise, _) = manager.runtime.accepted_rx.recv().await.unwrap();
         manager.start_preparation(RawConnection {
@@ -780,6 +781,7 @@ mod relay_manager_progress {
             carrier: CarrierKind::Tcp,
             remote_endpoint: RemoteEndpoint::Unknown,
         });
+        assert_eq!(preparation_count.load(Ordering::SeqCst), 1);
         assert!(matches!(
             stalled.frame().await.header,
             FedHeader::Hello { .. }
@@ -794,6 +796,13 @@ mod relay_manager_progress {
             .await
             .expect("pending accepted hello suppressed outbound dialing")
             .unwrap();
+        // The ten-second hello deadline can remove the accepted preparation.
+        // Eventual dialing after that deadline is not concurrent progress.
+        assert_eq!(
+            preparation_count.load(Ordering::SeqCst),
+            1,
+            "pending accepted hello suppressed outbound dialing: preparation cleared before accept"
+        );
         let mut noise = respond(
             &mut stream,
             &fixture.peer_key,

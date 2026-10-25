@@ -1553,6 +1553,8 @@ struct ConnectionManager {
     preparations: tokio::task::JoinSet<Option<PreparedSession>>,
     outbound_preparations: HashSet<tokio::task::Id>,
     #[cfg(test)]
+    test_preparation_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
     before_hello: Arc<StdMutex<Option<TestStageWait>>>,
     #[cfg(test)]
     before_recovery: StdMutex<Option<TestStageWait>>,

@@ -373,12 +373,18 @@ impl ConnectionManager {
         if is_outbound {
             self.outbound_preparations.insert(task.id());
         }
+        #[cfg(test)]
+        self.test_preparation_count
+            .store(self.preparations.len(), Ordering::SeqCst);
     }
 
     pub(super) fn finish_preparation(
         &mut self,
         joined: PreparationResult,
     ) -> Option<PreparedSession> {
+        #[cfg(test)]
+        self.test_preparation_count
+            .store(self.preparations.len(), Ordering::SeqCst);
         let id = match &joined {
             Ok((id, _)) => *id,
             Err(error) => error.id(),
@@ -402,7 +408,16 @@ impl ConnectionManager {
     pub(super) async fn cancel_preparations(&mut self) {
         // Abort and drain also discard completed results. A removed or
         // partitioned peer must not inherit a hello from its previous lifetime.
+        #[cfg(not(test))]
         self.preparations.shutdown().await;
+        #[cfg(test)]
+        {
+            self.preparations.abort_all();
+            while self.preparations.join_next().await.is_some() {
+                self.test_preparation_count
+                    .store(self.preparations.len(), Ordering::SeqCst);
+            }
+        }
         self.outbound_preparations.clear();
     }
 
@@ -555,6 +570,8 @@ impl ConnectionManager {
             relay_refusal_logged: false,
             preparations: tokio::task::JoinSet::new(),
             outbound_preparations: HashSet::new(),
+            #[cfg(test)]
+            test_preparation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             before_hello: Arc::new(StdMutex::new(None)),
             #[cfg(test)]

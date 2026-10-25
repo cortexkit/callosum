@@ -39,6 +39,7 @@ const SEAMS: &[&str] = &[
     "ScriptedCatalogResult",
     "DispatchTestHooks",
     "CK_CALLOSUM_TEST_",
+    "test_preparation_count",
     "allow(dead_code)",
 ];
 
