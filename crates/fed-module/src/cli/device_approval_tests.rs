@@ -639,6 +639,57 @@ fn approve_and_cancel_send_verified_a_proofs() {
     }
 }
 
+/// A pending card that replaces another rendezvous device. Its predecessor is the
+/// closed three-member object, and the A proof retires exactly that id.
+fn replacement(v: &mut EnrollmentView) {
+    v.predecessor = Some(PredecessorView {
+        device_id: "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f".into(),
+        approval_generation: "3".into(),
+        approval_fingerprint: "1967a299914b432a3ae59d1b7184cf63ce149f20de4cdc9a7de619065a155d84"
+            .into(),
+    });
+}
+
+fn replacement_a_challenge(v: &EnrollmentView, actor: &DeviceKeypair, action: &str) -> ActionChallenge {
+    let mut c = a_challenge(v, actor, action);
+    let tag = if action == "approve" {
+        "approval"
+    } else {
+        "cancel"
+    };
+    let p = v.predecessor.as_ref().unwrap();
+    c.predecessor = v.predecessor.clone();
+    c.transcript = format!(
+        "ck-device-{tag}-v1|account.cortexkit.io|{}|0|{}|{}|{}|{}|{}|{}|{}|{}|rendezvous|{}|1|-|{CHALLENGE}|{NONCE}|2000000000000",
+        v.account, v.roster, v.enrollment_id, v.state_version, v.device_id, v.fingerprint,
+        p.device_id, p.approval_generation, p.approval_fingerprint, c.approver_device_id
+    );
+    c
+}
+
+#[test]
+fn replacement_card_shows_the_predecessor_and_signs_a_proof_for_it() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let mut v = view(&target, "pending");
+    replacement(&mut v);
+    let c = replacement_a_challenge(&v, &actor, "approve");
+    assert_eq!(c.build(&v, "approve", &actor.public().to_hex()).unwrap().as_str(), c.transcript);
+    let decided = view(&target, "active");
+    let server = Server::new(vec![Step::post(&format!("/v1/device/approvals/{ID}/challenge"), &c).bearer(Some("device-secret")), Step::post(&format!("/v1/device/approvals/{ID}/approve"), json!({"enrollment":decided})).bearer(Some("device-secret")).check(signature_check(&actor, &c.transcript, "signature"))]);
+    let http = Http::new(&server.url).unwrap();
+    let code = v.validate().unwrap();
+    let result = enrollment_action(&http, "device-secret", &actor, &v, "approve", Cursor::new(format!("{code}\n"))).unwrap();
+    assert_eq!(result.state, "active");
+    assert_eq!(server.finish(), 2);
+
+    // A challenge that retires a different predecessor than the card shows is
+    // refused before anything is signed or sent.
+    let mut other = c.clone();
+    other.predecessor.as_mut().unwrap().approval_generation = "4".into();
+    assert!(other.build(&v, "approve", &actor.public().to_hex()).is_err());
+}
+
 #[test]
 fn mistyped_code_refuses_without_any_http_request() {
     let actor = DeviceKeypair::generate().unwrap();
