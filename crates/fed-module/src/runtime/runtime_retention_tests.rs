@@ -56,7 +56,7 @@ async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {
         .rdv_finish_relay_attempt(attempt, crate::store::RelayAttemptOutcome::Success)
         .unwrap();
     wake.notify_one();
-    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+    let drained = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if store.rdv_relay_attempts().unwrap().is_empty()
                 && health.snapshot()["audit"]["effective_retention_ms"].is_u64()

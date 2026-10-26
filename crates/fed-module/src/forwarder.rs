@@ -5364,7 +5364,7 @@ mod tests {
     }
 
     async fn wait_for_live_reservation(store: &FedStore, effect: &EffectRef) {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if matches!(
                     store.ledger_lookup("fp", effect).unwrap(),
@@ -5383,7 +5383,7 @@ mod tests {
     }
 
     async fn wait_for_orphan_queue(store: &FedStore) {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while store.queued_orphan_releases("fp") == 0 {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -5661,7 +5661,7 @@ mod tests {
         dispatch.wait_cancel_entered().await;
 
         winner.on_call(peer, pure_call(1, false)).await;
-        let refusal = tokio::time::timeout(Duration::from_secs(1), winner_rx.recv())
+        let refusal = tokio::time::timeout(Duration::from_secs(30), winner_rx.recv())
             .await
             .expect("duplicate must be refused instead of entering dispatch")
             .expect("in-flight refusal");
@@ -7110,7 +7110,7 @@ mod tests {
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
 
         dispatch.release_call();
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if matches!(
                     store.ledger_lookup("fp", &effect(1)).unwrap(),

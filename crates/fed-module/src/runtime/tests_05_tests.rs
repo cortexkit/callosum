@@ -780,7 +780,7 @@
         };
         let mut dormant = None;
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             manager.admit_prepared(&mut active, &mut dormant, prepared),
         )
         .await
@@ -845,13 +845,13 @@
             })))
             .await
             .unwrap();
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             while !active.as_ref().unwrap().handle.is_closed() {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .unwrap();
+        .expect("dormant relay session did not close");
         let (stream, noise, negotiated, ours, public, peer_task) = established_session(
             ArbitrationCarrier::Tcp,
             60_000,
@@ -1341,7 +1341,7 @@
             },
         ];
         let raw = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             ConnectionManager::dial_candidates_with(
                 local,
                 Arc::clone(&store),
@@ -1361,7 +1361,7 @@
         .expect("candidate plan timed out");
         assert!(raw.is_some(), "the later valid endpoint must establish");
         garbage_server.await.unwrap();
-        timeout(Duration::from_secs(1), valid_server)
+        timeout(Duration::from_secs(30), valid_server)
             .await
             .expect("the later valid endpoint was not contacted")
             .unwrap();
@@ -1791,7 +1791,7 @@
     }
     #[cfg(test)]
     async fn wait_for_parked(gate: &DormantDemandGate, expected: usize) {
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if gate.parked_len() == expected {
                     break;

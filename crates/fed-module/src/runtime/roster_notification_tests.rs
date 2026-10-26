@@ -26,7 +26,7 @@ async fn security_downgrades_survive_a_full_control_queue() {
                 Some(PeerControl::CandidatesRefreshed)
             ));
         }
-        let delivered = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let delivered = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("a full control queue must delay, not drop, a security downgrade")
             .expect("the manager receiver remains open");

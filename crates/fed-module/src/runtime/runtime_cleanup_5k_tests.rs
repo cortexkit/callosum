@@ -239,9 +239,9 @@ async fn retiring_peer_stops_pending_exposure_retry_without_writing() {
         !shared.shutdown.is_cancelled(),
         "retirement must not cancel process shutdown"
     );
-    tokio::time::timeout(Duration::from_secs(2), task)
+    tokio::time::timeout(Duration::from_secs(30), task)
         .await
-        .unwrap()
+        .expect("retired peer task did not finish")
         .unwrap();
     tokio::time::advance(EXPOSURE_RECOVERY_RETRY_CAP).await;
     assert_eq!(

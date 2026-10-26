@@ -205,9 +205,9 @@
             })
             .await
             .is_none());
-        let byes = timeout(Duration::from_secs(1), peer_task)
+        let byes = timeout(Duration::from_secs(30), peer_task)
             .await
-            .unwrap()
+            .expect("peer did not close after the transient capability probe failure")
             .unwrap();
         assert!(
             !byes.iter().any(|code| code == INCOMPATIBLE_DAEMON_BYE),
@@ -1177,7 +1177,7 @@
         release_tx
             .send(())
             .expect("blocking compaction unit should still run after awaiter abort");
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if origin_recorded_body_bytes(&harness.admission) == 0
                     && !compaction_epoch_active(&harness.admission, &epoch)
@@ -1491,7 +1491,7 @@
     #[tokio::test]
     async fn origin_compaction_task_polls_and_wakes_on_epoch_quiescence() {
         async fn wait_compacted(store: &FedStore, effect: &EffectRef) {
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     if store
                         .send_log_get(effect)

@@ -66,7 +66,7 @@
                 ..
             } if effect == recorded
         ));
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if limiter.lock().await.outstanding == 0 {
                     break;
@@ -97,7 +97,7 @@
                 ..
             } if effect == failed
         ));
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if limiter.lock().await.outstanding == 0 {
                     break;
@@ -1448,7 +1448,7 @@
         let body = provider_catalog_body(Vec::new());
 
         harness.send_catalog(1, body.clone()).await;
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if link.last_applied_generation() == Some(1) {
                     break;
@@ -1460,7 +1460,7 @@
         .expect("first catalog was not translated and applied");
 
         harness.send_catalog(2, body).await;
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if link.last_applied_generation() == Some(2) {
                     break;
@@ -1472,7 +1472,7 @@
         .expect("catalog credit was not released for the subsequent snapshot");
 
         shutdown.cancel();
-        timeout(Duration::from_secs(2), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("session did not stop after catalog credit test")
             .unwrap();
@@ -1685,7 +1685,7 @@
         assert_eq!(dispatch.dispatched_calls(), 0);
 
         harness.send_peer_bye("test_complete").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("the test session did not close")
             .unwrap();

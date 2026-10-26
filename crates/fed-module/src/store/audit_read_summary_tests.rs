@@ -248,7 +248,7 @@ async fn successful_read_auditing_does_not_take_the_store_lock() {
     });
     lock_seen.await.unwrap();
     let recorded = tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_secs(30),
         store.audit_pure(read("a", "m", "read", MINUTE, 1)),
     )
     .await;

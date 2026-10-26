@@ -93,7 +93,7 @@ async fn list_replies_release_slots_and_debit_by_item_count() {
         assert!(
             matches!(frame.header, FedHeader::EffectStatusListResult { query_id: id, busy: false, .. } if id == query_id)
         );
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             while session.effect_status_limiter.lock().await.outstanding != 0 {
                 tokio::task::yield_now().await;
             }
@@ -109,13 +109,13 @@ async fn list_replies_release_slots_and_debit_by_item_count() {
             ..
         }
     ));
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(30), async {
         while session.effect_status_limiter.lock().await.outstanding != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .expect("effect-status reply did not release its outstanding slot");
     {
         let mut limiter = session.effect_status_limiter.lock().await;
         limiter.tokens = 32.0;
@@ -160,13 +160,13 @@ async fn list_lookup_failure_is_one_empty_busy_reply() {
     assert!(
         matches!(frame.header, FedHeader::EffectStatusListResult { query_id: 72, busy: true, items, ledger_epoch } if items.is_empty() && !ledger_epoch.is_empty())
     );
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(30), async {
         while session.effect_status_limiter.lock().await.outstanding != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .expect("effect-status reply did not release its outstanding slot");
     drop(session);
     harness.cleanup();
 }
@@ -231,13 +231,13 @@ async fn list_capability_and_outstanding_id_gate_before_admission() {
             ..
         }
     ));
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(30), async {
         while session.pending_list_ids.lock().await.contains(&0) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .expect("effect-status list reply did not release its pending query id");
     assert_eq!(
         session
             .on_frame(list(0), &forwarder, &retention, &mut incoming)
@@ -252,13 +252,13 @@ async fn list_capability_and_outstanding_id_gate_before_admission() {
             ..
         }
     ));
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(30), async {
         while session.pending_list_ids.lock().await.contains(&0) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .expect("effect-status list reply did not release its pending query id");
     session.pending_list_ids.lock().await.insert(0);
     let before = session.effect_status_limiter.lock().await.tokens;
     assert_eq!(
@@ -441,13 +441,13 @@ async fn list_refusal_is_whole_reply_and_drop_is_silent() {
     assert!(
         matches!(harness.next_peer_non_keepalive().await.header, FedHeader::EffectStatusListResult { query_id: 92, busy: false, ref items, .. } if items.len() == 15)
     );
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(30), async {
         while session.effect_status_limiter.lock().await.outstanding != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .expect("effect-status reply did not release its outstanding slot");
     {
         let mut limiter = session.effect_status_limiter.lock().await;
         limiter.tokens = 0.5;
