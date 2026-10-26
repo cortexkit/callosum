@@ -871,7 +871,8 @@ mod tests {
         machine.fingerprint = fingerprint_code("machine", &machine.device_id, ACTOR_ED, None)
             .unwrap()
             .0;
-        assert!(machine.validate().is_ok());
+        let machine_err = machine.validate();
+        assert!(machine_err.is_ok(), "MC {:?}", machine_err);
         machine.predecessor = Some(PredecessorView {
             device_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
             approval_generation: "1".into(),
