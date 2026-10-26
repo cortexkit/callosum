@@ -805,11 +805,15 @@ mod tests {
         let mut challenge = challenge_for(&view);
         // The served transcript is the builder's output: the signer compares the
         // transcript it rebuilds from the challenge alone against these bytes.
-        challenge.transcript = challenge
-            .build(&view, "approve", X_ACTOR)
-            .unwrap()
-            .as_str()
-            .to_owned();
+        // What a server sends is the builder's own bytes, so seed the served
+        // transcript through a copy of the challenge.
+        let seeded = challenge.clone();
+        challenge.transcript = {
+            let mut probe = seeded;
+            let bytes_out = probe.build(&view, "approve", X_ACTOR);
+            probe.transcript = bytes_out.unwrap().as_str().to_owned();
+            probe.transcript
+        };
         let fields: Vec<&str> = challenge.transcript.split('|').collect();
         assert_eq!(
             fields[9..12],
