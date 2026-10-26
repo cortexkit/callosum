@@ -43,11 +43,11 @@
         "expires_at_ms": "1900000000123",
         "lifecycle_generation": "0",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "predecessor_approval_fingerprint_or_dash": "-",
         "predecessor_approval_generation_or_dash": "-",
         "predecessor_device_id_or_dash": "-",
-        "predecessor_fingerprint_or_dash": "-",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "approve-addition",
@@ -72,18 +72,18 @@
         "expires_at_ms": "1900000000123",
         "lifecycle_generation": "0",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "predecessor_approval_fingerprint_or_dash": "1967a299914b432a3ae59d1b7184cf63ce149f20de4cdc9a7de619065a155d84",
         "predecessor_approval_generation_or_dash": "3",
         "predecessor_device_id_or_dash": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
-        "predecessor_fingerprint_or_dash": "abababababababababababababababababababababababababababababababab",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "approve-replacement",
       "public_key_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-      "sha256_hex": "94d8162e2885c4544ee497f932c1cf08b5d4697200a27f1a8348a74f904bfd72",
-      "signature_hex": "537d9281d9c39d80ff8dc0263ca27ce4e8d24fea1448bb3231093f945dbec044bfeef2b6e407b842efe50ddcb638e7e70722dd11a2e759c89268e791d3f53009",
-      "transcript": "ck-device-approval-v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|rendezvous|01ARZ3NDEKTSV4RRFFQ69G5FAW|2|8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a|8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|3|abababababababababababababababababababababababababababababababab|rendezvous|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|4|-|01ARZ3NDEKTSV4RRFFQ69G5FAX|-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s|1900000000123",
+      "sha256_hex": "b24c5e908ca732806b760d4e322d35864b9ab81713383b852b6a701f1ea60a39",
+      "signature_hex": "6a99b50c00454bac20ec7357a531a36f8ed3278fcd3c9273afe33d6c44b4f85d8e287492c64421bf3dccd99049141c01dab1705553d2840031154afebbf63106",
+      "transcript": "ck-device-approval-v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|rendezvous|01ARZ3NDEKTSV4RRFFQ69G5FAW|2|8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a|8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|3|1967a299914b432a3ae59d1b7184cf63ce149f20de4cdc9a7de619065a155d84|rendezvous|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|4|-|01ARZ3NDEKTSV4RRFFQ69G5FAX|-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s|1900000000123",
       "verify": true
     },
     {
@@ -101,11 +101,11 @@
         "expires_at_ms": "1900000000123",
         "lifecycle_generation": "0",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "predecessor_approval_fingerprint_or_dash": "-",
         "predecessor_approval_generation_or_dash": "-",
         "predecessor_device_id_or_dash": "-",
-        "predecessor_fingerprint_or_dash": "-",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "cancel-addition",
@@ -130,18 +130,18 @@
         "expires_at_ms": "1900000000123",
         "lifecycle_generation": "0",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "predecessor_approval_fingerprint_or_dash": "1967a299914b432a3ae59d1b7184cf63ce149f20de4cdc9a7de619065a155d84",
         "predecessor_approval_generation_or_dash": "3",
         "predecessor_device_id_or_dash": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
-        "predecessor_fingerprint_or_dash": "abababababababababababababababababababababababababababababababab",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "cancel-replacement",
       "public_key_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-      "sha256_hex": "97d4c8230609eacc5477975931f68c2866e5ce032fc537a2a63dca5c26202d8f",
-      "signature_hex": "b6ba5eb1142df32ee5ba806bb14b0ce69dda6ed3efbd3ca91e3d2457e479e6bfecdae8f2f36e0064279e1025c2ad2ef1d6dff25f279771d8f8071342ba8f8a0b",
-      "transcript": "ck-device-cancel-v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|rendezvous|01ARZ3NDEKTSV4RRFFQ69G5FAW|2|8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a|8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|3|abababababababababababababababababababababababababababababababab|rendezvous|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|4|-|01ARZ3NDEKTSV4RRFFQ69G5FAX|-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s|1900000000123",
+      "sha256_hex": "c511cb873d2c7c201b42aaa5cc20f445de2729528ef4efb7b134099dbc705317",
+      "signature_hex": "554a7dfe893d65e20dab8edc4b621c84a136f264f9ba5a357b6ef83996092d8e8456c565187261f08db56016b47fba19c61a6f54181bc17b32c7d63cd5587203",
+      "transcript": "ck-device-cancel-v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|rendezvous|01ARZ3NDEKTSV4RRFFQ69G5FAW|2|8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a|8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|3|1967a299914b432a3ae59d1b7184cf63ce149f20de4cdc9a7de619065a155d84|rendezvous|de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f|4|-|01ARZ3NDEKTSV4RRFFQ69G5FAX|-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s|1900000000123",
       "verify": true
     },
     {
@@ -159,11 +159,11 @@
         "expires_at_ms": "1900000000123",
         "lifecycle_generation": "0",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "predecessor_approval_fingerprint_or_dash": "-",
         "predecessor_approval_generation_or_dash": "-",
         "predecessor_device_id_or_dash": "-",
-        "predecessor_fingerprint_or_dash": "-",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "wrong-key",
@@ -186,8 +186,8 @@
         "lifecycle_generation": "9007199254740991",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "owner_generation": "4",
-        "target_approval_generation": "3",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9"
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+        "target_approval_generation": "3"
       },
       "name": "collect",
       "public_key_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
@@ -208,8 +208,8 @@
         "lifecycle_generation": "9007199254740991",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "owner_generation": "4",
-        "target_approval_generation": "3",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9"
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+        "target_approval_generation": "3"
       },
       "name": "refresh",
       "public_key_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
@@ -230,8 +230,8 @@
         "lifecycle_generation": "9007199254740991",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "owner_generation": "4",
-        "target_approval_generation": "3",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9"
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+        "target_approval_generation": "3"
       },
       "name": "withdraw",
       "public_key_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
@@ -252,8 +252,8 @@
         "lifecycle_generation": "9007199254740991",
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "owner_generation": "4",
-        "target_approval_generation": "3",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9"
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+        "target_approval_generation": "3"
       },
       "name": "wrong-key",
       "public_key_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
@@ -279,9 +279,9 @@
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
         "removal_version": "2",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_approval_generation": "3",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "authorize-revoke",
@@ -307,9 +307,9 @@
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
         "removal_version": "2",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_approval_generation": "3",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "cancel-revoke",
@@ -335,9 +335,9 @@
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
         "removal_version": "2",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_approval_generation": "3",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "authorize-rotate-token",
@@ -363,9 +363,9 @@
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
         "removal_version": "2",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_approval_generation": "3",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "cancel-rotate-token",
@@ -391,9 +391,9 @@
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
         "removal_version": "2",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_approval_generation": "3",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "self-revoke",
@@ -419,9 +419,9 @@
         "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
         "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
         "removal_version": "2",
+        "target_approval_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_approval_generation": "3",
         "target_device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        "target_key_fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
         "target_roster": "rendezvous"
       },
       "name": "wrong-key",
@@ -433,7 +433,7 @@
       "verify": false
     }
   ],
-  "design_revision": 2,
+  "design_revision": 3,
   "refusals": [
     {
       "error": "Ulid",

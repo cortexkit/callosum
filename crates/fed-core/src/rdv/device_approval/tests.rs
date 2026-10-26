@@ -16,9 +16,9 @@ fn ed_hex(seed: u8) -> String {
     )
 }
 
-fn fingerprint(seed: u8) -> Fingerprint {
-    Fingerprint {
-        x25519: X_TARGET.parse().unwrap(),
+fn approval_fingerprint(x25519: &str, seed: u8) -> ApprovalFingerprint {
+    ApprovalFingerprint {
+        x25519: x25519.parse().unwrap(),
         ed25519: ed_hex(seed).parse().unwrap(),
     }
 }
@@ -44,13 +44,16 @@ fn approval(predecessor: bool, machine: bool) -> Approval {
         target: DeviceId::parse(roster, id).unwrap(),
         enrollment_id: REQUEST.parse().unwrap(),
         enrollment_version: "2".parse().unwrap(),
-        target_key_fingerprint: fingerprint(2).fingerprint_hex().parse().unwrap(),
+        target_approval_fingerprint: approval_fingerprint(X_TARGET, 2)
+            .approval_fingerprint_hex()
+            .parse()
+            .unwrap(),
         predecessor: if predecessor {
             Predecessor::parse(
                 roster,
                 if machine { CHALLENGE } else { X_ACTOR },
                 "3",
-                &"ab".repeat(32),
+                &approval_fingerprint(X_ACTOR, 1).approval_fingerprint_hex(),
             )
             .unwrap()
         } else {
@@ -71,7 +74,10 @@ fn possession() -> Possession {
         enrollment_version: "2".parse().unwrap(),
         target_approval_generation: "3".parse().unwrap(),
         owner_generation: "4".parse().unwrap(),
-        target_key_fingerprint: fingerprint(2).fingerprint_hex().parse().unwrap(),
+        target_approval_fingerprint: approval_fingerprint(X_TARGET, 2)
+            .approval_fingerprint_hex()
+            .parse()
+            .unwrap(),
         challenge: challenge(),
     }
 }
@@ -89,7 +95,10 @@ fn removal(kind: RemovalKind, self_revoke: bool, machine: bool) -> Removal {
             DeviceId::Rendezvous(X_TARGET.parse().unwrap())
         },
         target_approval_generation: "3".parse().unwrap(),
-        target_key_fingerprint: fingerprint(2).fingerprint_hex().parse().unwrap(),
+        target_approval_fingerprint: approval_fingerprint(X_TARGET, 2)
+            .approval_fingerprint_hex()
+            .parse()
+            .unwrap(),
         actor: if self_revoke { X_TARGET } else { X_ACTOR }
             .parse()
             .unwrap(),
@@ -102,9 +111,9 @@ fn removal(kind: RemovalKind, self_revoke: bool, machine: bool) -> Removal {
 fn field_names(family: &str) -> &'static str {
     match family {
         "F" => "roster x25519_hex ed25519_hex",
-        "A" => "audience account lifecycle_generation target_roster enrollment_id enrollment_version target_device_id target_key_fingerprint predecessor_device_id_or_dash predecessor_approval_generation_or_dash predecessor_fingerprint_or_dash approver_roster approver_device_id approver_generation actor_key_id challenge_id nonce expires_at_ms",
-        "P" => "audience account lifecycle_generation enrollment_id enrollment_version target_approval_generation owner_generation target_key_fingerprint challenge_id nonce expires_at_ms",
-        "D" => "audience account lifecycle_generation removal_id removal_version kind target_roster target_device_id target_approval_generation target_key_fingerprint actor_roster actor_device_id actor_approval_generation actor_key_id challenge_id nonce expires_at_ms",
+        "A" => "audience account lifecycle_generation target_roster enrollment_id enrollment_version target_device_id target_approval_fingerprint predecessor_device_id_or_dash predecessor_approval_generation_or_dash predecessor_approval_fingerprint_or_dash approver_roster approver_device_id approver_generation actor_key_id challenge_id nonce expires_at_ms",
+        "P" => "audience account lifecycle_generation enrollment_id enrollment_version target_approval_generation owner_generation target_approval_fingerprint challenge_id nonce expires_at_ms",
+        "D" => "audience account lifecycle_generation removal_id removal_version kind target_roster target_device_id target_approval_generation target_approval_fingerprint actor_roster actor_device_id actor_approval_generation actor_key_id challenge_id nonce expires_at_ms",
         _ => unreachable!(),
     }
 }
@@ -152,9 +161,9 @@ fn cases(family: &str) -> Vec<Value> {
     match family {
         "F" => {
             for (name, seed) in [("shared-harness-key", 2), ("leading-zero-code", 10)] {
-                let fp = fingerprint(seed);
+                let fp = approval_fingerprint(X_TARGET, seed);
                 let mut value = row("F", name, &fp.build());
-                value["fingerprint_hex"] = json!(fp.fingerprint_hex());
+                value["fingerprint_hex"] = json!(fp.approval_fingerprint_hex());
                 value["code"] = json!(fp.code());
                 value["ed25519_seed_hex"] = json!(hex::encode([seed; 32]));
                 rows.push(value);
@@ -441,7 +450,7 @@ fn shared_key_and_self_revoke_tuple_are_pinned() {
     let harness = include_str!("../../../../../test-vectors/device-class-harness/harness.jsonl");
     let harness_row: Value = serde_json::from_str(harness.lines().next().unwrap()).unwrap();
     assert_eq!(harness_row["public_key_hex"], X_TARGET);
-    assert_eq!(fingerprint(10).code(), "0772-8973-4556");
+    assert_eq!(approval_fingerprint(X_TARGET, 10).code(), "0772-8973-4556");
     let self_revoke = removal(RemovalKind::Revoke, true, false);
     assert_eq!(self_revoke.target.id(), self_revoke.actor.0 .0);
     assert_eq!(
@@ -449,14 +458,41 @@ fn shared_key_and_self_revoke_tuple_are_pinned() {
         self_revoke.actor_approval_generation
     );
     assert_eq!(
-        self_revoke.target_key_fingerprint,
-        fingerprint(2).fingerprint_hex().parse().unwrap()
+        self_revoke.target_approval_fingerprint,
+        approval_fingerprint(X_TARGET, 2)
+            .approval_fingerprint_hex()
+            .parse()
+            .unwrap()
     );
+}
+
+#[test]
+fn signed_vectors_use_f_approval_fingerprints() {
+    let target = approval_fingerprint(X_TARGET, 2).approval_fingerprint_hex();
+    let predecessor = approval_fingerprint(X_ACTOR, 1).approval_fingerprint_hex();
+    for row in committed()["cases"].as_array().unwrap() {
+        if row["family"] == "F" {
+            continue;
+        }
+        assert_eq!(
+            row["fields"]["target_approval_fingerprint"], target,
+            "{}",
+            row["name"]
+        );
+        if row["family"] == "A" && row["fields"]["predecessor_device_id_or_dash"] != "-" {
+            assert_eq!(row["fields"]["predecessor_device_id_or_dash"], X_ACTOR);
+            assert_eq!(
+                row["fields"]["predecessor_approval_fingerprint_or_dash"], predecessor,
+                "{}",
+                row["name"]
+            );
+        }
+    }
 }
 
 fn generated_corpus() -> String {
     let cases: Vec<_> = ["F", "A", "P", "D"].into_iter().flat_map(cases).collect();
-    let corpus = json!({"design_revision": 2, "cases": cases, "refusals": refusals()});
+    let corpus = json!({"design_revision": 3, "cases": cases, "refusals": refusals()});
     format!("{}\n", serde_json::to_string_pretty(&corpus).unwrap())
 }
 
