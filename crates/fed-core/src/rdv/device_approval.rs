@@ -1,4 +1,4 @@
-//! Rendezvous computer transcripts from CLOUD's device-approval design, revision 2, §14.
+//! Rendezvous computer transcripts from CLOUD's device-approval design, revision 3, §14 (frozen).
 //!
 //! These builders encode bytes, not authorization decisions. Callers must still bind the
 //! fields to stored challenge context and check eligibility, expiry and single use.
@@ -222,7 +222,7 @@ pub enum Predecessor {
     Replacement {
         device: DeviceId,
         approval_generation: PositiveDecimal,
-        fingerprint: Hex32,
+        approval_fingerprint: Hex32,
     },
 }
 
@@ -231,14 +231,18 @@ impl Predecessor {
         roster: Roster,
         device: &str,
         generation: &str,
-        fingerprint: &str,
+        approval_fingerprint: &str,
     ) -> Result<Self, Error> {
-        match (device == "-", generation == "-", fingerprint == "-") {
+        match (
+            device == "-",
+            generation == "-",
+            approval_fingerprint == "-",
+        ) {
             (true, true, true) => Ok(Self::Addition),
             (false, false, false) => Ok(Self::Replacement {
                 device: DeviceId::parse(roster, device)?,
                 approval_generation: generation.parse()?,
-                fingerprint: fingerprint.parse()?,
+                approval_fingerprint: approval_fingerprint.parse()?,
             }),
             _ => Err(Error::Predecessor),
         }
@@ -279,12 +283,13 @@ fn transcript(fields: &[&str]) -> Transcript {
     Transcript(fields.join("|"))
 }
 
-pub struct Fingerprint {
+/// Builds the rendezvous F digest used as the target or predecessor approval fingerprint.
+pub struct ApprovalFingerprint {
     pub x25519: X25519PublicKey,
     pub ed25519: Ed25519PublicKey,
 }
 
-impl Fingerprint {
+impl ApprovalFingerprint {
     pub fn build(&self) -> Transcript {
         transcript(&[
             "ck-device-fingerprint-v1",
@@ -294,7 +299,7 @@ impl Fingerprint {
         ])
     }
 
-    pub fn fingerprint_hex(&self) -> String {
+    pub fn approval_fingerprint_hex(&self) -> String {
         self.build().sha256_hex()
     }
 
@@ -319,7 +324,7 @@ pub struct Approval {
     pub target: DeviceId,
     pub enrollment_id: Ulid,
     pub enrollment_version: PositiveDecimal,
-    pub target_key_fingerprint: Hex32,
+    pub target_approval_fingerprint: Hex32,
     pub predecessor: Predecessor,
     pub approver: X25519PublicKey,
     pub approver_generation: PositiveDecimal,
@@ -333,12 +338,12 @@ impl Approval {
             ApprovalAction::Approve => "ck-device-approval-v1",
             ApprovalAction::Cancel => "ck-device-cancel-v1",
         };
-        let (predecessor_id, generation, fingerprint) = match &self.predecessor {
+        let (predecessor_id, generation, approval_fingerprint) = match &self.predecessor {
             Predecessor::Addition => ("-", "-".to_owned(), "-"),
             Predecessor::Replacement {
                 device,
                 approval_generation,
-                fingerprint,
+                approval_fingerprint,
             } => {
                 if device.roster() != self.target.roster() {
                     return Err(Error::Predecessor);
@@ -346,7 +351,7 @@ impl Approval {
                 (
                     device.id(),
                     approval_generation.0 .0.to_string(),
-                    fingerprint.0.as_str(),
+                    approval_fingerprint.0.as_str(),
                 )
             }
         };
@@ -359,10 +364,10 @@ impl Approval {
             &self.enrollment_id.0,
             &self.enrollment_version.0 .0.to_string(),
             self.target.id(),
-            &self.target_key_fingerprint.0,
+            &self.target_approval_fingerprint.0,
             predecessor_id,
             &generation,
-            fingerprint,
+            approval_fingerprint,
             "rendezvous",
             &self.approver.0 .0,
             &self.approver_generation.0 .0.to_string(),
@@ -388,7 +393,7 @@ pub struct Possession {
     pub enrollment_version: PositiveDecimal,
     pub target_approval_generation: PositiveDecimal,
     pub owner_generation: PositiveDecimal,
-    pub target_key_fingerprint: Hex32,
+    pub target_approval_fingerprint: Hex32,
     pub challenge: Challenge,
 }
 
@@ -408,7 +413,7 @@ impl Possession {
             &self.enrollment_version.0 .0.to_string(),
             &self.target_approval_generation.0 .0.to_string(),
             &self.owner_generation.0 .0.to_string(),
-            &self.target_key_fingerprint.0,
+            &self.target_approval_fingerprint.0,
             &self.challenge.id.0,
             &self.challenge.nonce.0,
             &self.challenge.expires_at_ms.0.to_string(),
@@ -447,7 +452,7 @@ pub struct Removal {
     pub kind: RemovalKind,
     pub target: DeviceId,
     pub target_approval_generation: PositiveDecimal,
-    pub target_key_fingerprint: Hex32,
+    pub target_approval_fingerprint: Hex32,
     pub actor: X25519PublicKey,
     pub actor_approval_generation: PositiveDecimal,
     pub actor_key_id: ComputerActorKeyId,
@@ -478,7 +483,7 @@ impl Removal {
             self.target.roster(),
             self.target.id(),
             &self.target_approval_generation.0 .0.to_string(),
-            &self.target_key_fingerprint.0,
+            &self.target_approval_fingerprint.0,
             "rendezvous",
             &self.actor.0 .0,
             &self.actor_approval_generation.0 .0.to_string(),
