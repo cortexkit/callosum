@@ -375,20 +375,14 @@
     // to that real control_rx edge and would risk replacing it with an unrelated
     // task-abort stand-in.
     #[cfg(test)]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn closed_peer_control_channel_does_not_trip_active_session_reaper() {
         const KEEPALIVE_MS: u64 = 1_000;
         const STALENESS_WINDOW: Duration = Duration::from_millis(KEEPALIVE_MS * 3);
         const ASSERTION_WINDOW: Duration = Duration::from_millis(KEEPALIVE_MS * 6);
         assert!(ASSERTION_WINDOW > STALENESS_WINDOW);
 
-        // In-memory WebSocket readiness cannot race the paused clock past a
-        // healthy session's staleness deadline while waiting on the OS reactor.
-        let (stream, noise, negotiated, params, initiator, right_task) =
-            established_session(ArbitrationCarrier::Ws, KEEPALIVE_MS, "00000000000000000000000000000001")
-                .await;
-        let mut active = active_from_driver(stream, noise, negotiated, params, initiator);
-        active.carrier = CarrierKind::RelayWs;
+        let (mut active, right_task) = active_tcp_session(KEEPALIVE_MS).await;
         let (_accepted_tx, mut accepted_rx) = mpsc::channel(1);
         let (control_tx, mut control_rx) = mpsc::channel(1);
         let control_handle = PeerControlHandle { tx: control_tx };
