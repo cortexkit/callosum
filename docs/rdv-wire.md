@@ -666,8 +666,11 @@ The control-notice capability is advertised only by builds implementing §5.7.
   dispatch per A-C2 — never pre-signed stored envelopes).
 - One control-WS per device: a second successful hello closes the first
   (`4002 superseded`) — last-in wins.
-- **Seq discipline:** every device→DO message carries `seq` (decimal
-  string, monotonic **per WS session**, starting "1"; the DO's
+- **Seq discipline:** every device→DO message carries `seq` (canonical
+  decimal string at most 9007199254740991 = 2^53 − 1, the same bound as the
+  §3.6 counters; a larger value is a protocol error in either direction, and
+  the same bound applies to `server_seq`), monotonic **per WS session**,
+  starting "1"; the DO's
   last-seen resets with each new proven session — replay across
   sessions is foreclosed by the hello challenge, not the seq).
   `seq ≤ last_seen` → close `4008`. Post-hello AccountDO→device control
@@ -1120,6 +1123,8 @@ deltas, pending `RegistryRow` objects, user-authored messages or approval action
 
 Each of the following payloads is a **closed object**: every listed member is
 required, no other member is allowed, and duplicate members are refused (§1.2).
+This overrides §1.2's tolerance of unknown members in signed payloads: for these
+six payloads and their embedded views, an unknown member is refused.
 The `type` member is the literal in the first column; angle-bracket view names
 mean actual embedded JSON objects, never strings.
 

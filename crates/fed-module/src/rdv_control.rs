@@ -1933,12 +1933,38 @@ fn candidate_update_refusal_is_transient(code: &str) -> bool {
     matches!(code, "rate_limited" | "internal")
 }
 
+/// rdv-wire §4: `seq` and `server_seq` never exceed 2^53 − 1.
+const MAX_RENDEZVOUS_SEQ: u64 = 9_007_199_254_740_991;
+
 /// Parses a decimal sequence number, naming `field` in the error so a bad
 /// value is reported against the field that carried it.
 fn decimal_u64(field: &str, value: &str) -> Result<u64, ControlError> {
-    value
-        .parse::<u64>()
-        .map_err(|e| ControlError::Protocol(format!("invalid rendezvous {field} '{value}': {e}")))
+    let parsed = value.parse::<u64>().map_err(|e| {
+        ControlError::Protocol(format!("invalid rendezvous {field} '{value}': {e}"))
+    })?;
+    if parsed > MAX_RENDEZVOUS_SEQ {
+        return Err(ControlError::Protocol(format!(
+            "invalid rendezvous {field} '{value}': above 2^53 - 1"
+        )));
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod seq_bound_tests {
+    use super::*;
+
+    #[test]
+    fn sequence_numbers_stop_at_two_to_the_53_minus_one() {
+        assert_eq!(
+            decimal_u64("server_seq", "9007199254740991").unwrap(),
+            MAX_RENDEZVOUS_SEQ
+        );
+        assert!(matches!(
+            decimal_u64("server_seq", "9007199254740992"),
+            Err(ControlError::Protocol(message)) if message.contains("above 2^53 - 1")
+        ));
+    }
 }
 
 fn signed_server_seq(payload: &Value) -> Result<Option<u64>, ControlError> {
