@@ -812,7 +812,8 @@ mod tests {
             &challenge.predecessor.as_ref().unwrap().approval_generation,
             &challenge.predecessor.as_ref().unwrap().approval_fingerprint,
         );
-        assert_eq!(manual.as_ref().map(|p| p == built_pred.as_ref().unwrap()), Ok(true), "PM {:?}", manual.err());
+        assert!(manual.is_ok(), "PM {:?}", manual.as_ref().err());
+        assert_eq!(manual.as_ref().unwrap(), built_pred.as_ref().unwrap(), "PMV");
         assert_eq!(challenge.approver_device_id, X_ACTOR, "ACTOR");
         assert_eq!(challenge.account, view.account, "ACCT");
         assert_eq!(challenge.enrollment_version, view.state_version, "VER");
