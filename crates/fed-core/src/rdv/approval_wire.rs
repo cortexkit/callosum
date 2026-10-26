@@ -804,6 +804,15 @@ mod tests {
         view.validate().unwrap();
         let mut challenge = challenge_for(&view);
         assert_eq!(challenge.predecessor, view.predecessor, "PRED");
+        let built_pred = challenge.predecessor.as_ref().unwrap().builder(&view.roster);
+        assert!(built_pred.is_ok(), "PB {:?}", built_pred.as_ref().err());
+        let manual = bytes::Predecessor::parse(
+            parse(&view.roster).unwrap(),
+            &challenge.predecessor.as_ref().unwrap().device_id,
+            &challenge.predecessor.as_ref().unwrap().approval_generation,
+            &challenge.predecessor.as_ref().unwrap().approval_fingerprint,
+        );
+        assert_eq!(manual.as_ref().map(|p| p == built_pred.as_ref().unwrap()), Ok(true), "PM {:?}", manual.err());
         assert_eq!(challenge.approver_device_id, X_ACTOR, "ACTOR");
         assert_eq!(challenge.account, view.account, "ACCT");
         assert_eq!(challenge.enrollment_version, view.state_version, "VER");
