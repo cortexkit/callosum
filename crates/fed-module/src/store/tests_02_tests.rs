@@ -470,38 +470,6 @@
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    #[cfg(test)]
-    #[test]
-    #[ignore = "measures actual local audit verification cost on 400k rows"]
-    fn measure_audit_verification_cost() {
-        for count in [1000, 400_000] {
-            let dir = temp_dir("audit-verification-cost");
-            let store = FedStore::open(&descriptor(&dir)).unwrap();
-            let events: Vec<_> = (0..count)
-                .map(|seq| AuditEvent {
-                    ts_unix_ms: seq,
-                    peer_fingerprint: "fp".into(),
-                    incarnation: "inc".into(),
-                    seq,
-                    module: "stub".into(),
-                    tool: "read".into(),
-                    decision: "allowed".into(),
-                    outcome: Some("response".into()),
-                    duration_ms: Some(42),
-                    detail: None,
-                })
-                .collect();
-            store.append_audit_batch(&events).unwrap();
-            let start = std::time::Instant::now();
-            assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
-            eprintln!(
-                "native verify_audit_chain: {count} rows, {:?}, debug build",
-                start.elapsed()
-            );
-            drop(store);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
     /// Non-vacuous tamper check: mutate a middle row directly in sqlite and
     /// assert the verifier pinpoints it — a verifier that never fails would
     /// pass the intact-chain test too.

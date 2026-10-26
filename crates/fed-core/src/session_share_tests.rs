@@ -1010,38 +1010,6 @@ mod share {
             .join(name)
     }
 
-    /// Regenerate `test-vectors/share-v1/`: `cargo test -p fed-core --lib
-    /// print_share_v1_vectors -- --ignored --nocapture`, then write each
-    /// `@@@ file <name>` block to that file and refresh `SHA256SUMS`. The files
-    /// are never written by hand.
-    #[tokio::test]
-    #[ignore = "prints the share-v1 vectors for regeneration"]
-    async fn print_share_v1_vectors() {
-        let files = generated_vector_files().await;
-        for (name, content) in &files {
-            println!("@@@ file {name}");
-            print!("{content}");
-        }
-        let mut checksums = std::collections::BTreeMap::new();
-        for (name, content) in files {
-            checksums.insert(
-                name.to_string(),
-                hex::encode(Sha256::digest(content.as_bytes())),
-            );
-        }
-        // Admission bytes come from the serving crate's production-store generator.
-        for name in ["README.md", "admission.json"] {
-            checksums.insert(
-                name.to_string(),
-                hex::encode(Sha256::digest(std::fs::read(vector_path(name)).unwrap())),
-            );
-        }
-        println!("@@@ file SHA256SUMS");
-        for (name, digest) in checksums {
-            println!("{digest}  {name}");
-        }
-        println!("@@@ end");
-    }
 
     /// The committed vectors equal what the production builders and decoders
     /// produce today, byte for byte, so either side drifting fails here.

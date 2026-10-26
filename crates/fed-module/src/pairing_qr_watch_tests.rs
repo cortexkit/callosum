@@ -276,24 +276,6 @@ fn generated_vectors() -> String {
     )
 }
 
-#[test]
-#[ignore = "prints the pairing-qr-watch vectors for regeneration"]
-fn print_pairing_qr_watch_vectors() {
-    let events = generated_vectors();
-    println!("@@@ file events.json");
-    print!("{events}");
-    println!("@@@ file SHA256SUMS");
-    for (name, content) in [
-        (
-            "README.md",
-            std::fs::read(vector_path("README.md")).unwrap(),
-        ),
-        ("events.json", events.into_bytes()),
-    ] {
-        println!("{}  {name}", hex::encode(Sha256::digest(&content)));
-    }
-    println!("@@@ end");
-}
 
 #[test]
 fn vectors_match_production_builder() {

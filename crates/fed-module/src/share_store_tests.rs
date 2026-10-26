@@ -586,18 +586,6 @@ fn share_admission_vectors_match_production_transitions() {
 }
 
 #[test]
-#[ignore = "prints the production admission vectors for regeneration"]
-fn print_share_admission_vectors() {
-    println!(
-        "ADMISSION_HEX={}",
-        hex::encode(format!(
-            "{}\n",
-            serde_json::to_string_pretty(&admission_vectors()).unwrap()
-        ))
-    );
-}
-
-#[test]
 fn share_owner_is_live_before_commit_and_audit_ids_and_attempts_do_not_collide() {
     let f = Fixture::new();
     let first = id(NOW, 1);

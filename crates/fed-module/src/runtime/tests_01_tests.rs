@@ -301,14 +301,6 @@
         assert_eq!(phone[0]["class"], "phone");
     }
     #[cfg(test)]
-    #[test]
-    #[ignore = "fixture generator for committed device-class harness vectors"]
-    fn print_generated_device_class_harness_vectors() {
-        for vector in generated_device_class_harness_vectors() {
-            println!("{}", serde_json::to_string(&vector).unwrap());
-        }
-    }
-    #[cfg(test)]
     use fed_core::{
         frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,

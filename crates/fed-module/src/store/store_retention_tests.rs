@@ -1,31 +1,5 @@
 use super::*;
 
-#[test]
-#[ignore = "production-sized retention timing probe"]
-fn measure_retention_noop() {
-    let root = temp_dir("retention-noop-measure");
-    let store = FedStore::open(&descriptor(&root)).unwrap();
-    let events: Vec<_> = (0..480_000)
-        .map(|seq| audit_event(seq, 1_000_000))
-        .collect();
-    store.append_audit_batch(&events).unwrap();
-    let start = std::time::Instant::now();
-    for _ in 0..20 {
-        assert_eq!(
-            store
-                .fed_audit_prune_batch(1, 500_000, 375_000, 512, None)
-                .unwrap()
-                .deleted_rows,
-            0
-        );
-    }
-    eprintln!(
-        "480000 rows, 20 idle batches: {:.3} ms/batch",
-        start.elapsed().as_secs_f64() * 1000.0 / 20.0
-    );
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
-}
 
 #[test]
 fn idle_batch_avoids_target_selection_and_write_transaction() {

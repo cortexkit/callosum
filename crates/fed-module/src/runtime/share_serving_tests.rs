@@ -771,7 +771,10 @@ async fn share_lifetime_expires_without_closing_the_app_and_epoch_change_closes_
     let (context, session, _events, _) = context(&mut h);
     let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
     phone.ready().await;
-    let started = Instant::now();
+    // Pause only the lifetime observation, not the blocking store/session setup.
+    // Auto-advance still runs each heartbeat before the share's expiry deadline.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
     loop {
         tokio::select! {
             result=phone.next() => {
@@ -787,6 +790,7 @@ async fn share_lifetime_expires_without_closing_the_app_and_epoch_change_closes_
     }
     assert!(started.elapsed() >= SHARE_LIFETIME - Duration::from_secs(1));
     assert!(!h.handle.is_closed());
+    tokio::time::resume();
     let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
     phone.ready().await;
     let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();

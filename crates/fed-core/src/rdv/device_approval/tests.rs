@@ -653,9 +653,3 @@ fn committed_file_matches_builder_generated_bytes() {
         "device-approval corpus bytes diverged"
     );
 }
-
-#[test]
-#[ignore = "prints the builder-generated corpus for publication"]
-fn print_generated_device_approval_vectors() {
-    println!("BEGIN_VECTORS\n{}END_VECTORS", generated_corpus());
-}

@@ -1616,6 +1616,11 @@ mod tests {
         let (mut m, mut b) = tokio::io::duplex(1 << 20);
         let bob_static = bob.public();
         let pinned = [alice.public()];
+        let responder = tokio::spawn(async move {
+            let result = respond(&mut b, &bob, &pinned).await;
+            drop(b);
+            result
+        });
         let (mal_res, bob_res) = tokio::join!(
             async {
                 let r = initiate(&mut m, &mallory, bob_static).await;
@@ -1624,8 +1629,9 @@ mod tests {
                 drop(m);
                 r
             },
-            respond(&mut b, &bob, &pinned),
+            responder,
         );
+        let bob_res = bob_res.unwrap();
 
         assert!(
             matches!(bob_res, Err(TransportError::UnknownInitiator { .. })),
@@ -1646,10 +1652,13 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let carol_static = carol.public();
         let pinned = [alice.public()];
-        let (alice_res, bob_res) = tokio::join!(
-            initiate(&mut a, &alice, carol_static),
-            respond(&mut b, &bob, &pinned),
-        );
+        let responder = tokio::spawn(async move {
+            let result = respond(&mut b, &bob, &pinned).await;
+            drop(b);
+            result
+        });
+        let (alice_res, bob_res) = tokio::join!(initiate(&mut a, &alice, carol_static), responder,);
+        let bob_res = bob_res.unwrap();
         assert!(
             alice_res.is_err(),
             "initiator must reject a responder that is not the pinned static"

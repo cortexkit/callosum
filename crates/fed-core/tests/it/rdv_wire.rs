@@ -1532,49 +1532,6 @@ fn tombstone_predicate_is_keyed_on_the_peer_static() {
 }
 
 #[test]
-#[ignore = "fixture generator for committed rdv-wire vectors"]
-fn print_generated_rdv_fixtures() {
-    println!(
-        "--- signing-key.json ---\n{}",
-        expected_signing_key_fixture()
-    );
-    println!("--- rust-signed.jsonl ---");
-    for line in generated_signed_fixture_lines() {
-        println!("{line}");
-    }
-
-    let device = fixed_pop_device();
-    let challenge = sample_challenge();
-    let enroll =
-        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos", None).unwrap();
-    let hello = HelloPopContext::new(&device, "acct-demo", "token-demo", "7", &challenge);
-    let relay = RelayPopContext::new(
-        &device,
-        "acct-demo",
-        "01J4KAR6D2V8Z1M4N7P0Q3R6ST",
-        PipeSide::B,
-        b"pipe-token",
-        &challenge,
-    );
-    println!("--- pop-kat ---");
-    println!("enroll_context={}", canonical_json(&enroll).unwrap());
-    println!(
-        "enroll_proof={:?}",
-        prove_enroll_context(&device, &enroll).unwrap()
-    );
-    println!("hello_context={}", canonical_json(&hello).unwrap());
-    println!(
-        "hello_proof={:?}",
-        prove_hello_context(&device, &hello).unwrap()
-    );
-    println!("relay_context={}", canonical_json(&relay).unwrap());
-    println!(
-        "relay_proof={:?}",
-        prove_relay_context(&device, &relay).unwrap()
-    );
-}
-
-#[test]
 fn shared_candidate_cap_vector_matches_fed_core_limits() {
     let caps = candidate_cap_vector();
     assert_eq!(MAX_LAN_CANDIDATES, caps.lan_candidates);
@@ -1904,27 +1861,6 @@ fn epoch_push_number_and_string_forms_produce_identical_claims() {
     .unwrap();
     assert_eq!(from_number, from_string);
     assert_eq!(from_number.new_epoch, 7);
-}
-
-#[test]
-#[ignore = "prints a production-built header vector"]
-fn print_generated_binary_reply_header_vector() {
-    let header = fed_core::session::call_frame_header(
-        "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
-        45,
-        "response",
-        true,
-        true,
-        false,
-    );
-    println!(
-        "BINARY_REPLY_VECTOR={}",
-        json!({
-            "name": "call_frame_binary_reply",
-            "note": "A module-marked binary reply carries raw body bytes and binary:true.",
-            "header": serde_json::from_slice::<serde_json::Value>(&header).unwrap(),
-        })
-    );
 }
 
 /// Every fed-wire header a peer must parse, asserted byte-exact against vectors
@@ -2460,34 +2396,6 @@ fn effects_v2_packed_reply_and_bodyless_headers_are_framed_by_assembler() {
         assert!(
             matches!(result, Err(FrameError::UnexpectedBody { .. })),
             "bodyless list header must not yield a list result: {result:?}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "with REGENERATE_VECTORS=1, rewrites test-vectors/fed-wire/effects-v2.jsonl from production builders"]
-fn print_generated_effects_v2_vectors() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/fed-wire/effects-v2.jsonl");
-    let mut lines = String::from(
-        "// fed-wire effects-v2 header vectors generated from production session builders.\n",
-    );
-    for (name, note, bytes) in effects_v2_vectors() {
-        let header: Value = serde_json::from_slice(&bytes).unwrap();
-        lines.push_str(&json!({ "name": name, "note": note, "header": header }).to_string());
-        lines.push('\n');
-    }
-    // Running every ignored test (`--include-ignored`) must not rewrite a
-    // committed vector file, so writing needs an explicit opt-in. Without it
-    // the file is only compared with what the builders produce.
-    if std::env::var_os("REGENERATE_VECTORS").is_some_and(|value| value == "1") {
-        fs::write(path, lines).unwrap();
-    } else {
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            lines,
-            "{} differs from the production builders; rerun with REGENERATE_VECTORS=1 to rewrite it",
-            path.display()
         );
     }
 }

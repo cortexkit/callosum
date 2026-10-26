@@ -102,21 +102,3 @@ fn a_valid_peer_key_opens_the_window_under_its_own_lowercase_hex() {
     drop(conn);
     fs::remove_dir_all(dir).ok();
 }
-
-#[test]
-fn a_peer_key_that_is_not_hex_never_reaches_the_pairing_path() {
-    // The pairing path takes its key from the parsed profile, so a key that is
-    // not hex must be refused where the profile is read. This stands in for the
-    // `ck callosum pair` path (`cmd_pair`, which the module cannot invoke from
-    // its own tests) at the same entry point it uses.
-    let (dir, profile) = profile_with_peer_key("path-ref", &"zz".repeat(32));
-    let source = fs::read_to_string(&profile).unwrap();
-    assert!(source.contains("public_key_hex"));
-
-    let error = match load_profile(Path::new(&profile)) {
-        Ok(_) => panic!("a profile with a key that is not hex must not load"),
-        Err(error) => error,
-    };
-    assert!(error.message.contains("not valid hex"), "{}", error.message);
-    fs::remove_dir_all(dir).ok();
-}

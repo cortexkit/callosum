@@ -1,25 +1,5 @@
 use super::*;
 
-#[tokio::test]
-#[ignore = "production-sized retention timing probe"]
-async fn measure_worker_noop() {
-    let root = temp_dir("worker-noop-measure");
-    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
-    append_audit_retention_rows(&store, 480_000, unix_now_ms());
-    let shutdown = CancellationToken::new();
-    let start = std::time::Instant::now();
-    for _ in 0..20 {
-        let outcome =
-            run_audit_retention_wake(&store, 2_592_000_000, 500_000, &shutdown, 8, None).await;
-        assert!(!outcome.self_reschedule);
-    }
-    eprintln!(
-        "480000 rows, 20 idle worker wakes: {:.3} ms/wake",
-        start.elapsed().as_secs_f64() * 1000.0 / 20.0
-    );
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
-}
 
 #[tokio::test]
 async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {

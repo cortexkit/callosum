@@ -7749,16 +7749,6 @@ mod tests {
         assert_eq!(vectors, vec![generated_reserved_module_error_vector()]);
     }
 
-    #[test]
-    #[ignore = "fixture generator for committed fed-wire module-error relay vectors"]
-    fn print_generated_reserved_module_error_vector() {
-        println!(
-            "{}",
-            serde_json::to_string(&generated_reserved_module_error_vector())
-                .expect("generated vector serialization cannot fail")
-        );
-    }
-
     #[tokio::test]
     async fn ordinary_module_errors_relay_byte_identical() {
         let profile = test_peer();
@@ -8358,17 +8348,6 @@ mod tests {
                     vector["name"]
                 );
             }
-        }
-    }
-
-    #[test]
-    #[ignore = "fixture generator for committed fed-wire host-refusal hint vectors"]
-    fn print_generated_host_refusal_vectors() {
-        for vector in generated_host_refusal_vectors() {
-            println!(
-                "{}",
-                serde_json::to_string(&vector).expect("generated vector serialization cannot fail")
-            );
         }
     }
 

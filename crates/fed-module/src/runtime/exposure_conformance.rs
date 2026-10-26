@@ -41,8 +41,6 @@ struct TransitionVector {
     assertions: AssertionsVector,
     crash_after_latch_before_commit: CrashVector,
     crash_after_commit_before_publish: CrashVector,
-    #[allow(dead_code)]
-    invariant: String,
     indeterminate_absence: Option<AbsenceContrast>,
 }
 
