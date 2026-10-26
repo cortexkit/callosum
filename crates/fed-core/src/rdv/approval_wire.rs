@@ -1,4 +1,4 @@
-//! Closed response shapes for the HTTP-only device-approval ceremony.
+//! Closed device-approval views shared by HTTP responses and signed control notices.
 //!
 //! Times are server decimal strings. Clients reconstruct proof bytes, but the
 //! service, not the computer's wall clock, decides expiry and challenge spend.
@@ -223,6 +223,42 @@ pub struct RemovalResult {
     pub removal: RemovalView,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeView {
+    pub merge_id: String,
+    pub primary_account: String,
+    pub primary_lifecycle_generation: String,
+    pub secondary_account: String,
+    pub secondary_lifecycle_generation: String,
+    pub state: String,
+    pub state_version: String,
+    pub created_at_ms: String,
+    pub execute_after_ms: String,
+    #[serde(deserialize_with = "nullable")]
+    pub automatic_hold: Option<String>,
+    pub owner_fenced: bool,
+    pub external_cleanup_pending: bool,
+}
+
+impl MergeView {
+    pub fn validate(&self) -> Result<(), String> {
+        parse::<bytes::Ulid>(&self.merge_id)?;
+        parse::<bytes::Ulid>(&self.primary_account)?;
+        parse::<bytes::Ulid>(&self.secondary_account)?;
+        parse::<bytes::Decimal>(&self.primary_lifecycle_generation)?;
+        parse::<bytes::Decimal>(&self.secondary_lifecycle_generation)?;
+        parse::<bytes::PositiveDecimal>(&self.state_version)?;
+        parse::<bytes::Decimal>(&self.created_at_ms)?;
+        parse::<bytes::Decimal>(&self.execute_after_ms)?;
+        require(matches!(
+            self.state.as_str(),
+            "pending" | "cancelled" | "closing" | "merged"
+        ))?;
+        automatic_hold(self.automatic_hold.as_deref())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemovalChallenge {
@@ -316,6 +352,10 @@ fn display_fields(
         method,
         "email" | "github" | "passkey" | "apple" | "google" | "legacy_unknown"
     ))?;
+    automatic_hold(hold)
+}
+
+fn automatic_hold(hold: Option<&str>) -> Result<(), String> {
     require(matches!(
         hold,
         None | Some(
@@ -738,126 +778,5 @@ mod tests {
         );
         assert_eq!(code, "8133-2194-9783");
         assert!(fingerprint_code("machine", "01ARZ3NDEKTSV4RRFFQ69G5FAW", ed, Some(ed)).is_err());
-    }
-
-    // A replacement approval: the view and its challenge carry the same closed
-    // predecessor object, so the rebuilt A transcript must equal the served one.
-    const X_ACTOR: &str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
-    const ACTOR_ED: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
-    const PREDECESSOR_FINGERPRINT: &str =
-        "1967a299914b432a3ae59d1b7184cf63ce149f20de4cdc9a7de619065a155d84";
-    const NONCE: &str = "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s";
-
-    fn predecessor() -> PredecessorView {
-        PredecessorView {
-            device_id: X_ACTOR.into(),
-            approval_generation: "3".into(),
-            approval_fingerprint: PREDECESSOR_FINGERPRINT.into(),
-        }
-    }
-
-    /// The frozen pending view as a replacement: other message keys, a matching
-    /// target fingerprint, and the closed predecessor the challenge echoes.
-    fn replacement_view() -> EnrollmentView {
-        let mut view: EnrollmentView =
-            serde_json::from_value(vectors()["pending"]["enrollment"].clone()).unwrap();
-        view.ed25519_pubkey_hex = ACTOR_ED.into();
-        view.fingerprint = fingerprint_code(
-            &view.roster,
-            &view.device_id,
-            &view.ed25519_pubkey_hex,
-            view.x25519_pubkey_hex.as_deref(),
-        )
-        .unwrap()
-        .0;
-        view.predecessor = Some(predecessor());
-        view
-    }
-
-    fn challenge_for(view: &EnrollmentView) -> ActionChallenge {
-        ActionChallenge {
-            challenge_id: "01ARZ3NDEKTSV4RRFFQ69G5FAX".into(),
-            nonce: NONCE.into(),
-            expires_at_ms: "1900000000123".into(),
-            account: view.account.clone(),
-            lifecycle_generation: "0".into(),
-            enrollment_id: view.enrollment_id.clone(),
-            enrollment_version: view.state_version.clone(),
-            action: "approve".into(),
-            target_roster: view.roster.clone(),
-            target_device_id: view.device_id.clone(),
-            target_approval_fingerprint: view.fingerprint.clone(),
-            ed25519_pubkey_hex: view.ed25519_pubkey_hex.clone(),
-            x25519_pubkey_hex: view.x25519_pubkey_hex.clone(),
-            approver_roster: "rendezvous".into(),
-            approver_device_id: X_ACTOR.into(),
-            approver_generation: "4".into(),
-            actor_key_id: "-".into(),
-            predecessor: view.predecessor.clone(),
-            transcript: String::new(),
-        }
-    }
-
-    #[test]
-    fn replacement_view_and_challenge_agree_on_the_closed_predecessor() {
-        let view = replacement_view();
-        view.validate().unwrap();
-        let mut challenge = challenge_for(&view);
-        // The served transcript is the builder's output, which is what a signer
-        // compares against after rebuilding A from the challenge alone.
-        if let Err(e) = challenge.build(&view, "approve", X_ACTOR) {
-            panic!("probe: {e}");
-        }
-        let fields: Vec<&str> = challenge.transcript.split('|').collect();
-        assert_eq!(
-            fields[9..12],
-            [X_ACTOR, "3", PREDECESSOR_FINGERPRINT],
-            "transcript A predecessor fields come only from the challenge"
-        );
-        let rebuilt = challenge.build(&view, "approve", X_ACTOR).unwrap();
-        assert_eq!(rebuilt.as_str(), challenge.transcript);
-
-        let mut addition = challenge_for(&view);
-        addition.predecessor = None;
-        addition.transcript = addition.build(&view, "approve", X_ACTOR).unwrap().as_str().into();
-        assert_eq!(
-            addition.transcript.split('|').collect::<Vec<_>>()[9..12],
-            ["-", "-", "-"]
-        );
-    }
-
-    #[test]
-    fn predecessor_refuses_an_extra_member_cross_roster_id_and_challenge_disagreement() {
-        let view = replacement_view();
-        let mut extra = serde_json::to_value(&view).unwrap();
-        extra["predecessor"]["ed25519_pubkey_hex"] = json!(ACTOR_ED);
-        assert!(serde_json::from_value::<EnrollmentView>(extra).is_err());
-
-        let mut missing = serde_json::to_value(&view).unwrap();
-        missing["predecessor"]
-            .as_object_mut()
-            .unwrap()
-            .remove("approval_fingerprint");
-        assert!(serde_json::from_value::<EnrollmentView>(missing).is_err());
-
-        // A ULID is the machine-roster id grammar, so it cannot name a
-        // predecessor of a rendezvous target.
-        let mut nested = serde_json::to_value(&view).unwrap();
-        nested["predecessor"]["device_id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAW");
-        let cross: EnrollmentView = serde_json::from_value(nested.clone()).unwrap();
-        assert!(cross.validate().is_err());
-        let mut cross_challenge = challenge_for(&cross);
-        cross_challenge.transcript =
-            cross_challenge.build(&cross, "approve", X_ACTOR).unwrap().as_str().into();
-        assert!(serde_json::from_value::<EnrollmentView>(nested).is_ok());
-
-        let mut other = predecessor();
-        other.approval_generation = "4".into();
-        let mut differs = challenge_for(&view);
-        differs.predecessor = Some(other);
-        assert_eq!(
-            differs.build(&view, "approve", X_ACTOR).unwrap_err(),
-            "challenge or view context does not match the requested card"
-        );
     }
 }

@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::identity::{DeviceKeypair, PublicKey, ED25519_KEY_LEN, KEY_LEN};
 
+use super::approval_notices::*;
 use super::json;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -389,6 +390,12 @@ pub enum ClientMessage {
     TombstoneAck(TombstoneAck),
     #[serde(rename = "device_joined_ack")]
     DeviceJoinedAck(DeviceJoinedAck),
+    #[serde(rename = "device_approval_ack")]
+    DeviceApprovalAck(DeviceApprovalAck),
+    #[serde(rename = "device_removal_ack")]
+    DeviceRemovalAck(DeviceRemovalAck),
+    #[serde(rename = "device_merge_ack")]
+    DeviceMergeAck(DeviceMergeAck),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,6 +574,18 @@ pub enum SignedPayload {
     DeviceJoined(DeviceJoined),
     #[serde(rename = "device_joined_receipt")]
     DeviceJoinedReceipt(DeviceJoinedReceipt),
+    #[serde(rename = "device_approval_pending")]
+    DeviceApprovalPending(DeviceApprovalPending),
+    #[serde(rename = "device_approval_resolved")]
+    DeviceApprovalResolved(DeviceApprovalResolved),
+    #[serde(rename = "device_removal_pending")]
+    DeviceRemovalPending(DeviceRemovalPending),
+    #[serde(rename = "device_removal_resolved")]
+    DeviceRemovalResolved(DeviceRemovalResolved),
+    #[serde(rename = "device_merge_pending")]
+    DeviceMergePending(DeviceMergePending),
+    #[serde(rename = "device_merge_resolved")]
+    DeviceMergeResolved(DeviceMergeResolved),
     #[serde(rename = "tombstone")]
     Tombstone(Tombstone),
     #[serde(rename = "resync_required")]
@@ -943,6 +962,12 @@ impl SignedPayload {
             Self::ConnectAccepted(accepted) => validate_candidates(&accepted.candidates)?,
             Self::DeviceJoined(joined) => joined.device.validate()?,
             Self::DeviceJoinedReceipt(_) | Self::ResyncRequired(_) => {}
+            Self::DeviceApprovalPending(n) => n.validate()?,
+            Self::DeviceApprovalResolved(n) => n.validate()?,
+            Self::DeviceRemovalPending(n) => n.validate()?,
+            Self::DeviceRemovalResolved(n) => n.validate()?,
+            Self::DeviceMergePending(n) => n.validate()?,
+            Self::DeviceMergeResolved(n) => n.validate()?,
             Self::Tombstone(tombstone) => tombstone.validate()?,
             Self::EpochPush(push) => {
                 if push.jws.is_empty() {
@@ -1057,6 +1082,9 @@ impl ClientMessage {
                 }
             }
             Self::ConnectAccept(accept) => validate_candidates(&accept.candidates)?,
+            Self::DeviceApprovalAck(ack) => ack.validate()?,
+            Self::DeviceRemovalAck(ack) => ack.validate()?,
+            Self::DeviceMergeAck(ack) => ack.validate()?,
             Self::ConnectRequest(_)
             | Self::RelayOpen(_)
             | Self::TombstoneAck(_)

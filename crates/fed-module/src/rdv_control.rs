@@ -60,6 +60,9 @@ use crate::{
 #[path = "rdv_control/default_route.rs"]
 mod default_route;
 
+#[path = "rdv_control/device_notices.rs"]
+mod device_notices;
+
 // The upgrade is a TCP and TLS handshake plus an HTTP round trip to a cloud
 // edge. On a slow or lossy uplink (tethering, congested Wi-Fi) that can take
 // several seconds, and every timeout costs a backoff step, so the budget is
@@ -72,6 +75,7 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const FED_SERVE_CAPABILITY: &str = "fed-serve";
+const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";
 
 /// The advertiser and dialers share one observed interface view. An empty
 /// snapshot keeps LAN dialing closed until an enumeration succeeds.
@@ -2184,10 +2188,10 @@ where
     Ok(())
 }
 
-fn needs_fed_serve_capability_update(capabilities: &[String]) -> bool {
-    !capabilities
+fn needs_computer_capabilities_update(capabilities: &[String]) -> bool {
+    [FED_SERVE_CAPABILITY, DEVICE_APPROVAL_CAPABILITY]
         .iter()
-        .any(|capability| capability == FED_SERVE_CAPABILITY)
+        .any(|required| !capabilities.iter().any(|capability| capability == required))
 }
 
 fn registry_self_row_capabilities(
@@ -2226,17 +2230,18 @@ fn maybe_announce_capabilities(
         return None;
     }
     state.capability_update_checked = true;
-    if !needs_fed_serve_capability_update(current) {
+    if !needs_computer_capabilities_update(current) {
         return None;
     }
 
     let mut capabilities = current.to_vec();
     capabilities.push(FED_SERVE_CAPABILITY.to_string());
+    capabilities.push(DEVICE_APPROVAL_CAPABILITY.to_string());
     capabilities.sort_unstable();
     capabilities.dedup();
     if capabilities.len() > 8 {
         tracing::warn!(target: "rdv-control",
-            "cannot add fed-serve to rendezvous capabilities: the self-row already has eight other tokens"
+            "cannot add computer capabilities to rendezvous: the sorted union exceeds eight tokens"
         );
         return None;
     }
@@ -2319,7 +2324,19 @@ where
     W::Error: fmt::Display,
 {
     match payload {
+        notice @ (SignedPayload::DeviceApprovalPending(_)
+        | SignedPayload::DeviceApprovalResolved(_)
+        | SignedPayload::DeviceRemovalPending(_)
+        | SignedPayload::DeviceRemovalResolved(_)
+        | SignedPayload::DeviceMergePending(_)
+        | SignedPayload::DeviceMergeResolved(_)) => {
+            device_notices::handle(ws, shared, state, notice).await?;
+        }
         SignedPayload::RegistrySnapshot(snapshot) => {
+            let store = Arc::clone(&shared.store);
+            blocking_control_unit(move || store.rdv_prune_device_notice_marks(unix_now_ms()))
+                .await?
+                .map_err(|e| ControlError::Protocol(format!("prune device notice marks: {e}")))?;
             let server_seq =
                 decimal_u64("registry_snapshot server_seq", snapshot.server_seq.as_str())?;
             let dropped = std::mem::take(&mut state.dropped_snapshot_peers);
@@ -4752,6 +4769,9 @@ pub(crate) use tests::{install_test_logger, test_records_since};
 
 #[cfg(test)]
 mod tests {
+    mod device_notices {
+        include!("rdv_control_device_notices_tests.rs");
+    }
     mod devices_read_lan_order {
         include!("rdv_control_devices_read_tests.rs");
     }
@@ -5204,18 +5224,21 @@ mod tests {
         assert!(lower_headers.contains("authorization: bearer device-token-test"));
         assert_eq!(
             body["capabilities"],
-            serde_json::json!(["alpha", "fed-serve", "z-other"])
+            serde_json::json!(["alpha", "device-approval-v1", "fed-serve", "z-other"])
         );
     }
 
     #[test]
-    fn existing_fed_serve_capability_needs_no_announcement() {
+    fn existing_reader_and_fed_serve_capabilities_need_no_announcement() {
         let mut state = SessionState::new();
         let local_pubkey = DeviceKeypair::generate().unwrap().public();
         let mut peer_row = registry_row(DeviceKeypair::generate().unwrap().public(), Vec::new());
         peer_row.capabilities = vec!["alpha".to_string()];
         let mut self_row = registry_row(local_pubkey, Vec::new());
-        self_row.capabilities = vec![FED_SERVE_CAPABILITY.to_string()];
+        self_row.capabilities = vec![
+            DEVICE_APPROVAL_CAPABILITY.to_string(),
+            FED_SERVE_CAPABILITY.to_string(),
+        ];
         let rows = [peer_row, self_row];
         let current = registry_self_row_capabilities(&rows, local_pubkey)
             .expect("snapshot must locate this device's row");

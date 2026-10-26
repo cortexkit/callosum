@@ -1129,6 +1129,12 @@ id and `state_version`. Resolved `state` uses its operation's non-pending states
 approval `active|cancelled`, removal `cancelled|retiring|removed|rotated|superseded`,
 merge `cancelled|closing|merged`.
 
+`active` is not an irrevocable enrollment outcome: until installation is
+acknowledged, a higher `state_version` may resolve the same enrollment as
+`cancelled`. Readers retain the highest version per operation and log each newer
+outcome once by `(notice_id,state_version)`. A delivered lower version is still
+acknowledged but never replaces or re-presents newer state.
+
 `EnrollmentView` and `RemovalView` have exactly the member sets in §3.6, as frozen
 by design r3.2 §5 (“Common types and authentication” and “Removal, rotation, phone
 registration and held links”). In particular, `predecessor` is null or exactly
@@ -1205,6 +1211,11 @@ notice replay is the retry: a lost ack costs one more replay and one idempotent
 ack, without logging the card twice. Nothing is retained client-side after the
 ack except the durable seen-mark. Socket-send success is not proof of server
 receipt, and never suppresses an ack when the notice is delivered again.
+
+Emit the presentation before committing its seen-mark, then send the ack strictly
+after the commit. Logging is not transactional with the database: a failed commit
+or crash before commit may duplicate a warning on replay, which is preferable to
+persisting a seen-mark for a warning that was never emitted.
 
 Seen-mark retention is **client-local**, not an additional wire field or server
 clock decision. Recording a `_resolved` notice drops that notice's pending marks

@@ -142,6 +142,11 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/rdv-wire/device-approval-notices.jsonl": {
+        "sha256": "b42af5617e6f3fdd0db4d1d5a7bb2e1544265be418a5af6e1119cd153dc30ecb",
+        "source_repo": "callosum (production-generated device-approval notices, CLOUD design r3.2)",
+        "source_path": "crates/fed-core/src/rdv/approval_notices_tests.rs",
+    },
     "test-vectors/device-approval/rendezvous.json": {
         "sha256": "ab1a7d6387552c1223004a3640203c9c323345983c6333c6a86a022b6da88dca",
         "source_repo": "callosum (production-generated device-approval vectors, CLOUD design revision 3)",
