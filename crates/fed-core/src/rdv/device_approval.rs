@@ -9,6 +9,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+const FINGERPRINT_DOMAIN: &str = "ck-device-fingerprint-v1";
+
 /// A field failed the canonical grammar, or a tuple has incompatible members.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -292,7 +294,7 @@ pub struct ApprovalFingerprint {
 impl ApprovalFingerprint {
     pub fn build(&self) -> Transcript {
         transcript(&[
-            "ck-device-fingerprint-v1",
+            FINGERPRINT_DOMAIN,
             "rendezvous",
             &self.x25519.0 .0,
             &self.ed25519.0 .0,
@@ -316,7 +318,7 @@ pub struct MachineApprovalFingerprint {
 
 impl MachineApprovalFingerprint {
     pub fn build(&self) -> Transcript {
-        transcript(&["ck-device-fingerprint-v1", "machine", &self.ed25519.0 .0])
+        transcript(&[FINGERPRINT_DOMAIN, "machine", &self.ed25519.0 .0])
     }
 
     pub fn approval_fingerprint_hex(&self) -> String {

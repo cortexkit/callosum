@@ -1848,6 +1848,7 @@ source_files!(
     ],
     tests: [
         "store/audit_read_summary_tests.rs",
+        "store/device_approval_tests.rs",
         "store/engram_catalog_tests_01_tests.rs",
         "store/store_cli_tests.rs",
         "store/store_device_class_tests.rs",
