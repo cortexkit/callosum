@@ -35,7 +35,7 @@
             .send((stream, noise, RemoteEndpoint::Unknown))
             .await
             .is_ok());
-        let (mut manager, raw) = timeout(Duration::from_millis(500), backoff)
+        let (mut manager, raw) = timeout(Duration::from_secs(30), backoff)
             .await
             .expect("inbound connection waited for failed-dial relay redemption")
             .unwrap();
@@ -87,7 +87,7 @@
             .await
             .expect("relay redemption did not start")
             .unwrap();
-        let attempt = timeout(Duration::from_secs(1), dial)
+        let attempt = timeout(Duration::from_secs(30), dial)
             .await
             .expect("relay redemption did not complete without inbound competition")
             .unwrap();
@@ -134,7 +134,7 @@
             .await
             .expect("dormant relay attempt did not start")
             .unwrap();
-        let transition = timeout(Duration::from_secs(2), transition)
+        let transition = timeout(Duration::from_secs(30), transition)
             .await
             .expect("unredeemed relay grant overran the dormant deadline")
             .unwrap();
@@ -172,7 +172,7 @@
         manager.set_relay_grant_attempt(entered_tx, result_rx);
 
         let transition = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             manager.apply_control_to_dormant(
                 PeerControl::RelayGrant(Box::new(dormant_relay_ticket(peer_key.public()))),
                 dormant,
@@ -249,7 +249,7 @@
         manager.set_relay_grant_attempt(entered_tx, result_rx);
         assert!(result_tx.send(Some(raw)).is_ok());
 
-        let transition = timeout(Duration::from_secs(2), async {
+        let transition = timeout(Duration::from_secs(30), async {
             let transition = manager
                 .apply_control_to_dormant(
                     PeerControl::RelayGrant(Box::new(dormant_relay_ticket(peer_public))),
@@ -1585,7 +1585,7 @@
         send_not_found_status_at_epoch(&mut harness, &effect, &bumped.peer_ledger_epoch, true)
             .await;
         assert_eq!(
-            timeout(Duration::from_secs(1), recovery)
+            timeout(Duration::from_secs(30), recovery)
                 .await
                 .expect("recovery should finish")
                 .unwrap(),

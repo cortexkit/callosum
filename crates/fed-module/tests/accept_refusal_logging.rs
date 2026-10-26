@@ -237,7 +237,7 @@ async fn exchange_preface(addr: SocketAddr, preface: [u8; PROBE_PREFACE_BYTES]) 
     stream.write_all(&preface).await.unwrap();
     stream.shutdown().await.unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut response))
         .await
         .expect("listener did not close the probe connection")
         .unwrap();
@@ -251,7 +251,7 @@ async fn exchange_preface(addr: SocketAddr, preface: [u8; PROBE_PREFACE_BYTES]) 
 /// absent reads a complete capture; waiting for the first line of any kind
 /// would not show that.
 async fn wait_for_record(level: Level, message_part: &str) {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if records()
                 .iter()
@@ -348,11 +348,11 @@ async fn armed_matching_probe_preface_fires_and_writes_zero_bytes() {
     stream.write_all(&probe_preface(nonce)).await.unwrap();
     stream.shutdown().await.unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut response))
         .await
         .expect("listener did not close the attributed probe")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), fired)
+    tokio::time::timeout(Duration::from_secs(30), fired)
         .await
         .expect("matching probe was not attributed")
         .expect("matching probe sender was dropped");

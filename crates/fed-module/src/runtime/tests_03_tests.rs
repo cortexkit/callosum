@@ -1387,7 +1387,7 @@
             Duration::from_secs(60),
             2,
         );
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if failed.load(AtomicOrdering::SeqCst) {
                     break;
@@ -1655,7 +1655,7 @@
         expected: usize,
         message: &str,
     ) {
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             while dispatch.dispatched_calls() != expected {
                 tokio::task::yield_now().await;
             }

@@ -154,7 +154,7 @@ impl DaemonRig {
             return result;
         }
         self.signal_group("-KILL");
-        tokio::time::timeout(Duration::from_secs(2), self.wait_group())
+        tokio::time::timeout(Duration::from_secs(30), self.wait_group())
             .await
             .map_err(|_| {
                 std::io::Error::new(

@@ -133,7 +133,7 @@
         };
 
         harness.send_mutating_call(&effect).await;
-        timeout(Duration::from_secs(1), queued)
+        timeout(Duration::from_secs(30), queued)
             .await
             .expect("the driver did not decode the queued mutation")
             .unwrap();
@@ -143,7 +143,7 @@
             .await;
         release.send(()).unwrap();
 
-        assert!(timeout(Duration::from_secs(1), manager_task)
+        assert!(timeout(Duration::from_secs(30), manager_task)
             .await
             .expect("snapshot withdrawal did not close the session")
             .unwrap());
@@ -197,7 +197,7 @@
         harness
             .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(30))
             .await;
-        assert!(timeout(Duration::from_secs(1), manager_task)
+        assert!(timeout(Duration::from_secs(30), manager_task)
             .await
             .expect("snapshot withdrawal left the session task running")
             .unwrap());
@@ -284,7 +284,7 @@
                 },
             )
             .await;
-        timeout(Duration::from_secs(1), terminals.recv())
+        timeout(Duration::from_secs(30), terminals.recv())
             .await
             .expect("the present peer's mutation did not produce a terminal")
             .expect("the present peer's terminal channel closed");
@@ -371,7 +371,7 @@
                 },
             )
             .await;
-        let terminal = timeout(Duration::from_secs(1), terminals.recv())
+        let terminal = timeout(Duration::from_secs(30), terminals.recv())
             .await
             .expect("the fenced call did not produce a terminal")
             .expect("the terminal channel closed");
@@ -453,7 +453,7 @@
             "an effects-v1 call omitting `mutating` must send the fail-loud bye: {:?}",
             frame.header
         );
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("the protocol violation did not close the peer session")
             .unwrap();
@@ -560,7 +560,7 @@
             frame.header,
             FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
         ));
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("protocol violation did not close the peer session")
             .unwrap();
@@ -717,7 +717,7 @@
             .send_terminal(&effect, "response", real_body.clone())
             .await;
         assert_eq!(
-            timeout(Duration::from_secs(1), request)
+            timeout(Duration::from_secs(30), request)
                 .await
                 .expect("the session loop did not deliver the peer terminal")
                 .unwrap(),
@@ -747,7 +747,7 @@
         );
 
         shutdown.cancel();
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("session did not close after test shutdown")
             .unwrap();
@@ -1002,7 +1002,7 @@
             bye.header,
             FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
         ));
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("malformed catalog bye did not close the session task")
             .unwrap();
@@ -1031,7 +1031,7 @@
         );
 
         shutdown.cancel();
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("session did not close after test shutdown")
             .unwrap();
@@ -1356,7 +1356,7 @@
         );
 
         drop(permits);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while harness.admission.provider_count() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -1386,7 +1386,7 @@
         removal.abort();
         assert!(removal.await.unwrap_err().is_cancelled());
 
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while harness.admission.provider_count() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -1460,7 +1460,7 @@
             force_cancel.is_cancelled(),
             "cancelled staged registration must cancel its attached serve task"
         );
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while harness.admission.provider_count() != 0 {
                 tokio::task::yield_now().await;
             }

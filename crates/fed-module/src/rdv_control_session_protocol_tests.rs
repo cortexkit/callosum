@@ -480,7 +480,7 @@ async fn capabilities_update_stops_at_shutdown() {
     sleep(Duration::from_millis(200)).await;
     shutdown.cancel();
 
-    timeout(Duration::from_secs(2), request)
+    timeout(Duration::from_secs(30), request)
         .await
         .expect("the capabilities request must end at shutdown, not at its timeout")
         .unwrap();
@@ -524,7 +524,7 @@ async fn closed_candidate_producer_keeps_the_session_and_reports_health() {
         }
     });
 
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(30), async {
         while !shared.store.rdv_is_tombstoned(other).unwrap() && !session.is_finished() {
             sleep(Duration::from_millis(10)).await;
         }

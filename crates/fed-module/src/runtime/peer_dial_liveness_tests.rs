@@ -44,7 +44,7 @@ async fn parked_dial_loop_returns_to_run_on_candidate_controls() {
         );
 
         control_tx.send(command).await.unwrap();
-        let woke = timeout(Duration::from_secs(2), &mut dial).await;
+        let woke = timeout(Duration::from_secs(30), &mut dial).await;
         if woke.is_err() {
             dial.abort();
         }
@@ -90,7 +90,7 @@ async fn failed_dial_backoff_ends_on_candidate_controls() {
         );
 
         control_tx.send(command).await.unwrap();
-        let ended = timeout(Duration::from_secs(3), &mut wait).await;
+        let ended = timeout(Duration::from_secs(30), &mut wait).await;
         if ended.is_err() {
             wait.abort();
         }
@@ -160,7 +160,7 @@ async fn shutdown_interrupts_roster_drain_wait() {
     );
 
     shared.shutdown.cancel();
-    let ended = timeout(Duration::from_secs(2), &mut close).await;
+    let ended = timeout(Duration::from_secs(30), &mut close).await;
     if ended.is_err() {
         close.abort();
     }

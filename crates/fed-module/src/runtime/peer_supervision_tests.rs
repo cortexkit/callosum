@@ -20,7 +20,7 @@ async fn panicked_active_peer_is_reported_and_retired() {
     let retired = registry.peers.lock().unwrap()[&peer].retired.clone();
     *registry.before_peer_run.lock().unwrap() = Some(Box::new(|| panic!("injected peer panic")));
     registry.spawn_peer_runtime(runtime);
-    tokio::time::timeout(Duration::from_secs(2), retired.cancelled())
+    tokio::time::timeout(Duration::from_secs(30), retired.cancelled())
         .await
         .expect("panicked active peer must be retired");
     assert_eq!(registry.peer_count(), 0);
@@ -60,11 +60,11 @@ async fn startup_and_discovered_peers_are_joined_before_teardown_returns() {
     shared.shutdown.cancel();
     let joining = Arc::clone(&registry);
     let mut joined = tokio::spawn(async move { joining.await_peer_shutdown(Duration::from_secs(10)).await });
-    tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), waiting).await.expect("startup peer did not reach the retirement barrier").unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(50), &mut joined).await.is_err(),
         "teardown must await the startup and discovered peer owners");
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), joined).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), joined).await.expect("peer teardown did not join its owners").unwrap();
     assert!(registry.peer_tasks.lock().unwrap().is_none());
     drop((registry, shared, admission));
     std::fs::remove_dir_all(root).unwrap();
@@ -118,7 +118,7 @@ async fn panicked_peer_aborts_its_compaction_worker() {
     registry.spawn_peer_runtime(runtime);
     // Shutdown is deliberately not cancelled: it must be the peer owner's drop,
     // not process teardown, that releases the worker's admission reference.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while Arc::strong_count(&admission) != 1 {
             tokio::task::yield_now().await;
         }

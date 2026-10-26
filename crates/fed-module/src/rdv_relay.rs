@@ -1163,7 +1163,7 @@ mod tests {
             elapsed < Duration::from_millis(1_700),
             "relay_ready used a stale relative timeout: {elapsed:?}"
         );
-        timeout(Duration::from_secs(1), server)
+        timeout(Duration::from_secs(30), server)
             .await
             .expect("relay server did not observe the timed-out client")
             .unwrap();

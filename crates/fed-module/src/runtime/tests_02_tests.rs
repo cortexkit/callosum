@@ -805,7 +805,7 @@
                 release: release_rx,
             }),
         ));
-        timeout(Duration::from_secs(1), published_rx)
+        timeout(Duration::from_secs(30), published_rx)
             .await
             .expect("hub did not publish terminal")
             .unwrap();

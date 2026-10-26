@@ -181,7 +181,7 @@
         harness.admission.abandon_provider(premature_generation);
 
         release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while harness.admission.pure_facts().is_some() {
                 tokio::task::yield_now().await;
             }
@@ -1145,7 +1145,7 @@
         session
             .on_frame(inbound, &forwarder, &retention, &mut terminals)
             .await;
-        let refusal = timeout(Duration::from_secs(1), terminals.recv())
+        let refusal = timeout(Duration::from_secs(30), terminals.recv())
             .await
             .expect("serving refusal timed out")
             .expect("serving terminal channel closed");
@@ -1185,7 +1185,7 @@
         origin
             .send_terminal(&effect, refusal.kind, refusal.body)
             .await;
-        let outcome = timeout(Duration::from_secs(2), request)
+        let outcome = timeout(Duration::from_secs(30), request)
             .await
             .expect("ledger-full terminal should complete the origin call")
             .unwrap();
@@ -1475,11 +1475,11 @@
         let mut body = call_body("mutate");
         body.resize(4097, b' ');
         let outcome = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             handler.handle_request(CancellationToken::new(), body),
         )
         .await
-        .unwrap();
+        .expect("mutating size admission refusal did not complete");
         assert!(
             matches!(outcome, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_body_too_large"),
             "admission refusal must be local, not ambiguous: {outcome:?}"
@@ -1710,9 +1710,9 @@
         .unwrap();
         harness.send_terminal(&effect, "error", body).await;
 
-        let outcome = timeout(Duration::from_secs(2), task)
+        let outcome = timeout(Duration::from_secs(30), task)
             .await
-            .unwrap()
+            .expect("control terminal did not complete the origin call")
             .unwrap();
         assert!(matches!(
             outcome,

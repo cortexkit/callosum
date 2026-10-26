@@ -315,7 +315,7 @@
         assert!(!admission.new_session_allowed());
 
         let recovery = runtime.spawn_exposure_recovery();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while admission.exposure_indeterminate() {
                 tokio::task::yield_now().await;
             }

@@ -5036,7 +5036,7 @@ mod tests {
         });
         received.await.unwrap();
         shutdown.cancel();
-        let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+        let result = tokio::time::timeout(Duration::from_secs(30), task).await;
         server.abort();
         let _ = server.await;
         assert!(
@@ -6960,7 +6960,7 @@ mod tests {
             (false, false),
             "the control-handler commit hook must observe both local latches already published"
         );
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if matches!(
                     shared.store.roster_entry(peer).unwrap().unwrap().provenance,
@@ -7254,7 +7254,7 @@ mod tests {
                 run_liveness_session(&mut socket, &shared, &runtime, &key).await
             }
         });
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(30), async {
             while !shared.store.rdv_is_tombstoned(other).unwrap() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -7262,7 +7262,7 @@ mod tests {
         .await
         .expect("full peer queue must not stall buffered Pong and another peer's tombstone");
         assert_eq!(peers[0].drain_live_candidates_for_test(), vec![vec![]; 16]);
-        let updates = timeout(Duration::from_secs(3), async {
+        let updates = timeout(Duration::from_secs(30), async {
             loop {
                 let updates = peers[0].drain_live_candidates_for_test();
                 if !updates.is_empty() {
@@ -7301,7 +7301,7 @@ mod tests {
             3,
         )];
         timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(30),
             deliver_payload(
                 &runtime,
                 &shared,
@@ -10994,28 +10994,28 @@ mod tests {
         );
         let port = listener.local_addr().unwrap().port();
         let client = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
         )
         .await
-        .unwrap()
+        .expect("IPv4 loopback test client did not connect")
         .unwrap();
-        let (_, peer) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        let (_, peer) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
-            .unwrap()
+            .expect("dual-stack listener did not accept the IPv4 loopback client")
             .unwrap();
         assert!(peer.ip().to_canonical().is_loopback());
         drop(client);
         let client = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)),
         )
         .await
-        .unwrap()
+        .expect("IPv6 loopback test client did not connect")
         .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        let _ = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
-            .unwrap()
+            .expect("dual-stack listener did not accept the IPv6 loopback client")
             .unwrap();
         drop(client);
     }

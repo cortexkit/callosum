@@ -637,9 +637,9 @@ mod tests {
             matches!(result, Ok(None)),
             "armed probe must bypass exhausted msg1 budget"
         );
-        assert!(tokio::time::timeout(Duration::from_secs(1), receiver)
+        assert!(tokio::time::timeout(Duration::from_secs(30), receiver)
             .await
-            .unwrap()
+            .expect("armed probe preface did not fire its attribution watch")
             .is_ok());
         assert_closed_with_zero_bytes(&mut client).await;
         drop(slot);

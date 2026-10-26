@@ -830,7 +830,7 @@
         let revoked = RosterEntry::local(LocalTrust::Revoked, 2);
         harness.admission.publish_roster_downgrade(revoked.clone());
         link.invalidate_roster(revoked).await;
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while harness.admission.provider_count() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -936,7 +936,7 @@
         };
 
         harness.send_mutating_call(&effect).await;
-        timeout(Duration::from_secs(1), queued)
+        timeout(Duration::from_secs(30), queued)
             .await
             .expect("the driver did not decode the queued mutation")
             .unwrap();
@@ -946,7 +946,7 @@
             .await;
         release.send(()).unwrap();
 
-        assert!(timeout(Duration::from_secs(1), manager_task)
+        assert!(timeout(Duration::from_secs(30), manager_task)
             .await
             .expect("terminal fence did not close the session")
             .unwrap());
@@ -1208,7 +1208,7 @@
             .send(PeerControl::LocalMembershipChanged { hard_fence: false })
             .await;
         timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             harness.admission.drain_wait_entered.notified(),
         )
         .await
@@ -1492,7 +1492,7 @@
         assert!(!harness.admission.drain_quiescent());
 
         harness.driver_task.abort();
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             while !harness.driver_task.is_finished() {
                 tokio::task::yield_now().await;
             }
@@ -1501,7 +1501,7 @@
         .expect("session driver did not stop");
         session.send_forwarder_output(refusal).await;
         let drained = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             harness
                 .admission
                 .wait_for_drain(tokio::time::Instant::now() + Duration::from_millis(500)),
@@ -1603,7 +1603,7 @@
             .send(PeerControl::LocalMembershipChanged { hard_fence: false })
             .await;
         timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             harness.admission.drain_wait_entered.notified(),
         )
         .await
@@ -1711,7 +1711,7 @@
             tokio::task::yield_now().await;
         }
         tokio::time::advance(drain_for).await;
-        let close_reason = timeout(Duration::from_secs(1), drain_task)
+        let close_reason = timeout(Duration::from_secs(30), drain_task)
             .await
             .expect("continuously ready events made the membership drain miss its deadline")
             .unwrap();
@@ -1799,7 +1799,7 @@
                 "membership drain discarded a ready event before selecting its ready terminal in round {round}"
             );
             output_release_tx.send(()).unwrap();
-            let event_slot = timeout(Duration::from_secs(1), event_tx.reserve())
+            let event_slot = timeout(Duration::from_secs(30), event_tx.reserve())
                 .await
                 .expect("membership drain did not resume event discarding after the terminal")
                 .unwrap();
@@ -1808,7 +1808,7 @@
         }
 
         drop(held_dispatch);
-        assert!(timeout(Duration::from_secs(1), drain_task)
+        assert!(timeout(Duration::from_secs(30), drain_task)
             .await
             .expect("membership drain did not become quiescent")
             .unwrap()

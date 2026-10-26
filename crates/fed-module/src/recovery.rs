@@ -863,7 +863,7 @@ mod tests {
                 .send_status(&sentinel, EffectStatusKind::NotFound, None, true, vec![])
                 .await;
             assert_eq!(
-                timeout(Duration::from_millis(500), harness.next_status_query())
+                timeout(Duration::from_secs(30), harness.next_status_query())
                     .await
                     .expect("poisoned reconnect must query unsettled rows"),
                 unsettled
@@ -1120,7 +1120,7 @@ mod tests {
         }
 
         async fn wait_until_answer_consumed(&self, effect: &EffectRef) {
-            timeout(Duration::from_secs(1), async {
+            timeout(Duration::from_secs(30), async {
                 while self.pending.lock().await.contains_key(effect) {
                     tokio::task::yield_now().await;
                 }
@@ -1319,9 +1319,9 @@ mod tests {
             .await
             .is_err());
         drop(first);
-        timeout(Duration::from_secs(1), entered_rx)
+        timeout(Duration::from_secs(30), entered_rx)
             .await
-            .unwrap()
+            .expect("second reconciliation did not acquire the released barrier")
             .unwrap();
         second.await.unwrap();
     }

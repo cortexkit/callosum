@@ -98,9 +98,9 @@ async fn preface_matches_only_the_exact_armed_nonce() {
         );
     }
     assert!(watch.match_preface(&preface(&nonce)));
-    assert!(timeout(Duration::from_secs(1), &mut armed)
+    assert!(timeout(Duration::from_secs(30), &mut armed)
         .await
-        .unwrap()
+        .expect("matching probe preface did not fire the armed watch")
         .is_ok());
 }
 

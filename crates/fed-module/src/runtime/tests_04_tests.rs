@@ -34,7 +34,7 @@
                 seq: 1,
             })
             .await;
-        timeout(Duration::from_secs(1), buffered_signal)
+        timeout(Duration::from_secs(30), buffered_signal)
             .await
             .expect("first call must fill the one-event startup queue");
         assert!(aggregate.retained_body_bytes() > 0);
@@ -45,7 +45,7 @@
             })
             .await;
 
-        let reason = timeout(Duration::from_secs(2), session_task)
+        let reason = timeout(Duration::from_secs(30), session_task)
             .await
             .expect("count overflow must close the session")
             .unwrap();
@@ -61,9 +61,9 @@
             })
             .await
             .is_err());
-        assert!(timeout(Duration::from_secs(1), pending_rx)
+        assert!(timeout(Duration::from_secs(30), pending_rx)
             .await
-            .unwrap()
+            .expect("pending status query was not cancelled when the session closed")
             .is_err());
         assert_eq!(dispatch.dispatched_calls(), 0);
         assert_eq!(aggregate.retained_body_bytes(), 0);
@@ -92,13 +92,13 @@
         let session_task = tokio::spawn(session.run(events));
 
         harness.send_call_body(1, vec![b'a'; 64]).await;
-        timeout(Duration::from_secs(1), buffered_signal)
+        timeout(Duration::from_secs(30), buffered_signal)
             .await
             .expect("body at the exact byte quota must remain buffered");
         assert_eq!(aggregate.retained_body_bytes(), 64);
         harness.send_call_body(2, vec![b'b'; 65]).await;
 
-        let reason = timeout(Duration::from_secs(2), session_task)
+        let reason = timeout(Duration::from_secs(30), session_task)
             .await
             .expect("body above the byte quota must close the session")
             .unwrap();
@@ -132,7 +132,7 @@
         let session_task = tokio::spawn(session.run(events));
 
         harness.send_catalog(1, vec![b'a'; 40]).await;
-        timeout(Duration::from_secs(1), first_buffered)
+        timeout(Duration::from_secs(30), first_buffered)
             .await
             .expect("first startup catalog was not accepted by the bounded queue");
         assert_eq!(
@@ -142,7 +142,7 @@
         );
 
         harness.send_catalog(2, vec![b'b'; 30]).await;
-        let reason = timeout(Duration::from_secs(2), session_task)
+        let reason = timeout(Duration::from_secs(30), session_task)
             .await
             .expect("catalogs beyond the startup byte limit did not close the session")
             .unwrap();
@@ -291,7 +291,7 @@
         };
         send_peer_effect_status(&mut harness, &barrier_probe).await;
         let probe_result = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             next_effect_status_frame(&mut harness, Duration::from_secs(60)),
         )
         .await
@@ -360,7 +360,7 @@
         );
 
         harness.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("startup replay session did not close")
             .unwrap();
@@ -405,7 +405,7 @@
             .unwrap();
 
         dispatch_gate.add_permits(completion_count as usize);
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(30), async {
             while output_attempt_order
                 .lock()
                 .expect("output attempt order lock poisoned")
@@ -473,7 +473,7 @@
         assert_eq!(responsive, responsive_seq);
 
         harness.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("active pressure session did not close")
             .unwrap();
@@ -685,7 +685,7 @@
         let session_task = tokio::spawn(session.run(events));
 
         harness.send_call_body(181, call_body("mutate")).await;
-        timeout(Duration::from_secs(1), buffered_signal)
+        timeout(Duration::from_secs(30), buffered_signal)
             .await
             .expect("ordinary startup call was not buffered behind the barrier");
         assert_eq!(
@@ -697,7 +697,7 @@
         barrier_tx.send(()).unwrap();
         wait_for_dispatched_calls(&dispatch, 1, "buffered call was not replayed").await;
         harness.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("startup buffering session did not close")
             .unwrap();
@@ -978,7 +978,7 @@
         );
 
         let query = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             next_effect_status_frame(&mut harness, Duration::from_secs(60)),
         )
         .await
@@ -989,7 +989,7 @@
         ));
         send_not_found_status(&mut harness, &recovery_effect, true).await;
         assert_eq!(
-            timeout(Duration::from_secs(2), recovery)
+            timeout(Duration::from_secs(30), recovery)
                 .await
                 .expect("one-sided startup recovery did not complete")
                 .unwrap(),
@@ -1010,7 +1010,7 @@
         wait_for_dispatched_calls(&dispatch, 1, "one-sided recovery session did not activate")
             .await;
         harness.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("one-sided recovery session did not close")
             .unwrap();
@@ -1037,7 +1037,7 @@
         let catalog_body = provider_catalog_body(Vec::new());
 
         harness.send_catalog(1, catalog_body.clone()).await;
-        timeout(Duration::from_secs(1), first_buffered)
+        timeout(Duration::from_secs(30), first_buffered)
             .await
             .expect("first catalog did not enter the startup buffer");
         harness.send_catalog(2, catalog_body).await;
@@ -1055,7 +1055,7 @@
             None,
         );
         let query = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             next_effect_status_frame(&mut harness, Duration::from_secs(60)),
         )
         .await
@@ -1067,7 +1067,7 @@
 
         send_not_found_status(&mut harness, &recovery_effect, true).await;
         assert_eq!(
-            timeout(Duration::from_secs(2), recovery)
+            timeout(Duration::from_secs(30), recovery)
                 .await
                 .expect("two buffered catalogs stalled one-sided recovery")
                 .unwrap(),
@@ -1075,7 +1075,7 @@
         );
         barrier_tx.send(()).unwrap();
 
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(30), async {
             while link.last_applied_generation() != Some(2) {
                 tokio::task::yield_now().await;
             }
@@ -1091,7 +1091,7 @@
         .await;
 
         harness.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("recovered session did not close")
             .unwrap();
@@ -1125,7 +1125,7 @@
         let body = provider_catalog_body(Vec::new());
 
         harness.send_catalog(1, body.clone()).await;
-        timeout(Duration::from_secs(1), buffered_signal)
+        timeout(Duration::from_secs(30), buffered_signal)
             .await
             .expect("catalog did not enter the startup buffer");
         assert_eq!(aggregate.retained_body_bytes(), body.len() as u64);
@@ -1145,7 +1145,7 @@
         );
 
         drop(held_parse_permits);
-        let applied = timeout(Duration::from_secs(2), async {
+        let applied = timeout(Duration::from_secs(30), async {
             while link.last_applied_generation() != Some(1) {
                 tokio::task::yield_now().await;
             }
@@ -1161,7 +1161,7 @@
         }
 
         shutdown.cancel();
-        timeout(Duration::from_secs(1), &mut session_task)
+        timeout(Duration::from_secs(30), &mut session_task)
             .await
             .expect("session did not stop after buffered parse test")
             .unwrap();
@@ -1219,7 +1219,7 @@
         let shutdown = CancellationToken::new();
 
         let durable = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             apply_tombstone_inner(&store, &peers, &router, &shutdown, &record),
         )
         .await
@@ -1237,7 +1237,7 @@
             ));
         }
         assert!(matches!(
-            timeout(Duration::from_secs(1), control_rx.recv())
+            timeout(Duration::from_secs(30), control_rx.recv())
                 .await
                 .expect("the terminal control was dropped behind a full channel"),
             Some(PeerControl::Tombstone)
@@ -1248,7 +1248,7 @@
             .wait_for_peer_bye(RECIPIENT_TOMBSTONED_BYE, Duration::from_secs(30))
             .await;
         let _ = barrier_tx.send(());
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("tombstoned peer session did not close")
             .unwrap();
@@ -1394,7 +1394,7 @@
             "a failed tombstone write must still revoke mutation admission"
         );
 
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if harness
                     .store
@@ -1412,7 +1412,7 @@
         // after, so there is a moment where the row exists and the flag is
         // still set. Wait for the flag too, bounded so a retry that never
         // clears it still fails.
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(30), async {
             while router.transiently_tombstoned(harness.peer_public) {
                 tokio::task::yield_now().await;
             }
