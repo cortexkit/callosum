@@ -142,6 +142,11 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/rdv-wire/capabilities-put-replies.json": {
+        "sha256": "6b66613edd098e96020ba1ef59f4f7d5a847650a1625aa0db698dcc10b57cb3e",
+        "source_repo": "cortexkit-cloud@35b818d (real PUT /v1/device/capabilities replies)",
+        "source_path": "test-vectors/rdv-wire/capabilities-put-replies.json",
+    },
     "test-vectors/rdv-wire/device-approval-notices.jsonl": {
         "sha256": "b42af5617e6f3fdd0db4d1d5a7bb2e1544265be418a5af6e1119cd153dc30ecb",
         "source_repo": "callosum (production-generated device-approval notices, CLOUD design r3.2)",
