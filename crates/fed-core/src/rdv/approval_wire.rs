@@ -804,8 +804,8 @@ mod tests {
         view.validate().unwrap();
         let mut challenge = challenge_for(&view);
         // A server serves the typed builder's own bytes. Seed the served transcript
-        // from that builder; `build` then rebuilds the same bytes from the
-        // challenge alone and compares them.
+        // from that builder; `build` then rebuilds the same bytes from the view,
+        // challenge and actor and compares them.
         let predecessor = challenge
             .predecessor
             .as_ref()
@@ -913,8 +913,8 @@ mod tests {
             .build(&cross, "approve", X_ACTOR)
             .is_err());
 
-        // The other direction: a machine view's predecessor has to be a ULID,
-        // and the rendezvous id its own target uses is refused.
+        // The other direction: a machine view's predecessor has to be a ULID, so
+        // the rendezvous X25519 id the rendezvous case uses is refused.
         let mut machine = view.clone();
         machine.roster = "machine".into();
         machine.device_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX".into();

@@ -650,7 +650,11 @@ fn replacement(v: &mut EnrollmentView) {
     });
 }
 
-fn replacement_a_challenge(v: &EnrollmentView, actor: &DeviceKeypair, action: &str) -> ActionChallenge {
+fn replacement_a_challenge(
+    v: &EnrollmentView,
+    actor: &DeviceKeypair,
+    action: &str,
+) -> ActionChallenge {
     let mut c = a_challenge(v, actor, action);
     let tag = if action == "approve" {
         "approval"
@@ -674,12 +678,34 @@ fn replacement_card_shows_the_predecessor_and_signs_a_proof_for_it() {
     let mut v = view(&target, "pending");
     replacement(&mut v);
     let c = replacement_a_challenge(&v, &actor, "approve");
-    assert_eq!(c.build(&v, "approve", &actor.public().to_hex()).unwrap().as_str(), c.transcript);
+    assert_eq!(
+        c.build(&v, "approve", &actor.public().to_hex())
+            .unwrap()
+            .as_str(),
+        c.transcript
+    );
     let decided = view(&target, "active");
-    let server = Server::new(vec![Step::post(&format!("/v1/device/approvals/{ID}/challenge"), &c).bearer(Some("device-secret")), Step::post(&format!("/v1/device/approvals/{ID}/approve"), json!({"enrollment":decided})).bearer(Some("device-secret")).check(signature_check(&actor, &c.transcript, "signature"))]);
+    let server = Server::new(vec![
+        Step::post(&format!("/v1/device/approvals/{ID}/challenge"), &c)
+            .bearer(Some("device-secret")),
+        Step::post(
+            &format!("/v1/device/approvals/{ID}/approve"),
+            json!({"enrollment":decided}),
+        )
+        .bearer(Some("device-secret"))
+        .check(signature_check(&actor, &c.transcript, "signature")),
+    ]);
     let http = Http::new(&server.url).unwrap();
     let code = v.validate().unwrap();
-    let result = enrollment_action(&http, "device-secret", &actor, &v, "approve", Cursor::new(format!("{code}\n"))).unwrap();
+    let result = enrollment_action(
+        &http,
+        "device-secret",
+        &actor,
+        &v,
+        "approve",
+        Cursor::new(format!("{code}\n")),
+    )
+    .unwrap();
     assert_eq!(result.state, "active");
     assert_eq!(server.finish(), 2);
 
@@ -687,7 +713,9 @@ fn replacement_card_shows_the_predecessor_and_signs_a_proof_for_it() {
     // refused before anything is signed or sent.
     let mut other = c.clone();
     other.predecessor.as_mut().unwrap().approval_generation = "4".into();
-    assert!(other.build(&v, "approve", &actor.public().to_hex()).is_err());
+    assert!(other
+        .build(&v, "approve", &actor.public().to_hex())
+        .is_err());
 }
 
 #[test]
