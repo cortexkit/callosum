@@ -685,7 +685,9 @@
         let session_task = tokio::spawn(session.run(events));
 
         harness.send_call_body(181, call_body("mutate")).await;
-        timeout(Duration::from_secs(1), buffered_signal)
+        // Both waits are hang guards only: the replayed mutating call records
+        // to the ledger on the blocking pool, which can take seconds under load.
+        timeout(Duration::from_secs(30), buffered_signal)
             .await
             .expect("ordinary startup call was not buffered behind the barrier");
         assert_eq!(
@@ -697,7 +699,7 @@
         barrier_tx.send(()).unwrap();
         wait_for_dispatched_calls(&dispatch, 1, "buffered call was not replayed").await;
         harness.send_peer_bye("test_done").await;
-        timeout(Duration::from_secs(1), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("startup buffering session did not close")
             .unwrap();
