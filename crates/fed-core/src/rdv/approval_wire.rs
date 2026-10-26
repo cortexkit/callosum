@@ -817,31 +817,42 @@ mod tests {
         assert_eq!(challenge.approver_device_id, X_ACTOR, "ACTOR");
         assert_eq!(challenge.account, view.account, "ACCT");
         assert_eq!(challenge.enrollment_version, view.state_version, "VER");
-        // The served transcript is the builder's output: the signer compares the
-        // transcript it rebuilds from the challenge alone against these bytes.
-        // What a server sends is the builder's own bytes, so seed the served
-        // transcript through a copy of the challenge.
-        let seeded = challenge.clone();
-        challenge.transcript = {
-            let mut probe = seeded;
-            let cond = probe.action == "approve"
-                && probe.account == view.account
-                && probe.enrollment_id == view.enrollment_id
-                && probe.enrollment_version == view.state_version
-                && probe.target_roster == view.roster
-                && probe.target_device_id == view.device_id
-                && probe.target_approval_fingerprint == view.fingerprint
-                && probe.ed25519_pubkey_hex == view.ed25519_pubkey_hex
-                && probe.x25519_pubkey_hex == view.x25519_pubkey_hex
-                && probe.predecessor == view.predecessor
-                && probe.approver_roster == "rendezvous"
-                && probe.approver_device_id == X_ACTOR
-                && probe.actor_key_id == "-";
-            assert!(cond, "COND false");
-            let bytes_out = probe.build(&view, "approve", X_ACTOR);
-            probe.transcript = bytes_out.unwrap().as_str().to_owned();
-            probe.transcript
-        };
+        // A server serves the typed builder's own bytes. Seed the served transcript
+        // from that builder; `build` then rebuilds the same bytes from the
+        // challenge alone and compares them.
+        let predecessor = challenge
+            .predecessor
+            .as_ref()
+            .unwrap()
+            .builder(&view.roster)
+            .unwrap();
+        let target = bytes::DeviceId::parse(
+            parse(&challenge.target_roster).unwrap(),
+            &challenge.target_device_id,
+        )
+        .unwrap();
+        challenge.transcript = bytes::Approval {
+            account: parse(&challenge.account).unwrap(),
+            lifecycle_generation: parse(&challenge.lifecycle_generation).unwrap(),
+            target,
+            enrollment_id: parse(&challenge.enrollment_id).unwrap(),
+            enrollment_version: parse(&challenge.enrollment_version).unwrap(),
+            target_approval_fingerprint: parse(&challenge.target_approval_fingerprint).unwrap(),
+            predecessor,
+            approver: parse(&challenge.approver_device_id).unwrap(),
+            approver_generation: parse(&challenge.approver_generation).unwrap(),
+            actor_key_id: parse(&challenge.actor_key_id).unwrap(),
+            challenge: bytes::Challenge {
+                id: parse(&challenge.challenge_id).unwrap(),
+                nonce: parse(&challenge.nonce).unwrap(),
+                expires_at_ms: parse(&challenge.expires_at_ms).unwrap(),
+            },
+        }
+        .build(bytes::ApprovalAction::Approve)
+        .map_err(|e| e.to_string())
+        .unwrap()
+        .as_str()
+        .to_owned();
         let fields: Vec<&str> = challenge.transcript.split('|').collect();
         assert_eq!(
             fields[9..12],
