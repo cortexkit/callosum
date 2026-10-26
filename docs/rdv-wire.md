@@ -449,6 +449,22 @@ row. The worker fans out the full updated row in a signed `registry_delta`
 with `change:"updated"`, under the §5.2 coalescing rules. This metadata-only
 update grants no admission or trust authority.
 
+Replies (normative; every body is a JSON object, and a client decodes on
+`error` only, never on `message` text):
+
+| Status | Body | When |
+|---|---|---|
+| 200 | `{"ok":true}` | the list was stored |
+| 400 | `{"error":"bad_request","message":…}` | malformed or non-UTF-8 JSON, a missing `capabilities` or any other top-level member, or a list that breaks §5.2 |
+| 401 | `{"error":"auth_failed","message":…}` | missing or malformed bearer, failed MAC or claims, account mismatch |
+| 401 | `{"error":"revoked","message":…}` | the device is removed or unknown, or the token id or version is no longer current |
+| 401 | `{"error":"device_token_expired"}` | the token has expired; this is the one body with no `message` |
+| 404 | `{"error":"not_found"}` | any method other than `PUT` |
+| 500 | `{"error":"internal","message":"internal"}` | an internal fault |
+
+There is no 403, 413 or 429 on this route. A client treats any other status,
+or a body that is not one of these, as a transport fault and retries later.
+
 ### 3.6 Approval before a new computer gets access (frozen revision 3)
 
 Readers ship before the cloud emits pending success. The first-ever enrollment is
