@@ -824,6 +824,20 @@ mod tests {
         let seeded = challenge.clone();
         challenge.transcript = {
             let mut probe = seeded;
+            let cond = probe.action == "approve"
+                && probe.account == view.account
+                && probe.enrollment_id == view.enrollment_id
+                && probe.enrollment_version == view.state_version
+                && probe.target_roster == view.roster
+                && probe.target_device_id == view.device_id
+                && probe.target_approval_fingerprint == view.fingerprint
+                && probe.ed25519_pubkey_hex == view.ed25519_pubkey_hex
+                && probe.x25519_pubkey_hex == view.x25519_pubkey_hex
+                && probe.predecessor == view.predecessor
+                && probe.approver_roster == "rendezvous"
+                && probe.approver_device_id == X_ACTOR
+                && probe.actor_key_id == "-";
+            assert!(cond, "COND false");
             let bytes_out = probe.build(&view, "approve", X_ACTOR);
             probe.transcript = bytes_out.unwrap().as_str().to_owned();
             probe.transcript
