@@ -1114,6 +1114,23 @@ impl FrameChunkPlan {
     }
 }
 
+impl FrameChunkPlan {
+    /// True once every byte of the frame has been handed out as a chunk.
+    fn is_exhausted(&self) -> bool {
+        self.segment_lengths
+            .iter()
+            .enumerate()
+            .skip(self.segment)
+            .all(|(index, len)| {
+                if index == self.segment {
+                    self.offset == *len
+                } else {
+                    *len == 0
+                }
+            })
+    }
+}
+
 impl Iterator for FrameChunkPlan {
     type Item = FrameChunk;
 
@@ -1530,22 +1547,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     flushing = false;
                     write_deadline.get_or_insert_with(|| Instant::now() + window);
                 } else {
-                    if self.share_serving
-                        && matches!(
-                            crate::frame::parse_header(&outbound.as_ref().unwrap().header),
-                            Ok(FedHeader::ShareReady)
-                        )
-                    {
-                        self.share_ready_sent = true;
-                    }
-                    if self.share_serving
-                        && matches!(
-                            crate::frame::parse_header(&outbound.as_ref().unwrap().header),
-                            Ok(FedHeader::ShareResult { .. })
-                        )
-                    {
-                        self.share_outstanding = false;
-                    }
                     if let Some(written) = outbound.as_mut().unwrap().written.take() {
                         let _ = written.send(());
                     }
@@ -1668,7 +1669,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             self.outbound_record_scratch.clear();
                             write_deadline = Some(Instant::now() + window);
                         },
-                        Ok(false) => { write_deadline = Some(Instant::now() + window); },
+                        Ok(false) => {
+                            write_deadline = Some(Instant::now() + window);
+                            if flushing
+                                && outbound.as_ref().is_some_and(|frame| frame.plan.is_exhausted())
+                            {
+                                self.note_share_frame_written(&outbound.as_ref().unwrap().header);
+                            }
+                        },
                         Err(error) => break 'pump closing.take().map_or_else(|| close_reason_from_transport(TransportError::Io(error)), bye_not_sent),
                     }
                     },
@@ -1769,6 +1777,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             self.terminal_events.push_back(event);
         }
         reason
+    }
+
+    /// Apply the share-session state a frame changes as soon as its last byte
+    /// has been handed to the writer. The phone can answer a frame the moment
+    /// it arrives, so waiting for the later flush turn would let the pump read
+    /// a valid share call first and refuse it as a protocol violation.
+    fn note_share_frame_written(&mut self, header: &[u8]) {
+        if !self.share_serving {
+            return;
+        }
+        match crate::frame::parse_header(header) {
+            Ok(FedHeader::ShareReady) => self.share_ready_sent = true,
+            Ok(FedHeader::ShareResult { .. }) => self.share_outstanding = false,
+            _ => {}
+        }
     }
 
     fn dispatch(&mut self, frame: FedFrame, catalog_credit: Option<CatalogCredit>) -> Dispatch {

@@ -1131,6 +1131,181 @@ mod share {
         );
     }
 
+    /// Holds a stream's flush pending on demand, so a test can keep the driver
+    /// between "frame fully written" and the later turn that flushes it.
+    struct FlushGate {
+        inner: TestStream,
+        state: Arc<std::sync::Mutex<GateState>>,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        held: bool,
+        flushed: usize,
+        waker: Option<std::task::Waker>,
+    }
+
+    fn set_held(state: &std::sync::Mutex<GateState>, held: bool) {
+        let mut state = state.lock().unwrap();
+        state.held = held;
+        if !held {
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl AsyncRead for FlushGate {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(context, output)
+        }
+    }
+
+    impl AsyncWrite for FlushGate {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<Result<usize, std::io::Error>> {
+            Pin::new(&mut self.inner).poll_write(context, bytes)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            let state = Arc::clone(&self.state);
+            let mut state = state.lock().unwrap();
+            if state.held {
+                state.waker = Some(context.waker().clone());
+                return Poll::Pending;
+            }
+            let result = Pin::new(&mut self.inner).poll_flush(context);
+            if matches!(result, Poll::Ready(Ok(()))) {
+                state.flushed += 1;
+            }
+            result
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            Pin::new(&mut self.inner).poll_shutdown(context)
+        }
+    }
+
+    /// Read the server's frames until one matches, skipping keepalives.
+    async fn read_until(
+        stream: &mut TestStream,
+        noise: &mut NoiseSession,
+        wanted: impl Fn(&FedHeader) -> bool,
+    ) {
+        let mut assembler = FrameAssembler::new(1 << 20);
+        loop {
+            let mut plaintext = Vec::new();
+            noise_recv(stream, noise, &mut plaintext).await.unwrap();
+            for frame in assembler.feed(&plaintext).unwrap() {
+                if wanted(&frame.header) {
+                    return;
+                }
+                assert!(
+                    matches!(frame.header, FedHeader::Keepalive { .. }),
+                    "unexpected server frame: {:?}",
+                    frame.header
+                );
+            }
+        }
+    }
+
+    async fn expect_share_call(events: &mut mpsc::Receiver<SessionEvent>) {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("the driver must surface the share call")
+            .unwrap();
+        assert!(
+            matches!(
+                &event,
+                SessionEvent::Frame(FedFrame {
+                    header: FedHeader::ShareCall { .. },
+                    ..
+                })
+            ),
+            "a share call answering a fully written frame must be dispatched: {event:?}"
+        );
+    }
+
+    // The phone answers share_ready (and a share result) the moment the bytes
+    // arrive. The driver must accept that answer even if it reads it before the
+    // turn that flushes the frame, or a valid share is dropped as a violation.
+    #[tokio::test]
+    async fn share_calls_answering_a_written_frame_are_accepted_before_its_flush_turn() {
+        let ((stream, noise, negotiated), (mut peer, mut peer_noise, _)) =
+            establish_pair(CarrierKind::Tcp).await;
+        let state = Arc::new(std::sync::Mutex::new(GateState {
+            held: true,
+            ..GateState::default()
+        }));
+        let stream = FlushGate {
+            inner: stream,
+            state: Arc::clone(&state),
+        };
+        let (driver, handle, mut events) =
+            SessionDriver::new(stream, noise, negotiated, params("server", INC_A));
+        let task = tokio::spawn(driver.serving_shares().run());
+        let call = encode_frame(&call_header(), CALL_BODY).unwrap();
+
+        handle
+            .send(OutboundFrame {
+                header_json: share_ready_header(),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        read_until(&mut peer, &mut peer_noise, |h| {
+            matches!(h, FedHeader::ShareReady)
+        })
+        .await;
+        send_plaintext(&mut peer, &mut peer_noise, &call)
+            .await
+            .unwrap();
+        expect_share_call(&mut events).await;
+
+        // Let share_ready's flush finish, then hold the result's flush.
+        set_held(&state, false);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while state.lock().unwrap().flushed == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("share_ready flushes once released");
+        set_held(&state, true);
+        handle
+            .send(OutboundFrame {
+                header_json: result_header(ShareResultKind::Response, false),
+                body: RESPONSE_BODY.to_vec(),
+            })
+            .await
+            .unwrap();
+        read_until(&mut peer, &mut peer_noise, |h| {
+            matches!(h, FedHeader::ShareResult { .. })
+        })
+        .await;
+        send_plaintext(&mut peer, &mut peer_noise, &call)
+            .await
+            .unwrap();
+        expect_share_call(&mut events).await;
+
+        set_held(&state, false);
+        handle.bye(BYE_SHARE_DONE).await.unwrap();
+        let _ = task.await;
+    }
+
     #[tokio::test]
     async fn serving_share_driver_does_not_emit_rotation_notice() {
         let ((stream, noise, negotiated), (mut peer_stream, mut peer_noise, _)) =
