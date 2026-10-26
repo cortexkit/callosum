@@ -803,11 +803,13 @@ mod tests {
         let view = replacement_view();
         view.validate().unwrap();
         let mut challenge = challenge_for(&view);
-        // The served transcript is the builder's output, which is what a signer
-        // compares against after rebuilding A from the challenge alone.
-        if let Err(e) = challenge.build(&view, "approve", X_ACTOR) {
-            panic!("probe: {e}");
-        }
+        // The served transcript is the builder's output: the signer compares the
+        // transcript it rebuilds from the challenge alone against these bytes.
+        challenge.transcript = challenge
+            .build(&view, "approve", X_ACTOR)
+            .unwrap()
+            .as_str()
+            .to_owned();
         let fields: Vec<&str> = challenge.transcript.split('|').collect();
         assert_eq!(
             fields[9..12],
@@ -819,7 +821,11 @@ mod tests {
 
         let mut addition = challenge_for(&view);
         addition.predecessor = None;
-        addition.transcript = addition.build(&view, "approve", X_ACTOR).unwrap().as_str().into();
+        addition.transcript = addition
+            .build(&view, "approve", X_ACTOR)
+            .unwrap()
+            .as_str()
+            .to_owned();
         assert_eq!(
             addition.transcript.split('|').collect::<Vec<_>>()[9..12],
             ["-", "-", "-"]
@@ -827,12 +833,16 @@ mod tests {
     }
 
     #[test]
-    fn predecessor_refuses_an_extra_member_cross_roster_id_and_challenge_disagreement() {
+    fn predecessor_refuses_an_extra_member_a_cross_roster_id_and_a_disagreeing_challenge() {
         let view = replacement_view();
+        // The object is closed: a nested key or a name member is not a
+        // predecessor, and neither is a missing field.
         let mut extra = serde_json::to_value(&view).unwrap();
         extra["predecessor"]["ed25519_pubkey_hex"] = json!(ACTOR_ED);
         assert!(serde_json::from_value::<EnrollmentView>(extra).is_err());
-
+        let mut extra = serde_json::to_value(&view).unwrap();
+        extra["predecessor"]["device_name"] = json!("Office computer");
+        assert!(serde_json::from_value::<EnrollmentView>(extra).is_err());
         let mut missing = serde_json::to_value(&view).unwrap();
         missing["predecessor"]
             .as_object_mut()
@@ -840,17 +850,38 @@ mod tests {
             .remove("approval_fingerprint");
         assert!(serde_json::from_value::<EnrollmentView>(missing).is_err());
 
-        // A ULID is the machine-roster id grammar, so it cannot name a
-        // predecessor of a rendezvous target.
+        // A ULID follows the machine-roster id grammar, so it cannot name the
+        // predecessor of a rendezvous target. The object parses; validating it
+        // against the enclosing roster is what refuses it, and the challenge
+        // carries the same object to the same refusal.
         let mut nested = serde_json::to_value(&view).unwrap();
         nested["predecessor"]["device_id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAW");
-        let cross: EnrollmentView = serde_json::from_value(nested.clone()).unwrap();
+        let cross: EnrollmentView = serde_json::from_value(nested).unwrap();
         assert!(cross.validate().is_err());
-        let mut cross_challenge = challenge_for(&cross);
-        cross_challenge.transcript =
-            cross_challenge.build(&cross, "approve", X_ACTOR).unwrap().as_str().into();
-        assert!(serde_json::from_value::<EnrollmentView>(nested).is_ok());
+        assert!(challenge_for(&cross)
+            .build(&cross, "approve", X_ACTOR)
+            .is_err());
 
+        // The other direction: a machine view needs a ULID predecessor, and
+        // refuses the rendezvous id that its own target uses.
+        let mut machine = view.clone();
+        machine.roster = "machine".into();
+        machine.x25519_pubkey_hex = None;
+        machine.fingerprint = fingerprint_code("machine", &machine.device_id, ACTOR_ED, None)
+            .unwrap()
+            .0;
+        assert!(machine.validate().is_ok());
+        machine.predecessor = Some(PredecessorView {
+            device_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+            approval_generation: "1".into(),
+            approval_fingerprint: PREDECESSOR_FINGERPRINT.into(),
+        });
+        assert!(machine.validate().is_ok());
+        machine.predecessor = Some(predecessor());
+        assert!(machine.validate().is_err());
+
+        // A challenge that retires a different predecessor than the card shows
+        // must refuse before any signature is produced.
         let mut other = predecessor();
         other.approval_generation = "4".into();
         let mut differs = challenge_for(&view);
