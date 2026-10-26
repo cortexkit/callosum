@@ -864,11 +864,33 @@ mod tests {
 
         let mut addition = challenge_for(&view);
         addition.predecessor = None;
-        addition.transcript = addition
-            .build(&view, "approve", X_ACTOR)
-            .unwrap()
-            .as_str()
-            .to_owned();
+        let target = bytes::DeviceId::parse(
+            parse(&addition.target_roster).unwrap(),
+            &addition.target_device_id,
+        )
+        .unwrap();
+        addition.transcript = bytes::Approval {
+            account: parse(&addition.account).unwrap(),
+            lifecycle_generation: parse(&addition.lifecycle_generation).unwrap(),
+            target,
+            enrollment_id: parse(&addition.enrollment_id).unwrap(),
+            enrollment_version: parse(&addition.enrollment_version).unwrap(),
+            target_approval_fingerprint: parse(&addition.target_approval_fingerprint).unwrap(),
+            predecessor: bytes::Predecessor::Addition,
+            approver: parse(&addition.approver_device_id).unwrap(),
+            approver_generation: parse(&addition.approver_generation).unwrap(),
+            actor_key_id: parse(&addition.actor_key_id).unwrap(),
+            challenge: bytes::Challenge {
+                id: parse(&addition.challenge_id).unwrap(),
+                nonce: parse(&addition.nonce).unwrap(),
+                expires_at_ms: parse(&addition.expires_at_ms).unwrap(),
+            },
+        }
+        .build(bytes::ApprovalAction::Approve)
+        .map_err(|e| e.to_string())
+        .unwrap()
+        .as_str()
+        .to_owned();
         assert_eq!(
             addition.transcript.split('|').collect::<Vec<_>>()[9..12],
             ["-", "-", "-"]
