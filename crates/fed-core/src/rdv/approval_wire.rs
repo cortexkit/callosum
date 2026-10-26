@@ -862,10 +862,8 @@ mod tests {
             .build(&cross, "approve", X_ACTOR)
             .is_err());
 
-        // The other direction: a machine view needs a ULID predecessor, and
-        // refuses the rendezvous id that its own target uses.
-        // A machine roster pairs an Ed25519-only view with a ULID target id; its
-        // predecessor then has to be a ULID as well.
+        // The other direction: a machine view's predecessor has to be a ULID,
+        // and the rendezvous id its own target uses is refused.
         let mut machine = view.clone();
         machine.roster = "machine".into();
         machine.device_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX".into();
@@ -873,24 +871,12 @@ mod tests {
         machine.fingerprint = fingerprint_code("machine", &machine.device_id, ACTOR_ED, None)
             .unwrap()
             .0;
-        let machine_err = machine.validate();
-        let machine_err = machine.validate();
-        assert!(
-            machine_err.is_ok(),
-            "MC {:?} eid {:?} acct {:?} sv {:?} cat {:?} ed {:?}",
-            machine_err,
-            machine.enrollment_id.parse::<bytes::Ulid>().is_ok(),
-            machine.account.parse::<bytes::Ulid>().is_ok(),
-            machine.state_version.parse::<bytes::PositiveDecimal>().is_ok(),
-            machine.created_at_ms.parse::<bytes::Decimal>().is_ok(),
-            machine.ed25519_pubkey_hex.parse::<bytes::Ed25519PublicKey>().is_ok(),
-        );
         machine.predecessor = Some(PredecessorView {
             device_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
             approval_generation: "1".into(),
             approval_fingerprint: PREDECESSOR_FINGERPRINT.into(),
         });
-        assert!(machine.validate().is_ok());
+        assert_eq!(machine.validate().is_ok(), true, "{:?}", machine.validate());
         machine.predecessor = Some(predecessor());
         assert!(machine.validate().is_err());
 
