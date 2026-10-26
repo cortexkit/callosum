@@ -7,13 +7,14 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::identity::{DeviceKeypair, PublicKey, PushSealKeypair};
 use fed_core::profile::Profile;
 use fed_core::rdv::{
     parse_enroll_challenge_request, parse_enroll_request, prove_enroll_context,
-    AccountSigningKeyPin, ChallengeBody, DecimalString, EnrollPopContext, EnrollmentResponse,
-    LocalTombstoneRecord, RegistrySnapshot, SignedEnvelope, SignedPayload,
+    AccountSigningKeyPair, ChallengeBody, DecimalString, EnrollPopContext, EnrollmentResponse,
+    LocalTombstoneRecord, RawSignedEnvelope,
 };
 use fed_module::rdv_control::load_credential;
 use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
@@ -2896,6 +2897,24 @@ fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
         .effective_verified());
 }
 
+fn signed_enrollment_response(key_id: &str) -> EnrollmentResponse {
+    let key = AccountSigningKeyPair::from_seed(key_id, [7; 32]);
+    let payload = serde_json::json!({"type":"registry_snapshot","devices":[]});
+    EnrollmentResponse {
+        device_token: format!(
+            "{}.seal",
+            URL_SAFE_NO_PAD.encode(br#"{"account_id":"acct-example"}"#)
+        ),
+        token_expires_at_ms: DecimalString::from(1710003600000u64),
+        account_signing_key: key.pin(),
+        registry_snapshot: RawSignedEnvelope {
+            key_id: key_id.into(),
+            sig_hex: key.sign_value(&payload).unwrap(),
+            payload,
+        },
+    }
+}
+
 #[test]
 fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
     let temp = TempDir::new("enroll");
@@ -2908,25 +2927,7 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let account_signing_key = AccountSigningKeyPin {
-        key_id: "acct-key-01".to_string(),
-        ed25519_pubkey_hex: "ab".repeat(32),
-    };
-    let enrollment = EnrollmentResponse {
-        device_token: "device-token-abc".to_string(),
-        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
-        account_signing_key: account_signing_key.clone(),
-        registry_snapshot: SignedEnvelope {
-            key_id: account_signing_key.key_id.clone(),
-            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
-                server_seq: DecimalString::new("1").unwrap(),
-                devices: Vec::new(),
-            }),
-            sig_hex: "cd".repeat(64),
-        }
-        .to_raw()
-        .unwrap(),
-    };
+    let enrollment = signed_enrollment_response("acct-key-01");
     let (control_url, server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
     let credential_path = temp.path.join("rendezvous.json");
     let secret_path = temp.path.join("dev-secret.txt");
@@ -2959,7 +2960,10 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
 
     let credential = load_credential(&credential_path).unwrap();
     assert_eq!(credential.device_token, enrollment.device_token);
-    assert_eq!(credential.account_signing_key, account_signing_key);
+    assert_eq!(
+        credential.account_signing_key,
+        enrollment.account_signing_key
+    );
     assert!(credential.device_joined.is_empty());
     assert!(credential.acked_device_fingerprints.is_empty());
     assert!(credential.tombstones.is_empty());
@@ -3062,25 +3066,7 @@ fn fed_cli_reenrollment_mints_fresh_push_seal_key() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let account_signing_key = AccountSigningKeyPin {
-        key_id: "acct-key-01".to_string(),
-        ed25519_pubkey_hex: "ab".repeat(32),
-    };
-    let enrollment = EnrollmentResponse {
-        device_token: "device-token-abc".to_string(),
-        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
-        account_signing_key: account_signing_key.clone(),
-        registry_snapshot: SignedEnvelope {
-            key_id: account_signing_key.key_id.clone(),
-            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
-                server_seq: DecimalString::new("1").unwrap(),
-                devices: Vec::new(),
-            }),
-            sig_hex: "cd".repeat(64),
-        }
-        .to_raw()
-        .unwrap(),
-    };
+    let enrollment = signed_enrollment_response("acct-key-01");
 
     let first_credential = temp.path.join("first-rendezvous.json");
     let (first_url, first_server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
@@ -3118,25 +3104,7 @@ fn fed_cli_enrollment_replaces_existing_push_seal_key_on_disk() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let account_signing_key = AccountSigningKeyPin {
-        key_id: "acct-key-01".to_string(),
-        ed25519_pubkey_hex: "ab".repeat(32),
-    };
-    let enrollment = EnrollmentResponse {
-        device_token: "device-token-abc".to_string(),
-        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
-        account_signing_key: account_signing_key.clone(),
-        registry_snapshot: SignedEnvelope {
-            key_id: account_signing_key.key_id.clone(),
-            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
-                server_seq: DecimalString::new("1").unwrap(),
-                devices: Vec::new(),
-            }),
-            sig_hex: "cd".repeat(64),
-        }
-        .to_raw()
-        .unwrap(),
-    };
+    let enrollment = signed_enrollment_response("acct-key-01");
     let credential_path = temp.path.join("rendezvous.json");
     let (control_url, server) = spawn_enroll_server(challenge, enrollment);
     run_fake_enroll(&credential_path, &key_path, &control_url);
@@ -3171,25 +3139,7 @@ fn failed_reenrollment_preserves_active_push_seal_key() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::from(1710000000000u64),
     };
-    let pin = AccountSigningKeyPin {
-        key_id: "acct-key".into(),
-        ed25519_pubkey_hex: "ab".repeat(32),
-    };
-    let enrollment = EnrollmentResponse {
-        device_token: "old-token".into(),
-        token_expires_at_ms: DecimalString::from(1710003600000u64),
-        account_signing_key: pin.clone(),
-        registry_snapshot: SignedEnvelope {
-            key_id: pin.key_id,
-            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
-                server_seq: DecimalString::from(1u64),
-                devices: vec![],
-            }),
-            sig_hex: "cd".repeat(64),
-        }
-        .to_raw()
-        .unwrap(),
-    };
+    let enrollment = signed_enrollment_response("acct-key");
     let (url, server) = spawn_enroll_server(challenge, enrollment);
     run_fake_enroll(&credential, &key, &url);
     server.join().unwrap();

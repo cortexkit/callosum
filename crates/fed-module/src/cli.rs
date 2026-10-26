@@ -921,6 +921,39 @@ fn enrollment_transition_path(credential_path: &Path) -> PathBuf {
     credential_path.with_extension("enroll-transition.json")
 }
 
+#[derive(Deserialize)]
+struct EnrollmentAccountClaims {
+    account_id: String,
+}
+
+fn enrollment_account(device_token: &str) -> Result<String, CliError> {
+    crate::rdv_renew::decode_token_claims::<EnrollmentAccountClaims>(device_token)
+        .map(|claims| claims.account_id)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment token account: {e}")))
+}
+
+fn check_enrollment_pin(
+    credential_path: &Path,
+    account: &str,
+    pin: &AccountSigningKeyPin,
+) -> Result<(), CliError> {
+    let Ok(current) = crate::rdv_control::load_credential(credential_path) else {
+        return Ok(());
+    };
+    let Ok(claims) =
+        crate::rdv_renew::decode_token_claims::<EnrollmentAccountClaims>(&current.device_token)
+    else {
+        return Ok(());
+    };
+    if claims.account_id == account && current.account_signing_key != *pin {
+        return Err(CliError::account_key_mismatch(
+            &current.account_signing_key.key_id,
+            &pin.key_id,
+        ));
+    }
+    Ok(())
+}
+
 fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<(), CliError> {
     let journal = enrollment_transition_path(credential_path);
     let raw = match fs::read(&journal) {
@@ -955,6 +988,8 @@ fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<
                 format!("enrollment transition credential: {e}"),
             )
         })?;
+    let account = enrollment_account(&credential.device_token)?;
+    check_enrollment_pin(credential_path, &account, &credential.account_signing_key)?;
     let active_path = push_seal_key_path(device_key_path);
     if active_path.exists() {
         let old = PushSealKeypair::load(&active_path).map_err(|e| {
@@ -1106,6 +1141,7 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
         key_id: require_flag(key_id, "--account-key-id")?,
         ed25519_pubkey_hex: require_flag(account_pubkey, "--account-key-pubkey")?,
     };
+    // Login deliberately replaces the pin because the operator explicitly supplies the account key.
     publish_sign_in(credential_path, token, pin)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("login failed: {e}")))?;
     println!("wrote rendezvous credential: {}", credential_path.display());
@@ -2578,6 +2614,7 @@ pub struct CliError {
 enum CliErrorKind {
     General,
     UnknownExposeProfile,
+    AccountKeyMismatch,
 }
 
 impl std::fmt::Display for CliError {
@@ -2597,6 +2634,16 @@ impl CliError {
 
     fn usage(message: impl Into<String>) -> Self {
         Self::new(EXIT_FAILURE, message)
+    }
+
+    fn account_key_mismatch(expected: &str, actual: &str) -> Self {
+        Self {
+            exit_code: EXIT_FAILURE,
+            message: format!(
+                "account_key_mismatch: this computer pins account key {expected:?}, but enrollment returned {actual:?}; recovery requires a fresh interactive login plus an explicit local reset. The `ck callosum account reset --confirm` command is not implemented; enrollment cannot reset the pin."
+            ),
+            kind: CliErrorKind::AccountKeyMismatch,
+        }
     }
 
     fn unknown_expose_profile(exposure: &str) -> Self {
@@ -2761,10 +2808,15 @@ mod tests {
         fresh
             .save(&enrollment_key_path(&device, &fresh.public().to_hex()))
             .unwrap();
+        let token = format!(
+            "{}.seal",
+            URL_SAFE_NO_PAD
+                .encode(br#"{"account_id":"confirmed-account","token_id":"confirmed-token"}"#)
+        );
         let journal = serde_json::json!({
             "push_seal_pubkey_hex": fresh.public().to_hex(),
             "previous_push_seal_pubkey_hex": old.public().to_hex(),
-            "credential": { "device_token": "confirmed-token", "account_signing_key": { "key_id": "account", "ed25519_pubkey_hex": "ab".repeat(32) }, "device_joined": [], "acked_device_fingerprints": [], "tombstones": [] }
+            "credential": { "device_token": token, "account_signing_key": { "key_id": "account", "ed25519_pubkey_hex": "ab".repeat(32) }, "device_joined": [], "acked_device_fingerprints": [], "tombstones": [] }
         });
         let bytes = serde_json::to_vec(&journal).unwrap();
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
@@ -2781,9 +2833,12 @@ mod tests {
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
         recover_enrollment(&credential, &device).unwrap();
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
-        assert!(fs::read_to_string(&credential)
-            .unwrap()
-            .contains("confirmed-token"));
+        assert_eq!(
+            crate::rdv_control::load_credential(&credential)
+                .unwrap()
+                .device_token,
+            token
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

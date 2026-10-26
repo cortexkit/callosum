@@ -22,6 +22,16 @@ enum Failure {
         retry: u64,
     },
     Invalid(String),
+    Install(CliError),
+}
+
+impl Failure {
+    fn into_cli_error(self) -> CliError {
+        match self {
+            Self::Install(error) => error,
+            other => cli_error(other),
+        }
+    }
 }
 
 impl std::fmt::Display for Failure {
@@ -33,6 +43,7 @@ impl std::fmt::Display for Failure {
                 write!(f, "device approval refused: {code} (HTTP {status})")
             }
             Self::Invalid(s) => write!(f, "invalid device approval context: {s}"),
+            Self::Install(error) => error.fmt(f),
         }
     }
 }
@@ -273,7 +284,7 @@ pub(super) fn wait(
             )
         },
     )
-    .map_err(cli_error)
+    .map_err(Failure::into_cli_error)
 }
 
 fn wait_with(
@@ -354,7 +365,7 @@ fn wait_with(
                         "collect returned another enrollment or an empty device token",
                     ));
                 }
-                install(active, &pending).map_err(invalid)?;
+                install(active, &pending).map_err(Failure::Install)?;
                 rdv_pending::delete(credential).map_err(invalid)?;
                 return Ok(None);
             }
@@ -388,6 +399,17 @@ pub(super) fn install(
     enrollment: EnrollmentResponse,
     public: &str,
 ) -> Result<(), CliError> {
+    let account = enrollment_account(&enrollment.device_token)?;
+    check_enrollment_pin(credential_path, &account, &enrollment.account_signing_key)?;
+    let snapshot = &enrollment.registry_snapshot;
+    // HTTP snapshots have no account field; the reply's account key authenticates their origin.
+    fed_core::rdv::verify_payload_signature(
+        &enrollment.account_signing_key,
+        &snapshot.key_id,
+        &snapshot.payload,
+        &snapshot.sig_hex,
+    )
+    .map_err(|e| cli_error(format!("enrollment registry snapshot: {e}")))?;
     let credential = RendezvousCredential {
         device_token: enrollment.device_token,
         account_signing_key: enrollment.account_signing_key.clone(),
