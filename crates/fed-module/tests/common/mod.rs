@@ -1283,8 +1283,7 @@ while True: signal.pause()
         let exited_before_return = marker.exists();
         // Always clean up the control's descendant, even when the assertion is red.
         // Silenced: when the descendant already exited, kill prints "No such
-        // process" to the shared stderr, and that text lands inside libtest's
-        // `test ... ok` line, where the mutation runner can't parse the status.
+        // process" to the shared stderr, where it reads as this test's failure.
         let _ = std::process::Command::new("/bin/kill")
             .args(["-TERM", &descendant_pid])
             .stdout(Stdio::null())

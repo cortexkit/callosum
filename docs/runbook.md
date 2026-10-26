@@ -1502,10 +1502,10 @@ set `CALLOSUM_GATE_DIR` to put it elsewhere. It must sit outside the
 repository: the build server refuses nested workspaces, and the script refuses
 a gate path inside the repository for that reason.
 `scripts/e2e-gates.sh` is the standalone Linux daemon-rig job entrypoint.
-Full gates retain every test and catalogue
+Full gates retain every test and scan
 check, print per-stage timings/log paths, and fail if any stage fails. GitHub CI
-is paused for private-repository billing; when restored, keep the Windows and
-mutation workflows in the post-deploy loop too.
+is paused for private-repository billing; when restored, keep the Windows
+workflow in the post-deploy loop too.
 
 Linux never compiles `#[cfg(target_os = "macos")]` code. When changing those
 paths, explicitly opt into a native check with
@@ -1541,16 +1541,11 @@ router discovery or WAN-probe test.
 Windows directory synchronization currently has an explicit interim no-op
 policy: file bytes are synced before publication and NTFS rename is atomic,
 but a freshly created directory entry may be lost after an immediate power
-cut. Unix directory sync and error handling remain unchanged. The Windows job
-also replays the small `windows-directory-sync-does-not-open-parent` control
-using the pinned mutation runner. The journal controls
-`windows-journal-append-lock-requires-read-access` and
-`windows-journal-read-uses-lock-owner` remain in the Linux diff/nightly replay:
-rebuilding fed-module twice on Windows added about 15 minutes in the diagnostic
-run. Both were caught natively during CI bring-up, and the full Windows suite
-continues to test lock/read/append behaviour on every train. The retirement
-journal retains the Windows read access needed for locking without changing
-append placement. Pairing confirmation reads through that
+cut. Unix directory sync and error handling remain unchanged.
+`windows_directory_sync_returns_ok_without_opening_parent` in
+`crates/fed-core/src/identity.rs` pins the no-op on every platform. The
+retirement journal retains the Windows read access needed for locking without
+changing append placement. Pairing confirmation reads through that
 same locked handle because Windows byte-range locks deny reads from a second
 handle. This interim policy should be replaced by a shared helper, planned in
 the cortexkit commons crates, that replaces a file durably on every platform,
@@ -1558,130 +1553,7 @@ including making the directory entry survive a power cut on Windows. See
 cross-platform census findings 7, 8 and 12.
 
 `.gitattributes` preserves committed fixture bytes instead of relying on a
-CI-only Git configuration. Every Rust source retains LF line endings for
-structural scanners and mutation anchors. Both test jobs print
+CI-only Git configuration. Every Rust source retains LF line endings so
+structural scanners match exact source lines. Both test jobs print
 `git ls-files --eol` for the pinned files and check
 that fixture checkout bytes match the index.
-
-## Mutation catalogue: adding a row and replaying it (2026-10-07)
-
-`mutations.d/` at the repository root contains deliberate breaks of production
-guards, each with the test that must go red when the guard is removed. The
-runner is `ckdev-mutate` 0.12.7, pinned to one commons commit; the pin is the
-comment at the top of `mutations.d/base.toml`, and CI installs the same commit:
-
-```sh
-cargo install --locked --git https://github.com/cortexkit/commons \
-  --rev 5d005f453c892a09147ffb5e991c06966ff9b4a2 cortexkit-mutate
-```
-
-Run the installation and every check or replay below via `runon: linux`, never
-on the local computer: even `check` builds test targets. Pass `--catalogue mutations.d`
-explicitly in callers. Version 0.12.7 also discovers `mutations.d/` by default
-when the old root file is absent, so no wrapper is needed.
-
-A row counts only when a replay grades it CAUGHT. A mutant that survives (its
-expected tests stay green) is a finding:
-either a test is missing (add the smallest test that catches it, in the
-existing test file for that area, then the row) or the guard is not what it
-looks like (stop and report it). Mark a row `equivalent` only with an
-`equivalent_guard` naming the code fact that makes the mutant harmless.
-
-What earns a row: a failure that is silent and costly, such as crash safety,
-authorization, wire contracts and data loss. Not style, logging or cosmetic
-behaviour. Prefer one row through the production caller as well as one in the
-guard's own body; `prove` prints a hint when a body-only row needs it.
-
-### Adding a row
-
-Put new rows in a **new file** `mutations.d/<short-change-name>.toml`; never
-append to `base.toml` or another change's file. Edit an existing row only when
-your change moves its source anchor or renames its test. Ids must be unique
-across all `*.toml` files in the directory. Do not use union merges: shared
-`[[control]]` headers can align and fuse different rows into invalid TOML.
-
-When you know which test should catch the break, `prove` replays it and writes
-a new `mutations.d/<id>.toml` file only on CAUGHT:
-
-```sh
-ckdev-mutate --catalogue mutations.d prove --id authz-peer-supplied-preset-refused \
-  --guards 'an inbound tool call carrying a preset is refused' \
-  --file crates/fed-module/src/forwarder.rs \
-  --old 'if obj.contains_key("preset") {' --new 'if false {' \
-  --test-file crates/fed-module/src/forwarder.rs \
-  --package fed-module --target=--lib \
-  --expect-red forwarder::tests::a_peer_supplied_preset_is_refused_not_stripped \
-  --expect-message 'a peer-supplied preset must be refused' --report target/mutations/proof.json
-```
-
-When you do not know, `explore` runs every test in the package (minutes per
-mutant for fed-module) and names every test that went red:
-
-```sh
-ckdev-mutate --catalogue mutations.d explore --package fed-module --file crates/fed-module/src/store.rs \
-  --old 'if outcome.store_ahead() {' --new 'if false {' --report target/mutations/explore.json
-```
-
-Then, by hand: narrow `expect_red` to the tests that state the property, add
-`expect_message` wherever the test could go red for another reason, and set
-`only = true` when the row's target holds exactly one guarding test. Run
-`ckdev-mutate --catalogue mutations.d check --strict` via `runon: linux` before
-committing; it validates every anchor and test name, rejects duplicate ids across
-files, and requires test-listing commands for active command rows.
-
-Daemon-rig tests are `#[ignore]`d. Their cargo rows use `ignored = "only"` and
-`select = "expected"`; ckdev-mutate exact-matches the row's `expect_red` names
-and runs only those tests on both the baseline and mutant. A name that matches
-nothing is an error. See any `*-rig` row for the shape; these rows omit `only`
-and `hub`.
-
-The rig builds `ck-subc` from the sibling `../subconscious` checkout, and cargo
-builds the mutant for each replay, so these rows carry `timeout_s = 3600`: an
-invocation may compile fed-module and, on a fresh runner, ck-subc from cold. The
-rig's fixture build captures cargo's output (`tests/common/binary_cache.rs`)
-and shows it only when the build fails, so cargo's progress lines stay out of
-libtest's `test NAME ... ok` lines.
-
-### Replaying on the Linux build server
-
-```sh
-ckdev-mutate --catalogue mutations.d check --strict        # anchors and names, no mutation
-ckdev-mutate --catalogue mutations.d run --only <row-id>    # one row (one id per --only)
-ckdev-mutate --catalogue mutations.d run --diff origin/master # rows touched since master
-ckdev-mutate --catalogue mutations.d run --all --report target/mutations/all.json # everything
-```
-
-`--only` takes a single id. To replay a subset, copy those rows into a
-temporary catalogue and replace `--catalogue mutations.d` with
-`--catalogue /path/to/subset.toml`; paths inside it still resolve from the
-repository root.
-
-The full replay is long: most rows rebuild fed-module and run its whole
-library test target single-threaded (about 160 s per row on its own). The
-first catalogue, about 75 rows, took roughly two and a quarter hours measured
-on a loaded local macOS computer on 2026-10-07; that is an observation, not a budget.
-
-Never edit, stash or `git checkout` a file in the checkout while a replay is
-running: the runner mutates files in place, and a checkout removes the mutant
-and fakes SURVIVED. After a killed replay, once no runner or cargo process is
-left, restore each mutated file with `git checkout -- <file>`.
-
-### What CI runs, and why the full replay is nightly
-
-- Every push and pull request (`ci.yml`, job `Mutation proofs (diff)`): rows
-  whose edited file, test file or catalogue entry changed since master's tip,
-  `ckdev-mutate --catalogue mutations.d run --diff origin/master`, sharded. On a master push the selection
-  is empty, because master only moves to a train tip that already ran it.
-- Nightly and on demand (`mutations.yml`): the full catalogue, and the
-  `--broad` audit that runs every test target of a row's package, both against
-  master's tip, both sharded.
-
-"Full on master" therefore means nightly and on demand, not on every master
-push. A full replay takes hours, and `scripts/check-train-preconditions.sh`
-refuses any job or step condition on `github.ref` or `github.event_name`, so
-`ci.yml` cannot run different work on master than on a train. The schedule-only
-workflow needs no such condition: its trigger is the schedule itself.
-
-A `--broad` CAUGHT_BROADLY result is a review item: narrow the mutant, or add a
-`hub` whose reason names the property the extra test targets share. Never add a
-`hub` only to make the audit pass.

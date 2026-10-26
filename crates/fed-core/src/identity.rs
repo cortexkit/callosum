@@ -693,9 +693,8 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-// Also compiled into Unix test builds, so a deliberate-break check can make
-// this Windows no-op open the directory again and see a test fail even on
-// machines that never run Windows. Windows production calls this function.
+// Also compiled into Unix test builds, so the unit test below can pin the no-op
+// on a machine that never runs Windows. Windows production calls this function.
 #[cfg(any(windows, test))]
 fn windows_sync_parent_directory(_path: &Path) -> io::Result<()> {
     Ok(())

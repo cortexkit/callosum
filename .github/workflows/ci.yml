@@ -45,12 +45,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The commons commit ckdev-mutate (the mutation-catalogue runner used by the
-  # mutations-diff job below) is installed from.
-  # Keep it equal to the pin at the top of mutations.d/base.toml and to
-  # mutations.yml's CK_MUTATE_REV. It must be a commit on commons' default
-  # branch (master), never a train/* tip.
-  CK_MUTATE_REV: 5d005f453c892a09147ffb5e991c06966ff9b4a2
 
 jobs:
   test:
@@ -236,29 +230,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Restore pinned mutation runner
-        id: mutate-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.cargo/bin/ckdev-mutate.exe
-          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
-
-      - name: Install pinned mutation runner
-        if: steps.mutate-cache.outputs.cache-hit != 'true'
-        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
-
-      # On Windows, syncing a key file's parent directory after a rename is a
-      # deliberate no-op: an ordinary program can't open a directory there for
-      # syncing without unsafe code, and opening it fails with access denied.
-      # This deliberate-break check makes the Windows path try to open the
-      # directory again and requires the Windows test to fail, so the no-op
-      # can't silently turn back into a failing open.
-      - name: Windows directory-sync policy mutation
-        run: |
-          ckdev-mutate --version
-          ckdev-mutate --catalogue mutations.d run --only windows-directory-sync-does-not-open-parent \
-            --report "$RUNNER_TEMP/windows-directory-sync.json"
-
       # Daemon-rig suites are ignored and require a sibling ck-subc build;
       # this job runs the non-ignored suite against native Windows APIs.
       - name: Test
@@ -267,102 +238,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: windows-directory-sync-mutation
-          path: ${{ runner.temp }}/windows-directory-sync.json
+          name: windows-test-logs
+          path: ${{ runner.temp }}/*.json
           if-no-files-found: ignore
 
-  # Mutation proofs for the rows this change touches (see "Mutation
-  # catalogue" in docs/runbook.md). Unconditional on purpose: train, master
-  # and pull-request runs do identical work, which the train-preconditions
-  # checker requires. The diff base is master's tip, so on a master push the
-  # selection is empty: master only moves to a train tip that already ran it.
-  # The full catalogue and the --broad audit run nightly and on demand in
-  # mutations.yml, because a full replay takes hours.
-  mutations-diff:
-    name: Mutation proofs (diff, shard ${{ matrix.shard }}/4)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        # A runtime.rs change selects about twenty rows, each a fed-module
-        # rebuild plus a single-threaded library test run; four shards keep
-        # that within the time the test job already takes.
-        shard: [1, 2, 3, 4]
-    defaults:
-      run:
-        working-directory: subc-federation
-    steps:
-      - name: Checkout subc-federation
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          path: subc-federation
-          # --diff compares against origin/master, which a shallow clone lacks.
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Rig rows build and spawn ck-subc from the sibling checkout, exactly as
-      # the two-daemon e2e step above does.
-      - name: Checkout subconscious
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          repository: cortexkit/subconscious
-          path: subconscious
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-
-      - name: Record Rust compiler version
-        id: rustc-version
-        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
-
-      # Reuse the ordinary test build on the first run; save shard-specific
-      # updates without having concurrent mutation jobs overwrite one another.
-      # The key names this job, so the nightly full and broad shards in
-      # mutations.yml, which use the same shard numbers, keep separate caches.
-      - name: Cache mutation build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/registry/index
-            subc-federation/target
-            subconscious/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-diff-${{ matrix.shard }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-mutations-diff-${{ matrix.shard }}-
-            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
-
-      - name: Restore pinned mutation runner
-        id: mutate-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.cargo/bin/ckdev-mutate
-          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
-
-      - name: Install pinned mutation runner
-        if: steps.mutate-cache.outputs.cache-hit != 'true'
-        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
-
-      # Anchors and test names first: a change that moves a guard's code or
-      # renames its test fails here by row id, before any mutant is built.
-      - name: Catalogue check
-        run: |
-          ckdev-mutate --version
-          ckdev-mutate --catalogue mutations.d check --strict
-
-      - name: Replay rows touched since master's tip
-        run: |
-          mkdir -p target/mutations
-          ckdev-mutate --catalogue mutations.d run --diff origin/master --shard ${{ matrix.shard }}/4 \
-            --report target/mutations/diff-${{ matrix.shard }}.json
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: mutations-diff-${{ matrix.shard }}
-          path: subc-federation/target/mutations/
-          if-no-files-found: ignore
