@@ -803,6 +803,10 @@ mod tests {
         let view = replacement_view();
         view.validate().unwrap();
         let mut challenge = challenge_for(&view);
+        assert_eq!(challenge.predecessor, view.predecessor, "PRED");
+        assert_eq!(challenge.approver_device_id, X_ACTOR, "ACTOR");
+        assert_eq!(challenge.account, view.account, "ACCT");
+        assert_eq!(challenge.enrollment_version, view.state_version, "VER");
         // The served transcript is the builder's output: the signer compares the
         // transcript it rebuilds from the challenge alone against these bytes.
         // What a server sends is the builder's own bytes, so seed the served
