@@ -939,4 +939,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 51,
+        statements: "
+            CREATE TABLE rdv_registry_approval_keys (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                ed25519_pubkey_hex TEXT NOT NULL,
+                binding TEXT NOT NULL
+            );
+        ",
+    },
 ];

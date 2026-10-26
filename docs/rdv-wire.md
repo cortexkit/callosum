@@ -58,7 +58,10 @@ are versioned by path (`/v1/…`) and remain stable while supported.
   requires a fresh server-issued challenge answered with device key
   material over a **purpose-tagged context** (§2.3) that binds the
   account, the challenge, and the surface. Tokens name a device; they
-  never authenticate one. A stolen token file is inert (design [C-Q1]).
+   never authenticate one. A stolen token file is inert (design [C-Q1]).
+   The narrow HTTP enrollment-status exception in §3.6 accepts only an
+   enrollment bearer for a read; collect, refresh and withdrawal still require
+   the target-key possession signature defined in §3.6.
 - **R5 — server-authoritative state, signed on the way out.** Account
   state (registry, tombstones, offers, accepts) is asserted only by the
   DO, and every DO→device message that asserts it is signed by the
@@ -267,6 +270,12 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 
 1. `challenge` request: `{account_jwt}` (header), body
    `{x25519_pubkey_hex, ed25519_pubkey_hex, device_name, platform}`.
+   New enrollment writers also send `signin_context`, the opaque account-issued
+   five-minute sign-in provenance assertion from successful login. Readers accept
+   its absence for rollout; enforced new enrollment refuses absence or invalid
+   provenance with `signin_context_required`. Clients never guess a sign-in method
+   from a human JWT. Only the existing optional `push_seal_pubkey_hex` and
+   `capabilities` may additionally appear.
    The client MAY also supply `capabilities`, with the format and limits of
    §5.2. The DO validates and stores the list and its presence with the
    challenge, alongside `device_name` and `platform`. The DO includes these
@@ -313,12 +322,24 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 
 ```jsonc
 {
+  "status": "active",
+  "enrollment_id": "<ULID>",
   "device_token": "<opaque base64url>",
   "token_expires_at_ms": "…",           // ≤ 90 days out
   "account_signing_key": {"key_id": "…", "ed25519_pubkey_hex": "…"},
   "registry_snapshot": { … §5.2, signed … }
 }
 ```
+
+This is a success union, not an always-present device token. The other HTTP 200
+variant is exactly `{status:"pending",enrollment:EnrollmentView,
+enrollment_token:"<opaque>",retry_after_s:60}` (§3.6). Readers continue to accept
+the pre-enforcement active response without `status`/`enrollment_id`; they MUST
+NOT interpret a pending response as an empty or missing device credential.
+The signed HTTP snapshot is unchanged: its payload has **no `server_seq`** and
+is not a control-socket cursor. Its envelope is
+`{type:"signed",key_id,payload:{type:"registry_snapshot",devices:[RegistryRow]},sig_hex}`
+without `alg`. RegistryRow remains closed and has no pending state.
 
 **Device-token internals are server-owned**: server-side it names
 `{account_id, x25519_pubkey, token_id, token_version, expires_at_ms}`
@@ -403,6 +424,11 @@ successful renewal before resuming dialing.
 
 ### 3.4 Revoke / rotate effects
 
+In enforced accounts the old human-admin entrypoints first request a protected
+removal (§3.6). These effects wait for the recorded removal decision and confirmation
+from the credential-owning service that the exact target generation is disabled
+and cannot be installed or published again (`owner_fenced:true`).
+
 On device removal (`ck callosum devices remove`, CK app later) or token
 rotation the DO atomically: bumps `token_version`, invalidates the old
 token, persists the signed tombstone (removal only, §5.4), closes that
@@ -422,6 +448,196 @@ A missing or malformed list is refused with HTTP 400 without changing the
 row. The worker fans out the full updated row in a signed `registry_delta`
 with `change:"updated"`, under the §5.2 coalescing rules. This metadata-only
 update grants no admission or trust authority.
+
+### 3.6 Approval before a new computer gets access (frozen revision 3)
+
+Readers ship before the cloud emits pending success. The first-ever enrollment is
+active immediately; subsequent enrollments are `pending → active | cancelled`.
+Losing every active device does not reset bootstrap. Pending means **no data-plane
+access**: no device token, registry row, join event, signed device record, offers,
+relay, worker-token/permit/lease, or authority to approve. Pending enrollment is
+HTTP-only, never a hello/registry variant. No close code 4011 is introduced.
+An active decision is collectable only when `access_ready` is true; cancellation
+can still win before installation acknowledgement. Overdue pending remains pending.
+
+An enrollment token is a separate seven-day status/collection credential, never a
+device bearer and never accepted at `/v1/ws`. Save it and the enrollment id beside
+the credential file, owner-only, using a unique same-directory temporary file,
+sync then rename. Do not write a device credential for pending. Foreground `enroll`
+prints the locally derived code and asks the person to approve on another device.
+It polls every 60 s ±20% jitter, backs off repeated transport failures to 300 s,
+and honors the `Retry-After` floor. Ctrl-C leaves custody intact; a later
+`enroll <credential-path> --key <path> [--resume]` resumes without human login.
+Refresh proactively before seven days of uninterrupted waiting, or after the
+service refuses an expired status bearer. Only refresh-challenge/refresh tolerate
+expiry. Refresh may use the challenge's newer canonical enrollment version after
+checking the exact account/id/roster/full keys/fingerprint: it authorizes no decision.
+Immediately fetch status after refresh and replace the cached view. Collect and
+withdraw still require the current view version. On approval collect with a
+target-key possession signature, use
+the normal credential/key installation journal, and delete the enrollment token
+**only after successful installation**. Cancellation and permanent enrollment
+refusals terminate waiting and delete the stored token; never infer activation.
+Daemon health is `waiting_for_approval`, not broken; no control socket is attempted
+for an enrollment matching both configured keys, even if an old credential file
+exists. Neither the socket nor possession renewal may use that old credential.
+A stale sidecar for other keys is ignored with one mismatch warning and cannot
+disable the active computer. Successful installation replaces the credential and
+deletes the matching sidecar, letting the ordinary control path resume.
+
+All objects below are closed (no unknown/duplicate members) and responses are
+`Cache-Control: no-store`. `retry_after_s` is an HTTP-only nonnegative JSON integer
+exception to §1.2's no-number rule; versions, generations and times remain strings.
+Ids are canonical uppercase ULIDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`). Keys/fingerprints
+are 64 lowercase hex; signatures are 128 lowercase hex. Counters/times are canonical
+unsigned decimal strings at most 9007199254740991, with positive versions and
+approval/owner generations. Lifecycle generation may be zero. The new nonce is
+32 bytes in canonical unpadded base64url (43 characters), unlike enroll's hex nonce.
+The server alone checks expiry/spend against its own clock; clients fetch, compare
+echoed context, reconstruct and sign at once, never comparing to local wall time.
+After `challenge_expired`/`challenge_spent`, refetch/re-sign at most once, then report
+the refusal. Changed card context requires redisplay/confirmation, not substitution.
+
+The following templates quote the frozen shapes. X25519 is present only for
+rendezvous targets, **absent, not null**, for machine targets in combined views.
+No server supplies a verification code.
+
+```text
+EnrollmentView = {enrollment_id,account,roster,device_id,fingerprint,
+ ed25519_pubkey_hex,x25519_pubkey_hex,device_name,platform,signin_method,
+ created_at_ms,activate_after_ms,state,state_version,installation_acknowledged,
+ access_ready,automatic_hold,predecessor,projection_failure}
+PredecessorView = {roster,device_id,approval_generation,fingerprint,
+ ed25519_pubkey_hex,x25519_pubkey_hex,device_name}
+PossessionChallenge = {purpose,challenge_id,nonce,expires_at_ms,account,
+ lifecycle_generation,enrollment_id,enrollment_version,target_approval_generation,
+ owner_generation,target_roster,target_device_id,target_approval_fingerprint,
+ ed25519_pubkey_hex,x25519_pubkey_hex,transcript}
+ActionContext = {action,target_roster,target_approval_fingerprint,enrollment_version}
+ActionChallenge = {challenge_id,nonce,expires_at_ms,account,lifecycle_generation,
+ enrollment_id,enrollment_version,action,target_roster,target_device_id,
+ target_approval_fingerprint,ed25519_pubkey_hex,x25519_pubkey_hex,approver_roster,
+ approver_device_id,approver_generation,actor_key_id,predecessor,transcript}
+ActionProof = {challenge_id,signature}
+RemovalView = {removal_id,account,target_roster,target_device_id,
+ target_approval_generation,target_approval_fingerprint,ed25519_pubkey_hex,
+ x25519_pubkey_hex,kind,device_name,platform,signin_method,created_at_ms,
+ execute_after_ms,state,state_version,automatic_hold,owner_fenced,external_cleanup_pending}
+RemovalChallenge = {challenge_id,nonce,expires_at_ms,account,lifecycle_generation,
+ removal_id,removal_version,action,kind,target_roster,target_device_id,
+ target_approval_generation,target_approval_fingerprint,ed25519_pubkey_hex,
+ x25519_pubkey_hex,actor_roster,actor_device_id,actor_approval_generation,actor_key_id,transcript}
+```
+
+Enrollment state is `pending|active|cancelled`. `predecessor` is null or the exact
+same-roster replaced device; approval also retires that predecessor, which MUST
+be displayed. `projection_failure` is null or
+`enroll_limit|backlog_capacity|replacement_conflict|invalid_projection`.
+`automatic_hold` is null or
+`coverage_incomplete|security_email_unavailable|recipient_unusable|capacity_unavailable`.
+`signin_method` is stored provenance `email|github|passkey|apple|google|legacy_unknown`,
+never inferred from a JWT; `legacy_unknown` is backfill only. Removal kind is
+`revoke|rotate-token` (machine only supports revoke), state is
+`pending|cancelled|retiring|removed|rotated|superseded`; cleanup fields are booleans.
+
+Frozen rendezvous route inventory (all success HTTP 200; GET has **no body**).
+E = enrollment bearer scoped to the id/target; RD = active installed rendezvous
+device bearer, never human login; H = existing human bearer; S = bearer-free self
+tuple lookup, with stored-key D signature required before mutation.
+P names the target computer's Ed25519 possession proofs (`collect`, `refresh`,
+`withdraw`); A names an active computer's Ed25519 enrollment approval/cancel proofs;
+D names an active computer's Ed25519 removal authorize/cancel proofs. These proof
+families and their domain-tagged transcripts are distinct from ordinary enrollment
+and device-token renewal.
+
+| Method and path | Auth | Exact request JSON | Exact success JSON |
+|---|---|---|---|
+| GET `/v1/device/enrollments/:id` | E | No body | `{"enrollment":<EnrollmentView>,"retry_after_s":60}` |
+| POST `/v1/device/enrollments/:id/proof/challenge` | E; expiry tolerated only for refresh | `{"purpose":"<collect, refresh or withdraw>"}` | `<PossessionChallenge>` |
+| POST `/v1/device/enrollments/:id/collect` | E + P | `{"challenge_id":"<ULID>","ed25519_sig_hex":"<128-hex>"}` | Active enrollment union variant (§3.3) |
+| POST `/v1/device/enrollments/:id/refresh` | E, expiry tolerated + P | `{"challenge_id":"<ULID>","ed25519_sig_hex":"<128-hex>"}` | `{"enrollment_token":"<opaque>","expires_at_ms":"<ms>"}` |
+| POST `/v1/device/enrollments/:id/cancel` | E + P withdraw | `{"challenge_id":"<ULID>","ed25519_sig_hex":"<128-hex>"}` | `{"enrollment":<EnrollmentView>}` (`cancelled`) |
+| GET `/v1/device/approvals` | RD | No body | `{"enrollments":[<EnrollmentView>],"cursor":null}` |
+| POST `/v1/device/approvals/:id/challenge` | RD | `{"action":"<approve or cancel>","target_roster":"<roster>","target_approval_fingerprint":"<fingerprint>","enrollment_version":"<decimal>"}` | `<ActionChallenge>` |
+| POST `/v1/device/approvals/:id/approve` | RD + A approve | `{"challenge_id":"<ULID>","signature":"<128-hex>"}` | `{"enrollment":<EnrollmentView>}` (`active`, possibly not yet ready) |
+| POST `/v1/device/approvals/:id/cancel` | RD + A cancel | `{"challenge_id":"<ULID>","signature":"<128-hex>"}` | `{"enrollment":<EnrollmentView>}` (`cancelled`) |
+| GET `/v1/device/removals` | RD | No body; optional `cursor` query | `{"removals":[<RemovalView>],"cursor":<string or null>}` |
+| POST `/v1/device/removals/self/challenge` | S | `{"account":"<ULID>","target_roster":"rendezvous","target_device_id":"<X25519 hex>","actor_key_id":"-","kind":"revoke"}` | `<RemovalChallenge>` (`authorize`, version `"1"`) |
+| POST `/v1/device/removals/self` | S + D self-revoke | `{"challenge_id":"<ULID>","signature":"<128-hex>"}` | `{"removal":<RemovalView>}` (`retiring` or `removed`) |
+| POST `/v1/device/removals/:id/challenge` | RD | `{"action":"<authorize or cancel>","removal_version":"<decimal>","target_approval_fingerprint":"<fingerprint>"}` | `<RemovalChallenge>` |
+| POST `/v1/device/removals/:id/authorize` | RD + D authorize | `{"challenge_id":"<ULID>","signature":"<128-hex>"}` | `{"removal":<RemovalView>}` (`retiring`, `removed` or `rotated`) |
+| POST `/v1/device/removals/:id/cancel` | RD + D cancel | `{"challenge_id":"<ULID>","signature":"<128-hex>"}` | `{"removal":<RemovalView>}` (`cancelled`) |
+| POST `/v1/device/revoke` or `/v1/device/rotate-token` (amended) | H | `{"x25519_pubkey_hex":"<64-hex>"}` | `{"status":"pending","removal":<RemovalView>}` or `{"status":"retiring","removal":<RemovalView>}` or completed local `{"ok":true}` |
+
+Removal lists are combined-roster, ordered `(created_at_ms,removal_id)`, 50/page,
+with account-bound opaque cursor. Self-revoke needs no unexpired device bearer.
+Other-device revoke/rotation starts at the unchanged H admin route, then the
+second computer authorizes the returned id with D. No invented signed initiation
+route or signature members in admin bodies. Same-target rotation needs another
+device or the protected delay; ordinary possession renewal is not admin rotation.
+Before any network call for initiation, the CLI looks up the exact X25519 id in
+its local account-bound, signature-verified registry projection, recomputes F from
+both keys, shows the name/platform and requires the code retype. Missing keys,
+membership, matching account-signing-key binding, or a tombstone require daemon
+sync and send nothing. The returned RemovalView must match those confirmed keys
+and fingerprint before D authorization; no second retype is needed. Legacy H
+`{ok:true}` is reported plainly as already completed, on a cloud that does not yet
+hold removals for approval. Its code comparison still precedes the H request.
+The additive local store migration is version 51; rollback must use a binary
+supporting that schema. Full-key projection writes share the verified registry
+transaction; withdrawal, omission and tombstoning clear keys. A key-identity
+change invalidates cards just as it invalidates QR membership.
+
+The CLI surface is `devices list|approve <id>|cancel <id>|remove <x25519 hex>
+[--rotate-token]|remove --removal <id>|removal-cancel <id>` with `--credential`,
+`--key`, and `--control-url`. Other-device initiation additionally requires
+`--account-file` (owner-only, nonempty human bearer). Names never select a target.
+`--store` (or the normal daemon store resolution) selects the local registry copy.
+Active-device operations reuse possession renewal before the HTTP facade; self
+revoke remains bearer-free and does not require that renewal.
+`withdraw <credential-path> --key <path>` cancels this computer's own enrollment.
+Cards show bounded untrusted names as escaped text, platform, stored sign-in
+method, creation time, state, full id and the locally computed 12-digit code in
+three groups of four. Approval says **"Turns on by itself at <time> unless
+cancelled"**, with any hold and provisional/lower-bound explanation beside it.
+Approve and removal authorization require retyping the target device's 12 digits;
+`y` is never sufficient. Resolved cards have no actionable confirmation.
+
+F is SHA-256 over the exact UTF-8 pipe string
+`ck-device-fingerprint-v1|rendezvous|<x25519_hex>|<ed25519_hex>` or
+`ck-device-fingerprint-v1|machine|<ed25519_hex>`. The full lowercase digest is the
+approval fingerprint. The first eight digest bytes as big-endian u64 modulo
+1000000000000 give 12 zero-padded digits displayed `dddd-dddd-dddd`. This is not
+the legacy machine key fingerprint. Recompute from full keys and refuse mismatch.
+The enrollment-action (A), target-possession (P) and removal-action (D) signatures
+use the revision-3 typed builders and byte-for-byte published vectors in
+`test-vectors/device-approval/rendezvous.json` (tag `device-approval-vectors-v1.0`),
+raw Ed25519 UTF-8, no additional hash. Every signing input comes from the fetched
+challenge, never guessed counters/ids. Echoed account, target id/roster, full keys,
+approval fingerprint, operation id/version, actor and action/purpose MUST match the
+requested/displayed context; returned `transcript` MUST equal reconstruction.
+
+New refusal bodies are exactly `{"error":"<code>"}`, with integer `retry_after_s`
+only on retryable 429/503 and matching `Retry-After`. Existing enroll/admin parser
+and authentication names remain unchanged. Common new route refusals:
+
+| HTTP | Codes | Client action |
+|---|---|---|
+| 400 / 413 | `invalid_request` / `payload_too_large` | Refuse unchanged context |
+| 401 | `auth_failed`, `signature_invalid`, `approver_removed` | Refresh expired enrollment credential only through P refresh; otherwise refuse |
+| 403 | `device_pending`, `device_approval_required`, `signin_context_required`, `account_not_active` | Pending collect waits; no human-login bypass; account lifecycle failure is terminal |
+| 404 | `enrollment_not_found`, `removal_not_found` | Missing or inaccessible, no cross-account disclosure |
+| 409 | `challenge_expired`, `challenge_spent`, `enrollment_conflict`, `enrollment_cancelled`, `enrollment_already_active`, `approver_changed`, `sequence_exhausted`, `removal_conflict`, `removal_already_decided` | Fresh challenge at most once for expired/spent; otherwise refresh view/report refusal; cancellation is terminal |
+| 429 | `rate_limited`, `pending_limit`, `challenge_limit`, `enrollment_cooldown` | Supplied delay only |
+| 503 | `approval_unavailable`, `account_check_unavailable`, `activation_pending` | Retry without provisional access |
+
+Status GET returns a successful cancelled view. Collection while pending is 403
+`device_pending`; projection lag is 503 `activation_pending`; cancelled collection
+is `enrollment_cancelled`. Cancellation after installation acknowledgement requires
+removal (`enrollment_already_active`). Exact committed proof replay returns the
+stored result, never a second operation. Machine routes and phone P-256 action-key
+registration are separate clients; this computer client does not implement them or
+advertise an unimplemented control-notice capability.
 
 ## 4. Control WebSocket
 

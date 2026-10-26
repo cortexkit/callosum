@@ -9,6 +9,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+const FINGERPRINT_DOMAIN: &str = "ck-device-fingerprint-v1";
+
 /// A field failed the canonical grammar, or a tuple has incompatible members.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -292,7 +294,7 @@ pub struct ApprovalFingerprint {
 impl ApprovalFingerprint {
     pub fn build(&self) -> Transcript {
         transcript(&[
-            "ck-device-fingerprint-v1",
+            FINGERPRINT_DOMAIN,
             "rendezvous",
             &self.x25519.0 .0,
             &self.ed25519.0 .0,
@@ -304,12 +306,36 @@ impl ApprovalFingerprint {
     }
 
     pub fn code(&self) -> String {
-        let digest = Sha256::digest(self.build().as_bytes());
-        let number = u64::from_be_bytes(digest[..8].try_into().expect("eight digest bytes"))
-            % 1_000_000_000_000;
-        let digits = format!("{number:012}");
-        format!("{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
+        display_code(&self.build())
     }
+}
+
+/// Machine approval cards hash the domain-tagged public-key text, not the older
+/// machine key fingerprint (which hashes decoded key bytes).
+pub struct MachineApprovalFingerprint {
+    pub ed25519: Ed25519PublicKey,
+}
+
+impl MachineApprovalFingerprint {
+    pub fn build(&self) -> Transcript {
+        transcript(&[FINGERPRINT_DOMAIN, "machine", &self.ed25519.0 .0])
+    }
+
+    pub fn approval_fingerprint_hex(&self) -> String {
+        self.build().sha256_hex()
+    }
+
+    pub fn code(&self) -> String {
+        display_code(&self.build())
+    }
+}
+
+fn display_code(transcript: &Transcript) -> String {
+    let digest = Sha256::digest(transcript.as_bytes());
+    let number =
+        u64::from_be_bytes(digest[..8].try_into().expect("eight digest bytes")) % 1_000_000_000_000;
+    let digits = format!("{number:012}");
+    format!("{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
 }
 
 #[derive(Clone, Copy, Debug)]

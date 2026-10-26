@@ -68,6 +68,7 @@ async fn registry_without_name_claims_and_watches_as_null() {
                     &[],
                     &[],
                     Some(&binding),
+                    &[],
                 )
                 .unwrap();
         } else {
@@ -78,6 +79,7 @@ async fn registry_without_name_claims_and_watches_as_null() {
                     None,
                     None,
                     Some(&binding),
+                    None,
                 )
                 .unwrap();
         }

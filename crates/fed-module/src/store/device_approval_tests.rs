@@ -1,0 +1,149 @@
+use super::*;
+use crate::runtime::qr_pairing_tests::Fixture;
+
+const ED: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+
+fn binding(f: &Fixture) -> String {
+    crate::rdv_control::selected_qr_credential_binding(&f.credential)
+        .unwrap()
+        .unwrap()
+}
+
+fn snapshot(f: &Fixture, binding: Option<&str>) {
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[(f.phone, &[], None, None, false)],
+            2,
+            &[(f.phone, "linux")],
+            &[(f.phone, "Office computer")],
+            binding,
+            &[(f.phone, ED)],
+        )
+        .unwrap();
+}
+
+fn stored_keys(f: &Fixture) -> i64 {
+    f.store
+        .store
+        .with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM rdv_registry_approval_keys", [], |r| {
+                r.get(0)
+            })
+        })
+        .unwrap()
+}
+
+#[test]
+fn snapshot_fills_legacy_keyless_row_and_bound_delta_updates_the_card() {
+    let f = Fixture::new();
+    let binding = binding(&f);
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
+        .unwrap()
+        .is_none());
+    snapshot(&f, Some(&binding));
+    let card = rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
+        .unwrap()
+        .unwrap();
+    assert_eq!(card.ed25519_pubkey_hex, ED);
+    assert_eq!(card.name, "Office computer");
+    assert_eq!(card.platform, "linux");
+    f.store
+        .rdv_apply_authoritative_registry_row_bound(
+            (f.phone, &[], None, None, false),
+            3,
+            Some("windows"),
+            Some("Renamed computer"),
+            Some(&binding),
+            Some(ED),
+        )
+        .unwrap();
+    let card = rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
+        .unwrap()
+        .unwrap();
+    assert_eq!(card.name, "Renamed computer");
+    assert_eq!(card.platform, "windows");
+    f.store
+        .rdv_apply_authoritative_registry_row_bound(
+            (f.phone, &[], None, None, false),
+            4,
+            Some("linux"),
+            Some("Malformed companion"),
+            Some(&binding),
+            Some("malformed"),
+        )
+        .unwrap();
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn unbound_other_account_or_changed_signing_identity_never_supply_a_card() {
+    let f = Fixture::new();
+    let original = binding(&f);
+    snapshot(&f, None);
+    assert_eq!(stored_keys(&f), 0);
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &original)
+        .unwrap()
+        .is_none());
+    snapshot(&f, Some("unverified-other-account"));
+    assert_eq!(stored_keys(&f), 0);
+    snapshot(&f, Some(&original));
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &original)
+        .unwrap()
+        .is_some());
+    f.change_account("account-a", "22");
+    let changed = binding(&f);
+    assert_ne!(changed, original);
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &original)
+        .unwrap()
+        .is_none());
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &changed)
+        .unwrap()
+        .is_none());
+    snapshot(&f, Some(&changed));
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &changed)
+        .unwrap()
+        .is_some());
+    f.change_account("account-b", "22");
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &changed)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn removed_delta_snapshot_omission_and_tombstone_clear_companion_keys() {
+    let f = Fixture::new();
+    let binding = binding(&f);
+    snapshot(&f, Some(&binding));
+    f.store.rdv_withdraw_registry_peer(f.phone).unwrap();
+    assert_eq!(stored_keys(&f), 0);
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
+        .unwrap()
+        .is_none());
+    snapshot(&f, Some(&binding));
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_bound(&[], 3, &[], &[], Some(&binding), &[])
+        .unwrap();
+    assert_eq!(stored_keys(&f), 0);
+    snapshot(&f, Some(&binding));
+    f.store
+        .rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: f.phone.to_hex(),
+            enrollment_id: "retired".into(),
+            generation: DecimalString::from(1),
+            supersession_generation: None,
+            issued_at_ms: DecimalString::from(1),
+        })
+        .unwrap();
+    assert_eq!(stored_keys(&f), 0);
+    assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
+        .unwrap()
+        .is_none());
+    snapshot(&f, Some(&binding));
+    assert_eq!(
+        stored_keys(&f),
+        0,
+        "a still-tombstoned row must not regain code keys"
+    );
+}

@@ -1100,6 +1100,18 @@ pub struct RegistryPairingDevice {
     pub unavailable: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct RegistryRemovalCard {
+    pub public_key: PublicKey,
+    pub ed25519_pubkey_hex: String,
+    pub name: String,
+    pub platform: String,
+}
+
+#[cfg(test)]
+#[path = "store/device_approval_tests.rs"]
+mod device_approval_tests;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdvPairingCeremony {
     pub expected_enrollment_id: Option<String>,
@@ -1771,6 +1783,7 @@ pub use rdv_cli::rdv_cli_delete_pairing_window;
 pub use rdv_cli::rdv_cli_join_notices;
 pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
 pub use rdv_cli::rdv_cli_registry_pairing_devices;
+pub use rdv_cli::rdv_cli_registry_removal_card;
 pub use rdv_cli::rdv_cli_request_join_acks;
 pub use rdv_cli::rdv_cli_roster_list;
 pub use rdv_cli::rdv_cli_upsert_pairing_window;
@@ -1835,6 +1848,7 @@ source_files!(
     ],
     tests: [
         "store/audit_read_summary_tests.rs",
+        "store/device_approval_tests.rs",
         "store/engram_catalog_tests_01_tests.rs",
         "store/store_cli_tests.rs",
         "store/store_device_class_tests.rs",

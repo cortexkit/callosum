@@ -452,6 +452,7 @@ fn sample_enroll_challenge_request(push_seal_pubkey_hex: Option<String>) -> Enro
         x25519_pubkey_hex: "11".repeat(32),
         ed25519_pubkey_hex: "22".repeat(32),
         push_seal_pubkey_hex,
+        signin_context: None,
         device_name: "test device".into(),
         platform: "macos".into(),
         capabilities: Vec::new(),
@@ -731,6 +732,7 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
     let signed_envelope = SignedEnvelope::sign(signed_payload, &key).unwrap();
 
     let enroll_challenge_request = EnrollChallengeRequest {
+        signin_context: None,
         x25519_pubkey_hex: "11".repeat(32),
         ed25519_pubkey_hex: "22".repeat(32),
         push_seal_pubkey_hex: None,

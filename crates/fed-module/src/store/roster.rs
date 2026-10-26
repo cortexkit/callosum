@@ -1022,7 +1022,11 @@ pub(super) fn delete_peer_projections_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
 ) -> rusqlite::Result<()> {
-    for table in ["fed_exposure", "rdv_registry_platform"] {
+    for table in [
+        "fed_exposure",
+        "rdv_registry_platform",
+        "rdv_registry_approval_keys",
+    ] {
         if table_exists(conn, table)? {
             conn.execute(
                 &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),

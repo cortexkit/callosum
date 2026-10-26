@@ -196,6 +196,7 @@ fn invalidate(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> 
         expire(tx, now, true)?;
         tx.execute("DELETE FROM qr_account_snapshot", [])?;
         tx.execute("DELETE FROM qr_account_devices", [])?;
+        tx.execute("DELETE FROM rdv_registry_approval_keys", [])?;
     }
     Ok(())
 }
@@ -241,6 +242,41 @@ pub(super) fn registry_row(
     invalidate(tx, crate::qr_pairing::now_ms())?;
     if bound(tx)? && binding == selected_binding(tx)?.as_deref() {
         tx.execute("INSERT INTO qr_account_devices VALUES (?1, ?2) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET name = excluded.name", rusqlite::params![peer.to_hex(), name])?;
+    }
+    Ok(())
+}
+
+pub(super) fn approval_binding_matches(
+    conn: &rusqlite::Connection,
+    binding: &str,
+) -> rusqlite::Result<bool> {
+    Ok(bound(conn)? && selected_binding(conn)?.as_deref() == Some(binding))
+}
+
+/// A removal card's companion key must belong to a verified snapshot matching the
+/// selected credential's account and signing key. Other registry projections are
+/// display hints only, never inputs to the 12-digit verification-code computation.
+pub(super) fn approval_key(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    ed25519: Option<&str>,
+    binding: Option<&str>,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM rdv_registry_approval_keys WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+    )?;
+    if let (Some(ed25519), Some(binding)) = (ed25519, binding) {
+        if ed25519
+            .parse::<fed_core::rdv::device_approval::Ed25519PublicKey>()
+            .is_ok()
+            && approval_binding_matches(tx, binding)?
+        {
+            tx.execute(
+                "INSERT INTO rdv_registry_approval_keys VALUES (?1, ?2, ?3)",
+                rusqlite::params![peer.to_hex(), ed25519, binding],
+            )?;
+        }
     }
     Ok(())
 }

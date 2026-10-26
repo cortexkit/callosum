@@ -106,7 +106,14 @@ impl Fixture {
             .unwrap()
             .unwrap();
         self.store
-            .rdv_apply_authoritative_registry_snapshot_bound(&rows, 1, &[], &names, Some(&binding))
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &rows,
+                1,
+                &[],
+                &names,
+                Some(&binding),
+                &[],
+            )
             .unwrap();
     }
 

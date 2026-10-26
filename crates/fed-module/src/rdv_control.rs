@@ -998,6 +998,22 @@ fn spawn_control_client_with_renewal(
                 if shared.shutdown.is_cancelled() {
                     return;
                 }
+                let path = config.device_token_path.clone();
+                let keypair = Arc::clone(&shared.keypair);
+                let waiting = blocking_control_unit(move || {
+                    crate::rdv_pending::waiting_for_approval(&path, &keypair)
+                })
+                .await;
+                if matches!(waiting, Ok(Ok(true))) {
+                    shared
+                        .health
+                        .set_rendezvous(RendezvousHealth::WaitingForApproval);
+                    deterministic_refusal.reset();
+                    tokio::select! {
+                        () = sleep(ACK_OUTBOX_POLL_INTERVAL) => continue,
+                        () = shared.shutdown.cancelled() => return,
+                    }
+                }
                 let mut healthy_since = None;
                 let outcome = run_control_session_with_health(
                     Arc::clone(&shared),
@@ -8166,6 +8182,7 @@ mod tests {
             control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
         let (first_authenticated, first_authenticated_rx) = tokio::sync::oneshot::channel();
         let (session_loop_ready, session_loop_ready_rx) = tokio::sync::oneshot::channel();
+        let (second_dial_seen, second_dial_seen_rx) = tokio::sync::oneshot::channel();
         let first_ping_seen = Arc::new(AtomicBool::new(false));
         let server_hold_cancel = CancellationToken::new();
         let server = tokio::spawn({
@@ -8202,7 +8219,10 @@ mod tests {
                     }
                 });
 
+                let (second, _) = listener.accept().await.unwrap();
+                second_dial_seen.send(()).unwrap();
                 server_hold_cancel.cancelled().await;
+                drop(second);
                 first_holder.await.unwrap();
             }
         });
@@ -8252,12 +8272,17 @@ mod tests {
             "unreachable",
             "the missing Pong must end the first authenticated session before backoff"
         );
-        // Reconnect backoff is jittered between 0.8 and 1.2 seconds. The first
-        // advance lets the failed session install that sleep; the second expires it.
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
+        // Reconnect checks enrollment custody on the blocking pool before the
+        // next generation begins. Advancing timers and yielding twice does not
+        // guarantee that disk work has run. Resume real time and wait for the
+        // server to accept the next dial, retaining both sockets until teardown.
+        tokio::time::resume();
+        liveness_wait(
+            second_dial_seen_rx,
+            "the stale-Pong session must redial after backoff",
+        )
+        .await
+        .unwrap();
         assert!(
             !control.is_finished(),
             "the stale-Pong error must not terminate the control client task"

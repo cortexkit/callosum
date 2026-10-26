@@ -1,0 +1,47 @@
+{
+  "revision": 3,
+  "source": "Frozen public-route JSON inventory; placeholders instantiated with the existing shared-harness F keys",
+  "pending": {
+    "status": "pending",
+    "enrollment": {
+      "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "roster": "rendezvous",
+      "device_id": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+      "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+      "ed25519_pubkey_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "x25519_pubkey_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+      "device_name": "Office computer",
+      "platform": "macos",
+      "signin_method": "email",
+      "created_at_ms": "1000",
+      "activate_after_ms": "172801000",
+      "state": "pending",
+      "state_version": "1",
+      "installation_acknowledged": false,
+      "access_ready": false,
+      "automatic_hold": "coverage_incomplete",
+      "predecessor": null,
+      "projection_failure": null
+    },
+    "enrollment_token": "example-only-enrollment-token",
+    "retry_after_s": 60
+  },
+  "active": {
+    "status": "active",
+    "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+    "device_token": "example-only-device-token",
+    "token_expires_at_ms": "2000000000000",
+    "account_signing_key": {
+      "key_id": "example-account-key",
+      "ed25519_pubkey_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+    },
+    "registry_snapshot": {
+      "type": "signed",
+      "key_id": "example-account-key",
+      "payload": {"type": "registry_snapshot", "devices": []},
+      "sig_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "expected_code": "8770-3785-4794"
+}
