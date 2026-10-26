@@ -507,8 +507,7 @@ EnrollmentView = {enrollment_id,account,roster,device_id,fingerprint,
  ed25519_pubkey_hex,x25519_pubkey_hex,device_name,platform,signin_method,
  created_at_ms,activate_after_ms,state,state_version,installation_acknowledged,
  access_ready,automatic_hold,predecessor,projection_failure}
-PredecessorView = {roster,device_id,approval_generation,fingerprint,
- ed25519_pubkey_hex,x25519_pubkey_hex,device_name}
+PredecessorView = {device_id,approval_generation,approval_fingerprint}
 PossessionChallenge = {purpose,challenge_id,nonce,expires_at_ms,account,
  lifecycle_generation,enrollment_id,enrollment_version,target_approval_generation,
  owner_generation,target_roster,target_device_id,target_approval_fingerprint,
@@ -529,9 +528,20 @@ RemovalChallenge = {challenge_id,nonce,expires_at_ms,account,lifecycle_generatio
  x25519_pubkey_hex,actor_roster,actor_device_id,actor_approval_generation,actor_key_id,transcript}
 ```
 
-Enrollment state is `pending|active|cancelled`. `predecessor` is null or the exact
-same-roster replaced device; approval also retires that predecessor, which MUST
-be displayed. `projection_failure` is null or
+Enrollment state is `pending|active|cancelled`. `predecessor` is null for an
+addition, or the closed object `PredecessorView` naming the exact device being
+replaced; approval also retires that predecessor, which MUST be displayed. It has
+no other members: no roster, name or public keys. The enclosing `EnrollmentView`'s
+or `ActionChallenge`'s roster selects the `device_id` grammar (rendezvous: 64
+lowercase X25519 hex; machine: canonical key ULID); `approval_generation` is a
+positive canonical decimal string and `approval_fingerprint` is 64 lowercase hex
+under F. Cross-roster replacement is forbidden. Because the predecessor's keys are
+never sent, a client recomputes no code for it; the card shows the id and a prefix
+of the approval fingerprint. Transcript A takes its three predecessor fields only
+from `ActionChallenge.predecessor`, as literal `-` three times when that is null
+and otherwise exactly `device_id`, `approval_generation` and
+`approval_fingerprint`; a challenge whose predecessor differs from the view's is
+refused before signing. `projection_failure` is null or
 `enroll_limit|backlog_capacity|replacement_conflict|invalid_projection`.
 `automatic_hold` is null or
 `coverage_incomplete|security_email_unavailable|recipient_unusable|capacity_unavailable`.

@@ -8,21 +8,17 @@ use serde::{Deserialize, Serialize};
 use super::device_approval as bytes;
 use super::{AccountSigningKeyPin, DecimalString, EnrollmentResponse, RawSignedEnvelope};
 
+/// The replaced device a replacement enrollment retires.
+///
+/// The object carries no roster and no public keys: the roster of the enclosing
+/// view or challenge selects the `device_id` grammar, so a predecessor never
+/// names its own roster.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PredecessorView {
-    pub roster: String,
     pub device_id: String,
     pub approval_generation: String,
-    pub fingerprint: String,
-    pub ed25519_pubkey_hex: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_string"
-    )]
-    pub x25519_pubkey_hex: Option<String>,
-    pub device_name: String,
+    pub approval_fingerprint: String,
 }
 
 fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -332,25 +328,28 @@ fn display_fields(
 }
 
 impl PredecessorView {
-    pub fn validate(&self) -> Result<(), String> {
-        checked_code(
-            &self.roster,
-            &self.device_id,
-            &self.ed25519_pubkey_hex,
-            self.x25519_pubkey_hex.as_deref(),
-            &self.fingerprint,
-        )?;
+    /// Checks the three fields against `roster`, the roster of the view or
+    /// challenge that carries this object. Only the device-id grammar depends on
+    /// it; the generation and fingerprint grammars do not.
+    pub fn validate(&self, roster: &str) -> Result<(), String> {
+        parse::<bytes::Roster>(roster)?;
+        bytes::DeviceId::parse(parse(roster)?, &self.device_id).map_err(|e| e.to_string())?;
         parse::<bytes::PositiveDecimal>(&self.approval_generation)?;
-        require(!self.device_name.is_empty() && self.device_name.len() <= 256)
+        parse::<bytes::Hex32>(&self.approval_fingerprint)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
-    fn builder(&self) -> Result<bytes::Predecessor, String> {
-        self.validate()?;
+    /// Returns the typed predecessor used to build transcript A. Its `roster`
+    /// must be the target roster, so transcript A's own cross-roster check also
+    /// covers a predecessor paired with the wrong enclosing roster.
+    pub fn builder(&self, roster: &str) -> Result<bytes::Predecessor, String> {
+        self.validate(roster)?;
         bytes::Predecessor::parse(
-            parse(&self.roster)?,
+            parse(roster)?,
             &self.device_id,
             &self.approval_generation,
-            &self.fingerprint,
+            &self.approval_fingerprint,
         )
         .map_err(|e| e.to_string())
     }
@@ -380,8 +379,7 @@ impl EnrollmentView {
             )
         ))?;
         if let Some(p) = &self.predecessor {
-            p.validate()?;
-            require(p.roster == self.roster)?;
+            p.validate(&self.roster)?;
         }
         checked_code(
             &self.roster,
@@ -486,7 +484,7 @@ impl ActionChallenge {
                 predecessor: self
                     .predecessor
                     .as_ref()
-                    .map(PredecessorView::builder)
+                    .map(|p| p.builder(&view.roster))
                     .transpose()?
                     .unwrap_or(bytes::Predecessor::Addition),
                 approver: parse(&self.approver_device_id)?,
@@ -740,5 +738,208 @@ mod tests {
         );
         assert_eq!(code, "8133-2194-9783");
         assert!(fingerprint_code("machine", "01ARZ3NDEKTSV4RRFFQ69G5FAW", ed, Some(ed)).is_err());
+    }
+
+    // A replacement approval: the view and its challenge carry the same closed
+    // predecessor object, so the rebuilt A transcript must equal the served one.
+    const X_ACTOR: &str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+    const ACTOR_ED: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+    const PREDECESSOR_FINGERPRINT: &str =
+        "1967a299914b432a3ae59d1b7184cf63ce149f20de4cdc9a7de619065a155d84";
+    const NONCE: &str = "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s";
+
+    fn predecessor() -> PredecessorView {
+        PredecessorView {
+            device_id: X_ACTOR.into(),
+            approval_generation: "3".into(),
+            approval_fingerprint: PREDECESSOR_FINGERPRINT.into(),
+        }
+    }
+
+    /// The frozen pending view as a replacement: other message keys, a matching
+    /// target fingerprint, and the closed predecessor the challenge echoes.
+    fn replacement_view() -> EnrollmentView {
+        let mut view: EnrollmentView =
+            serde_json::from_value(vectors()["pending"]["enrollment"].clone()).unwrap();
+        view.ed25519_pubkey_hex = ACTOR_ED.into();
+        view.fingerprint = fingerprint_code(
+            &view.roster,
+            &view.device_id,
+            &view.ed25519_pubkey_hex,
+            view.x25519_pubkey_hex.as_deref(),
+        )
+        .unwrap()
+        .0;
+        view.predecessor = Some(predecessor());
+        view
+    }
+
+    fn challenge_for(view: &EnrollmentView) -> ActionChallenge {
+        ActionChallenge {
+            challenge_id: "01ARZ3NDEKTSV4RRFFQ69G5FAX".into(),
+            nonce: NONCE.into(),
+            expires_at_ms: "1900000000123".into(),
+            account: view.account.clone(),
+            lifecycle_generation: "0".into(),
+            enrollment_id: view.enrollment_id.clone(),
+            enrollment_version: view.state_version.clone(),
+            action: "approve".into(),
+            target_roster: view.roster.clone(),
+            target_device_id: view.device_id.clone(),
+            target_approval_fingerprint: view.fingerprint.clone(),
+            ed25519_pubkey_hex: view.ed25519_pubkey_hex.clone(),
+            x25519_pubkey_hex: view.x25519_pubkey_hex.clone(),
+            approver_roster: "rendezvous".into(),
+            approver_device_id: X_ACTOR.into(),
+            approver_generation: "4".into(),
+            actor_key_id: "-".into(),
+            predecessor: view.predecessor.clone(),
+            transcript: String::new(),
+        }
+    }
+
+    #[test]
+    fn replacement_view_and_challenge_agree_on_the_closed_predecessor() {
+        let view = replacement_view();
+        view.validate().unwrap();
+        let mut challenge = challenge_for(&view);
+        // A server serves the typed builder's own bytes. Seed the served transcript
+        // from that builder; `build` then rebuilds the same bytes from the view,
+        // challenge and actor and compares them.
+        let predecessor = challenge
+            .predecessor
+            .as_ref()
+            .unwrap()
+            .builder(&view.roster)
+            .unwrap();
+        let target = bytes::DeviceId::parse(
+            parse(&challenge.target_roster).unwrap(),
+            &challenge.target_device_id,
+        )
+        .unwrap();
+        challenge.transcript = bytes::Approval {
+            account: parse(&challenge.account).unwrap(),
+            lifecycle_generation: parse(&challenge.lifecycle_generation).unwrap(),
+            target,
+            enrollment_id: parse(&challenge.enrollment_id).unwrap(),
+            enrollment_version: parse(&challenge.enrollment_version).unwrap(),
+            target_approval_fingerprint: parse(&challenge.target_approval_fingerprint).unwrap(),
+            predecessor,
+            approver: parse(&challenge.approver_device_id).unwrap(),
+            approver_generation: parse(&challenge.approver_generation).unwrap(),
+            actor_key_id: parse(&challenge.actor_key_id).unwrap(),
+            challenge: bytes::Challenge {
+                id: parse(&challenge.challenge_id).unwrap(),
+                nonce: parse(&challenge.nonce).unwrap(),
+                expires_at_ms: parse(&challenge.expires_at_ms).unwrap(),
+            },
+        }
+        .build(bytes::ApprovalAction::Approve)
+        .map_err(|e| e.to_string())
+        .unwrap()
+        .as_str()
+        .to_owned();
+        let fields: Vec<&str> = challenge.transcript.split('|').collect();
+        assert_eq!(
+            fields[9..12],
+            [X_ACTOR, "3", PREDECESSOR_FINGERPRINT],
+            "transcript A predecessor fields come only from the challenge"
+        );
+        let rebuilt = challenge.build(&view, "approve", X_ACTOR).unwrap();
+        assert_eq!(rebuilt.as_str(), challenge.transcript);
+
+        let mut addition = challenge_for(&view);
+        addition.predecessor = None;
+        let target = bytes::DeviceId::parse(
+            parse(&addition.target_roster).unwrap(),
+            &addition.target_device_id,
+        )
+        .unwrap();
+        addition.transcript = bytes::Approval {
+            account: parse(&addition.account).unwrap(),
+            lifecycle_generation: parse(&addition.lifecycle_generation).unwrap(),
+            target,
+            enrollment_id: parse(&addition.enrollment_id).unwrap(),
+            enrollment_version: parse(&addition.enrollment_version).unwrap(),
+            target_approval_fingerprint: parse(&addition.target_approval_fingerprint).unwrap(),
+            predecessor: bytes::Predecessor::Addition,
+            approver: parse(&addition.approver_device_id).unwrap(),
+            approver_generation: parse(&addition.approver_generation).unwrap(),
+            actor_key_id: parse(&addition.actor_key_id).unwrap(),
+            challenge: bytes::Challenge {
+                id: parse(&addition.challenge_id).unwrap(),
+                nonce: parse(&addition.nonce).unwrap(),
+                expires_at_ms: parse(&addition.expires_at_ms).unwrap(),
+            },
+        }
+        .build(bytes::ApprovalAction::Approve)
+        .map_err(|e| e.to_string())
+        .unwrap()
+        .as_str()
+        .to_owned();
+        assert_eq!(
+            addition.transcript.split('|').collect::<Vec<_>>()[9..12],
+            ["-", "-", "-"]
+        );
+    }
+
+    #[test]
+    fn predecessor_refuses_an_extra_member_a_cross_roster_id_and_a_disagreeing_challenge() {
+        let view = replacement_view();
+        // The object is closed: a nested key or a name member is not a
+        // predecessor, and neither is a missing field.
+        let mut extra = serde_json::to_value(&view).unwrap();
+        extra["predecessor"]["ed25519_pubkey_hex"] = json!(ACTOR_ED);
+        assert!(serde_json::from_value::<EnrollmentView>(extra).is_err());
+        let mut extra = serde_json::to_value(&view).unwrap();
+        extra["predecessor"]["device_name"] = json!("Office computer");
+        assert!(serde_json::from_value::<EnrollmentView>(extra).is_err());
+        let mut missing = serde_json::to_value(&view).unwrap();
+        missing["predecessor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("approval_fingerprint");
+        assert!(serde_json::from_value::<EnrollmentView>(missing).is_err());
+
+        // A ULID follows the machine-roster id grammar, so it cannot name the
+        // predecessor of a rendezvous target. The object parses; validating it
+        // against the enclosing roster is what refuses it, and the challenge
+        // carries the same object to the same refusal.
+        let mut nested = serde_json::to_value(&view).unwrap();
+        nested["predecessor"]["device_id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+        let cross: EnrollmentView = serde_json::from_value(nested).unwrap();
+        assert!(cross.validate().is_err());
+        assert!(challenge_for(&cross)
+            .build(&cross, "approve", X_ACTOR)
+            .is_err());
+
+        // The other direction: a machine view's predecessor has to be a ULID, so
+        // the rendezvous X25519 id the rendezvous case uses is refused.
+        let mut machine = view.clone();
+        machine.roster = "machine".into();
+        machine.device_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX".into();
+        machine.x25519_pubkey_hex = None;
+        machine.fingerprint = fingerprint_code("machine", &machine.device_id, ACTOR_ED, None)
+            .unwrap()
+            .0;
+        machine.predecessor = Some(PredecessorView {
+            device_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+            approval_generation: "1".into(),
+            approval_fingerprint: PREDECESSOR_FINGERPRINT.into(),
+        });
+        assert!(machine.validate().is_ok(), "{:?}", machine.validate());
+        machine.predecessor = Some(predecessor());
+        assert!(machine.validate().is_err());
+
+        // A challenge that retires a different predecessor than the card shows
+        // must refuse before any signature is produced.
+        let mut other = predecessor();
+        other.approval_generation = "4".into();
+        let mut differs = challenge_for(&view);
+        differs.predecessor = Some(other);
+        assert_eq!(
+            differs.build(&view, "approve", X_ACTOR).unwrap_err(),
+            "challenge or view context does not match the requested card"
+        );
     }
 }
