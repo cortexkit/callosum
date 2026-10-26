@@ -201,24 +201,24 @@ PLANTED = {
         "    timeout-minutes: 45\n", "    timeout-minutes: 45\n    concurrency: test\n"
     ),
 }
-# `mutations.yml` runs full and broad Rust mutation replays on a nightly
-# schedule or manual request, not on pushes. Keep those jobs unconditional so
-# a branch or event condition cannot skip a requested replay.
+# A scheduled workflow has no push trigger to widen, and its trigger selects
+# its tier, so only the timeout, cache and condition rules apply to it. Keep
+# those jobs unconditional so a branch or event condition cannot skip a run.
 SCHEDULE_ONLY = """
 on:
   schedule:
-    - cron: "41 2 * * *"
+    - cron: "23 6 * * *"
   workflow_dispatch:
 concurrency:
-  group: mutations-full-and-broad-${{ github.ref }}
+  group: nightly-${{ github.ref }}
 jobs:
-  full:
+  nightly:
     timeout-minutes: 45
     steps:
-      - run: ckdev-mutate --catalogue mutations.d run --all
-"""
-PLANTED["job full job is path-dependent"] = SCHEDULE_ONLY.replace(
-    "  full:\n", "  full:\n    if: github.ref == 'refs/heads/master'\n"
+      - run: echo nightly
+""".strip()
+PLANTED["job nightly job is path-dependent"] = SCHEDULE_ONLY.replace(
+    "  nightly:\n", "  nightly:\n    if: github.ref == 'refs/heads/master'\n"
 )
 blind = []
 for name, clean in (("planted:clean", CLEAN), ("planted:windows", CLEAN_WINDOWS), ("planted:schedule-only", SCHEDULE_ONLY)):
@@ -247,6 +247,11 @@ for path in sorted(glob.glob(".github/workflows/*.yml")):
         found, line = check(path, parse(handle.read()))
     failures += found
     examined.append(line)
+
+# The mutation-proof workflow was retired along with its catalogue; a copy that
+# came back would start replays of a catalogue that no longer exists.
+if glob.glob(".github/workflows/mutations*.yml"):
+    failures.append("a mutation-proof workflow is present; that practice was retired with its catalogue")
 
 if failures:
     print("train preconditions FAILED:", file=sys.stderr)

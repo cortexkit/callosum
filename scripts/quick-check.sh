@@ -35,9 +35,6 @@ while IFS= read -r command; do
            run_gate "test-$index" bash -c "$command" || : ;;
     esac
 done <"$log_dir/plan"
-# Validate all catalogue fragments together so duplicate ids, stale anchors and
-# renamed tests cannot reach a deploy unnoticed.
-run_gate mutation-catalogue ckdev-mutate --catalogue mutations.d check --strict || :
 wait "$scans_pid" || { touch "$log_dir/scans.failed"; }
 if "$e2e"; then
     if [[ "${CALLOSUM_IN_JOB:-}" == 1 ]]; then

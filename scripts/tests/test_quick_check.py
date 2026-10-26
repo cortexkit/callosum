@@ -142,7 +142,7 @@ if name in ("cargo", "rustc"):
     print(name + " mock-version")
 ''')
         shim.chmod(0o755)
-        for name in ("cargo", "rustc", "python3", "bash", "ckdev-mutate", "ck"):
+        for name in ("cargo", "rustc", "python3", "bash", "ck"):
             (self.bin / name).symlink_to(shim.name)
         sibling = self.root / "subconscious"
         sibling.mkdir()
@@ -174,13 +174,11 @@ if name in ("cargo", "rustc"):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("gates FAILED: path-deps", result.stdout)
 
-    def test_catalogue_runs_after_test_build(self):
-        result = self.run_gate("local-gates.sh")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        calls = self.calls()
-        self.assertLess(calls.index(["cargo", "test", "--locked", "--workspace"]),
-                        calls.index(["ckdev-mutate", "--catalogue", "mutations.d", "check", "--strict"]))
-        self.assertIn("all gates passed", result.stdout)
+    def test_full_gate_still_passes_when_it_stops_after_its_last_selected_test(self):
+        result = self.run_gate("local-gates.sh", fail="bash scripts/tests/deploy-local.test.sh")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("gates FAILED: deploy-local-script", result.stdout)
+        self.assertIn(["python3", "test-vectors/scan-vendored-ids.py"], self.calls())
 
     def test_e2e_retains_every_suite_and_propagates_failure(self):
         self.env["CALLOSUM_IN_JOB"] = "1"
@@ -347,23 +345,6 @@ if name in ("cargo", "rustc"):
         result = self.run_gate("quick-check.sh", "HEAD", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("gates FAILED: e2e", result.stdout)
-
-    def test_quick_checks_the_mutation_catalogue_and_fails_on_it(self):
-        self.init_git()
-        (self.root / "notes.md").write_text("docs only\n")
-        result = self.run_gate("quick-check.sh", "HEAD", fail="ckdev-mutate --catalogue mutations.d check --strict")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("gates FAILED: mutation-catalogue", result.stdout)
-
-    def test_quick_checks_new_catalogue_fragments_without_rust_changes(self):
-        self.init_git()
-        fragment = self.root / "mutations.d/new-guard.toml"
-        fragment.parent.mkdir()
-        fragment.write_text('[[control]]\nid = "new-guard"\n')
-        result = self.run_gate("quick-check.sh", "HEAD")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(["ckdev-mutate", "--catalogue", "mutations.d", "check", "--strict"], self.calls())
-        self.assertIn("SKIP  e2e", result.stdout)
 
     def test_bad_base_fails_before_checks(self):
         self.init_git()
