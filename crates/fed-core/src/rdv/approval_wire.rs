@@ -927,7 +927,7 @@ mod tests {
             approval_generation: "1".into(),
             approval_fingerprint: PREDECESSOR_FINGERPRINT.into(),
         });
-        assert_eq!(machine.validate().is_ok(), true, "{:?}", machine.validate());
+        assert!(machine.validate().is_ok(), "{:?}", machine.validate());
         machine.predecessor = Some(predecessor());
         assert!(machine.validate().is_err());
 
