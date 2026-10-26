@@ -507,8 +507,7 @@ EnrollmentView = {enrollment_id,account,roster,device_id,fingerprint,
  ed25519_pubkey_hex,x25519_pubkey_hex,device_name,platform,signin_method,
  created_at_ms,activate_after_ms,state,state_version,installation_acknowledged,
  access_ready,automatic_hold,predecessor,projection_failure}
-PredecessorView = {roster,device_id,approval_generation,fingerprint,
- ed25519_pubkey_hex,x25519_pubkey_hex,device_name}
+PredecessorView = {device_id,approval_generation,approval_fingerprint}
 PossessionChallenge = {purpose,challenge_id,nonce,expires_at_ms,account,
  lifecycle_generation,enrollment_id,enrollment_version,target_approval_generation,
  owner_generation,target_roster,target_device_id,target_approval_fingerprint,
@@ -529,9 +528,11 @@ RemovalChallenge = {challenge_id,nonce,expires_at_ms,account,lifecycle_generatio
  x25519_pubkey_hex,actor_roster,actor_device_id,actor_approval_generation,actor_key_id,transcript}
 ```
 
-Enrollment state is `pending|active|cancelled`. `predecessor` is null or the exact
-same-roster replaced device; approval also retires that predecessor, which MUST
-be displayed. `projection_failure` is null or
+Enrollment state is `pending|active|cancelled`. `predecessor` is null or the closed
+three-member tuple above for the exact same-roster replaced device; its device-id
+grammar is selected by the enclosing roster, with no nested roster or public keys
+(CLOUD device-approval design r3.2 §5). Approval also retires that predecessor,
+which MUST be displayed. `projection_failure` is null or
 `enroll_limit|backlog_capacity|replacement_conflict|invalid_projection`.
 `automatic_hold` is null or
 `coverage_incomplete|security_email_unavailable|recipient_unusable|capacity_unavailable`.
@@ -636,8 +637,8 @@ Status GET returns a successful cancelled view. Collection while pending is 403
 is `enrollment_cancelled`. Cancellation after installation acknowledgement requires
 removal (`enrollment_already_active`). Exact committed proof replay returns the
 stored result, never a second operation. Machine routes and phone P-256 action-key
-registration are separate clients; this computer client does not implement them or
-advertise an unimplemented control-notice capability.
+registration are separate clients; this computer client does not implement them.
+The control-notice capability is advertised only by builds implementing §5.7.
 
 ## 4. Control WebSocket
 
@@ -649,7 +650,8 @@ advertise an unimplemented control-notice capability.
   `4001 revoked`.
 - After hello the DO sends `registry_snapshot` (the A-C2 session
   barrier — always the first server_seq frame) followed by freshly
-  dispatched backlog intents: undelivered tombstones and join events
+  dispatched backlog intents: undelivered tombstones and join events, and current
+  approval/removal/merge notices for capable readers (§5.7)
   (retention per §5.5; persisted rows are unsigned intents, signed at
   dispatch per A-C2 — never pre-signed stored envelopes).
 - One control-WS per device: a second successful hello closes the first
@@ -674,7 +676,7 @@ advertise an unimplemented control-notice capability.
 
    | frame kind | participates |
    | --- | --- |
-   | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`, `epoch_push`) | YES |
+   | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`, `epoch_push`, `device_approval_pending`, `device_approval_resolved`, `device_removal_pending`, `device_removal_resolved`, `device_merge_pending`, `device_merge_resolved`) | YES |
    | `relay_grant` (plain, unsigned) | YES |
    | `refusal` (plain, unsigned) | YES |
    | `hello_challenge`, `relay_challenge`, `relay_ready` | NO (connection-scoped handshake frames) |
@@ -743,10 +745,11 @@ advertise an unimplemented control-notice capability.
       dial failure / relay_open retry are the recovery paths, exactly
       as if the message were lost in flight).
     * Backlog-sourced logical state (`tombstone`, `device_joined`,
-      JOIN-EVIDENCE-backed device_joined redeliveries — §5.5): NOT
+      JOIN-EVIDENCE-backed device_joined redeliveries — §5.5; and the six
+      approval/removal/merge notices — §5.7): NOT
       lost — the durable SOURCE rows (§5.5 delivery state + evidence
-      sidecar) survive; after the new session's barrier snapshot the
-      dispatcher REMATERIALIZES fresh intents from source state under
+      sidecar, or the durable notice inbox for §5.7) survive; after the new
+      session's barrier snapshot the dispatcher REMATERIALIZES fresh intents from source state under
       the new generation with fresh numbers.
       Rematerialization is IDEMPOTENT by construction: dedup key
       (recipient, generation, source-kind, source-id) — a crash
@@ -855,7 +858,9 @@ count, never act. **Enveloped types:** `registry_snapshot`,
 state — A-C5), `resync_required` (asserts backlog validity — an
 unsigned resync would let a MITM force clients into snapshot churn),
 `epoch_push` (asserts that the worker verified the CKCRED JWS it
-carries; §6.4.1).
+carries; §6.4.1), `device_approval_pending`, `device_approval_resolved`,
+`device_removal_pending`, `device_removal_resolved`, `device_merge_pending`,
+`device_merge_resolved` (assert current operation state; §5.7).
 **Plain types** (no account-state assertion): `hello_challenge`,
 `relay_grant` (integrity: the grant is only usable with the device's
 own PoP; a forged grant fails at the relay), `refusal`, pongs.
@@ -1095,6 +1100,130 @@ fails the handshake and can never yield a session with the wrong peer
   `self_reported` (§6.5). With no observed public rows minted, the public
   class is in practice self-reported only. A dual-stack server covers both
   address families by self-reporting each one.
+
+### 5.7 Device approval, removal and merge control notices
+
+This section freezes CLOUD's **device-approval design r3.2 §7, “Active-device
+control notice”**, with the view definitions in that design's §5 and scalar/route
+inventory in §14. These are server-authored account-state notices, not registry
+deltas, pending `RegistryRow` objects, user-authored messages or approval actions.
+
+Each of the following payloads is a **closed object**: every listed member is
+required, no other member is allowed, and duplicate members are refused (§1.2).
+The `type` member is the literal in the first column; angle-bracket view names
+mean actual embedded JSON objects, never strings.
+
+| Payload `type` | Exact members, including `type` |
+|---|---|
+| `device_approval_pending` | `{type,notice_id,server_seq,enrollment:<EnrollmentView>}` |
+| `device_approval_resolved` | `{type,notice_id,server_seq,enrollment_id,state,state_version}` |
+| `device_removal_pending` | `{type,notice_id,server_seq,removal:<RemovalView>}` |
+| `device_removal_resolved` | `{type,notice_id,server_seq,removal_id,state,state_version}` |
+| `device_merge_pending` | `{type,notice_id,server_seq,merge:<MergeView>}` |
+| `device_merge_resolved` | `{type,notice_id,server_seq,merge_id,state,state_version}` |
+
+`notice_id` and each operation id are canonical ULIDs (§3.6). `state_version` is a
+positive canonical unsigned decimal string, bounded as in §3.6, not a JSON number.
+A pending notice's operation id and version are the embedded view's corresponding
+id and `state_version`. Resolved `state` uses its operation's non-pending states:
+approval `active|cancelled`, removal `cancelled|retiring|removed|rotated|superseded`,
+merge `cancelled|closing|merged`.
+
+`EnrollmentView` and `RemovalView` have exactly the member sets in §3.6, as frozen
+by design r3.2 §5 (“Common types and authentication” and “Removal, rotation, phone
+registration and held links”). In particular, `predecessor` is null or exactly
+`{device_id,approval_generation,approval_fingerprint}`. The enclosing roster selects
+the predecessor device-id grammar. Neither nested roster nor nested target keys
+are allowed. X25519 is required for rendezvous targets and absent (not null) for
+machine targets. Clients validate every scalar and recompute the approval
+fingerprint from the full target keys, refusing mismatches; they derive the
+12-digit code locally (§3.6). No notice/view contains a server-supplied code,
+credential, enrollment bearer, approval signature or account-link result token.
+
+`MergeView` is the following closed object (design r3.2 §5, held links):
+
+```text
+{merge_id,primary_account,primary_lifecycle_generation,secondary_account,
+ secondary_lifecycle_generation,state,state_version,created_at_ms,execute_after_ms,
+ automatic_hold,owner_fenced,external_cleanup_pending}
+```
+
+Its ids/accounts are canonical ULIDs; lifecycle generations are nonnegative
+canonical decimal strings, times are canonical decimal millisecond strings and
+`state_version` is positive, all bounded as in §3.6. State is
+`pending|cancelled|closing|merged`. `automatic_hold` uses §3.6's nullable closed hold
+enum; `owner_fenced` and `external_cleanup_pending` are booleans. A merge view has
+no target device keys or verification code.
+
+All six payloads sit inside the ordinary §5.1 `signed` envelope
+`{type:"signed",key_id,payload,sig_hex}`. `server_seq` is **inside the signed
+payload**, never on the envelope. It is a canonical positive decimal string in the
+§4 sequence domain and consumes one number from the same contiguous per-recipient
+cursor as every other signed control payload. Signature verification, snapshot
+barrier, duplicate/regression, gap and cursor advancement rules are exactly §4;
+discarding a notice's presentation does not exempt it from cursor participation.
+
+The durable notice inbox is the replay source, not stored signed envelopes.
+Same-session dispatch-crash redelivery retains identical signed bytes/sequence
+under §4. Logical retries retain the stable `notice_id`, operation id and
+`state_version`. A new proven session gets its signed `registry_snapshot` barrier
+first, then fresh dispatches of **current** pending/resolved notice state, with
+fresh contiguous sequence numbers. Never rematerialize an obsolete actionable
+pending card after its operation has resolved. The server replays current notice
+versions for which it has not received a matching receipt acknowledgement, on
+each new session after the barrier. This session replay is the only retry.
+
+#### Receipt-only acknowledgements
+
+These are the three closed device→server messages; every listed member is required
+and nothing else is allowed:
+
+| `type` | Exact members, including `type` |
+|---|---|
+| `device_approval_ack` | `{type,seq,notice_id,enrollment_id,state_version}` |
+| `device_removal_ack` | `{type,seq,notice_id,removal_id,state_version}` |
+| `device_merge_ack` | `{type,seq,notice_id,merge_id,state_version}` |
+
+`seq` follows the ordinary device→server per-session §4 counter. Ids/version equal
+the delivered notice's context; the server refuses an id member that does not
+match the ack type or its notice. Repeating the same `(notice_id,state_version)`
+ack is a no-op success; an ack for an older version is refused as stale.
+Send an ack **after durable processing**, for every delivery (including a logical
+replay already processed), with the same
+`(notice_id,state_version)` context and a fresh session `seq`. The device persists
+a seen-mark per `(notice_id,state_version)` so each card is logged/presented only
+once: record the mark durably first, then ack. A crash after recording and before
+acking costs a replay, another ack and no duplicate card log. A receipt means
+only that the computer durably processed that notice version: never approval,
+consent, cancellation, installation acknowledgement,
+access readiness or permission to mutate an operation. Approval remains a
+separate explicit signed CLI/phone action with fresh challenge context (§3.6).
+
+Unlike `device_joined`'s receipt-retired ack outbox (§5.5), notice acks have no
+server receipt and **no durable client ack outbox**. The server's unacknowledged
+notice replay is the retry: a lost ack costs one more replay and one idempotent
+ack, without logging the card twice. Nothing is retained client-side after the
+ack except the durable seen-mark. Socket-send success is not proof of server
+receipt, and never suppresses an ack when the notice is delivered again.
+
+Seen-mark retention is **client-local**, not an additional wire field or server
+clock decision. Recording a `_resolved` notice drops that notice's pending marks
+in the same transaction and keeps the resolved mark to suppress duplicate outcome
+logs. Prune marks whose local receipt time is older than seven days. The local
+clock is appropriate only because these marks control log-once: clock error can
+cause a duplicate log line, never decide admission, consent or access.
+
+#### Capability gate and readers-first rollout
+
+Emit these six payloads only to recipient devices whose registry `capabilities`
+include exactly `device-approval-v1` (§5.2 grammar unchanged). A build announces
+this token through §3.5's sorted-union capabilities update only after its reader,
+validation, cursor and receipt handling are implemented. Preserve other tokens,
+including `fed-serve`. Readers and presentation paths ship before server emission
+(design r3.2 §9.2); the capability alone does not attest phone action-key setup.
+An old reader **never receives any of these frames**: it stays active and uses
+email and the CLI/list upgrade prompt, not an unknown control frame or pending
+registry row. Receiving a notice never performs an approval or other action.
 
 ## 6. Signaling
 
