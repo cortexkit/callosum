@@ -79,7 +79,7 @@ fn notice_line(payload: &SignedPayload) -> Result<String, ControlError> {
 /// format and bidi characters so a name can neither forge a log line nor
 /// disguise itself, while keeping ordinary punctuation and accents readable.
 fn escaped_name(name: &str) -> String {
-    fed_core::pairing::qr::display_safe(name)
+    fed_core::pairing::display_safe(name)
 }
 
 fn outcome_line(family: &str, operation_id: &str, state: &str) -> String {
