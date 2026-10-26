@@ -864,9 +864,11 @@ mod tests {
 
         // The other direction: a machine view needs a ULID predecessor, and
         // refuses the rendezvous id that its own target uses.
+        // A machine roster pairs an Ed25519-only view with a ULID target id; its
+        // predecessor then has to be a ULID as well.
         let mut machine = view.clone();
         machine.roster = "machine".into();
-        machine.device_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+        machine.device_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX".into();
         machine.x25519_pubkey_hex = None;
         machine.fingerprint = fingerprint_code("machine", &machine.device_id, ACTOR_ED, None)
             .unwrap()
