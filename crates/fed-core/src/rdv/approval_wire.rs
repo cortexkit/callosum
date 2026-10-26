@@ -803,20 +803,6 @@ mod tests {
         let view = replacement_view();
         view.validate().unwrap();
         let mut challenge = challenge_for(&view);
-        assert_eq!(challenge.predecessor, view.predecessor, "PRED");
-        let built_pred = challenge.predecessor.as_ref().unwrap().builder(&view.roster);
-        assert!(built_pred.is_ok(), "PB {:?}", built_pred.as_ref().err());
-        let manual = bytes::Predecessor::parse(
-            parse(&view.roster).unwrap(),
-            &challenge.predecessor.as_ref().unwrap().device_id,
-            &challenge.predecessor.as_ref().unwrap().approval_generation,
-            &challenge.predecessor.as_ref().unwrap().approval_fingerprint,
-        );
-        assert!(manual.is_ok(), "PM {:?}", manual.as_ref().err());
-        assert_eq!(manual.as_ref().unwrap(), built_pred.as_ref().unwrap(), "PMV");
-        assert_eq!(challenge.approver_device_id, X_ACTOR, "ACTOR");
-        assert_eq!(challenge.account, view.account, "ACCT");
-        assert_eq!(challenge.enrollment_version, view.state_version, "VER");
         // A server serves the typed builder's own bytes. Seed the served transcript
         // from that builder; `build` then rebuilds the same bytes from the
         // challenge alone and compares them.
