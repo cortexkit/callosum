@@ -1,6 +1,6 @@
 {
-  "revision": 3,
-  "source": "Frozen public-route JSON inventory; placeholders instantiated with the existing shared-harness F keys",
+  "revision": 4,
+  "source": "Frozen public-route JSON inventory at design revision 3.1; placeholders instantiated with the existing shared-harness F keys",
   "pending": {
     "status": "pending",
     "enrollment": {

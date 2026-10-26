@@ -465,18 +465,12 @@ fn show_enrollment(v: &EnrollmentView) -> Result<(), String> {
         println!("  Automatic activation held: {hold}; the time is a provisional lower bound and may move later.");
     }
     if let Some(p) = &v.predecessor {
+        // The predecessor's keys are never sent, so there is no code to recompute
+        // and the card shows only the prefix of its approval fingerprint.
         println!(
-            "  Approval also retires predecessor {:?}: {} (generation {}, code {})",
-            p.device_name,
+            "  Approval also retires {} (approval fingerprint {}…)",
             p.device_id,
-            p.approval_generation,
-            checked_code(
-                &p.roster,
-                &p.device_id,
-                &p.ed25519_pubkey_hex,
-                p.x25519_pubkey_hex.as_deref(),
-                &p.fingerprint
-            )?
+            &p.approval_fingerprint[..16]
         );
     }
     Ok(())
