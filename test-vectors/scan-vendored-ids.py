@@ -143,8 +143,8 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/device-approval/rendezvous.json": {
-        "sha256": "ab1a7d6387552c1223004a3640203c9c323345983c6333c6a86a022b6da88dca",
-        "source_repo": "callosum (production-generated device-approval vectors, CLOUD design revision 3)",
+        "sha256": "931da5aefc104993d21d66f674caf1b41fa62c0c97c6f7a49bf783c942e2ddf0",
+        "source_repo": "callosum (production-generated device-approval vectors v1.1, CLOUD design r3.2 §14)",
         "source_path": "crates/fed-core/src/rdv/device_approval/tests.rs",
     },
     "test-vectors/fed-subscriptions-v1/README.md": {

@@ -29,6 +29,20 @@
       "transcript": "ck-device-fingerprint-v1|rendezvous|8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a|43a72e714401762df66b68c26dfbdf2682aaec9f2474eca4613e424a0fbafd3c"
     },
     {
+      "code": "9880-7362-8877",
+      "ed25519_seed_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4eea"
+      },
+      "fingerprint_hex": "1de5803b18c4d4cdcd79dab5370f90b23a9a2aa10a59256b6940561145f6370b",
+      "name": "ordinary-key-high-bit",
+      "sha256_hex": "1de5803b18c4d4cdcd79dab5370f90b23a9a2aa10a59256b6940561145f6370b",
+      "transcript": "ck-device-fingerprint-v1|rendezvous|8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4eea|8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+    },
+    {
       "family": "A",
       "fields": {
         "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -435,6 +449,244 @@
   ],
   "design_revision": 3,
   "refusals": [
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "low-order-0"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "0000000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "low-order-0-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "low-order-1"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "0100000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "low-order-1-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+      },
+      "name": "low-order-order-8-e0eb7a7c"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880"
+      },
+      "name": "low-order-order-8-e0eb7a7c-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+      },
+      "name": "low-order-order-8-5f9c95bc"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7"
+      },
+      "name": "low-order-order-8-5f9c95bc-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "low-order-p-minus-1"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "low-order-p-minus-1-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "low-order-p"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "low-order-p-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "low-order-p-plus-1"
+    },
+    {
+      "error": "X25519Key",
+      "family": "F",
+      "fields": {
+        "ed25519_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "roster": "rendezvous",
+        "x25519_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "low-order-p-plus-1-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "A",
+      "fields": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "actor_key_id": "-",
+        "approver_device_id": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+        "approver_generation": "4",
+        "approver_roster": "rendezvous",
+        "audience": "account.cortexkit.io",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "enrollment_version": "2",
+        "expires_at_ms": "1900000000123",
+        "lifecycle_generation": "0",
+        "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "predecessor_approval_fingerprint_or_dash": "-",
+        "predecessor_approval_generation_or_dash": "-",
+        "predecessor_device_id_or_dash": "-",
+        "target_approval_fingerprint": "280a92f20014c92b031c20b6c85ca07aa5b5dc4f36870c771326650bd05cd209",
+        "target_device_id": "0000000000000000000000000000000000000000000000000000000000000000",
+        "target_roster": "rendezvous"
+      },
+      "name": "low-order-0"
+    },
+    {
+      "error": "X25519Key",
+      "family": "A",
+      "fields": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "actor_key_id": "-",
+        "approver_device_id": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+        "approver_generation": "4",
+        "approver_roster": "rendezvous",
+        "audience": "account.cortexkit.io",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "enrollment_version": "2",
+        "expires_at_ms": "1900000000123",
+        "lifecycle_generation": "0",
+        "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "predecessor_approval_fingerprint_or_dash": "-",
+        "predecessor_approval_generation_or_dash": "-",
+        "predecessor_device_id_or_dash": "-",
+        "target_approval_fingerprint": "dc3305627b30f4f8d5a2b9091c42cfce42fd1c3ff5fcd7cba9074f6628367a64",
+        "target_device_id": "0000000000000000000000000000000000000000000000000000000000000080",
+        "target_roster": "rendezvous"
+      },
+      "name": "low-order-0-high-bit"
+    },
+    {
+      "error": "X25519Key",
+      "family": "D",
+      "fields": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "actor_approval_generation": "4",
+        "actor_device_id": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+        "actor_key_id": "-",
+        "actor_roster": "rendezvous",
+        "audience": "account.cortexkit.io",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "expires_at_ms": "1900000000123",
+        "kind": "revoke",
+        "lifecycle_generation": "7",
+        "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "removal_version": "2",
+        "target_approval_fingerprint": "280a92f20014c92b031c20b6c85ca07aa5b5dc4f36870c771326650bd05cd209",
+        "target_approval_generation": "3",
+        "target_device_id": "0000000000000000000000000000000000000000000000000000000000000000",
+        "target_roster": "rendezvous"
+      },
+      "name": "low-order-0"
+    },
+    {
+      "error": "X25519Key",
+      "family": "D",
+      "fields": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "actor_approval_generation": "4",
+        "actor_device_id": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+        "actor_key_id": "-",
+        "actor_roster": "rendezvous",
+        "audience": "account.cortexkit.io",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "expires_at_ms": "1900000000123",
+        "kind": "revoke",
+        "lifecycle_generation": "7",
+        "nonce": "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "removal_version": "2",
+        "target_approval_fingerprint": "dc3305627b30f4f8d5a2b9091c42cfce42fd1c3ff5fcd7cba9074f6628367a64",
+        "target_approval_generation": "3",
+        "target_device_id": "0000000000000000000000000000000000000000000000000000000000000080",
+        "target_roster": "rendezvous"
+      },
+      "name": "low-order-0-high-bit"
+    },
     {
       "error": "Ulid",
       "field": "ulid",

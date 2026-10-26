@@ -101,7 +101,7 @@ impl PublicKey {
     /// [`PublicKey::try_from_bytes`], is the only layer.
     ///
     /// The blocklist is the canonical 7-point set (0, 1, the two order-8 points,
-    /// p-1, p, p+1) plus their three high-bit variants for the final trio —
+    /// p-1, p, p+1), each of the seven with bit 255 ignored (14 encodings).
     /// X25519 masks bit 255, so `b[31] |= 0x80` encodings alias the same points.
     fn is_small_order(&self) -> bool {
         // Canonical little-endian encodings of the low-order points.

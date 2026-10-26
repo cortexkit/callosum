@@ -160,8 +160,12 @@ fn cases(family: &str) -> Vec<Value> {
     let mut rows = Vec::new();
     match family {
         "F" => {
-            for (name, seed) in [("shared-harness-key", 2), ("leading-zero-code", 10)] {
-                let fp = approval_fingerprint(X_TARGET, seed);
+            for (name, seed, target) in [
+                ("shared-harness-key", 2, X_TARGET.to_owned()),
+                ("leading-zero-code", 10, X_TARGET.to_owned()),
+                ("ordinary-key-high-bit", 2, high_bit_alias(X_TARGET)),
+            ] {
+                let fp = approval_fingerprint(&target, seed);
                 let mut value = row("F", name, &fp.build());
                 value["fingerprint_hex"] = json!(fp.approval_fingerprint_hex());
                 value["code"] = json!(fp.code());
@@ -260,8 +264,78 @@ fn cases(family: &str) -> Vec<Value> {
     rows
 }
 
+fn high_bit_alias(key: &str) -> String {
+    let mut bytes = hex::decode(key).unwrap();
+    bytes[31] |= 0x80;
+    hex::encode(bytes)
+}
+
+fn target_key_refusals() -> Vec<Value> {
+    // libsodium's seven blocked u-coordinates, plus each high-bit alias.
+    const POINTS: [(&str, &str); 7] = [
+        (
+            "0",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            "1",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            "order-8-e0eb7a7c",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        ),
+        (
+            "order-8-5f9c95bc",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        ),
+        (
+            "p-minus-1",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ),
+        (
+            "p",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ),
+        (
+            "p-plus-1",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ),
+    ];
+    let mut rows = Vec::new();
+    for family in ["F", "A", "D"] {
+        let template = cases(family).remove(0);
+        let points = if family == "F" {
+            &POINTS[..]
+        } else {
+            &POINTS[..1]
+        };
+        for (point, key) in points {
+            for (suffix, key) in [("", (*key).to_owned()), ("-high-bit", high_bit_alias(key))] {
+                let mut fields = template["fields"].clone();
+                if family == "F" {
+                    fields["x25519_hex"] = json!(key);
+                } else {
+                    fields["target_device_id"] = json!(key);
+                    // Keep F consistent with the refused target so no unrelated
+                    // fingerprint mismatch can explain the A or D refusal.
+                    let raw_f =
+                        transcript(&["ck-device-fingerprint-v1", "rendezvous", &key, &ed_hex(2)]);
+                    fields["target_approval_fingerprint"] = json!(raw_f.sha256_hex());
+                }
+                rows.push(
+                    json!({"family": family, "name": format!("low-order-{point}{suffix}"),
+                    "fields": fields, "error": "X25519Key"}),
+                );
+            }
+        }
+    }
+    rows
+}
+
 fn refusals() -> Value {
-    json!([
+    let mut rows = target_key_refusals();
+    rows.extend(json!([
         {"name":"lowercase-ulid", "field":"ulid", "value":"01arz3ndektsv4rrffq69g5fav", "error":"Ulid"},
         {"name":"overflow-ulid", "field":"ulid", "value":"81ARZ3NDEKTSV4RRFFQ69G5FAV", "error":"Ulid"},
         {"name":"alias-ulid", "field":"ulid", "value":"01ARZ3NDEKTSV4RRFFQ69G5FAI", "error":"Ulid"},
@@ -283,7 +357,8 @@ fn refusals() -> Value {
         {"name":"unknown-kind", "field":"kind", "value":"rotate", "error":"RemovalKind"},
         {"name":"weak-ed25519", "field":"ed25519", "value":"0100000000000000000000000000000000000000000000000000000000000000", "error":"Ed25519Key"},
         {"name":"small-order-x25519", "field":"x25519", "value":"0000000000000000000000000000000000000000000000000000000000000000", "error":"X25519Key"}
-    ])
+    ]).as_array().unwrap().iter().cloned());
+    json!(rows)
 }
 
 fn committed() -> Value {
@@ -384,7 +459,12 @@ fn refusal_error(row: &Value) -> Error {
 #[test]
 fn grammar_refusals_match_vectors() {
     assert_eq!(committed()["refusals"], refusals());
-    for row in committed()["refusals"].as_array().unwrap() {
+    for row in committed()["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["family"].is_null())
+    {
         assert_eq!(
             format!("{:?}", refusal_error(row)),
             row["error"].as_str().unwrap(),
@@ -392,6 +472,69 @@ fn grammar_refusals_match_vectors() {
             row["name"]
         );
     }
+}
+
+fn build_target_refusal(row: &Value) -> Result<Transcript, Error> {
+    let fields = &row["fields"];
+    match row["family"].as_str().unwrap() {
+        "F" => Ok(ApprovalFingerprint {
+            x25519: fields["x25519_hex"].as_str().unwrap().parse()?,
+            ed25519: fields["ed25519_hex"].as_str().unwrap().parse()?,
+        }
+        .build()),
+        "A" => {
+            let mut input = approval(false, false);
+            input.target = DeviceId::parse(
+                Roster::Rendezvous,
+                fields["target_device_id"].as_str().unwrap(),
+            )?;
+            input.target_approval_fingerprint = fields["target_approval_fingerprint"]
+                .as_str()
+                .unwrap()
+                .parse()?;
+            input.build(ApprovalAction::Approve)
+        }
+        "D" => {
+            let mut input = removal(RemovalKind::Revoke, false, false);
+            input.target = DeviceId::parse(
+                Roster::Rendezvous,
+                fields["target_device_id"].as_str().unwrap(),
+            )?;
+            input.target_approval_fingerprint = fields["target_approval_fingerprint"]
+                .as_str()
+                .unwrap()
+                .parse()?;
+            input.build(RemovalAction::Authorize)
+        }
+        _ => panic!("unknown refusal family"),
+    }
+}
+
+#[test]
+fn low_order_targets_are_refused() {
+    let stored: Vec<_> = committed()["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["family"].is_string())
+        .cloned()
+        .collect();
+    assert_eq!(stored, target_key_refusals());
+    let failures: Vec<_> = stored
+        .iter()
+        .filter_map(|row| {
+            let error = build_target_refusal(row)
+                .err()
+                .map(|error| format!("{error:?}"));
+            (error.as_deref() != row["error"].as_str())
+                .then(|| format!("{}:{}: {error:?}", row["family"], row["name"]))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "low-order target refusals diverged: {}",
+        failures.join(", ")
+    );
 }
 
 #[test]
@@ -498,8 +641,14 @@ fn generated_corpus() -> String {
 
 #[test]
 fn committed_file_matches_builder_generated_bytes() {
+    let published = include_str!("../../../../../test-vectors/device-approval/rendezvous.json");
     assert_eq!(
-        include_str!("../../../../../test-vectors/device-approval/rendezvous.json"),
+        hex::encode(Sha256::digest(published.as_bytes())),
+        "931da5aefc104993d21d66f674caf1b41fa62c0c97c6f7a49bf783c942e2ddf0",
+        "device-approval corpus digest diverged"
+    );
+    assert_eq!(
+        published,
         generated_corpus(),
         "device-approval corpus bytes diverged"
     );

@@ -611,7 +611,7 @@ approval fingerprint. The first eight digest bytes as big-endian u64 modulo
 the legacy machine key fingerprint. Recompute from full keys and refuse mismatch.
 The enrollment-action (A), target-possession (P) and removal-action (D) signatures
 use the revision-3 typed builders and byte-for-byte published vectors in
-`test-vectors/device-approval/rendezvous.json` (tag `device-approval-vectors-v1.0`),
+`test-vectors/device-approval/rendezvous.json` (tag `device-approval-vectors-v1.1`),
 raw Ed25519 UTF-8, no additional hash. Every signing input comes from the fetched
 challenge, never guessed counters/ids. Echoed account, target id/roster, full keys,
 approval fingerprint, operation id/version, actor and action/purpose MUST match the
