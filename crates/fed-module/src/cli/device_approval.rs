@@ -421,6 +421,28 @@ pub(super) fn install(
     Ok(())
 }
 
+fn card_time_utc(raw: &str) -> String {
+    let Ok(ms) = raw.parse::<u64>() else {
+        return raw.to_owned();
+    };
+    // Shift to a March-based calendar so leap days end the year, then split
+    // complete 400-year Gregorian eras from the remaining year/month/day.
+    let days = (ms / 86_400_000) as i64 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = march_month + if march_month < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let hour = ms / 3_600_000 % 24;
+    let minute = ms / 60_000 % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
 fn show_enrollment(v: &EnrollmentView) -> Result<(), String> {
     let code = v.validate()?;
     println!(
@@ -429,12 +451,15 @@ fn show_enrollment(v: &EnrollmentView) -> Result<(), String> {
     );
     println!(
         "  Name (untrusted): {:?}; platform: {:?}; sign-in method: {}; created: {}",
-        v.device_name, v.platform, v.signin_method, v.created_at_ms
+        v.device_name,
+        v.platform,
+        v.signin_method,
+        card_time_utc(&v.created_at_ms)
     );
     println!("  Code: {code}");
     println!(
         "  Turns on by itself at {} unless cancelled",
-        v.activate_after_ms
+        card_time_utc(&v.activate_after_ms)
     );
     if let Some(hold) = &v.automatic_hold {
         println!("  Automatic activation held: {hold}; the time is a provisional lower bound and may move later.");
@@ -463,8 +488,11 @@ fn show_removal(v: &RemovalView) -> Result<(), String> {
         "Removal {} — {} {} {}",
         v.removal_id, v.state, v.kind, v.target_device_id
     );
-    println!("  Name (untrusted): {:?}; platform: {:?}; sign-in method (stored enrollment): {}; created: {}", v.device_name, v.platform, v.signin_method, v.created_at_ms);
-    println!("  Code: {code}; executes at: {}", v.execute_after_ms);
+    println!("  Name (untrusted): {:?}; platform: {:?}; sign-in method (stored enrollment): {}; created: {}", v.device_name, v.platform, v.signin_method, card_time_utc(&v.created_at_ms));
+    println!(
+        "  Code: {code}; executes at: {}",
+        card_time_utc(&v.execute_after_ms)
+    );
     if let Some(hold) = &v.automatic_hold {
         println!("  Automatic removal held: {hold}; the time is provisional and may move later.");
     }

@@ -12,6 +12,33 @@ use std::{
     thread,
 };
 
+#[test]
+fn card_time_formats_epoch_in_utc_minutes() {
+    assert_eq!(card_time_utc("0"), "1970-01-01 00:00 UTC");
+    assert_eq!(card_time_utc("59999"), "1970-01-01 00:00 UTC");
+    assert_eq!(card_time_utc("60000"), "1970-01-01 00:01 UTC");
+}
+
+#[test]
+fn card_time_formats_a_gregorian_leap_day() {
+    assert_eq!(card_time_utc("951782400000"), "2000-02-29 00:00 UTC");
+    assert_eq!(card_time_utc("951827640000"), "2000-02-29 12:34 UTC");
+}
+
+#[test]
+fn card_time_formats_year_boundaries_and_modern_dates() {
+    assert_eq!(card_time_utc("946684740000"), "1999-12-31 23:59 UTC");
+    assert_eq!(card_time_utc("946684800000"), "2000-01-01 00:00 UTC");
+    assert_eq!(card_time_utc("1793109900000"), "2026-10-27 14:05 UTC");
+}
+
+#[test]
+fn card_time_preserves_unparseable_server_values() {
+    for raw in ["", "not-a-time", "-1", " 0 ", "18446744073709551616"] {
+        assert_eq!(card_time_utc(raw), raw);
+    }
+}
+
 const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
