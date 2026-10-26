@@ -1,5 +1,94 @@
 use super::*;
 impl FedStore {
+    /// Seen-marks affect presentation only. Local time can cause a duplicate log,
+    /// but cannot grant access or decide an approval's state.
+    pub fn rdv_prune_device_notice_marks(&self, now_ms: u64) -> Result<(), StoreError> {
+        let cutoff = now_ms
+            .saturating_sub(7 * 24 * 60 * 60 * 1000)
+            .min(i64::MAX as u64) as i64;
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM rdv_device_notice_seen WHERE received_at_ms < ?1",
+                [cutoff],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Commit log-once state before the control client sends a receipt. The
+    /// latest retained operation version suppresses stale cards, even when an
+    /// active outcome is later cancelled. No ack outbox is created: reconnect
+    /// replay from the server is the retry for a lost notice receipt.
+    pub fn rdv_record_device_notice(
+        &self,
+        binding: &str,
+        notice: fed_core::rdv::NoticeContext<'_>,
+        received_at_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.rdv_record_device_notice_with(binding, notice, received_at_ms, || {})
+    }
+
+    pub(crate) fn rdv_record_device_notice_with(
+        &self,
+        binding: &str,
+        notice: fed_core::rdv::NoticeContext<'_>,
+        received_at_ms: u64,
+        present: impl FnOnce(),
+    ) -> Result<bool, StoreError> {
+        let received = i64::try_from(received_at_ms).map_err(|_| {
+            StoreError::Backend("notice receipt time exceeds SQLite INTEGER".into())
+        })?;
+        let cutoff = received.saturating_sub(7 * 24 * 60 * 60 * 1000);
+        with_write_transaction(self, |tx| {
+            tx.execute(
+                "DELETE FROM rdv_device_notice_seen WHERE received_at_ms < ?1",
+                [cutoff],
+            )?;
+            let latest: Option<String> = tx
+                .query_row(
+                    "SELECT state_version FROM rdv_device_notice_seen
+                 WHERE binding = ?1 AND family = ?2 AND operation_id = ?3
+                 ORDER BY length(state_version) DESC, state_version DESC LIMIT 1",
+                    rusqlite::params![binding, notice.family.as_str(), notice.operation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if latest.as_deref().is_some_and(|version| {
+                (version.len(), version) >= (notice.state_version.len(), notice.state_version)
+            }) {
+                return Ok(false);
+            }
+            if notice.resolved {
+                tx.execute(
+                    "DELETE FROM rdv_device_notice_seen
+                     WHERE binding = ?1 AND notice_id = ?2 AND resolved = 0",
+                    rusqlite::params![binding, notice.notice_id],
+                )?;
+            }
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO rdv_device_notice_seen
+                 (binding,notice_id,state_version,family,operation_id,resolved,received_at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![
+                    binding,
+                    notice.notice_id,
+                    notice.state_version,
+                    notice.family.as_str(),
+                    notice.operation_id,
+                    notice.resolved,
+                    received
+                ],
+            )?;
+            if inserted != 0 {
+                // Logging precedes commit so a crash can duplicate a warning,
+                // but never persist a seen-mark for a warning not emitted.
+                // The control client acknowledges only after this commits.
+                present();
+            }
+            Ok(inserted != 0)
+        })
+    }
+
     /// Persist the rendezvous registry's cloud-reported peer device platform hint,
     /// never an admission or trust input.
     pub fn rdv_upsert_registry_platform(

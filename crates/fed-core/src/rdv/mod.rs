@@ -2,6 +2,7 @@
 //! possession helpers, candidate hygiene, dial planning, and tombstone/session
 //! decision rules.
 
+pub mod approval_notices;
 pub mod approval_wire;
 pub mod device_approval;
 pub mod device_record;
@@ -9,6 +10,7 @@ pub mod json;
 pub mod message;
 pub mod policy;
 
+pub use approval_notices::*;
 pub use device_record::*;
 pub use json::{canonical_bytes, canonical_string, parse as parse_json, JsonError};
 pub use message::*;

@@ -1,4 +1,4 @@
-//! Closed response shapes for the HTTP-only device-approval ceremony.
+//! Closed device-approval views shared by HTTP responses and signed control notices.
 //!
 //! Times are server decimal strings. Clients reconstruct proof bytes, but the
 //! service, not the computer's wall clock, decides expiry and challenge spend.
@@ -223,6 +223,42 @@ pub struct RemovalResult {
     pub removal: RemovalView,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeView {
+    pub merge_id: String,
+    pub primary_account: String,
+    pub primary_lifecycle_generation: String,
+    pub secondary_account: String,
+    pub secondary_lifecycle_generation: String,
+    pub state: String,
+    pub state_version: String,
+    pub created_at_ms: String,
+    pub execute_after_ms: String,
+    #[serde(deserialize_with = "nullable")]
+    pub automatic_hold: Option<String>,
+    pub owner_fenced: bool,
+    pub external_cleanup_pending: bool,
+}
+
+impl MergeView {
+    pub fn validate(&self) -> Result<(), String> {
+        parse::<bytes::Ulid>(&self.merge_id)?;
+        parse::<bytes::Ulid>(&self.primary_account)?;
+        parse::<bytes::Ulid>(&self.secondary_account)?;
+        parse::<bytes::Decimal>(&self.primary_lifecycle_generation)?;
+        parse::<bytes::Decimal>(&self.secondary_lifecycle_generation)?;
+        parse::<bytes::PositiveDecimal>(&self.state_version)?;
+        parse::<bytes::Decimal>(&self.created_at_ms)?;
+        parse::<bytes::Decimal>(&self.execute_after_ms)?;
+        require(matches!(
+            self.state.as_str(),
+            "pending" | "cancelled" | "closing" | "merged"
+        ))?;
+        automatic_hold(self.automatic_hold.as_deref())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemovalChallenge {
@@ -316,6 +352,10 @@ fn display_fields(
         method,
         "email" | "github" | "passkey" | "apple" | "google" | "legacy_unknown"
     ))?;
+    automatic_hold(hold)
+}
+
+fn automatic_hold(hold: Option<&str>) -> Result<(), String> {
     require(matches!(
         hold,
         None | Some(

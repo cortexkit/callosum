@@ -949,4 +949,23 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 52,
+        statements: "
+            CREATE TABLE rdv_device_notice_seen (
+                binding TEXT NOT NULL,
+                notice_id TEXT NOT NULL,
+                state_version TEXT NOT NULL,
+                family TEXT NOT NULL CHECK (family IN ('approval','removal','merge')),
+                operation_id TEXT NOT NULL,
+                resolved INTEGER NOT NULL CHECK (resolved IN (0,1)),
+                received_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (binding, notice_id, state_version)
+            );
+            CREATE INDEX rdv_device_notice_operation
+                ON rdv_device_notice_seen (binding, family, operation_id);
+            CREATE INDEX rdv_device_notice_retention
+                ON rdv_device_notice_seen (received_at_ms);
+        ",
+    },
 ];
