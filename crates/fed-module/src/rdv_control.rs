@@ -998,6 +998,22 @@ fn spawn_control_client_with_renewal(
                 if shared.shutdown.is_cancelled() {
                     return;
                 }
+                let path = config.device_token_path.clone();
+                let keypair = Arc::clone(&shared.keypair);
+                let waiting = blocking_control_unit(move || {
+                    crate::rdv_pending::waiting_for_approval(&path, &keypair)
+                })
+                .await;
+                if matches!(waiting, Ok(Ok(true))) {
+                    shared
+                        .health
+                        .set_rendezvous(RendezvousHealth::WaitingForApproval);
+                    deterministic_refusal.reset();
+                    tokio::select! {
+                        () = sleep(ACK_OUTBOX_POLL_INTERVAL) => continue,
+                        () = shared.shutdown.cancelled() => return,
+                    }
+                }
                 let mut healthy_since = None;
                 let outcome = run_control_session_with_health(
                     Arc::clone(&shared),

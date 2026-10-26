@@ -1,0 +1,1203 @@
+use super::*;
+use ed25519_dalek::{Signature, VerifyingKey};
+use fed_core::rdv::{DecimalString, RawSignedEnvelope};
+use std::{
+    collections::VecDeque,
+    io::{BufReader, Cursor},
+    net::TcpListener,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+};
+
+const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+const CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new() -> Self {
+        let path = std::env::current_dir()
+            .unwrap()
+            .join("target/scratch")
+            .join(format!("approval-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn credential(&self) -> PathBuf {
+        self.0.join("credential.json")
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Value,
+}
+type RequestCheck = Box<dyn FnOnce(&Request) + Send>;
+struct Step {
+    method: &'static str,
+    path: String,
+    bearer: Option<&'static str>,
+    status: u16,
+    body: Value,
+    retry: Option<u64>,
+    check: Option<RequestCheck>,
+    disconnect: bool,
+}
+impl Step {
+    fn get(path: &str, body: impl serde::Serialize) -> Self {
+        Self::post(path, body).method("GET")
+    }
+    fn post(path: &str, body: impl serde::Serialize) -> Self {
+        Self {
+            method: "POST",
+            path: path.into(),
+            bearer: Some("enrollment-secret"),
+            status: 200,
+            body: serde_json::to_value(body).unwrap(),
+            retry: None,
+            check: None,
+            disconnect: false,
+        }
+    }
+    fn method(mut self, method: &'static str) -> Self {
+        self.method = method;
+        self
+    }
+    fn bearer(mut self, token: Option<&'static str>) -> Self {
+        self.bearer = token;
+        self
+    }
+    fn check(mut self, check: impl FnOnce(&Request) + Send + 'static) -> Self {
+        self.check = Some(Box::new(check));
+        self
+    }
+    fn refusal(mut self, status: u16, code: &str) -> Self {
+        self.status = status;
+        self.body = json!({"error":code});
+        self
+    }
+    fn retry(mut self, retry: u64) -> Self {
+        self.retry = Some(retry);
+        self
+    }
+}
+
+struct Server {
+    url: String,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<usize>>,
+}
+impl Server {
+    fn new(steps: Vec<Step>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let join = thread::spawn(move || {
+            let mut steps: VecDeque<_> = steps.into();
+            let mut count = 0;
+            while !done.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let parts: Vec<_> = first.split_whitespace().collect();
+                let mut length = 0;
+                let mut authorization = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_string());
+                        }
+                    }
+                }
+                let mut raw = vec![0; length];
+                reader.read_exact(&mut raw).unwrap();
+                let request = Request {
+                    method: parts[0].into(),
+                    path: parts[1].into(),
+                    authorization,
+                    body: if raw.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&raw).unwrap()
+                    },
+                };
+                count += 1;
+                let step = steps
+                    .pop_front()
+                    .expect("unexpected HTTP request; action must send nothing after refusal");
+                assert_eq!(request.method, step.method);
+                assert_eq!(request.path, step.path);
+                assert_eq!(
+                    request.authorization,
+                    step.bearer.map(|s| format!("Bearer {s}"))
+                );
+                if step.method == "GET" {
+                    assert_eq!(request.body, Value::Null, "GET has no body");
+                }
+                if let Some(check) = step.check {
+                    check(&request);
+                }
+                if step.disconnect {
+                    continue;
+                }
+                let body = serde_json::to_string(&step.body).unwrap();
+                let retry = step
+                    .retry
+                    .map(|n| format!("Retry-After: {n}\r\n"))
+                    .unwrap_or_default();
+                write!(stream, "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{retry}\r\n{body}", step.status, body.len()).unwrap();
+            }
+            assert!(
+                steps.is_empty(),
+                "{} scripted routes were not reached",
+                steps.len()
+            );
+            count
+        });
+        Self {
+            url,
+            stop,
+            join: Some(join),
+        }
+    }
+    fn finish(mut self) -> usize {
+        self.stop.store(true, Ordering::SeqCst);
+        self.join.take().unwrap().join().unwrap()
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            if !thread::panicking() {
+                j.join().unwrap();
+            }
+        }
+    }
+}
+
+fn view(device: &DeviceKeypair, state: &str) -> EnrollmentView {
+    let x = device.public().to_hex();
+    let ed = device.require_cloud_signing_key().unwrap().public_key_hex();
+    EnrollmentView {
+        enrollment_id: ID.into(),
+        account: ACCOUNT.into(),
+        roster: "rendezvous".into(),
+        device_id: x.clone(),
+        fingerprint: fingerprint_code("rendezvous", &x, &ed, Some(&x)).unwrap().0,
+        ed25519_pubkey_hex: ed,
+        x25519_pubkey_hex: Some(x),
+        device_name: "Office computer".into(),
+        platform: "linux".into(),
+        signin_method: "email".into(),
+        created_at_ms: "1000".into(),
+        activate_after_ms: "172801000".into(),
+        state: state.into(),
+        state_version: "1".into(),
+        installation_acknowledged: state == "active",
+        access_ready: state == "active",
+        automatic_hold: Some("coverage_incomplete".into()),
+        predecessor: None,
+        projection_failure: None,
+    }
+}
+
+fn pending(server: &Server, device: &DeviceKeypair) -> PendingEnrollment {
+    PendingEnrollment {
+        enrollment: view(device, "pending"),
+        enrollment_token: "enrollment-secret".into(),
+        control_url: server.url.clone(),
+        push_seal_pubkey_hex: "11".repeat(32),
+    }
+}
+
+fn status(view: &EnrollmentView) -> Value {
+    json!({"enrollment":view,"retry_after_s":60})
+}
+fn path(suffix: &str) -> String {
+    format!("/v1/device/enrollments/{ID}{suffix}")
+}
+
+fn p_challenge(v: &EnrollmentView, purpose: &str) -> PossessionChallenge {
+    PossessionChallenge { purpose: purpose.into(), challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(),
+        enrollment_id: v.enrollment_id.clone(), enrollment_version: v.state_version.clone(), target_approval_generation: "1".into(), owner_generation: "1".into(), target_roster: v.roster.clone(), target_device_id: v.device_id.clone(),
+        target_approval_fingerprint: v.fingerprint.clone(), ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(),
+        transcript: format!("ck-device-{purpose}-v1|account.cortexkit.io|{}|0|{}|{}|1|1|{}|{CHALLENGE}|{NONCE}|2000000000000", v.account, v.enrollment_id, v.state_version, v.fingerprint) }
+}
+
+fn active() -> ActiveEnrollment {
+    ActiveEnrollment {
+        enrollment_id: ID.into(),
+        device_token: "installed-device-token".into(),
+        token_expires_at_ms: DecimalString::from(2000000000000),
+        account_signing_key: AccountSigningKeyPin {
+            key_id: "account-key".into(),
+            ed25519_pubkey_hex: DeviceKeypair::generate()
+                .unwrap()
+                .require_cloud_signing_key()
+                .unwrap()
+                .public_key_hex(),
+        },
+        registry_snapshot: RawSignedEnvelope {
+            key_id: "account-key".into(),
+            payload: json!({"type":"registry_snapshot","devices":[]}),
+            sig_hex: "00".repeat(64),
+        },
+    }
+}
+
+fn signature_check(
+    device: &DeviceKeypair,
+    transcript: &str,
+    field: &'static str,
+) -> impl FnOnce(&Request) + Send + 'static {
+    let key: [u8; 32] = hex::decode(device.require_cloud_signing_key().unwrap().public_key_hex())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let transcript = transcript.to_string();
+    move |r| {
+        assert_eq!(r.body["challenge_id"], CHALLENGE);
+        let sig =
+            Signature::from_slice(&hex::decode(r.body[field].as_str().unwrap()).unwrap()).unwrap();
+        VerifyingKey::from_bytes(&key)
+            .unwrap()
+            .verify_strict(transcript.as_bytes(), &sig)
+            .expect("fresh proof must verify over the exact frozen pipe bytes");
+        assert_eq!(r.body.as_object().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn pending_then_active_collects_with_verified_signature_and_installs_before_token_delete() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let key = dir.0.join("device.key");
+    device.save(&key).unwrap();
+    let seal = PushSealKeypair::generate();
+    seal.save(&enrollment_key_path(&key, &seal.public().to_hex()))
+        .unwrap();
+    let initial = view(&device, "pending");
+    let ready = view(&device, "active");
+    let c = p_challenge(&ready, "collect");
+    let server =
+        Server::new(vec![
+            Step::get(&path(""), status(&initial)),
+            Step::get(&path(""), status(&ready)),
+            Step::post(&path("/proof/challenge"), &c)
+                .check(|r| assert_eq!(r.body, json!({"purpose":"collect"}))),
+            Step::post(&path("/collect"), EnrollmentSuccess::Active(active()))
+                .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
+        ]);
+    let mut pending = pending(&server, &device);
+    pending.push_seal_pubkey_hex = seal.public().to_hex();
+    rdv_pending::save(&dir.credential(), &pending).unwrap();
+    let mut sleeps = Vec::new();
+    wait_with(
+        &dir.credential(),
+        &device,
+        pending,
+        0,
+        |d| sleeps.push(d),
+        |a, p| {
+            assert!(
+                rdv_pending::pending_path(&dir.credential()).exists(),
+                "token must remain until credential installation succeeds"
+            );
+            install(
+                &dir.credential(),
+                &key,
+                &device,
+                a.into_credential_response(),
+                &p.push_seal_pubkey_hex,
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        crate::rdv_control::load_credential(&dir.credential())
+            .unwrap()
+            .device_token,
+        "installed-device-token"
+    );
+    assert!(!rdv_pending::pending_path(&dir.credential()).exists());
+    assert!(sleeps.iter().all(|d| (48..=72).contains(&d.as_secs())));
+    assert_eq!(server.finish(), 4);
+}
+
+#[test]
+fn cancelled_enrollment_is_terminal_and_deletes_token() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let server = Server::new(vec![
+        Step::get(&path(""), status(&view(&device, "pending"))),
+        Step::get(&path(""), status(&view(&device, "cancelled"))),
+    ]);
+    let pending = pending(&server, &device);
+    rdv_pending::save(&dir.credential(), &pending).unwrap();
+    let mut sleeps = 0;
+    let error = wait_with(
+        &dir.credential(),
+        &device,
+        pending,
+        0,
+        |_| {
+            sleeps += 1;
+            assert!(sleeps <= 2, "cancelled status must terminate");
+        },
+        |_, _| panic!("cancelled enrollment cannot install"),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("enrollment cancelled"),
+        "cancelled status must terminate"
+    );
+    assert!(!rdv_pending::pending_path(&dir.credential()).exists());
+    assert!(!dir.credential().exists());
+    assert_eq!(server.finish(), 2);
+}
+
+#[test]
+fn failed_install_retains_owner_only_token_for_resume() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let ready = view(&device, "active");
+    let c = p_challenge(&ready, "collect");
+    let server = Server::new(vec![
+        Step::get(&path(""), status(&ready)),
+        Step::post(&path("/proof/challenge"), &c),
+        Step::post(&path("/collect"), EnrollmentSuccess::Active(active())),
+    ]);
+    let pending = pending(&server, &device);
+    rdv_pending::save(&dir.credential(), &pending).unwrap();
+    wait_with(
+        &dir.credential(),
+        &device,
+        pending,
+        0,
+        |_| {},
+        |_, _| Err(cli_error("simulated write failure")),
+    )
+    .unwrap_err();
+    let saved = rdv_pending::load(&dir.credential())
+        .unwrap()
+        .expect("failed installation must retain enrollment token");
+    assert_eq!(saved.enrollment_token, "enrollment-secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(rdv_pending::pending_path(&dir.credential()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(server.finish(), 3);
+}
+
+#[test]
+fn expired_enrollment_token_refreshes_with_p_and_persists_new_bearer() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let v = view(&device, "pending");
+    let c = p_challenge(&v, "refresh");
+    let server = Server::new(vec![
+        Step::get(&path(""), Value::Null).refusal(401, "auth_failed"),
+        Step::post(&path("/proof/challenge"), &c)
+            .check(|r| assert_eq!(r.body, json!({"purpose":"refresh"}))),
+        Step::post(
+            &path("/refresh"),
+            json!({"enrollment_token":"refreshed-secret","expires_at_ms":"2000000000000"}),
+        )
+        .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
+        Step::get(&path(""), status(&v)).bearer(Some("refreshed-secret")),
+        Step::get(&path(""), Value::Null)
+            .bearer(Some("refreshed-secret"))
+            .refusal(403, "account_not_active"),
+    ]);
+    let pending = pending(&server, &device);
+    rdv_pending::save(&dir.credential(), &pending).unwrap();
+    let mut ticks = 0;
+    let error = wait_with(
+        &dir.credential(),
+        &device,
+        pending,
+        0,
+        |_| {
+            ticks += 1;
+            if ticks == 2 {
+                assert_eq!(
+                    rdv_pending::load(&dir.credential())
+                        .unwrap()
+                        .unwrap()
+                        .enrollment_token,
+                    "refreshed-secret"
+                );
+            }
+        },
+        |_, _| panic!(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("account_not_active"));
+    assert!(!rdv_pending::pending_path(&dir.credential()).exists());
+    assert_eq!(server.finish(), 5);
+}
+
+#[test]
+fn offline_approval_refreshes_at_current_version_then_collects() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let mut approved = view(&device, "active");
+    approved.state_version = "2".into();
+    let r = p_challenge(&approved, "refresh");
+    let c = p_challenge(&approved, "collect");
+    let server = Server::new(vec![
+        Step::get(&path(""), Value::Null).refusal(401, "auth_failed"),
+        Step::post(&path("/proof/challenge"), &r),
+        Step::post(
+            &path("/refresh"),
+            json!({"enrollment_token":"refreshed-secret","expires_at_ms":"2000000000000"}),
+        )
+        .check(signature_check(&device, &r.transcript, "ed25519_sig_hex")),
+        Step::get(&path(""), status(&approved)).bearer(Some("refreshed-secret")),
+        Step::post(&path("/proof/challenge"), &c).bearer(Some("refreshed-secret")),
+        Step::post(&path("/collect"), EnrollmentSuccess::Active(active()))
+            .bearer(Some("refreshed-secret"))
+            .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
+    ]);
+    let old = pending(&server, &device);
+    assert_eq!(old.enrollment.state_version, "1");
+    rdv_pending::save(&dir.credential(), &old).unwrap();
+    let resumed = rdv_pending::load(&dir.credential()).unwrap().unwrap();
+    let mut installed = false;
+    wait_with(
+        &dir.credential(),
+        &device,
+        resumed,
+        0,
+        |_| {},
+        |_, p| {
+            assert_eq!(p.enrollment.state_version, "2");
+            installed = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(installed);
+    assert!(!rdv_pending::pending_path(&dir.credential()).exists());
+    assert_eq!(server.finish(), 6);
+}
+
+#[test]
+fn enrollment_union_preserves_active_and_pending_and_retry_after() {
+    let device = DeviceKeypair::generate().unwrap();
+    let v = view(&device, "pending");
+    let server = Server::new(vec![Step::post("/v1/device/enroll", json!({"status":"pending","enrollment":v,"enrollment_token":"enrollment-secret","retry_after_s":60})).bearer(Some("human-secret")).retry(90),
+        Step::post("/v1/device/enroll", EnrollmentSuccess::Active(active())).bearer(Some("human-secret"))]);
+    let http = Http::new(&server.url).unwrap();
+    let req = EnrollRequest {
+        challenge_id: CHALLENGE.into(),
+        ed25519_sig_hex: "11".repeat(64),
+        x25519_proof_hex: "22".repeat(32),
+        rotation_sig_hex: None,
+    };
+    let (reply, retry) = enroll(
+        &http.client,
+        http.base.join("v1/device/enroll").unwrap(),
+        "human-secret",
+        None,
+        &req,
+    )
+    .unwrap();
+    assert!(matches!(reply, EnrollmentSuccess::Pending { .. }));
+    assert_eq!(retry, 90);
+    let (reply, _) = enroll(
+        &http.client,
+        http.base.join("v1/device/enroll").unwrap(),
+        "human-secret",
+        None,
+        &req,
+    )
+    .unwrap();
+    assert!(matches!(reply, EnrollmentSuccess::Active(_)));
+    assert_eq!(server.finish(), 2);
+}
+
+fn a_challenge(v: &EnrollmentView, actor: &DeviceKeypair, action: &str) -> ActionChallenge {
+    let actor = actor.public().to_hex();
+    let tag = if action == "approve" {
+        "approval"
+    } else {
+        "cancel"
+    };
+    ActionChallenge { challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(),
+        enrollment_id: v.enrollment_id.clone(), enrollment_version: v.state_version.clone(), action: action.into(), target_roster: v.roster.clone(), target_device_id: v.device_id.clone(), target_approval_fingerprint: v.fingerprint.clone(),
+        ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), approver_roster: "rendezvous".into(), approver_device_id: actor.clone(), approver_generation: "1".into(), actor_key_id: "-".into(), predecessor: None,
+        transcript: format!("ck-device-{tag}-v1|account.cortexkit.io|{}|0|{}|{}|{}|{}|{}|-|-|-|rendezvous|{actor}|1|-|{CHALLENGE}|{NONCE}|2000000000000", v.account, v.roster, v.enrollment_id, v.state_version, v.device_id, v.fingerprint) }
+}
+
+#[test]
+fn approve_and_cancel_send_verified_a_proofs() {
+    for action in ["approve", "cancel"] {
+        let actor = DeviceKeypair::generate().unwrap();
+        let target = DeviceKeypair::generate().unwrap();
+        let v = view(&target, "pending");
+        let c = a_challenge(&v, &actor, action);
+        let decided = view(
+            &target,
+            if action == "approve" {
+                "active"
+            } else {
+                "cancelled"
+            },
+        );
+        let server = Server::new(vec![Step::post(&format!("/v1/device/approvals/{ID}/challenge"), &c).bearer(Some("device-secret")).check({ let v = v.clone(); let action = action.to_string(); move |r| {
+            assert_eq!(r.body, json!({"action":action,"target_roster":"rendezvous","target_approval_fingerprint":v.fingerprint,"enrollment_version":"1"}));
+        }}), Step::post(&format!("/v1/device/approvals/{ID}/{action}"), json!({"enrollment":decided})).bearer(Some("device-secret")).check(signature_check(&actor, &c.transcript, "signature"))]);
+        let http = Http::new(&server.url).unwrap();
+        let code = v.validate().unwrap();
+        let result = enrollment_action(
+            &http,
+            "device-secret",
+            &actor,
+            &v,
+            action,
+            Cursor::new(format!("{code}\n")),
+        )
+        .unwrap();
+        assert_eq!(
+            result.state,
+            if action == "approve" {
+                "active"
+            } else {
+                "cancelled"
+            }
+        );
+        assert_eq!(server.finish(), 2);
+    }
+}
+
+#[test]
+fn mistyped_code_refuses_without_any_http_request() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = view(&target, "pending");
+    let correct = v.validate().unwrap().replace('-', "");
+    let wrong = if correct == "000000000000" {
+        "111111111111"
+    } else {
+        "000000000000"
+    };
+    let server = Server::new(vec![]);
+    let http = Http::new(&server.url).unwrap();
+    let error = enrollment_action(
+        &http,
+        "device-secret",
+        &actor,
+        &v,
+        "approve",
+        Cursor::new(format!("{wrong}\n")),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("code comparison refused"),
+        "mistyped code must refuse before challenge or signature"
+    );
+    assert_eq!(server.finish(), 0);
+}
+
+#[test]
+fn bare_yes_cannot_approve() {
+    assert!(retype("1234-5678-9012", Cursor::new("y\n")).is_err());
+    assert!(retype("1234-5678-9012", Cursor::new("yes\n")).is_err());
+    assert!(retype("1234-5678-9012", Cursor::new("123456789012\n")).is_ok());
+}
+
+#[test]
+fn changed_challenge_version_refuses_before_signing() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = view(&target, "pending");
+    let mut changed = v.clone();
+    changed.state_version = "2".into();
+    let c = a_challenge(&changed, &actor, "approve");
+    let server = Server::new(vec![Step::post(
+        &format!("/v1/device/approvals/{ID}/challenge"),
+        c,
+    )
+    .bearer(Some("device-secret"))]);
+    let http = Http::new(&server.url).unwrap();
+    let error = enrollment_action(
+        &http,
+        "device-secret",
+        &actor,
+        &v,
+        "approve",
+        Cursor::new(v.validate().unwrap()),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("context does not match"),
+        "changed challenge version must refuse before signing"
+    );
+    assert_eq!(server.finish(), 1);
+}
+
+#[test]
+fn changed_challenge_identity_fields_and_transcript_are_rejected() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = view(&target, "pending");
+    let original = a_challenge(&v, &actor, "approve");
+    let fields = [
+        "account",
+        "enrollment_id",
+        "enrollment_version",
+        "target_roster",
+        "target_device_id",
+        "target_approval_fingerprint",
+        "ed25519_pubkey_hex",
+        "x25519_pubkey_hex",
+        "approver_roster",
+        "approver_device_id",
+        "actor_key_id",
+        "action",
+        "transcript",
+    ];
+    for field in fields {
+        let mut raw = serde_json::to_value(&original).unwrap();
+        raw[field] = json!("substituted");
+        let changed: ActionChallenge = serde_json::from_value(raw).unwrap();
+        assert!(
+            changed
+                .build(&v, "approve", &actor.public().to_hex())
+                .is_err(),
+            "{field}"
+        );
+    }
+    let original = p_challenge(&v, "collect");
+    for field in [
+        "purpose",
+        "account",
+        "enrollment_id",
+        "enrollment_version",
+        "target_roster",
+        "target_device_id",
+        "target_approval_fingerprint",
+        "ed25519_pubkey_hex",
+        "x25519_pubkey_hex",
+        "transcript",
+    ] {
+        let mut raw = serde_json::to_value(&original).unwrap();
+        raw[field] = json!("substituted");
+        let changed: PossessionChallenge = serde_json::from_value(raw).unwrap();
+        assert!(changed.build(&v, "collect").is_err(), "{field}");
+    }
+}
+
+#[test]
+fn stale_challenge_is_refetched_only_once() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = view(&target, "pending");
+    let c = a_challenge(&v, &actor, "approve");
+    let mut steps = Vec::new();
+    for _ in 0..2 {
+        steps.push(
+            Step::post(&format!("/v1/device/approvals/{ID}/challenge"), &c)
+                .bearer(Some("device-secret")),
+        );
+        steps.push(
+            Step::post(&format!("/v1/device/approvals/{ID}/approve"), Value::Null)
+                .bearer(Some("device-secret"))
+                .refusal(409, "challenge_expired")
+                .check(signature_check(&actor, &c.transcript, "signature")),
+        );
+    }
+    let server = Server::new(steps);
+    let http = Http::new(&server.url).unwrap();
+    let error = enrollment_action(
+        &http,
+        "device-secret",
+        &actor,
+        &v,
+        "approve",
+        Cursor::new(v.validate().unwrap()),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("challenge_expired"));
+    assert_eq!(server.finish(), 4);
+}
+
+#[test]
+fn server_not_the_computer_clock_decides_challenge_expiry() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = view(&target, "pending");
+    let mut c = a_challenge(&v, &actor, "approve");
+    c.expires_at_ms = "1".into();
+    c.transcript = c.transcript.replace("2000000000000", "1");
+    let server = Server::new(vec![
+        Step::post(&format!("/v1/device/approvals/{ID}/challenge"), &c)
+            .bearer(Some("device-secret")),
+        Step::post(
+            &format!("/v1/device/approvals/{ID}/approve"),
+            json!({"enrollment":view(&target,"active")}),
+        )
+        .bearer(Some("device-secret"))
+        .check(signature_check(&actor, &c.transcript, "signature")),
+    ]);
+    let result = enrollment_action(
+        &Http::new(&server.url).unwrap(),
+        "device-secret",
+        &actor,
+        &v,
+        "approve",
+        Cursor::new(v.validate().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(result.state, "active");
+    assert_eq!(server.finish(), 2);
+}
+
+#[test]
+fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let key = dir.0.join("device.key");
+    device.save(&key).unwrap();
+    let v = view(&device, "pending");
+    let c = p_challenge(&v, "withdraw");
+    let server = Server::new(vec![
+        Step::get(&path(""), status(&v)),
+        Step::post(&path("/proof/challenge"), &c)
+            .check(|r| assert_eq!(r.body, json!({"purpose":"withdraw"}))),
+        Step::post(
+            &path("/cancel"),
+            json!({"enrollment":view(&device, "cancelled")}),
+        )
+        .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
+    ]);
+    rdv_pending::save(&dir.credential(), &pending(&server, &device)).unwrap();
+    withdraw(&[
+        dir.credential().into_os_string(),
+        "--key".into(),
+        key.into_os_string(),
+    ])
+    .unwrap();
+    assert!(!rdv_pending::pending_path(&dir.credential()).exists());
+    assert!(!dir.credential().exists());
+    assert_eq!(server.finish(), 3);
+}
+
+#[test]
+fn retry_after_overrides_polling_floor_and_transport_errors_back_off() {
+    assert_eq!(delay(0, 90, 48), Duration::from_secs(90));
+    assert_eq!(delay(1, 0, 60), Duration::from_secs(120));
+    assert_eq!(delay(2, 0, 60), Duration::from_secs(240));
+    assert_eq!(delay(3, 0, 60), Duration::from_secs(300));
+    assert_eq!(delay(30, 600, 60), Duration::from_secs(600));
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let mut disconnected = Step::get(&path(""), Value::Null);
+    disconnected.disconnect = true;
+    let server = Server::new(vec![
+        disconnected,
+        Step::get(&path(""), Value::Null)
+            .refusal(503, "approval_unavailable")
+            .retry(420),
+        Step::get(&path(""), status(&view(&device, "cancelled"))),
+    ]);
+    let p = pending(&server, &device);
+    rdv_pending::save(&dir.credential(), &p).unwrap();
+    let mut sleeps = Vec::new();
+    wait_with(
+        &dir.credential(),
+        &device,
+        p,
+        100,
+        |d| sleeps.push(d),
+        |_, _| panic!(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        sleeps,
+        vec![
+            Duration::from_secs(100),
+            Duration::from_secs(120),
+            Duration::from_secs(420)
+        ]
+    );
+    assert_eq!(server.finish(), 3);
+}
+
+#[test]
+fn restart_resumes_persisted_enrollment_without_starting_a_new_one() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let v = view(&device, "pending");
+    let server = Server::new(vec![
+        Step::get(&path(""), status(&v)),
+        Step::get(&path(""), status(&view(&device, "cancelled"))),
+    ]);
+    let p = pending(&server, &device);
+    rdv_pending::save(&dir.credential(), &p).unwrap();
+    let mut sleeps = 0;
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = wait_with(
+            &dir.credential(),
+            &device,
+            p,
+            0,
+            |_| {
+                sleeps += 1;
+                assert!(sleeps < 2, "simulated Ctrl-C");
+            },
+            |_, _| panic!(),
+        );
+    }));
+    assert!(interrupted.is_err());
+    assert!(!dir.credential().exists());
+    let resumed = rdv_pending::load(&dir.credential()).unwrap().unwrap();
+    assert_eq!(resumed.enrollment.enrollment_id, ID);
+    let error = wait_with(
+        &dir.credential(),
+        &device,
+        resumed,
+        0,
+        |_| {},
+        |_, _| panic!(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("enrollment cancelled"));
+    assert_eq!(server.finish(), 2);
+}
+
+fn removal(target: &DeviceKeypair, state: &str) -> RemovalView {
+    let v = view(target, "pending");
+    RemovalView {
+        removal_id: ID.into(),
+        account: v.account,
+        target_roster: v.roster,
+        target_device_id: v.device_id,
+        target_approval_generation: "1".into(),
+        target_approval_fingerprint: v.fingerprint,
+        ed25519_pubkey_hex: v.ed25519_pubkey_hex,
+        x25519_pubkey_hex: v.x25519_pubkey_hex,
+        kind: "revoke".into(),
+        device_name: v.device_name,
+        platform: v.platform,
+        signin_method: v.signin_method,
+        created_at_ms: v.created_at_ms,
+        execute_after_ms: v.activate_after_ms,
+        state: state.into(),
+        state_version: "1".into(),
+        automatic_hold: v.automatic_hold,
+        owner_fenced: false,
+        external_cleanup_pending: false,
+    }
+}
+
+fn d_challenge(v: &RemovalView, actor: &DeviceKeypair, action: &str) -> RemovalChallenge {
+    let actor = actor.public().to_hex();
+    RemovalChallenge { challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(), removal_id: v.removal_id.clone(), removal_version: v.state_version.clone(),
+        action: action.into(), kind: v.kind.clone(), target_roster: v.target_roster.clone(), target_device_id: v.target_device_id.clone(), target_approval_generation: v.target_approval_generation.clone(), target_approval_fingerprint: v.target_approval_fingerprint.clone(),
+        ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), actor_roster: "rendezvous".into(), actor_device_id: actor.clone(), actor_approval_generation: "1".into(), actor_key_id: "-".into(),
+        transcript: format!("ck-device-removal-{action}-v1|account.cortexkit.io|{}|0|{}|{}|{}|{}|{}|{}|{}|rendezvous|{actor}|1|-|{CHALLENGE}|{NONCE}|2000000000000", v.account, v.removal_id, v.state_version, v.kind, v.target_roster, v.target_device_id, v.target_approval_generation, v.target_approval_fingerprint) }
+}
+
+#[test]
+fn other_device_removal_and_rotation_and_cancel_use_verified_d_proofs() {
+    for (kind, action) in [
+        ("revoke", "authorize"),
+        ("rotate-token", "authorize"),
+        ("revoke", "cancel"),
+    ] {
+        let actor = DeviceKeypair::generate().unwrap();
+        let target = DeviceKeypair::generate().unwrap();
+        let mut v = removal(&target, "pending");
+        v.kind = kind.into();
+        let c = d_challenge(&v, &actor, action);
+        let mut decided = v.clone();
+        decided.state = if action == "cancel" {
+            "cancelled"
+        } else {
+            "retiring"
+        }
+        .into();
+        let server = Server::new(vec![Step::post(&format!("/v1/device/removals/{ID}/challenge"), &c).bearer(Some("device-secret")).check({ let v = v.clone(); let action = action.to_string(); move |r| assert_eq!(r.body, json!({"action":action,"removal_version":"1","target_approval_fingerprint":v.target_approval_fingerprint})) }),
+            Step::post(&format!("/v1/device/removals/{ID}/{action}"), json!({"removal":decided})).bearer(Some("device-secret")).check(signature_check(&actor, &c.transcript, "signature"))]);
+        let http = Http::new(&server.url).unwrap();
+        let result = removal_action(
+            &http,
+            "device-secret",
+            &actor,
+            &v,
+            action,
+            Cursor::new(v.validate().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(result.kind, kind);
+        assert_eq!(server.finish(), 2);
+    }
+}
+
+#[test]
+fn self_revoke_is_bearer_free_and_signature_verified() {
+    let device = DeviceKeypair::generate().unwrap();
+    let v = removal(&device, "pending");
+    let c = d_challenge(&v, &device, "authorize");
+    let server = Server::new(vec![Step::post("/v1/device/removals/self/challenge", &c).bearer(None).check({ let id = device.public().to_hex(); move |r| assert_eq!(r.body, json!({"account":ACCOUNT,"target_roster":"rendezvous","target_device_id":id,"actor_key_id":"-","kind":"revoke"})) }),
+        Step::post("/v1/device/removals/self", json!({"removal":removal(&device,"retiring")})).bearer(None).check(signature_check(&device, &c.transcript, "signature"))]);
+    let result = self_revoke(
+        &Http::new(&server.url).unwrap(),
+        &device,
+        ACCOUNT,
+        Cursor::new(v.validate().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(result.state, "retiring");
+    assert_eq!(server.finish(), 2);
+}
+
+#[test]
+fn devices_list_reads_combined_views_and_removal_pagination() {
+    let device = DeviceKeypair::generate().unwrap();
+    let v = removal(&device, "pending");
+    let server = Server::new(vec![
+        Step::get(
+            "/v1/device/approvals",
+            json!({"enrollments":[view(&device,"pending")],"cursor":null}),
+        )
+        .bearer(Some("device-secret")),
+        Step::get(
+            "/v1/device/removals",
+            json!({"removals":[v],"cursor":"next page"}),
+        )
+        .bearer(Some("device-secret")),
+        Step::get(
+            "/v1/device/removals?cursor=next+page",
+            json!({"removals":[],"cursor":null}),
+        )
+        .bearer(Some("device-secret")),
+    ]);
+    let http = Http::new(&server.url).unwrap();
+    let approvals: Approvals = http
+        .request("v1/device/approvals", Some("device-secret"), None)
+        .unwrap()
+        .value;
+    assert_eq!(approvals.enrollments.len(), 1);
+    assert_eq!(removal_list(&http, "device-secret").unwrap().len(), 1);
+    assert_eq!(server.finish(), 3);
+}
+
+fn registry_card(device: &DeviceKeypair) -> crate::store::RegistryRemovalCard {
+    crate::store::RegistryRemovalCard {
+        public_key: device.public(),
+        ed25519_pubkey_hex: device.require_cloud_signing_key().unwrap().public_key_hex(),
+        name: "Office computer".into(),
+        platform: "linux".into(),
+    }
+}
+
+#[test]
+fn other_device_initiation_confirms_before_human_request_on_new_and_legacy_clouds() {
+    for (rotate, legacy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let actor = DeviceKeypair::generate().unwrap();
+        let target = DeviceKeypair::generate().unwrap();
+        let mut v = removal(&target, "pending");
+        v.kind = if rotate { "rotate-token" } else { "revoke" }.into();
+        let c = d_challenge(&v, &actor, "authorize");
+        let admin = if rotate {
+            "/v1/device/rotate-token"
+        } else {
+            "/v1/device/revoke"
+        };
+        let mut steps = vec![Step::post(
+            admin,
+            if legacy {
+                json!({"ok":true})
+            } else {
+                json!({"status":"pending","removal":v})
+            },
+        )
+        .bearer(Some("human-secret"))
+        .check({
+            let id = target.public().to_hex();
+            move |r| assert_eq!(r.body, json!({"x25519_pubkey_hex":id}))
+        })];
+        if !legacy {
+            steps.push(
+                Step::post(&format!("/v1/device/removals/{ID}/challenge"), &c)
+                    .bearer(Some("device-secret")),
+            );
+            let mut decided = v.clone();
+            decided.state = "retiring".into();
+            steps.push(
+                Step::post(
+                    &format!("/v1/device/removals/{ID}/authorize"),
+                    json!({"removal":decided}),
+                )
+                .bearer(Some("device-secret"))
+                .check(signature_check(&actor, &c.transcript, "signature")),
+            );
+        }
+        let server = Server::new(steps);
+        let http = Http::new(&server.url).unwrap();
+        let confirmed =
+            confirm_registry_card(registry_card(&target), Cursor::new(v.validate().unwrap()))
+                .unwrap();
+        let result = initiate_removal(
+            &http,
+            "human-secret",
+            "device-secret",
+            &actor,
+            ACCOUNT,
+            &confirmed,
+            rotate,
+        )
+        .unwrap();
+        assert_eq!(result.is_none(), legacy);
+        assert_eq!(server.finish(), if legacy { 1 } else { 3 });
+    }
+}
+
+#[test]
+fn mistyped_removal_code_sends_nothing_even_to_legacy_admin_routes() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let server = Server::new(vec![]);
+    let http = Http::new(&server.url).unwrap();
+    let code = view(&target, "pending").validate().unwrap();
+    let wrong = if code == "0000-0000-0000" {
+        "111111111111"
+    } else {
+        "000000000000"
+    };
+    let result =
+        confirm_registry_card(registry_card(&target), Cursor::new(wrong)).and_then(|confirmed| {
+            initiate_removal(
+                &http,
+                "human-secret",
+                "device-secret",
+                &actor,
+                ACCOUNT,
+                &confirmed,
+                false,
+            )
+        });
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("code comparison refused"));
+    assert_eq!(server.finish(), 0);
+}
+
+#[test]
+fn changed_admin_target_key_refuses_before_any_d_challenge() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let mut changed = removal(&target, "pending");
+    changed.ed25519_pubkey_hex = actor.require_cloud_signing_key().unwrap().public_key_hex();
+    changed.target_approval_fingerprint = fingerprint_code(
+        "rendezvous",
+        &changed.target_device_id,
+        &changed.ed25519_pubkey_hex,
+        changed.x25519_pubkey_hex.as_deref(),
+    )
+    .unwrap()
+    .0;
+    let server = Server::new(vec![Step::post(
+        "/v1/device/revoke",
+        json!({"status":"pending","removal":changed}),
+    )
+    .bearer(Some("human-secret"))]);
+    let confirmed = confirm_registry_card(
+        registry_card(&target),
+        Cursor::new(view(&target, "pending").validate().unwrap()),
+    )
+    .unwrap();
+    let result = initiate_removal(
+        &Http::new(&server.url).unwrap(),
+        "human-secret",
+        "device-secret",
+        &actor,
+        ACCOUNT,
+        &confirmed,
+        false,
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("full keys/code just confirmed"));
+    assert_eq!(server.finish(), 1);
+}
+
+#[test]
+fn removal_without_account_file_or_synced_full_keys_refuses_before_network() {
+    let dir = Dir::new();
+    let own = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let key = dir.0.join("device.key");
+    own.save(&key).unwrap();
+    let server = Server::new(vec![]);
+    let args: Vec<OsString> = vec![
+        "remove".into(),
+        target.public().to_hex().into(),
+        "--credential".into(),
+        dir.credential().into_os_string(),
+        "--key".into(),
+        key.into_os_string(),
+        "--control-url".into(),
+        server.url.clone().into(),
+    ];
+    let error = run(&args).unwrap_err();
+    assert!(error.to_string().contains("requires --account-file"));
+    let f = crate::runtime::qr_pairing_tests::Fixture::new();
+    let error = match confirm_registry_target(
+        &f.path,
+        &f.credential,
+        &f.phone.to_hex(),
+        Cursor::new("000000000000"),
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("legacy keyless mirror cannot supply a card"),
+    };
+    assert!(error.to_string().contains("let the daemon sync first"));
+    assert_eq!(server.finish(), 0);
+}

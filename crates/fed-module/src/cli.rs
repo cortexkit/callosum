@@ -15,8 +15,8 @@ use fed_core::identity::{
 };
 use fed_core::profile::{ExposeEntry, Profile};
 use fed_core::rdv::{
-    parse_challenge_body, parse_enrollment_response, prove_enroll_context, AccountSigningKeyPin,
-    ChallengeBody, EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
+    parse_challenge_body, prove_enroll_context, AccountSigningKeyPin, ChallengeBody,
+    EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
 };
 use fed_core::time::now_ms as unix_now_ms;
 use reqwest::{blocking::Client, StatusCode, Url};
@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::MachineId;
 
+mod device_approval;
 pub(crate) mod qr_pair;
 mod registry_pair;
 
@@ -63,7 +64,7 @@ pub fn run_from_env() -> ExitCode {
 /// prints exactly one non-empty line.
 const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
 
-const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust|audit> ...";
+const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|withdraw|login|devices|pair|roster|trust|audit> ...";
 
 /// The one line `ck-callosum --version` prints: the crate version and the
 /// first 12 hex digits of the commit `build.rs` stamped into the binary. A copy
@@ -106,6 +107,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "expose" => cmd_expose(&args[1..]),
         "verify-code" => cmd_verify_code(&args[1..]),
         "enroll" => cmd_enroll(&args[1..]),
+        "withdraw" => device_approval::withdraw(&args[1..]),
         "login" => cmd_login(&args[1..]),
         "devices" => cmd_devices(&args[1..]),
         "pair" => cmd_pair(&args[1..]),
@@ -659,7 +661,7 @@ fn read_private_secret_file(path: &Path, flag: &str) -> Result<String, CliError>
 fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let Some(credential_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
+            "usage: ck callosum enroll <credential-path> --key <device-key-path> [--resume] [--control-url <https-base> (--account <account-id-or-jwt> | --account-file <owner-only-human-token-file>)] [--signin-context-file <owner-only-login-context-file>] [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]; a new enrollment requires --control-url and an account bearer, while a saved enrollment resumes without them",
         ));
     };
     let credential_path = Path::new(credential_path);
@@ -671,6 +673,8 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let mut platform = None;
     let mut dev_secret = None;
     let mut fake_verifier = false;
+    let mut resume = false;
+    let mut signin_context_file = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -681,6 +685,13 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             "--account" => account = Some(parse_string_flag(args, &mut i, "--account")?),
             "--account-file" => {
                 account_file = Some(parse_path_flag(args, &mut i, "--account-file")?)
+            }
+            "--signin-context-file" => {
+                signin_context_file = Some(parse_path_flag(args, &mut i, "--signin-context-file")?)
+            }
+            "--resume" => {
+                resume = true;
+                i += 1;
             }
             "--device-name" => {
                 device_name = Some(parse_string_flag(args, &mut i, "--device-name")?)
@@ -702,6 +713,29 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     }
 
     let device_key_path = require_flag(device_key_path, "--key")?;
+    recover_enrollment(credential_path, &device_key_path)?;
+    if let Some(pending) =
+        crate::rdv_pending::load(credential_path).map_err(|e| CliError::new(EXIT_FAILURE, e))?
+    {
+        if control_url
+            .as_ref()
+            .is_some_and(|url| url != &pending.control_url)
+        {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                "stored enrollment uses a different control URL",
+            ));
+        }
+        let device = DeviceKeypair::load(&device_key_path)
+            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        return device_approval::wait(credential_path, &device_key_path, &device, pending, 0);
+    }
+    if resume {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "no pending enrollment to resume",
+        ));
+    }
     let control_url = require_flag(control_url, "--control-url")?;
     let account = match (account, account_file) {
         (Some(_), Some(_)) => {
@@ -725,6 +759,8 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let dev_secret = parse_dev_operator_secret(dev_secret)?;
     let auth = enrollment_auth(&account, fake_verifier)?;
     let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not build enroll client: {e}")))?;
     let control_base = parse_control_base(&control_url)?;
@@ -773,6 +809,10 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
         device_name: device_name.clone(),
         platform: platform.clone(),
         capabilities: capabilities.clone(),
+        signin_context: signin_context_file
+            .as_deref()
+            .map(|path| read_private_secret_file(path, "--signin-context-file"))
+            .transpose()?,
     };
     let challenge: ChallengeBody = send_rendezvous_request(
         &client,
@@ -810,7 +850,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
         x25519_proof_hex: pop.x25519_proof_hex,
         rotation_sig_hex: None,
     };
-    let enrollment: EnrollmentResponse = send_rendezvous_request(
+    let (enrollment, response_retry) = device_approval::enroll(
         &client,
         control_base
             .join("v1/device/enroll")
@@ -818,47 +858,55 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
         &auth.bearer_token,
         dev_secret.as_deref(),
         &enroll_request,
-        parse_enrollment_response,
-        "enrollment",
     )?;
 
-    let credential = RendezvousCredential {
-        device_token: enrollment.device_token,
-        account_signing_key: enrollment.account_signing_key.clone(),
-        device_joined: Vec::<DeviceJoinedNotice>::new(),
-        acked_device_fingerprints: Vec::new(),
-        tombstones: Vec::new(),
-    };
-    let active = push_seal_key_path(&device_key_path);
-    let previous_public = if active.exists() {
-        Some(
-            PushSealKeypair::load(&active)
-                .map_err(|e| {
-                    CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
-                })?
-                .public()
-                .to_hex(),
-        )
-    } else {
-        None
-    };
-    let transition = serde_json::json!({
-        "push_seal_pubkey_hex": push_seal.public().to_hex(),
-        "previous_push_seal_pubkey_hex": previous_public,
-        "credential": credential,
-    });
-    atomic_replace(
-        &enrollment_transition_path(credential_path),
-        &serde_json::to_vec(&transition).map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?,
-    )?;
-    recover_enrollment(credential_path, &device_key_path)?;
-    println!("wrote rendezvous credential: {}", credential_path.display());
-    println!(
-        "account_signing_key_id: {}",
-        enrollment.account_signing_key.key_id
-    );
-    println!("fingerprint:            {}", device.public().fingerprint());
-    Ok(())
+    use fed_core::rdv::approval_wire::EnrollmentSuccess;
+    match enrollment {
+        EnrollmentSuccess::Active(active) => device_approval::install(
+            credential_path,
+            &device_key_path,
+            &device,
+            active.into_credential_response(),
+            &push_seal.public().to_hex(),
+        ),
+        EnrollmentSuccess::Pending {
+            enrollment,
+            enrollment_token,
+            retry_after_s: _,
+        } => {
+            let enrollment = *enrollment;
+            enrollment
+                .validate()
+                .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
+            if enrollment.account != auth.account_id
+                || enrollment.roster != "rendezvous"
+                || enrollment.device_id != device.public().to_hex()
+                || enrollment.ed25519_pubkey_hex != cloud_signing.public_key_hex()
+                || enrollment.state != "pending"
+                || enrollment_token.is_empty()
+            {
+                return Err(CliError::new(
+                    EXIT_FAILURE,
+                    "pending enrollment does not match this computer's request",
+                ));
+            }
+            let pending = crate::rdv_pending::PendingEnrollment {
+                enrollment,
+                enrollment_token,
+                control_url,
+                push_seal_pubkey_hex: push_seal.public().to_hex(),
+            };
+            crate::rdv_pending::save(credential_path, &pending)
+                .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
+            device_approval::wait(
+                credential_path,
+                &device_key_path,
+                &device,
+                pending,
+                response_retry,
+            )
+        }
+    }
 }
 
 fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
@@ -1065,6 +1113,14 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
+    if args.first().is_some_and(|s| {
+        matches!(
+            s.to_str(),
+            Some("list" | "approve" | "cancel" | "remove" | "removal-cancel")
+        )
+    }) {
+        return device_approval::run(args);
+    }
     let usage = "usage: ck callosum devices [--store <store-path>] | ck callosum devices ack <fingerprint> [--store <store-path>]";
     let mut store_path = None;
     let mut positional = Vec::new();

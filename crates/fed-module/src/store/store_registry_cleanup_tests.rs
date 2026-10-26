@@ -161,6 +161,7 @@ fn a_bound_snapshot_naming_a_key_twice_still_commits() {
         &[],
         &[(f.phone, "First"), (f.phone, "Second")],
         Some(&binding),
+        &[],
     );
     assert!(
         result.is_ok(),

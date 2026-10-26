@@ -203,6 +203,54 @@ pub fn rdv_cli_registry_pairing_devices(
         .collect()
 }
 
+/// Read a removal comparison card only from the currently selected account's
+/// verified full-key projection, in one snapshot with its revocation state.
+pub fn rdv_cli_registry_removal_card(
+    path: &Path,
+    peer: PublicKey,
+    binding: &str,
+) -> Result<Option<RegistryRemovalCard>, StoreError> {
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
+    if !table_has_column(&conn, "rdv_registry_approval_keys", "binding")? {
+        return Ok(None);
+    }
+    let snapshot = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|e| StoreError::Backend(format!("begin removal card read: {e}")))?;
+    let read = (|| -> rusqlite::Result<Option<RegistryRemovalCard>> {
+        if !pairing::approval_binding_matches(&snapshot, binding)?
+            || rdv_is_tombstoned_conn(&snapshot, &peer.to_hex())?
+        {
+            return Ok(None);
+        }
+        let row = snapshot.query_row(
+            "SELECT k.ed25519_pubkey_hex, p.registry_name, p.platform
+             FROM rdv_registry_approval_keys k JOIN qr_account_devices d USING(peer_pubkey_hex)
+             JOIN rdv_registry_platform p USING(peer_pubkey_hex)
+             LEFT JOIN roster r USING(peer_pubkey_hex)
+             WHERE k.peer_pubkey_hex = ?1 AND k.binding = ?2 AND p.registry_name IS NOT NULL
+             AND COALESCE(r.provenance IN ('local_revoked','org_tombstoned','org_dissolved'), 0) = 0",
+            rusqlite::params![peer.to_hex(), binding], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?;
+        let Some((ed25519_pubkey_hex, name, platform)) = row else {
+            return Ok(None);
+        };
+        if ed25519_pubkey_hex
+            .parse::<fed_core::rdv::device_approval::Ed25519PublicKey>()
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(RegistryRemovalCard {
+            public_key: peer,
+            ed25519_pubkey_hex,
+            name,
+            platform,
+        }))
+    })();
+    read.map_err(|e| StoreError::Backend(format!("read removal card: {e}")))
+}
+
 /// Request all unacknowledged join events for a fingerprint from a separate
 /// CLI process. Only ACK-OUTBOX rows are written; receipt handling remains in
 /// the control session.

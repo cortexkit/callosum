@@ -1,0 +1,744 @@
+//! Closed response shapes for the HTTP-only device-approval ceremony.
+//!
+//! Times are server decimal strings. Clients reconstruct proof bytes, but the
+//! service, not the computer's wall clock, decides expiry and challenge spend.
+
+use serde::{Deserialize, Serialize};
+
+use super::device_approval as bytes;
+use super::{AccountSigningKeyPin, DecimalString, EnrollmentResponse, RawSignedEnvelope};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PredecessorView {
+    pub roster: String,
+    pub device_id: String,
+    pub approval_generation: String,
+    pub fingerprint: String,
+    pub ed25519_pubkey_hex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub x25519_pubkey_hex: Option<String>,
+    pub device_name: String,
+}
+
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentView {
+    pub enrollment_id: String,
+    pub account: String,
+    pub roster: String,
+    pub device_id: String,
+    pub fingerprint: String,
+    pub ed25519_pubkey_hex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub x25519_pubkey_hex: Option<String>,
+    pub device_name: String,
+    pub platform: String,
+    pub signin_method: String,
+    pub created_at_ms: String,
+    pub activate_after_ms: String,
+    pub state: String,
+    pub state_version: String,
+    pub installation_acknowledged: bool,
+    pub access_ready: bool,
+    #[serde(deserialize_with = "nullable")]
+    pub automatic_hold: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub predecessor: Option<PredecessorView>,
+    #[serde(deserialize_with = "nullable")]
+    pub projection_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveEnrollment {
+    pub enrollment_id: String,
+    pub device_token: String,
+    pub token_expires_at_ms: DecimalString,
+    pub account_signing_key: AccountSigningKeyPin,
+    pub registry_snapshot: RawSignedEnvelope,
+}
+
+impl ActiveEnrollment {
+    pub fn into_credential_response(self) -> EnrollmentResponse {
+        EnrollmentResponse {
+            device_token: self.device_token,
+            token_expires_at_ms: self.token_expires_at_ms,
+            account_signing_key: self.account_signing_key,
+            registry_snapshot: self.registry_snapshot,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+pub enum EnrollmentSuccess {
+    Active(ActiveEnrollment),
+    Pending {
+        enrollment: Box<EnrollmentView>,
+        enrollment_token: String,
+        retry_after_s: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentStatus {
+    pub enrollment: EnrollmentView,
+    pub retry_after_s: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentResult {
+    pub enrollment: EnrollmentView,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approvals {
+    pub enrollments: Vec<EnrollmentView>,
+    #[serde(deserialize_with = "nullable")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshedToken {
+    pub enrollment_token: String,
+    pub expires_at_ms: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PossessionChallenge {
+    pub purpose: String,
+    pub challenge_id: String,
+    pub nonce: String,
+    pub expires_at_ms: String,
+    pub account: String,
+    pub lifecycle_generation: String,
+    pub enrollment_id: String,
+    pub enrollment_version: String,
+    pub target_approval_generation: String,
+    pub owner_generation: String,
+    pub target_roster: String,
+    pub target_device_id: String,
+    pub target_approval_fingerprint: String,
+    pub ed25519_pubkey_hex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub x25519_pubkey_hex: Option<String>,
+    pub transcript: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionChallenge {
+    pub challenge_id: String,
+    pub nonce: String,
+    pub expires_at_ms: String,
+    pub account: String,
+    pub lifecycle_generation: String,
+    pub enrollment_id: String,
+    pub enrollment_version: String,
+    pub action: String,
+    pub target_roster: String,
+    pub target_device_id: String,
+    pub target_approval_fingerprint: String,
+    pub ed25519_pubkey_hex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub x25519_pubkey_hex: Option<String>,
+    pub approver_roster: String,
+    pub approver_device_id: String,
+    pub approver_generation: String,
+    pub actor_key_id: String,
+    #[serde(deserialize_with = "nullable")]
+    pub predecessor: Option<PredecessorView>,
+    pub transcript: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalView {
+    pub removal_id: String,
+    pub account: String,
+    pub target_roster: String,
+    pub target_device_id: String,
+    pub target_approval_generation: String,
+    pub target_approval_fingerprint: String,
+    pub ed25519_pubkey_hex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub x25519_pubkey_hex: Option<String>,
+    pub kind: String,
+    pub device_name: String,
+    pub platform: String,
+    pub signin_method: String,
+    pub created_at_ms: String,
+    pub execute_after_ms: String,
+    pub state: String,
+    pub state_version: String,
+    #[serde(deserialize_with = "nullable")]
+    pub automatic_hold: Option<String>,
+    pub owner_fenced: bool,
+    pub external_cleanup_pending: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removals {
+    pub removals: Vec<RemovalView>,
+    #[serde(deserialize_with = "nullable")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalResult {
+    pub removal: RemovalView,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalChallenge {
+    pub challenge_id: String,
+    pub nonce: String,
+    pub expires_at_ms: String,
+    pub account: String,
+    pub lifecycle_generation: String,
+    pub removal_id: String,
+    pub removal_version: String,
+    pub action: String,
+    pub kind: String,
+    pub target_roster: String,
+    pub target_device_id: String,
+    pub target_approval_generation: String,
+    pub target_approval_fingerprint: String,
+    pub ed25519_pubkey_hex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub x25519_pubkey_hex: Option<String>,
+    pub actor_roster: String,
+    pub actor_device_id: String,
+    pub actor_approval_generation: String,
+    pub actor_key_id: String,
+    pub transcript: String,
+}
+
+pub fn fingerprint_code(
+    roster: &str,
+    device_id: &str,
+    ed: &str,
+    x: Option<&str>,
+) -> Result<(String, String), String> {
+    let ed25519 = ed.parse().map_err(|e: bytes::Error| e.to_string())?;
+    match (roster, x) {
+        ("rendezvous", Some(x)) if x == device_id => {
+            let f = bytes::ApprovalFingerprint {
+                x25519: x.parse().map_err(|e: bytes::Error| e.to_string())?,
+                ed25519,
+            };
+            Ok((f.approval_fingerprint_hex(), f.code()))
+        }
+        ("machine", None) => {
+            device_id
+                .parse::<bytes::Ulid>()
+                .map_err(|e| e.to_string())?;
+            let f = bytes::MachineApprovalFingerprint { ed25519 };
+            Ok((f.approval_fingerprint_hex(), f.code()))
+        }
+        _ => Err("target roster, id and full keys disagree".into()),
+    }
+}
+
+pub fn checked_code(
+    roster: &str,
+    id: &str,
+    ed: &str,
+    x: Option<&str>,
+    fingerprint: &str,
+) -> Result<String, String> {
+    let (actual, code) = fingerprint_code(roster, id, ed, x)?;
+    if actual != fingerprint {
+        return Err("approval fingerprint does not match full target keys".into());
+    }
+    Ok(code)
+}
+
+fn parse<T: std::str::FromStr<Err = bytes::Error>>(s: &str) -> Result<T, String> {
+    s.parse().map_err(|e: bytes::Error| e.to_string())
+}
+
+fn require(ok: bool) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err("challenge or view context does not match the requested card".into())
+    }
+}
+
+fn display_fields(
+    name: &str,
+    platform: &str,
+    method: &str,
+    hold: Option<&str>,
+) -> Result<(), String> {
+    require(!name.is_empty() && name.len() <= 256 && !platform.is_empty() && platform.len() <= 64)?;
+    require(matches!(
+        method,
+        "email" | "github" | "passkey" | "apple" | "google" | "legacy_unknown"
+    ))?;
+    require(matches!(
+        hold,
+        None | Some(
+            "coverage_incomplete"
+                | "security_email_unavailable"
+                | "recipient_unusable"
+                | "capacity_unavailable"
+        )
+    ))
+}
+
+impl PredecessorView {
+    pub fn validate(&self) -> Result<(), String> {
+        checked_code(
+            &self.roster,
+            &self.device_id,
+            &self.ed25519_pubkey_hex,
+            self.x25519_pubkey_hex.as_deref(),
+            &self.fingerprint,
+        )?;
+        parse::<bytes::PositiveDecimal>(&self.approval_generation)?;
+        require(!self.device_name.is_empty() && self.device_name.len() <= 256)
+    }
+
+    fn builder(&self) -> Result<bytes::Predecessor, String> {
+        self.validate()?;
+        bytes::Predecessor::parse(
+            parse(&self.roster)?,
+            &self.device_id,
+            &self.approval_generation,
+            &self.fingerprint,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl EnrollmentView {
+    pub fn validate(&self) -> Result<String, String> {
+        parse::<bytes::Ulid>(&self.enrollment_id)?;
+        parse::<bytes::Ulid>(&self.account)?;
+        parse::<bytes::PositiveDecimal>(&self.state_version)?;
+        parse::<bytes::Decimal>(&self.created_at_ms)?;
+        parse::<bytes::Decimal>(&self.activate_after_ms)?;
+        display_fields(
+            &self.device_name,
+            &self.platform,
+            &self.signin_method,
+            self.automatic_hold.as_deref(),
+        )?;
+        require(matches!(
+            self.state.as_str(),
+            "pending" | "active" | "cancelled"
+        ))?;
+        require(matches!(
+            self.projection_failure.as_deref(),
+            None | Some(
+                "enroll_limit" | "backlog_capacity" | "replacement_conflict" | "invalid_projection"
+            )
+        ))?;
+        if let Some(p) = &self.predecessor {
+            p.validate()?;
+            require(p.roster == self.roster)?;
+        }
+        checked_code(
+            &self.roster,
+            &self.device_id,
+            &self.ed25519_pubkey_hex,
+            self.x25519_pubkey_hex.as_deref(),
+            &self.fingerprint,
+        )
+    }
+}
+
+fn challenge(id: &str, nonce: &str, expires: &str) -> Result<bytes::Challenge, String> {
+    Ok(bytes::Challenge {
+        id: parse(id)?,
+        nonce: parse(nonce)?,
+        expires_at_ms: parse(expires)?,
+    })
+}
+
+fn checked_transcript(t: bytes::Transcript, supplied: &str) -> Result<bytes::Transcript, String> {
+    require(t.as_str() == supplied)?;
+    Ok(t)
+}
+
+impl PossessionChallenge {
+    pub fn build(&self, view: &EnrollmentView, purpose: &str) -> Result<bytes::Transcript, String> {
+        view.validate()?;
+        // Status reads reject an expired bearer. The enrollment's server-side
+        // version may have advanced while the computer was offline, so refresh
+        // accepts that version after checking the enrollment identity and keys.
+        require(
+            self.purpose == purpose
+                && self.account == view.account
+                && self.enrollment_id == view.enrollment_id
+                && (purpose == "refresh" || self.enrollment_version == view.state_version)
+                && self.target_roster == view.roster
+                && self.target_device_id == view.device_id
+                && self.target_approval_fingerprint == view.fingerprint
+                && self.ed25519_pubkey_hex == view.ed25519_pubkey_hex
+                && self.x25519_pubkey_hex == view.x25519_pubkey_hex,
+        )?;
+        let purpose = match purpose {
+            "collect" => bytes::PossessionPurpose::Collect,
+            "refresh" => bytes::PossessionPurpose::Refresh,
+            "withdraw" => bytes::PossessionPurpose::Withdraw,
+            _ => return Err("invalid possession purpose".into()),
+        };
+        checked_transcript(
+            bytes::Possession {
+                account: parse(&self.account)?,
+                lifecycle_generation: parse(&self.lifecycle_generation)?,
+                enrollment_id: parse(&self.enrollment_id)?,
+                enrollment_version: parse(&self.enrollment_version)?,
+                target_approval_generation: parse(&self.target_approval_generation)?,
+                owner_generation: parse(&self.owner_generation)?,
+                target_approval_fingerprint: parse(&self.target_approval_fingerprint)?,
+                challenge: challenge(&self.challenge_id, &self.nonce, &self.expires_at_ms)?,
+            }
+            .build(purpose),
+            &self.transcript,
+        )
+    }
+}
+
+impl ActionChallenge {
+    pub fn build(
+        &self,
+        view: &EnrollmentView,
+        action: &str,
+        actor: &str,
+    ) -> Result<bytes::Transcript, String> {
+        view.validate()?;
+        require(
+            self.action == action
+                && self.account == view.account
+                && self.enrollment_id == view.enrollment_id
+                && self.enrollment_version == view.state_version
+                && self.target_roster == view.roster
+                && self.target_device_id == view.device_id
+                && self.target_approval_fingerprint == view.fingerprint
+                && self.ed25519_pubkey_hex == view.ed25519_pubkey_hex
+                && self.x25519_pubkey_hex == view.x25519_pubkey_hex
+                && self.predecessor == view.predecessor
+                && self.approver_roster == "rendezvous"
+                && self.approver_device_id == actor
+                && self.actor_key_id == "-",
+        )?;
+        let action = match action {
+            "approve" => bytes::ApprovalAction::Approve,
+            "cancel" => bytes::ApprovalAction::Cancel,
+            _ => return Err("invalid approval action".into()),
+        };
+        checked_transcript(
+            bytes::Approval {
+                account: parse(&self.account)?,
+                lifecycle_generation: parse(&self.lifecycle_generation)?,
+                target: bytes::DeviceId::parse(parse(&self.target_roster)?, &self.target_device_id)
+                    .map_err(|e| e.to_string())?,
+                enrollment_id: parse(&self.enrollment_id)?,
+                enrollment_version: parse(&self.enrollment_version)?,
+                target_approval_fingerprint: parse(&self.target_approval_fingerprint)?,
+                predecessor: self
+                    .predecessor
+                    .as_ref()
+                    .map(PredecessorView::builder)
+                    .transpose()?
+                    .unwrap_or(bytes::Predecessor::Addition),
+                approver: parse(&self.approver_device_id)?,
+                approver_generation: parse(&self.approver_generation)?,
+                actor_key_id: parse(&self.actor_key_id)?,
+                challenge: challenge(&self.challenge_id, &self.nonce, &self.expires_at_ms)?,
+            }
+            .build(action)
+            .map_err(|e| e.to_string())?,
+            &self.transcript,
+        )
+    }
+}
+
+impl RemovalView {
+    pub fn validate(&self) -> Result<String, String> {
+        parse::<bytes::Ulid>(&self.removal_id)?;
+        parse::<bytes::Ulid>(&self.account)?;
+        parse::<bytes::PositiveDecimal>(&self.target_approval_generation)?;
+        parse::<bytes::PositiveDecimal>(&self.state_version)?;
+        parse::<bytes::Decimal>(&self.created_at_ms)?;
+        parse::<bytes::Decimal>(&self.execute_after_ms)?;
+        display_fields(
+            &self.device_name,
+            &self.platform,
+            &self.signin_method,
+            self.automatic_hold.as_deref(),
+        )?;
+        require(matches!(
+            self.state.as_str(),
+            "pending" | "cancelled" | "retiring" | "removed" | "rotated" | "superseded"
+        ))?;
+        let kind: bytes::RemovalKind = parse(&self.kind)?;
+        require(kind != bytes::RemovalKind::RotateToken || self.target_roster == "rendezvous")?;
+        checked_code(
+            &self.target_roster,
+            &self.target_device_id,
+            &self.ed25519_pubkey_hex,
+            self.x25519_pubkey_hex.as_deref(),
+            &self.target_approval_fingerprint,
+        )
+    }
+}
+
+impl RemovalChallenge {
+    pub fn build(
+        &self,
+        view: &RemovalView,
+        action: &str,
+        actor: &str,
+    ) -> Result<bytes::Transcript, String> {
+        view.validate()?;
+        require(
+            self.action == action
+                && self.account == view.account
+                && self.removal_id == view.removal_id
+                && self.removal_version == view.state_version
+                && self.target_roster == view.target_roster
+                && self.target_device_id == view.target_device_id
+                && self.target_approval_fingerprint == view.target_approval_fingerprint
+                && self.target_approval_generation == view.target_approval_generation
+                && self.kind == view.kind
+                && self.ed25519_pubkey_hex == view.ed25519_pubkey_hex
+                && self.x25519_pubkey_hex == view.x25519_pubkey_hex
+                && self.actor_roster == "rendezvous"
+                && self.actor_device_id == actor
+                && self.actor_key_id == "-",
+        )?;
+        self.transcript_for(action)
+    }
+
+    pub fn build_self(
+        &self,
+        account: &str,
+        device_id: &str,
+        ed25519: &str,
+    ) -> Result<bytes::Transcript, String> {
+        checked_code(
+            &self.target_roster,
+            &self.target_device_id,
+            &self.ed25519_pubkey_hex,
+            self.x25519_pubkey_hex.as_deref(),
+            &self.target_approval_fingerprint,
+        )?;
+        require(
+            self.account == account
+                && self.target_roster == "rendezvous"
+                && self.target_device_id == device_id
+                && self.ed25519_pubkey_hex == ed25519
+                && self.kind == "revoke"
+                && self.action == "authorize"
+                && self.removal_version == "1"
+                && self.actor_roster == "rendezvous"
+                && self.actor_device_id == device_id
+                && self.actor_key_id == "-"
+                && self.actor_approval_generation == self.target_approval_generation,
+        )?;
+        self.transcript_for("authorize")
+    }
+
+    fn transcript_for(&self, action: &str) -> Result<bytes::Transcript, String> {
+        let action = match action {
+            "authorize" => bytes::RemovalAction::Authorize,
+            "cancel" => bytes::RemovalAction::Cancel,
+            _ => return Err("invalid removal action".into()),
+        };
+        checked_transcript(
+            bytes::Removal {
+                account: parse(&self.account)?,
+                lifecycle_generation: parse(&self.lifecycle_generation)?,
+                removal_id: parse(&self.removal_id)?,
+                removal_version: parse(&self.removal_version)?,
+                kind: parse(&self.kind)?,
+                target: bytes::DeviceId::parse(parse(&self.target_roster)?, &self.target_device_id)
+                    .map_err(|e| e.to_string())?,
+                target_approval_generation: parse(&self.target_approval_generation)?,
+                target_approval_fingerprint: parse(&self.target_approval_fingerprint)?,
+                actor: parse(&self.actor_device_id)?,
+                actor_approval_generation: parse(&self.actor_approval_generation)?,
+                actor_key_id: parse(&self.actor_key_id)?,
+                challenge: challenge(&self.challenge_id, &self.nonce, &self.expires_at_ms)?,
+            }
+            .build(action)
+            .map_err(|e| e.to_string())?,
+            &self.transcript,
+        )
+    }
+}
+
+/// Read EnrollmentSuccess as well as older servers' active-only replies without
+/// a status tag. Pending replies must never fall back to parse_enrollment_response,
+/// whose success type always contains a device token.
+pub fn parse_enrollment_success(raw: &[u8]) -> Result<EnrollmentSuccess, super::MessageError> {
+    let value =
+        crate::strict_json::parse(raw).map_err(|e| super::MessageError::Serde(e.to_string()))?;
+    if value.get("status").is_none() {
+        let old = super::parse_enrollment_response(raw)?;
+        return Ok(EnrollmentSuccess::Active(ActiveEnrollment {
+            enrollment_id: String::new(),
+            device_token: old.device_token,
+            token_expires_at_ms: old.token_expires_at_ms,
+            account_signing_key: old.account_signing_key,
+            registry_snapshot: old.registry_snapshot,
+        }));
+    }
+    let reply: EnrollmentSuccess =
+        serde_json::from_slice(raw).map_err(|e| super::MessageError::Serde(e.to_string()))?;
+    match &reply {
+        EnrollmentSuccess::Active(a) => {
+            parse::<bytes::Ulid>(&a.enrollment_id).map_err(super::MessageError::Validation)?;
+        }
+        EnrollmentSuccess::Pending {
+            enrollment,
+            enrollment_token,
+            ..
+        } => {
+            enrollment
+                .validate()
+                .map_err(super::MessageError::Validation)?;
+            if enrollment_token.is_empty() {
+                return Err(super::MessageError::Validation(
+                    "empty enrollment token".into(),
+                ));
+            }
+        }
+    }
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn vectors() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../test-vectors/device-approval/responses.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn frozen_response_vectors_parse_without_a_device_token_for_pending() {
+        let v = vectors();
+        let pending =
+            parse_enrollment_success(&serde_json::to_vec(&v["pending"]).unwrap()).unwrap();
+        let EnrollmentSuccess::Pending {
+            enrollment,
+            retry_after_s,
+            ..
+        } = pending
+        else {
+            panic!("pending is not active")
+        };
+        assert_eq!(enrollment.validate().unwrap(), "8770-3785-4794");
+        assert_eq!(retry_after_s, 60);
+        assert!(matches!(
+            parse_enrollment_success(&serde_json::to_vec(&v["active"]).unwrap()).unwrap(),
+            EnrollmentSuccess::Active(_)
+        ));
+        let mut legacy = v["active"].clone();
+        legacy.as_object_mut().unwrap().remove("status");
+        legacy.as_object_mut().unwrap().remove("enrollment_id");
+        assert!(matches!(
+            parse_enrollment_success(&serde_json::to_vec(&legacy).unwrap()).unwrap(),
+            EnrollmentSuccess::Active(_)
+        ));
+    }
+
+    #[test]
+    fn closed_responses_refuse_unknown_code_bad_keys_numbers_nulls_and_duplicates() {
+        for (path, value) in [
+            ("code", json!("8770-3785-4794")),
+            ("fingerprint", json!("11".repeat(32))),
+            ("x25519_pubkey_hex", Value::Null),
+            ("state_version", json!(1)),
+            ("state_version", json!("01")),
+            ("roster", json!("machine")),
+            ("signin_method", json!("guessed")),
+        ] {
+            let mut pending = vectors()["pending"].clone();
+            pending["enrollment"][path] = value;
+            assert!(
+                parse_enrollment_success(&serde_json::to_vec(&pending).unwrap()).is_err(),
+                "{path}"
+            );
+        }
+        let raw = serde_json::to_string(&vectors()["pending"])
+            .unwrap()
+            .replace(
+                "\"state_version\":\"1\"",
+                "\"state_version\":\"1\",\"state_version\":\"2\"",
+            );
+        assert!(parse_enrollment_success(raw.as_bytes()).is_err());
+        let mut active = vectors()["active"].clone();
+        active["status"] = Value::Null;
+        assert!(parse_enrollment_success(&serde_json::to_vec(&active).unwrap()).is_err());
+        let mut pending = vectors()["pending"].clone();
+        pending["device_token"] = json!("must-not-install");
+        assert!(parse_enrollment_success(&serde_json::to_vec(&pending).unwrap()).is_err());
+    }
+
+    #[test]
+    fn machine_cards_use_machine_f_not_the_legacy_key_fingerprint() {
+        let ed = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+        let (fingerprint, code) =
+            fingerprint_code("machine", "01ARZ3NDEKTSV4RRFFQ69G5FAW", ed, None).unwrap();
+        assert_eq!(
+            fingerprint,
+            "d7970dfb76fb5257abfc1d7ca4f1ceabf40a0e9e10b97cdd3db5f4b729f14b20"
+        );
+        assert_eq!(code, "8133-2194-9783");
+        assert!(fingerprint_code("machine", "01ARZ3NDEKTSV4RRFFQ69G5FAW", ed, Some(ed)).is_err());
+    }
+}

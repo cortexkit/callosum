@@ -677,9 +677,17 @@ impl Renewal {
     pub(crate) async fn check(&self, force: bool) -> CheckOutcome {
         let mut state = self.state.lock().await;
         let path = self.path.clone();
-        let credential = tokio::task::spawn_blocking(move || load_credential(&path)).await;
+        let keypair = Arc::clone(&self.keypair);
+        let credential = tokio::task::spawn_blocking(move || {
+            if crate::rdv_pending::waiting_for_approval(&path, &keypair)? {
+                return Ok(None);
+            }
+            load_credential(&path).map(Some)
+        })
+        .await;
         let snapshot = match credential {
-            Ok(Ok(credential)) => credential,
+            Ok(Ok(Some(credential))) => credential,
+            Ok(Ok(None)) => return CheckOutcome::RetryAt(Instant::now() + CHECK_INTERVAL),
             Ok(Err(_)) => return self.retry_later(&mut state, retry("credential.read")),
             Err(_) => return self.retry_later(&mut state, retry("credential.read_task")),
         };

@@ -1390,6 +1390,8 @@ pub fn import_trust_document(
         }
 
         rebuild_rdv_tombstone_summaries_conn(&transaction)?;
+        // Imported trust history is not a verified live account snapshot.
+        transaction.execute("DELETE FROM rdv_registry_approval_keys", [])?;
         let incarnation = uuid::Uuid::new_v4().to_string();
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
         // The identity is fresh, including its machine id: the document's id

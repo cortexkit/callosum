@@ -1942,6 +1942,7 @@ impl RendezvousRuntime {
                     Some(&row.platform),
                     Some(&row.name),
                     binding.as_deref(),
+                    Some(&row.ed25519_pubkey_hex),
                 )?;
             if let Some(reconciliation) = reconciliation {
                 runtime.apply_supersession_reconciliation(reconciliation);
@@ -2345,6 +2346,10 @@ impl RendezvousRuntime {
             .iter()
             .map(|(pubkey, row)| (*pubkey, row.name.clone()))
             .collect::<Vec<_>>();
+        let ed25519_keys = parsed
+            .iter()
+            .map(|(pubkey, row)| (*pubkey, row.ed25519_pubkey_hex.clone()))
+            .collect::<Vec<_>>();
         let mut registry_rows = parsed
             .iter()
             .filter(|(key, _)| *key != self.shared.keypair.public())
@@ -2361,6 +2366,7 @@ impl RendezvousRuntime {
                 }).collect::<Vec<_>>();
                 let platforms = platforms.iter().map(|(key, platform)| (*key, platform.as_str())).collect::<Vec<_>>();
                 let names = names.iter().map(|(key, name)| (*key, name.as_str())).collect::<Vec<_>>();
+                let ed25519_keys = ed25519_keys.iter().map(|(key, ed)| (*key, ed.as_str())).collect::<Vec<_>>();
                 match runtime
                     .shared
                     .store
@@ -2370,6 +2376,7 @@ impl RendezvousRuntime {
                         &platforms,
                         &names,
                         binding.as_deref(),
+                        &ed25519_keys,
                     ) {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {

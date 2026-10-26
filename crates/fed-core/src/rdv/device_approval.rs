@@ -304,12 +304,36 @@ impl ApprovalFingerprint {
     }
 
     pub fn code(&self) -> String {
-        let digest = Sha256::digest(self.build().as_bytes());
-        let number = u64::from_be_bytes(digest[..8].try_into().expect("eight digest bytes"))
-            % 1_000_000_000_000;
-        let digits = format!("{number:012}");
-        format!("{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
+        display_code(&self.build())
     }
+}
+
+/// Machine approval cards hash the domain-tagged public-key text, not the older
+/// machine key fingerprint (which hashes decoded key bytes).
+pub struct MachineApprovalFingerprint {
+    pub ed25519: Ed25519PublicKey,
+}
+
+impl MachineApprovalFingerprint {
+    pub fn build(&self) -> Transcript {
+        transcript(&["ck-device-fingerprint-v1", "machine", &self.ed25519.0 .0])
+    }
+
+    pub fn approval_fingerprint_hex(&self) -> String {
+        self.build().sha256_hex()
+    }
+
+    pub fn code(&self) -> String {
+        display_code(&self.build())
+    }
+}
+
+fn display_code(transcript: &Transcript) -> String {
+    let digest = Sha256::digest(transcript.as_bytes());
+    let number =
+        u64::from_be_bytes(digest[..8].try_into().expect("eight digest bytes")) % 1_000_000_000_000;
+    let digits = format!("{number:012}");
+    format!("{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
 }
 
 #[derive(Clone, Copy, Debug)]

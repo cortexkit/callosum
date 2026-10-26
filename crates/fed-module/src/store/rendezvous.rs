@@ -36,7 +36,11 @@ impl FedStore {
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             let peer_hex = peer.to_hex();
-            for table in ["rdv_candidates", "qr_account_devices"] {
+            for table in [
+                "rdv_candidates",
+                "qr_account_devices",
+                "rdv_registry_approval_keys",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
                     [&peer_hex],
@@ -106,6 +110,7 @@ impl FedStore {
             &[],
             &[],
             None,
+            &[],
         )
     }
 
@@ -125,6 +130,7 @@ impl FedStore {
             platforms,
             names,
             None,
+            &[],
         )
     }
 
@@ -143,6 +149,7 @@ impl FedStore {
         platforms: &[(PublicKey, &str)],
         names: &[(PublicKey, &str)],
         binding: Option<&str>,
+        ed25519_keys: &[(PublicKey, &str)],
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
         #[cfg(feature = "fault-hooks")]
         if self
@@ -176,6 +183,7 @@ impl FedStore {
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_write_transaction(self, |tx| {
             pairing::snapshot(tx, rows, names, binding)?;
+            tx.execute("DELETE FROM rdv_registry_approval_keys", [])?;
             purge_candidates_absent_from(tx, &present)?;
             tx.execute("UPDATE rdv_registry_platform SET registry_name = NULL", [])?;
             for (peer, platform) in platforms {
@@ -209,6 +217,13 @@ impl FedStore {
                         disposition,
                     });
                 }
+                if !rdv_is_tombstoned_conn(tx, &pubkey.to_hex())? {
+                    let ed25519 = ed25519_keys
+                        .iter()
+                        .find(|(key, _)| key == pubkey)
+                        .map(|(_, ed)| *ed);
+                    pairing::approval_key(tx, *pubkey, ed25519, binding)?;
+                }
             }
             Ok(reconciliations)
         })
@@ -239,6 +254,7 @@ impl FedStore {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -259,6 +275,7 @@ impl FedStore {
             platform,
             name,
             None,
+            None,
         )
     }
 
@@ -274,6 +291,7 @@ impl FedStore {
         platform: Option<&str>,
         name: Option<&str>,
         binding: Option<&str>,
+        ed25519_pubkey_hex: Option<&str>,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
         let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
             row;
@@ -298,7 +316,11 @@ impl FedStore {
             if let Some(name) = name {
                 tx.execute("UPDATE rdv_registry_platform SET registry_name = ?2 WHERE peer_pubkey_hex = ?1", rusqlite::params![peer.to_hex(), name])?;
             }
+            pairing::approval_key(tx, peer, None, binding)?;
             let Some(generation) = supersession_generation else {
+                if !rdv_is_tombstoned_conn(tx, &peer.to_hex())? {
+                    pairing::approval_key(tx, peer, ed25519_pubkey_hex, binding)?;
+                }
                 return Ok(None);
             };
             let Some(enrollment_id) = enrollment_id else {
@@ -315,6 +337,9 @@ impl FedStore {
                 authoritative_server_seq,
                 reenrolled_after_tombstone,
             )?;
+            if !rdv_is_tombstoned_conn(tx, &peer.to_hex())? {
+                pairing::approval_key(tx, peer, ed25519_pubkey_hex, binding)?;
+            }
             Ok(Some(RdvSupersessionReconciliation {
                 pubkey: peer,
                 disposition,
@@ -1096,6 +1121,10 @@ impl FedStore {
         self.fault_hooks
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
+        tx.execute(
+            "DELETE FROM rdv_registry_approval_keys WHERE peer_pubkey_hex = ?1",
+            [&record.x25519_pubkey_hex],
+        )?;
         Ok((TombstoneAppend::Stored, true))
     }
 
@@ -2293,6 +2322,7 @@ fn purge_candidates_absent_from(
 ) -> rusqlite::Result<()> {
     if present.is_empty() {
         conn.execute("DELETE FROM rdv_candidates", [])?;
+        conn.execute("DELETE FROM rdv_registry_approval_keys", [])?;
         conn.execute("DELETE FROM rdv_registry_platform WHERE peer_pubkey_hex NOT IN (SELECT peer_pubkey_hex FROM roster)", [])?;
         return Ok(());
     }
@@ -2305,6 +2335,12 @@ fn purge_candidates_absent_from(
         .map(|pubkey| rusqlite::types::Value::Text(pubkey.to_hex()))
         .collect::<Vec<_>>();
     conn.execute(&sql, rusqlite::params_from_iter(&values))?;
+    conn.execute(
+        &format!(
+            "DELETE FROM rdv_registry_approval_keys WHERE peer_pubkey_hex NOT IN ({placeholders})"
+        ),
+        rusqlite::params_from_iter(&values),
+    )?;
     conn.execute(&format!("DELETE FROM rdv_registry_platform WHERE peer_pubkey_hex NOT IN ({placeholders}) AND peer_pubkey_hex NOT IN (SELECT peer_pubkey_hex FROM roster)"), rusqlite::params_from_iter(&values))?;
     Ok(())
 }

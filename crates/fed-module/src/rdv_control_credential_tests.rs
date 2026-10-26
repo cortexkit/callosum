@@ -80,6 +80,190 @@ impl crate::rdv_renew::RenewalClock for RealClock {
     }
 }
 
+fn approval_pending(device: &DeviceKeypair) -> crate::rdv_pending::PendingEnrollment {
+    use fed_core::rdv::approval_wire::{fingerprint_code, EnrollmentSuccess};
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-approval/responses.json"
+    ))
+    .unwrap();
+    let EnrollmentSuccess::Pending { mut enrollment, .. } =
+        serde_json::from_value(vectors["pending"].clone()).unwrap()
+    else {
+        panic!()
+    };
+    let x = device.public().to_hex();
+    let ed = device.require_cloud_signing_key().unwrap().public_key_hex();
+    enrollment.device_id = x.clone();
+    enrollment.ed25519_pubkey_hex = ed.clone();
+    enrollment.x25519_pubkey_hex = Some(x.clone());
+    enrollment.fingerprint = fingerprint_code("rendezvous", &x, &ed, Some(&x)).unwrap().0;
+    crate::rdv_pending::PendingEnrollment {
+        enrollment: *enrollment,
+        enrollment_token: "pending-secret".into(),
+        control_url: "https://rdv.example/".into(),
+        push_seal_pubkey_hex: x,
+    }
+}
+
+#[tokio::test]
+async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_install() {
+    use crate::rdv_pending;
+    use crate::rdv_renew::tests::{token, FakeHttp};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, shared, runtime) =
+        test_runtime_with_control("pending-approval", listener.local_addr().unwrap());
+    let key = AccountSigningKeyPair::from_seed("account-test", [18; 32]);
+    let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
+    write_token(
+        &config,
+        token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
+    );
+    let credential = load_credential(&config.device_token_path).unwrap();
+    std::fs::remove_file(&config.device_token_path).unwrap();
+    rdv_pending::save(
+        &config.device_token_path,
+        &approval_pending(&shared.keypair),
+    )
+    .unwrap();
+    assert!(rdv_pending::waiting_for_approval(&config.device_token_path, &shared.keypair).unwrap());
+    let other = DeviceKeypair::generate().unwrap();
+    let mut old_credential = credential.clone();
+    old_credential.device_token = token(&other, real_now_ms() + 60 * 86_400_000);
+    write_credential(&config.device_token_path, &old_credential).unwrap();
+    let http = Arc::new(FakeHttp::new());
+    let renewal = Arc::new(Renewal::new(
+        config.device_token_path.clone(),
+        &config.control_url,
+        Arc::clone(&shared.keypair),
+        http.clone(),
+        Arc::new(RealClock),
+    ));
+    let (_relay, relay_requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, updates) = watch::channel(CandidateSet::empty());
+    let task = spawn_control_client_with_renewal(
+        Arc::clone(&shared),
+        runtime,
+        relay_requests,
+        updates,
+        renewal,
+    )
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while shared.health.snapshot()["rendezvous"] != "waiting_for_approval" {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("pending enrollment must have waiting health, not a credential error");
+    assert!(
+        listener.accept().now_or_never().is_none(),
+        "pending computer must never dial control"
+    );
+    assert_eq!(
+        http.count(),
+        0,
+        "pending enrollment must not attempt device-token renewal"
+    );
+    assert_eq!(shared.health.status(), (false, false));
+    assert_eq!(
+        load_credential(&config.device_token_path)
+            .unwrap()
+            .device_token,
+        old_credential.device_token,
+        "waiting must leave an old credential untouched"
+    );
+    write_credential(&config.device_token_path, &credential).unwrap();
+    rdv_pending::delete(&config.device_token_path).unwrap();
+    let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("credential installation must resume ordinary control dialing")
+        .unwrap();
+    drop(stream);
+    shared.shutdown.cancel();
+    task.abort();
+    let _ = task.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stale_pending_companion_key_is_ignored_for_active_credential() {
+    use crate::rdv_pending;
+    use crate::rdv_renew::tests::{token, FakeHttp};
+    use fed_core::rdv::approval_wire::fingerprint_code;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, shared, runtime) =
+        test_runtime_with_control("stale-pending-approval", listener.local_addr().unwrap());
+    let key = AccountSigningKeyPair::from_seed("account-test", [19; 32]);
+    let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
+    write_token(
+        &config,
+        token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
+    );
+    let active = load_credential(&config.device_token_path).unwrap();
+    let mut pending = approval_pending(&shared.keypair);
+    let other = DeviceKeypair::generate().unwrap();
+    pending.enrollment.ed25519_pubkey_hex =
+        other.require_cloud_signing_key().unwrap().public_key_hex();
+    pending.enrollment.fingerprint = fingerprint_code(
+        "rendezvous",
+        &pending.enrollment.device_id,
+        &pending.enrollment.ed25519_pubkey_hex,
+        pending.enrollment.x25519_pubkey_hex.as_deref(),
+    )
+    .unwrap()
+    .0;
+    rdv_pending::save(&config.device_token_path, &pending).unwrap();
+    let mark = install_test_logger();
+    for _ in 0..2 {
+        assert!(
+            !rdv_pending::waiting_for_approval(&config.device_token_path, &shared.keypair).unwrap(),
+            "a stale companion-key sidecar must not disable this active computer"
+        );
+    }
+    let http = Arc::new(FakeHttp::new());
+    let renewal = Arc::new(Renewal::new(
+        config.device_token_path.clone(),
+        &config.control_url,
+        Arc::clone(&shared.keypair),
+        http.clone(),
+        Arc::new(RealClock),
+    ));
+    let (_relay, requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, updates) = watch::channel(CandidateSet::empty());
+    let task =
+        spawn_control_client_with_renewal(Arc::clone(&shared), runtime, requests, updates, renewal)
+            .unwrap();
+    let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("a stale sidecar must leave ordinary active-credential control usable")
+        .unwrap();
+    drop(stream);
+    shared.shutdown.cancel();
+    task.abort();
+    let _ = task.await;
+    let warnings = test_records_since(mark)
+        .into_iter()
+        .filter(|r| {
+            r.target == "rdv-enrollment"
+                && r.level == tracing::Level::WARN
+                && r.message.contains(&shared.keypair.public().to_hex())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "the same mismatched sidecar must warn once"
+    );
+    assert!(warnings[0].message.contains("keys do not match"));
+    assert_eq!(
+        load_credential(&config.device_token_path)
+            .unwrap()
+            .device_token,
+        active.device_token
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn credential_expired_recovery_waits_reconnect_backoff_before_redialing() {
     use crate::rdv_renew::tests::{reply, token, FakeHttp};

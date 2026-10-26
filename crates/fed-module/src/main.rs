@@ -612,7 +612,17 @@ async fn run_module() -> Result<Stop, String> {
         keypair.public(),
         is_computer,
     );
-    health.set_rendezvous(if profile.rendezvous.is_some() {
+    let waiting_for_approval = profile
+        .rendezvous
+        .as_ref()
+        .map(|config| {
+            fed_module::rdv_pending::waiting_for_approval(&config.device_token_path, &keypair)
+        })
+        .transpose()?
+        .unwrap_or(false);
+    health.set_rendezvous(if waiting_for_approval {
+        RendezvousHealth::WaitingForApproval
+    } else if profile.rendezvous.is_some() {
         RendezvousHealth::Unreachable
     } else {
         RendezvousHealth::Disabled
@@ -634,6 +644,7 @@ async fn run_module() -> Result<Stop, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = push_device_reader;
     let startup_tombstones = match profile.rendezvous.as_ref() {
+        Some(_) if waiting_for_approval => Vec::new(),
         Some(config) => load_credential(&config.device_token_path)?.tombstones,
         None => Vec::new(),
     };
