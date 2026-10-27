@@ -2169,47 +2169,54 @@ fn queue_pending_candidates(
     Ok(())
 }
 
-/// Whether the mirror of this device reflects the last advertisement sent.
+/// Candidates for a `connect_accept`: the lan/public intersection of the mirror
+/// and the last advertisement, plus the relay marker from the mirror.
 ///
 /// The service replaces the row with each `candidate_update`, so between the
 /// send and its echoed registry delta the mirror still holds the previous
-/// set. An accept built there can carry an address the service just dropped
-/// (at startup, the public candidate withdrawn before the WAN mapping
-/// refreshes), which the service refuses as a non-subset. Comparing only the
-/// lan/public socket addresses keeps the relay marker the service mints out
-/// of the comparison. No advertisement sent yet means nothing is in flight,
-/// so the mirror is the best row available.
-fn self_advertisement_synchronized(state: &SessionState) -> bool {
+/// set. An accept built from the mirror alone can carry an address the
+/// service just dropped (at startup, the public candidate withdrawn before
+/// the WAN mapping refreshes), which the service refuses as a non-subset
+/// (rdv-wire 6.3: candidates must be byte-equal entries of the current row
+/// at accept time). The intersection is a subset of whichever row the service
+/// holds at that instant: the old mirror, or the newly advertised set plus
+/// the relay the service mints. String comparison keeps the subset
+/// byte-equal; a reformatted but equivalent address simply drops out rather
+/// than blocking. No advertisement sent yet means nothing is in flight, so
+/// the mirror is used as now. An empty lan/public intersection still carries
+/// the mirror's relay marker, which is itself a subset; with no relay either
+/// the accept is empty, which parses (an empty candidate list is a valid
+/// `connect_accept`) and is also a subset.
+fn accept_candidates(state: &SessionState) -> Vec<Candidate> {
     let Some(sent) = state.last_advertised.as_ref() else {
-        return true;
+        return state.local_candidates.clone();
     };
-    let mut mirror_lan = state
-        .local_candidates
-        .iter()
-        .filter(|candidate| candidate.kind == CandidateKind::Lan)
-        .filter_map(|candidate| candidate.addr.clone())
-        .collect::<Vec<_>>();
-    mirror_lan.sort_unstable();
-    let mut mirror_public = state
-        .local_candidates
-        .iter()
-        .filter(|candidate| candidate.kind == CandidateKind::Public)
-        .filter_map(|candidate| candidate.addr.clone())
-        .collect::<Vec<_>>();
-    mirror_public.sort_unstable();
-    let mut sent_lan = sent
+    let sent_lan = sent
         .lan_candidates
         .iter()
-        .map(|candidate| candidate.addr.clone())
-        .collect::<Vec<_>>();
-    sent_lan.sort_unstable();
-    let mut sent_public = sent
+        .map(|candidate| candidate.addr.as_str())
+        .collect::<HashSet<_>>();
+    let sent_public = sent
         .public_candidates
         .iter()
-        .map(|candidate| candidate.addr.clone())
-        .collect::<Vec<_>>();
-    sent_public.sort_unstable();
-    mirror_lan == sent_lan && mirror_public == sent_public
+        .map(|candidate| candidate.addr.as_str())
+        .collect::<HashSet<_>>();
+    state
+        .local_candidates
+        .iter()
+        .filter(|candidate| match candidate.kind {
+            CandidateKind::Relay => true,
+            CandidateKind::Lan => candidate
+                .addr
+                .as_deref()
+                .is_some_and(|addr| sent_lan.contains(addr)),
+            CandidateKind::Public => candidate
+                .addr
+                .as_deref()
+                .is_some_and(|addr| sent_public.contains(addr)),
+        })
+        .cloned()
+        .collect()
 }
 
 async fn flush_pending_candidates<W>(
@@ -2225,20 +2232,6 @@ where
     let Some(pending) = state.pending_candidates.get(&peer) else {
         return Ok(());
     };
-    // An accept must stay inside the row the service currently holds. While
-    // the mirror still differs from the last advertisement, the service has
-    // already moved to the advertised set, so an accept from the mirror
-    // would carry a withdrawn address and be refused. Keep the offer queued
-    // until the echoed self row catches up; the retry tick and the self-row
-    // update below both flush it then. An empty mirror is always a subset,
-    // so it is sent at once. Accepts for already-answered requests (no
-    // offer nonce) only hand off peer candidates and are never gated here.
-    if pending.offer_nonce.is_some()
-        && !state.local_candidates.is_empty()
-        && !self_advertisement_synchronized(state)
-    {
-        return Ok(());
-    }
     // Poll the real bounded channel once. Dropping a pending Tokio send is
     // cancellation-safe, and the retained set is retried after authority checks.
     if runtime
@@ -2253,24 +2246,17 @@ where
         .remove(&peer)
         .expect("handoff still pending");
     if let Some(offer_nonce) = pending.offer_nonce {
-        // The acceptance candidates come from `state.local_candidates`, which is
-        // populated ONLY by our own row in the registry snapshot (see the
-        // assignment in `apply_registry_row`). It is empty until that row
-        // arrives, so an accept sent before it would advertise nothing and
-        // the peer would have no address to dial.
-        //
-        // That cannot happen today, for three reasons: the sequence cursor
-        // refuses to process any frame before the snapshot, the rendezvous
-        // service places the snapshot in the session's first sequence slot,
-        // and the snapshot carries every live device including this one.
-        // NONE OF THE THREE WAS BUILT FOR THIS PATH — they exist for sequence
-        // integrity, replay correctness, and registry completeness — and the
-        // last two are service behaviour rather than anything this crate
-        // controls. The correctness here is a by-product.
+        // The acceptance candidates are the lan/public intersection of the
+        // mirror (`state.local_candidates`, populated ONLY by our own row in
+        // `apply_registry_row`) and the last advertisement, plus the relay
+        // marker from the mirror. Either row the service may hold at this
+        // instant contains the intersection, so the accept is always a
+        // subset of it. An empty mirror still sends at once: empty is a
+        // subset, and the peer simply has nothing to dial yet.
         let accept = ClientMessage::ConnectAccept(ConnectAccept {
             seq: state.next_seq()?,
             offer_nonce,
-            candidates: state.local_candidates.clone(),
+            candidates: accept_candidates(state),
         });
         send_client_message(ws, &accept).await?;
     } else {
@@ -2698,10 +2684,6 @@ where
         );
         state.local_candidates = row.candidates;
         state.saw_self_row = true;
-        // A deferred offer may now match the cloud row. Flush at once instead
-        // of waiting for the one-second retry tick; the flush re-checks
-        // authority and stays queued while the mirror is still behind.
-        retry_pending_candidates(ws, shared, runtime, state).await?;
         return Ok(());
     }
     // Name the peer, not only its fingerprint. The fingerprint is a hash of the
@@ -7984,13 +7966,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_accept_waits_for_the_advertised_row_echo() {
+    async fn connect_accept_carries_only_the_advertised_subset() {
         // Startup withdrawal shape: the first advertisement drops the public
         // candidate before the WAN mapping refresh brings it back. The mirror
         // still holds the old set (lan, public, relay) while the service has
         // already moved to the advertised set (lan only). An accept built from
-        // the stale mirror would carry the withdrawn public address, which the
-        // service refuses because accepts must stay inside its current row.
+        // the stale mirror alone would carry the withdrawn public address,
+        // which the service refuses because accepts must stay inside its
+        // current row (rdv-wire 6.3). The accept is answered at once from the
+        // intersection, so it excludes the withdrawn address either way.
         let peer = DeviceKeypair::generate().unwrap().public();
         let (root, shared, runtime) =
             test_runtime_with_peer("accept-stale-mirror", Some((peer, true)));
@@ -8021,28 +8005,17 @@ mod tests {
             ),
         )
         .await;
-        // The mirror is behind the advertisement, so no accept may go out yet.
-        // The offer stays queued for the echoed row instead.
-        assert!(
-            sink.sent.is_empty(),
-            "accept must wait while the mirror still holds the withdrawn public candidate"
-        );
-        assert!(
-            state.pending_candidates.contains_key(&peer),
-            "the offer must stay queued until the self row echoes the advertisement"
-        );
-        assert_eq!(runtime.live_candidate_application_count(), 0);
-        // The service echoes the advertised set: lan plus its relay marker,
-        // without the withdrawn public candidate. The queued offer flushes now.
-        let new_self = vec![
-            registry_candidate(CandidateKind::Lan, Some("192.168.1.70:7841"), 8),
-            registry_candidate(CandidateKind::Relay, None, 8),
-        ];
-        deliver_self_delta(&runtime, &shared, &mut state, &mut sink, new_self.clone()).await;
+        // Answered at once, without waiting for the echoed row.
         let accept = sent_connect_accept(&sink);
+        let mut expected_lan = registry_candidate(CandidateKind::Lan, Some("192.168.1.70:7841"), 7);
+        expected_lan.provenance = CandidateProvenance::SelfReported;
+        let expected = vec![
+            expected_lan,
+            registry_candidate(CandidateKind::Relay, None, 7),
+        ];
         assert_eq!(
-            accept.candidates, new_self,
-            "the accept must carry the echoed row, without the withdrawn public candidate"
+            accept.candidates, expected,
+            "the accept must intersect the mirror with the advertisement, without the withdrawn public candidate"
         );
         assert!(
             !accept
@@ -8050,6 +8023,55 @@ mod tests {
                 .iter()
                 .any(|candidate| candidate.addr.as_deref() == Some("203.0.113.70:7841")),
             "the withdrawn public candidate must not reach the accept"
+        );
+        assert!(state.pending_candidates.is_empty());
+        assert_eq!(runtime.live_candidate_application_count(), 1);
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn connect_accept_does_not_wait_when_mirror_format_differs() {
+        // The service may echo an address in a different but equivalent
+        // spelling. String comparison then finds no lan/public overlap, so the
+        // accept carries the mirror's relay marker only — still a subset, and
+        // still sent at once with nothing waiting for a match that never comes.
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("accept-reformatted-mirror", Some((peer, true)));
+        let relay = registry_candidate(CandidateKind::Relay, None, 8);
+        let mirror = vec![
+            registry_candidate(CandidateKind::Lan, Some("[fd00:0:0:0:0:0:0:1]:7841"), 8),
+            relay.clone(),
+        ];
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        deliver_self_delta(&runtime, &shared, &mut state, &mut sink, mirror).await;
+        let advertised = lan_candidate_set("[fd00::1]:7841");
+        send_candidate_update(&mut sink, &mut state, &advertised)
+            .await
+            .unwrap();
+        sink.sent.clear();
+        deliver_payload(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            connect_offer(
+                peer,
+                vec![registry_candidate(
+                    CandidateKind::Public,
+                    Some("203.0.113.9:7841"),
+                    3,
+                )],
+            ),
+        )
+        .await;
+        let accept = sent_connect_accept(&sink);
+        assert_eq!(
+            accept.candidates,
+            vec![relay],
+            "a reformatted lan address must drop out rather than block the accept"
         );
         assert!(state.pending_candidates.is_empty());
         assert_eq!(runtime.live_candidate_application_count(), 1);
