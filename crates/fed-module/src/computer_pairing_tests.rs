@@ -171,6 +171,9 @@ struct Case {
     notices: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ErrorBody>,
+    /// A watch's events, in order, ending at its terminal state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<Vec<Value>>,
 }
 
 async fn run(
@@ -199,6 +202,7 @@ async fn run(
         reply,
         notices: None,
         error,
+        events: None,
     }
 }
 
@@ -265,7 +269,325 @@ async fn run_devices_watch(
         reply: None,
         notices,
         error,
+        events: None,
     }
+}
+
+fn outcome_case(
+    id: &'static str,
+    caller: &Principal,
+    request: Value,
+    outcome: HandlerOutcome,
+) -> Case {
+    let (reply, error) = match outcome {
+        HandlerOutcome::Response(bytes) => {
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&reply).unwrap(),
+                bytes,
+                "{id}: a reply body is the compact serialization of its JSON"
+            );
+            (Some(reply), None)
+        }
+        HandlerOutcome::Error { code, message } => (None, Some(ErrorBody { code, message })),
+        other => panic!("{id}: unexpected outcome {other:?}"),
+    };
+    Case {
+        id,
+        caller: caller_label(caller),
+        request,
+        reply,
+        notices: None,
+        error,
+        events: None,
+    }
+}
+
+/// The clock the ceremony samples are generated at: far enough ahead that
+/// the real clock never expires a sample window while the test runs.
+const SAMPLE_NOW_MS: u64 = 4_000_000_000_000;
+
+/// A hub on `f`'s store, configured with its key and a machine id, that
+/// never dials, so the samples see only what the test publishes.
+fn ceremony_hub(f: &Fixture) -> Arc<CpairHub> {
+    std::fs::write(
+        f.dir.join("profile.json"),
+        serde_json::to_vec_pretty(&json!({
+            "device_key_path": f.dir.join("key.json"),
+            "peers": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    f.store
+        .record_machine_id(&subc_protocol::MachineId::from_bytes([0xcc; 16]))
+        .unwrap();
+    let hub = CpairHub::new(Arc::clone(&f.store));
+    hub.test_hooks
+        .no_dial
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *hub.test_hooks.now_ms.lock().unwrap() = Some(SAMPLE_NOW_MS);
+    hub.configure(crate::cpair_runtime::CpairConfig {
+        keypair: Arc::clone(&f.local),
+        relay_control: None,
+        profile: None,
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    });
+    hub
+}
+
+fn open_request(peer: PublicKey) -> Value {
+    json!({"method": PAIRING_COMPUTER_OPEN_OPERATION, "params": {"fingerprint": peer.fingerprint()}})
+}
+
+fn watch_request(id: i64) -> Value {
+    json!({"method": PAIRING_COMPUTER_WATCH_OPERATION, "params": {"window_id": id}})
+}
+
+fn confirm_request(id: i64, matched: bool) -> Value {
+    json!({"method": PAIRING_COMPUTER_CONFIRM_OPERATION, "params": {"window_id": id, "match": matched}})
+}
+
+fn cancel_request(id: i64) -> Value {
+    json!({"method": PAIRING_CANCEL_OPERATION, "params": {"window_id": id}})
+}
+
+async fn confirm_outcome(
+    hub: &Arc<CpairHub>,
+    caller: &Principal,
+    request: &Value,
+) -> HandlerOutcome {
+    confirm(
+        Some(hub),
+        Some(caller),
+        request,
+        |_| async { Ok(()) },
+        std::future::pending(),
+    )
+    .await
+}
+
+/// A watch that has started: its events arrive on `events`.
+struct Watching {
+    events: tokio::sync::mpsc::Receiver<Value>,
+    done: tokio::task::JoinHandle<HandlerOutcome>,
+}
+
+fn start_watch(hub: &Arc<CpairHub>, caller: Principal, request: Value) -> Watching {
+    let (sender, events) = tokio::sync::mpsc::channel(32);
+    let hub = Arc::clone(hub);
+    let done = tokio::spawn(async move {
+        watch(Some(&hub), Some(&caller), &request, |bytes| {
+            let sender = sender.clone();
+            async move {
+                sender
+                    .send(serde_json::from_slice(&bytes).unwrap())
+                    .await
+                    .is_ok()
+            }
+        })
+        .await
+    });
+    Watching { events, done }
+}
+
+impl Watching {
+    async fn next(&mut self) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn finish(mut self, mut seen: Vec<Value>) -> Vec<Value> {
+        let outcome = self.done.await.unwrap();
+        assert!(matches!(outcome, HandlerOutcome::Streamed), "{outcome:?}");
+        while let Ok(event) = self.events.try_recv() {
+            seen.push(event);
+        }
+        seen
+    }
+}
+
+fn watch_case(id: &'static str, request: Value, events: Vec<Value>) -> Case {
+    Case {
+        id,
+        caller: "direct",
+        request,
+        reply: None,
+        notices: None,
+        error: None,
+        events: Some(events),
+    }
+}
+
+/// Every ending a watcher can see, by how the store records it.
+const TERMINAL_SAMPLES: &[(&str, &str, &str)] = &[
+    ("watch_paired_typed", "granted", "typed"),
+    ("watch_declined_here", "declined", "here"),
+    ("watch_declined_peer", "declined", "peer"),
+    ("watch_expired_here", "expired", "here"),
+    ("watch_expired_peer", "expired", "peer"),
+    ("watch_failed_commit_mismatch", "failed", "commit_mismatch"),
+    ("watch_failed_protocol", "failed", "protocol"),
+    ("watch_failed_device_changed", "failed", "device_changed"),
+    ("watch_failed_confirm_failed", "failed", "confirm_failed"),
+    ("watch_failed_peer_failed", "failed", "peer_failed"),
+    ("watch_failed_interrupted", "failed", "interrupted"),
+];
+
+/// The computer pairing ceremony operations, appended after the first
+/// slice's cases: open, watch (every state), confirm and cancel.
+async fn ceremony_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    let f = Fixture::new();
+    let pairing = synced_registry(&f);
+    let hub = ceremony_hub(&f);
+
+    for (id, caller, request) in [
+        (
+            "computer_open_not_direct",
+            module_caller(),
+            open_request(available()),
+        ),
+        ("computer_open_success", direct(), open_request(available())),
+        (
+            "computer_open_not_available",
+            direct(),
+            open_request(paired()),
+        ),
+    ] {
+        let outcome = open(Some(&pairing), Some(&hub), Some(&caller), &request).await;
+        cases.push(outcome_case(id, &caller, request, outcome));
+    }
+    // A fresh store's first computer window: ids start above 2^32.
+    let window: i64 = 4_294_967_297;
+    assert_eq!(cases[1].reply.as_ref().unwrap()["window_id"], window);
+
+    let refused = watch(
+        Some(&hub),
+        Some(&module_caller()),
+        &watch_request(window),
+        |_| async { true },
+    )
+    .await;
+    cases.push(outcome_case(
+        "computer_watch_not_direct",
+        &module_caller(),
+        watch_request(window),
+        refused,
+    ));
+
+    // A live window, through every state a session publishes.
+    let mut live = start_watch(&hub, direct(), watch_request(window));
+    let mut seen = vec![live.next().await];
+    hub.test_publish(window, WatchState::Connecting);
+    seen.push(live.next().await);
+    let refused = confirm_outcome(&hub, &direct(), &confirm_request(window, true)).await;
+    cases.push(outcome_case(
+        "computer_confirm_not_pending",
+        &direct(),
+        confirm_request(window, true),
+        refused,
+    ));
+    let code = WatchState::Code {
+        code: "082 917".into(),
+        confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+    };
+    hub.test_publish(window, code);
+    seen.push(live.next().await);
+    let refused = confirm_outcome(&hub, &module_caller(), &confirm_request(window, true)).await;
+    cases.push(outcome_case(
+        "computer_confirm_not_direct",
+        &module_caller(),
+        confirm_request(window, true),
+        refused,
+    ));
+    let answer = hub.test_offer_answer(window);
+    let confirmed = confirm_outcome(&hub, &direct(), &confirm_request(window, true)).await;
+    cases.push(outcome_case(
+        "computer_confirm_success",
+        &direct(),
+        confirm_request(window, true),
+        confirmed,
+    ));
+    assert_eq!(
+        answer.await.unwrap(),
+        OperatorAnswer::Match {
+            confirmed_with: "prompt"
+        }
+    );
+    let again = confirm_outcome(&hub, &direct(), &confirm_request(window, true)).await;
+    cases.push(outcome_case(
+        "computer_confirm_already_answered",
+        &direct(),
+        confirm_request(window, true),
+        again,
+    ));
+    hub.test_publish(
+        window,
+        WatchState::PeerConfirmed {
+            code: "082 917".into(),
+            confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+        },
+    );
+    seen.push(live.next().await);
+    let conn = rusqlite::Connection::open(&f.path).unwrap();
+    conn.execute(
+        "UPDATE cpair_windows SET state = 'granted', end_detail = 'prompt' WHERE id = ?1",
+        [window],
+    )
+    .unwrap();
+    hub.test_publish_end(window);
+    let seen = live.finish(seen).await;
+    cases.push(watch_case(
+        "watch_live_to_paired",
+        watch_request(window),
+        seen,
+    ));
+
+    // Each other ending, as a watcher sees a window that has ended.
+    for (id, state, detail) in TERMINAL_SAMPLES {
+        conn.execute(
+            "UPDATE cpair_windows SET state = ?2, end_detail = ?3 WHERE id = ?1",
+            rusqlite::params![window, state, detail],
+        )
+        .unwrap();
+        let watching = start_watch(&hub, direct(), watch_request(window));
+        let events = watching.finish(Vec::new()).await;
+        cases.push(watch_case(id, watch_request(window), events));
+    }
+
+    // Cancel: a computer window, a QR window, and an id that names neither.
+    let reopened = hub.open(available()).unwrap();
+    let qr = f.open();
+    for (id, caller, request) in [
+        (
+            "cancel_not_direct",
+            module_caller(),
+            cancel_request(reopened.id),
+        ),
+        (
+            "cancel_computer_window",
+            direct(),
+            cancel_request(reopened.id),
+        ),
+        ("cancel_qr_window", direct(), cancel_request(qr)),
+        ("cancel_unknown_window", direct(), cancel_request(999)),
+    ] {
+        let outcome = cancel(Some(&hub), Some(&caller), &request).await;
+        cases.push(outcome_case(id, &caller, request, outcome));
+    }
+    assert_eq!(
+        f.store
+            .cpair_window(reopened.id, now_ms())
+            .unwrap()
+            .unwrap()
+            .state,
+        crate::store::CpairState::Expired
+    );
+    assert_eq!(f.row(qr).state, "expired");
+    cases
 }
 
 async fn generated_cases() -> String {
@@ -410,6 +732,8 @@ async fn generated_cases() -> String {
         .await,
     );
 
+    cases.extend(ceremony_cases().await);
+
     #[derive(Serialize)]
     struct Document {
         version: &'static str,
@@ -453,7 +777,29 @@ async fn vectors_match_production() {
         "regenerate with {UPDATE_ENV}=1 cargo test -p fed-module --lib computer_pairing::tests::vectors_match_production"
     );
     let document: Value = serde_json::from_str(&committed).unwrap();
-    assert_eq!(document["cases"].as_array().unwrap().len(), 10);
+    let cases = document["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4);
+    // Published cases never change: the ten published through
+    // computer-pairing-ops-v1.1 come first, in their published order.
+    let first: Vec<&str> = cases[..10]
+        .iter()
+        .map(|case| case["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        first,
+        [
+            "candidates_synced",
+            "candidates_not_direct",
+            "candidates_waiting",
+            "unpair_not_direct",
+            "unpair_success",
+            "unpair_unknown_fingerprint",
+            "unpair_partly_done",
+            "devices_watch_first_notice",
+            "devices_watch_not_direct",
+            "devices_watch_bad_params"
+        ]
+    );
 }
 
 #[test]
@@ -583,4 +929,56 @@ async fn unpair_retires_a_roster_only_peer_and_refuses_malformed_fingerprints() 
         assert_eq!(refused.error.unwrap().code, "fed_bad_request");
     }
     assert!(f.store.roster_entry(paired()).unwrap().is_some());
+}
+
+/// Each ceremony operation refuses every caller but the daemon's direct
+/// principal, before reading anything.
+#[tokio::test]
+async fn ceremony_operations_refuse_non_direct_callers() {
+    let f = Fixture::new();
+    let pairing = synced_registry(&f);
+    let hub = ceremony_hub(&f);
+    for caller in [Some(module_caller()), Some(Principal::Unverified), None] {
+        let outcomes = [
+            open(
+                Some(&pairing),
+                Some(&hub),
+                caller.as_ref(),
+                &open_request(available()),
+            )
+            .await,
+            watch(Some(&hub), caller.as_ref(), &watch_request(1), |_| async {
+                true
+            })
+            .await,
+            confirm_outcome_for(&hub, caller.as_ref(), &confirm_request(1, true)).await,
+            cancel(Some(&hub), caller.as_ref(), &cancel_request(1)).await,
+        ];
+        for outcome in outcomes {
+            assert!(
+                matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized"),
+                "{caller:?}: {outcome:?}"
+            );
+        }
+    }
+    assert_eq!(
+        f.store.cpair_active(now_ms()).unwrap(),
+        None,
+        "nothing opened"
+    );
+}
+
+async fn confirm_outcome_for(
+    hub: &Arc<CpairHub>,
+    caller: Option<&Principal>,
+    request: &Value,
+) -> HandlerOutcome {
+    confirm(
+        Some(hub),
+        caller,
+        request,
+        |_| async { Ok(()) },
+        std::future::pending(),
+    )
+    .await
 }

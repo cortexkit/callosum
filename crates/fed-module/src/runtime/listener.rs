@@ -6,7 +6,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
     pins: &[PublicKey],
     probe_watch: &ProbeWatch,
     source_slot: &SourceSlot,
-    pairing: Option<(Arc<FedStore>, &crate::qr_pairing::TrialLimits, SocketAddr)>,
+    pairing: Option<ListenerPairing<'_>>,
 ) -> Result<Option<(PrefixedStream<S>, crate::qr_pairing::Accepted)>, ListenerHandshakeError> {
     // A connection that has not delivered its first record within
     // `LISTENER_PREFACE_TIMEOUT` is closed, releasing its half-open slots long
@@ -29,9 +29,23 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(ListenerHandshakeError::RateLimited);
     }
     let mut stream = PrefixedStream::new(preface, stream);
-    let session = if let Some((store, limits, source)) = pairing {
-        match crate::qr_pairing::accept(&mut stream, keypair, pins, store.clone(), source, limits)
-            .await
+    let session = if let Some(ListenerPairing {
+        store,
+        limits,
+        source,
+        cpair,
+    }) = pairing
+    {
+        match crate::qr_pairing::accept_with_computer_pairing(
+            &mut stream,
+            keypair,
+            pins,
+            store.clone(),
+            source,
+            limits,
+            cpair,
+        )
+        .await
         {
             Ok(session) => session,
             Err(crate::qr_pairing::AcceptError::Refused { counter }) => {
@@ -65,9 +79,21 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
         crate::qr_pairing::Accepted {
             noise,
             pending: None,
+            cpair: None,
         }
     };
     Ok(Some((stream, session)))
+}
+
+/// What the listener needs for the pairing trials that follow a failed
+/// ordinary handshake: QR pairing (fed-wire §3.6) and computer pairing
+/// (§3.8).
+pub(crate) struct ListenerPairing<'a> {
+    pub(crate) store: Arc<FedStore>,
+    pub(crate) limits: &'a crate::qr_pairing::TrialLimits,
+    pub(crate) source: SocketAddr,
+    /// The computer pairing hub and the instant the connection was accepted.
+    pub(crate) cpair: Option<(&'a crate::cpair_runtime::CpairHub, tokio::time::Instant)>,
 }
 
 pub(super) async fn accept_with_backoff<T, F, Fut>(
@@ -171,10 +197,12 @@ pub(super) async fn run_listener_with_pairing_limits(
         let router = Arc::clone(&router);
         let probe_watch = probe_watch.clone();
         let pairing_limits = pairing_limits.clone();
+        let accepted_at = tokio::time::Instant::now();
         tokio::spawn(async move {
             // The process-wide permit and `source_slot` are both released when
             // this task ends: routed, failed, timed out or closed.
             let _permit = permit;
+            let cpair = router.cpair();
             let mut all_pins = static_pins;
             for key in router.pinned_keys() {
                 if !all_pins.contains(&key) {
@@ -189,7 +217,12 @@ pub(super) async fn run_listener_with_pairing_limits(
                     &all_pins,
                     &probe_watch,
                     &source_slot,
-                    Some((router.inner.store.clone(), &pairing_limits, addr)),
+                    Some(ListenerPairing {
+                        store: router.inner.store.clone(),
+                        limits: &pairing_limits,
+                        source: addr,
+                        cpair: Some((&cpair, accepted_at)),
+                    }),
                 ),
             )
             .await;
@@ -198,7 +231,17 @@ pub(super) async fn run_listener_with_pairing_limits(
             // failures are conspicuous; malformed traffic remains debug-only.
             match result {
                 Ok(Ok(Some((stream, session)))) => {
-                    if let Some(pending) = session.pending {
+                    if let Some(accepted) = session.cpair {
+                        // Tracked by the hub, so shutdown drains it; the
+                        // session itself watches its window's cancellation.
+                        let hub = Arc::clone(&cpair);
+                        cpair.spawn_tracked(crate::cpair_runtime::run_accepted(
+                            hub,
+                            stream,
+                            session.noise,
+                            accepted,
+                        ));
+                    } else if let Some(pending) = session.pending {
                         let store = router.inner.store.clone();
                         tokio::spawn(crate::qr_pairing::quarantine(
                             stream,

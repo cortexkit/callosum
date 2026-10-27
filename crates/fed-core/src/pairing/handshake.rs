@@ -117,6 +117,30 @@ pub fn pairing_trial(
     pairing_trial_with(message1, local.private_bytes(), window_psk, builder(true))
 }
 
+/// A computer pairing message 1 (fed-wire §3.8): plain IK under the
+/// `subc-fed/1 computer-pair` prologue, from a fresh Noise state. The whole
+/// message is read, including its final payload tag and the small-order check
+/// on the initiator's static key; `None` means it failed either. Success is not
+/// permission to answer: the caller checks its window and takes a hold before
+/// calling `finish`, and no response bytes exist until then.
+pub fn computer_pairing_trial(
+    message1: &[u8],
+    local: &DeviceKeypair,
+) -> Result<Option<ResponderHandshake>, snow::Error> {
+    if message1.len() != crate::cpair::MESSAGE_1_LEN {
+        return Ok(None);
+    }
+    let state = Builder::new(
+        crate::cpair::CPAIR_PATTERN
+            .parse()
+            .expect("fixed Noise pattern"),
+    )
+    .prologue(crate::cpair::CPAIR_PROLOGUE)?
+    .local_private_key(local.private_bytes())?
+    .build_responder()?;
+    Ok(read_first(state, message1))
+}
+
 pub(super) fn trial_with<'a>(
     message1: &[u8],
     private: &'a [u8; 32],

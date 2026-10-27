@@ -195,6 +195,379 @@
         "code": "fed_bad_request",
         "message": "callosum.devices_watch requires empty object params"
       }
+    },
+    {
+      "id": "computer_open_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.pairing_computer_open",
+        "params": {
+          "fingerprint": "02d449a31fbb267c8f352e9968a79e3e"
+        }
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.pairing_computer_open requires a direct caller"
+      }
+    },
+    {
+      "id": "computer_open_success",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_open",
+        "params": {
+          "fingerprint": "02d449a31fbb267c8f352e9968a79e3e"
+        }
+      },
+      "reply": {
+        "expires_at_ms": 4000000300000,
+        "window_id": 4294967297
+      }
+    },
+    {
+      "id": "computer_open_not_available",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_open",
+        "params": {
+          "fingerprint": "9f72ea0cf49536e3c66c787f705186df"
+        }
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "that fingerprint isn't an available computer on this account"
+      }
+    },
+    {
+      "id": "computer_watch_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.pairing_computer_watch requires a direct caller"
+      }
+    },
+    {
+      "id": "computer_confirm_not_pending",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_confirm",
+        "params": {
+          "match": true,
+          "window_id": 4294967297
+        }
+      },
+      "error": {
+        "code": "fed_pairing_not_pending",
+        "message": "the computer pairing window isn't waiting for an answer"
+      }
+    },
+    {
+      "id": "computer_confirm_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.pairing_computer_confirm",
+        "params": {
+          "match": true,
+          "window_id": 4294967297
+        }
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.pairing_computer_confirm requires a direct caller"
+      }
+    },
+    {
+      "id": "computer_confirm_success",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_confirm",
+        "params": {
+          "match": true,
+          "window_id": 4294967297
+        }
+      },
+      "reply": {}
+    },
+    {
+      "id": "computer_confirm_already_answered",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_confirm",
+        "params": {
+          "match": true,
+          "window_id": 4294967297
+        }
+      },
+      "error": {
+        "code": "fed_pairing_not_pending",
+        "message": "the computer pairing window isn't waiting for an answer"
+      }
+    },
+    {
+      "id": "watch_live_to_paired",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "state": "waiting_for_device"
+        },
+        {
+          "state": "connecting"
+        },
+        {
+          "code": "082 917",
+          "confirm_by_ms": 4000000120000,
+          "state": "code"
+        },
+        {
+          "code": "082 917",
+          "confirm_by_ms": 4000000120000,
+          "state": "peer_confirmed"
+        },
+        {
+          "confirmed_with": "prompt",
+          "name": "Build box",
+          "state": "paired"
+        }
+      ]
+    },
+    {
+      "id": "watch_paired_typed",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "confirmed_with": "typed",
+          "name": "Build box",
+          "state": "paired"
+        }
+      ]
+    },
+    {
+      "id": "watch_declined_here",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "by": "here",
+          "state": "declined"
+        }
+      ]
+    },
+    {
+      "id": "watch_declined_peer",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "by": "peer",
+          "state": "declined"
+        }
+      ]
+    },
+    {
+      "id": "watch_expired_here",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "by": "here",
+          "state": "expired"
+        }
+      ]
+    },
+    {
+      "id": "watch_expired_peer",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "by": "peer",
+          "state": "expired"
+        }
+      ]
+    },
+    {
+      "id": "watch_failed_commit_mismatch",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "reason": "commit_mismatch",
+          "state": "failed"
+        }
+      ]
+    },
+    {
+      "id": "watch_failed_protocol",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "reason": "protocol",
+          "state": "failed"
+        }
+      ]
+    },
+    {
+      "id": "watch_failed_device_changed",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "reason": "device_changed",
+          "state": "failed"
+        }
+      ]
+    },
+    {
+      "id": "watch_failed_confirm_failed",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "reason": "confirm_failed",
+          "state": "failed"
+        }
+      ]
+    },
+    {
+      "id": "watch_failed_peer_failed",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "reason": "peer_failed",
+          "state": "failed"
+        }
+      ]
+    },
+    {
+      "id": "watch_failed_interrupted",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      },
+      "events": [
+        {
+          "reason": "interrupted",
+          "state": "failed"
+        }
+      ]
+    },
+    {
+      "id": "cancel_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.pairing_cancel",
+        "params": {
+          "window_id": 4294967298
+        }
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.pairing_cancel requires a direct caller"
+      }
+    },
+    {
+      "id": "cancel_computer_window",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_cancel",
+        "params": {
+          "window_id": 4294967298
+        }
+      },
+      "reply": {}
+    },
+    {
+      "id": "cancel_qr_window",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_cancel",
+        "params": {
+          "window_id": 1
+        }
+      },
+      "reply": {}
+    },
+    {
+      "id": "cancel_unknown_window",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_cancel",
+        "params": {
+          "window_id": 999
+        }
+      },
+      "error": {
+        "code": "fed_pairing_not_found",
+        "message": "no pairing window has that id"
+      }
     }
   ]
 }

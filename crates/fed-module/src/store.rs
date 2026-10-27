@@ -51,6 +51,10 @@ use subc_protocol::MachineId;
 mod pairing;
 pub use pairing::*;
 
+#[path = "store/cpair.rs"]
+mod cpair;
+pub use cpair::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow};
+
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 

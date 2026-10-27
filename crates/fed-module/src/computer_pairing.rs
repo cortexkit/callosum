@@ -7,14 +7,22 @@
 
 use crate::{
     cli::unpair::{unpair, UnpairError},
-    store::{rdv_cli_pairing_candidates, PairingCandidates},
-    PAIRING_CANDIDATES_READ_OPERATION, UNPAIR_OPERATION,
+    cpair_runtime::{
+        presence_unavailable_is_platform_absence, AnswerSlotError, CpairHub, CpairOpenError,
+        OperatorAnswer, WatchState,
+    },
+    store::{
+        rdv_cli_pairing_candidates, CpairOpenRefusal, PairingCandidateState, PairingCandidates,
+    },
+    PAIRING_CANCEL_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
+    PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
+    PAIRING_COMPUTER_WATCH_OPERATION, UNPAIR_OPERATION,
 };
 use fed_core::{identity::PublicKey, pairing::display_safe};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc};
-use subc_client_rs::HandlerOutcome;
+use std::{future::Future, path::PathBuf, sync::Arc};
+use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use subc_protocol::Principal;
 use tokio::sync::Mutex;
 
@@ -42,6 +50,14 @@ impl LocalPairing {
     /// unpair.
     pub fn profile_writes(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.profile_writes)
+    }
+
+    pub fn profile_path(&self) -> &std::path::Path {
+        &self.profile
+    }
+
+    pub fn store_path(&self) -> &std::path::Path {
+        &self.store
     }
 }
 
@@ -189,6 +205,354 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
                 "unpair stopped before it finished; read the devices and unpair again",
             )
         }
+    }
+}
+
+/// The direct-caller check every computer pairing operation makes first.
+/// Only the daemon-stamped route identity is authority.
+pub fn authorize(caller: Option<&Principal>, method: &str) -> Result<(), HandlerOutcome> {
+    if matches!(caller, Some(Principal::Direct)) {
+        Ok(())
+    } else {
+        Err(error(
+            "fed_not_authorized",
+            &format!("{method} requires a direct caller"),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowParams {
+    window_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmParams {
+    window_id: i64,
+    #[serde(rename = "match")]
+    matched: bool,
+}
+
+fn params<T: serde::de::DeserializeOwned>(value: &Value, usage: &str) -> Result<T, HandlerOutcome> {
+    serde_json::from_value(value["params"].clone()).map_err(|_| error("fed_bad_request", usage))
+}
+
+/// `callosum.pairing_computer_open {fingerprint}` → `{window_id,
+/// expires_at_ms}`. The fingerprint must name an `available` computer of
+/// the account (`callosum.pairing_candidates_read`) that the profile doesn't
+/// already name. Opening ends any older computer pairing window.
+pub async fn open(
+    pairing: Option<&Arc<LocalPairing>>,
+    hub: Option<&Arc<CpairHub>>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    if let Err(refusal) = authorize(caller, PAIRING_COMPUTER_OPEN_OPERATION) {
+        return refusal;
+    }
+    let Ok(params) = serde_json::from_value::<UnpairParams>(value["params"].clone()) else {
+        return error(
+            "fed_bad_request",
+            "callosum.pairing_computer_open requires params {\"fingerprint\": <32 lowercase hex>}",
+        );
+    };
+    if !is_fingerprint(&params.fingerprint) {
+        return error(
+            "fed_bad_request",
+            "fingerprint must be 32 lowercase hex characters",
+        );
+    }
+    let (Some(pairing), Some(hub)) = (pairing.cloned(), hub.cloned()) else {
+        return error("fed_not_ready", "computer pairing is not ready yet");
+    };
+    let fingerprint = params.fingerprint.clone();
+    let lookup = Arc::clone(&pairing);
+    let target = tokio::task::spawn_blocking(move || -> Result<Option<PublicKey>, String> {
+        let candidates = rdv_cli_pairing_candidates(&lookup.store, lookup.own)
+            .map_err(|error| error.to_string())?;
+        let Some(device) = candidates.devices.iter().find(|device| {
+            device.public_key.fingerprint() == fingerprint
+                && device.state == PairingCandidateState::Available
+        }) else {
+            return Ok(None);
+        };
+        let in_profile = crate::cli::computer_pair::profile_names_peer(
+            &lookup.profile,
+            &lookup.store,
+            device.public_key,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((!in_profile).then_some(device.public_key))
+    })
+    .await;
+    let target = match target {
+        Ok(Ok(Some(target))) => target,
+        Ok(Ok(None)) => return not_available(),
+        Ok(Err(failure)) => {
+            tracing::warn!(target: "callosum", "callosum.pairing_computer_open lookup failed: {failure}");
+            return error(
+                "fed_target_unavailable",
+                "could not read pairing candidates",
+            );
+        }
+        Err(_) => {
+            return error(
+                "fed_target_unavailable",
+                "could not read pairing candidates",
+            )
+        }
+    };
+    match tokio::task::spawn_blocking(move || hub.open(target)).await {
+        Ok(Ok(window)) => response(json!({
+            "window_id": window.id,
+            "expires_at_ms": window.expires_at_ms,
+        })),
+        Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::OwnKey))) => {
+            error("fed_bad_request", "a computer cannot pair with itself")
+        }
+        Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotEnrolled))) => error(
+            "fed_bad_request",
+            "computer pairing needs the account's signed device list; enroll and let the daemon sync",
+        ),
+        Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotAvailable))) => not_available(),
+        Ok(Err(CpairOpenError::NotReady)) => {
+            error("fed_not_ready", "computer pairing is not ready yet")
+        }
+        Ok(Err(CpairOpenError::NoMachineId)) => error(
+            "fed_not_ready",
+            "this computer has no machine id yet; restart the daemon and try again",
+        ),
+        Ok(Err(CpairOpenError::Store(failure))) => {
+            tracing::warn!(target: "callosum", "callosum.pairing_computer_open failed: {failure}");
+            error("fed_target_unavailable", "could not open a computer pairing window")
+        }
+        Err(_) => error("fed_target_unavailable", "could not open a computer pairing window"),
+    }
+}
+
+fn not_available() -> HandlerOutcome {
+    error(
+        "fed_bad_request",
+        "that fingerprint isn't an available computer on this account",
+    )
+}
+
+/// `callosum.pairing_computer_watch {window_id}`: the window's state now,
+/// then each change, ending after a terminal state.
+pub async fn watch<F, Fut>(
+    hub: Option<&Arc<CpairHub>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    mut emit: F,
+) -> HandlerOutcome
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if let Err(refusal) = authorize(caller, PAIRING_COMPUTER_WATCH_OPERATION) {
+        return refusal;
+    }
+    let params: WindowParams = match params(
+        value,
+        "callosum.pairing_computer_watch requires params {\"window_id\": <integer>}",
+    ) {
+        Ok(params) => params,
+        Err(refusal) => return refusal,
+    };
+    let Some(hub) = hub.cloned() else {
+        return error("fed_not_ready", "computer pairing is not ready yet");
+    };
+    let id = params.window_id;
+    let receiver = {
+        let hub = Arc::clone(&hub);
+        tokio::task::spawn_blocking(move || hub.watch(id)).await
+    };
+    let mut receiver = match receiver {
+        Ok(Ok(Some(receiver))) => receiver,
+        Ok(Ok(None)) => return error("fed_pairing_not_found", "computer pairing window not found"),
+        _ => {
+            return error(
+                "fed_target_unavailable",
+                "could not watch the computer pairing window",
+            )
+        }
+    };
+    let mut last: Option<WatchState> = None;
+    loop {
+        let state = receiver.borrow_and_update().clone();
+        if last.as_ref() != Some(&state) {
+            if !emit(state.to_bytes()).await {
+                return HandlerOutcome::Streamed;
+            }
+            if state.is_terminal() {
+                return HandlerOutcome::Streamed;
+            }
+            last = Some(state);
+        }
+        if receiver.changed().await.is_err() {
+            // The live window went away without a terminal state on this
+            // channel (it never does in practice): report what the store
+            // says once, and end.
+            let hub = Arc::clone(&hub);
+            if let Ok(Ok(Some(receiver))) = tokio::task::spawn_blocking(move || hub.watch(id)).await
+            {
+                let state = receiver.borrow().clone();
+                if last.as_ref() != Some(&state) {
+                    emit(state.to_bytes()).await;
+                }
+            }
+            return HandlerOutcome::Streamed;
+        }
+    }
+}
+
+/// `callosum.pairing_computer_confirm {window_id, match}` → `{}`. Valid only
+/// while the window shows its code. "They match" goes through the daemon's
+/// operator confirmation (kind `enrollment`) before it reaches the session;
+/// a refused, broken or timed-out confirmation fails the attempt.
+pub async fn confirm<F, Fut>(
+    hub: Option<&Arc<CpairHub>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    operator: F,
+    cancelled: impl Future<Output = ()>,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if let Err(refusal) = authorize(caller, PAIRING_COMPUTER_CONFIRM_OPERATION) {
+        return refusal;
+    }
+    let params: ConfirmParams = match params(
+        value,
+        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>}",
+    ) {
+        Ok(params) => params,
+        Err(refusal) => return refusal,
+    };
+    let Some(hub) = hub else {
+        return error("fed_not_ready", "computer pairing is not ready yet");
+    };
+    let slot = match hub.take_answer_slot(params.window_id) {
+        Ok(slot) => slot,
+        Err(AnswerSlotError::NotFound) => {
+            return error("fed_pairing_not_found", "computer pairing window not found")
+        }
+        Err(AnswerSlotError::NotPending) => {
+            return error(
+                "fed_pairing_not_pending",
+                "the computer pairing window isn't waiting for an answer",
+            )
+        }
+    };
+    if !params.matched {
+        // "They don't match" only narrows access: no prompt.
+        return if slot.answer(OperatorAnswer::NoMatch) {
+            response(json!({}))
+        } else {
+            not_pending()
+        };
+    }
+    let fingerprint = slot.window.target.fingerprint();
+    let summary = format!(
+        "Pair this computer with \"{}\" (key {} {})? Only if both computers show the code {}.",
+        crate::cpair_runtime::display_name(&slot.window),
+        &fingerprint[..4],
+        &fingerprint[4..8],
+        slot.code
+    );
+    tokio::pin!(cancelled);
+    let approval = tokio::select! {
+        biased;
+        () = &mut cancelled => Err(None),
+        result = operator(summary) => result.map_err(Some),
+    };
+    let answer = match approval {
+        Ok(()) => OperatorAnswer::Match {
+            confirmed_with: "prompt",
+        },
+        Err(Some(refusal)) if presence_unavailable_is_platform_absence(&refusal) => {
+            OperatorAnswer::Match {
+                confirmed_with: "typed",
+            }
+        }
+        Err(refusal) => {
+            // The answer couldn't be collected; the attempt fails.
+            slot.answer(OperatorAnswer::Failed);
+            return match refusal {
+                None => error(
+                    "fed_operator_confirmation_refused",
+                    "confirmation request was cancelled; the pairing failed",
+                ),
+                Some(_) => error(
+                    "fed_operator_confirmation_refused",
+                    "operator confirmation declined or unavailable; the pairing failed",
+                ),
+            };
+        }
+    };
+    if slot.answer(answer) {
+        response(json!({}))
+    } else {
+        not_pending()
+    }
+}
+
+fn not_pending() -> HandlerOutcome {
+    error(
+        "fed_pairing_not_pending",
+        "the computer pairing attempt ended before the answer arrived",
+    )
+}
+
+/// `callosum.pairing_cancel {window_id}` → `{}`, for a QR or a computer
+/// window. Cancelling only narrows access, so it needs no prompt; a window
+/// that already ended is left as it is.
+pub async fn cancel(
+    hub: Option<&Arc<CpairHub>>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    if let Err(refusal) = authorize(caller, PAIRING_CANCEL_OPERATION) {
+        return refusal;
+    }
+    let params: WindowParams = match params(
+        value,
+        "callosum.pairing_cancel requires params {\"window_id\": <integer>}",
+    ) {
+        Ok(params) => params,
+        Err(refusal) => return refusal,
+    };
+    let Some(hub) = hub.cloned() else {
+        return error("fed_not_ready", "pairing is not ready yet");
+    };
+    let id = params.window_id;
+    let outcome = tokio::task::spawn_blocking(move || -> Result<Option<bool>, String> {
+        if let Some(ended) = hub.cancel(id)? {
+            return Ok(Some(ended));
+        }
+        hub.store()
+            .qr_cancel(id, crate::qr_pairing::now_ms())
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match outcome {
+        Ok(Ok(Some(_))) => response(json!({})),
+        Ok(Ok(None)) => error("fed_pairing_not_found", "no pairing window has that id"),
+        Ok(Err(failure)) => {
+            tracing::warn!(target: "callosum", "callosum.pairing_cancel failed: {failure}");
+            error(
+                "fed_target_unavailable",
+                "could not cancel the pairing window",
+            )
+        }
+        Err(_) => error(
+            "fed_target_unavailable",
+            "could not cancel the pairing window",
+        ),
     }
 }
 

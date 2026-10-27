@@ -524,8 +524,35 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
     local: &DeviceKeypair,
     responder_static: PublicKey,
 ) -> Result<NoiseSession, TransportError> {
+    initiate_with(stream, local, responder_static, builder()).await
+}
+
+/// Dial-side handshake of a computer pairing session (fed-wire §3.8): the
+/// same IK as [`initiate`], under the `subc-fed/1 computer-pair` prologue, so
+/// neither side can take it for an ordinary session.
+pub async fn initiate_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: &DeviceKeypair,
+    responder_static: PublicKey,
+) -> Result<NoiseSession, TransportError> {
+    let builder = Builder::new(
+        crate::cpair::CPAIR_PATTERN
+            .parse()
+            .expect("static pattern string parses"),
+    )
+    .prologue(crate::cpair::CPAIR_PROLOGUE)
+    .expect("static prologue accepted");
+    initiate_with(stream, local, responder_static, builder).await
+}
+
+async fn initiate_with<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: &DeviceKeypair,
+    responder_static: PublicKey,
+    builder: Builder<'_>,
+) -> Result<NoiseSession, TransportError> {
     let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let mut hs = builder()
+        let mut hs = builder
             .local_private_key(local.private_bytes())
             .map_err(TransportError::noise)?
             .remote_public_key(responder_static.as_bytes())

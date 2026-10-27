@@ -161,7 +161,7 @@ pub(super) fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64, now
 /// once. The attempt it keeps is the first in input order among the
 /// candidates with its kind, provenance and address, and it takes that
 /// candidate's source.
-fn plan_rendezvous_candidates(
+pub(super) fn plan_rendezvous_candidates(
     fresh: &[Candidate],
     sources: &[CandidateSource],
     peer_verified: bool,

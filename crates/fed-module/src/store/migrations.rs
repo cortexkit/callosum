@@ -1000,4 +1000,52 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                      AND attest_target_pubkey NOT GLOB '*[^0-9a-f]*'));
         ",
     },
+    Migration {
+        version: 56,
+        // Computer pairing windows (fed-wire §3.8), one active per computer.
+        // A window names the other computer's key and pins, when it opens,
+        // the dialer/acceptor role and the target's registry coordinates the
+        // grant compares against. `held` is the acceptor's provisional hold
+        // after message 2; `owned` and `consumed` follow the one-exchange
+        // rules, and a restart turns either into `failed` for good.
+        //
+        // Ids start above 2^32 so a window id names one window across QR and
+        // computer pairing: `callosum.pairing_cancel` takes either kind.
+        statements: "
+            CREATE TABLE cpair_windows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                generation INTEGER NOT NULL UNIQUE CHECK (generation > 0),
+                target_pubkey_hex TEXT NOT NULL CHECK (length(target_pubkey_hex) = 64
+                    AND target_pubkey_hex NOT GLOB '*[^0-9a-f]*'),
+                target_name TEXT NULL,
+                role TEXT NOT NULL CHECK (role IN ('dialer', 'acceptor')),
+                pinned_roster_version INTEGER NOT NULL CHECK (pinned_roster_version >= 0),
+                pinned_enrollment_id TEXT NULL,
+                pinned_supersession_generation TEXT NULL,
+                opened_at_ms INTEGER NOT NULL CHECK (opened_at_ms >= 0),
+                expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0),
+                state TEXT NOT NULL CHECK (state IN ('open', 'held', 'owned', 'consumed',
+                    'granted', 'failed', 'declined', 'expired')),
+                hold_token TEXT NULL CHECK ((state = 'held') = (hold_token IS NOT NULL)),
+                owner TEXT NULL,
+                claimed_at_ms INTEGER NULL,
+                own_machine_id TEXT NULL,
+                peer_machine_id TEXT NULL,
+                end_detail TEXT NULL,
+                ended_at_ms INTEGER NULL
+            );
+            CREATE UNIQUE INDEX cpair_one_active_window ON cpair_windows ((1))
+                WHERE state IN ('open', 'held', 'owned', 'consumed');
+            INSERT INTO sqlite_sequence (name, seq) VALUES ('cpair_windows', 4294967296);
+        ",
+    },
+    Migration {
+        version: 57,
+        // A computer pairing hold's own deadline: a `held` row past it reads
+        // as `open`, so a hold whose connection or caller vanished can never
+        // outlast its 10 s bound, whatever was cancelled.
+        statements: "
+            ALTER TABLE cpair_windows ADD COLUMN hold_expires_at_ms INTEGER NULL;
+        ",
+    },
 ];

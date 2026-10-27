@@ -78,6 +78,10 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_QR_CONFIRM_OPERATION,
     crate::PAIRING_CANDIDATES_READ_OPERATION,
     crate::UNPAIR_OPERATION,
+    crate::PAIRING_COMPUTER_OPEN_OPERATION,
+    crate::PAIRING_COMPUTER_WATCH_OPERATION,
+    crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
+    crate::PAIRING_CANCEL_OPERATION,
     crate::PUSH_SUBMIT_OPERATION,
     PEER_KEYS_READ_OPERATION,
     crate::PAIRED_DEVICES_READ_OPERATION,
@@ -8760,6 +8764,10 @@ mod tests {
         for op in [
             crate::PAIRING_CANDIDATES_READ_OPERATION,
             crate::UNPAIR_OPERATION,
+            crate::PAIRING_COMPUTER_OPEN_OPERATION,
+            crate::PAIRING_COMPUTER_WATCH_OPERATION,
+            crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
+            crate::PAIRING_CANCEL_OPERATION,
         ] {
             let profile = profile_with_expose(&format!(
                 r#"{{ "module": "callosum", "operation": "{op}" }}"#

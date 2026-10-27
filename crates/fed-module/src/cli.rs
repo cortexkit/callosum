@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::MachineId;
 
+pub(crate) mod computer_pair;
 mod device_approval;
 pub(crate) mod qr_pair;
 mod registry_pair;
@@ -1725,6 +1726,9 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
+    if args.iter().any(|arg| arg == "--computer") {
+        return computer_pair::run(args);
+    }
     if args.iter().any(|arg| arg == "--qr") {
         return qr_pair::run(args);
     }

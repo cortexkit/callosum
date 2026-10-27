@@ -24,6 +24,14 @@ pub const PAIRING_QR_CONFIRM_OPERATION: &str = "callosum.pairing_qr_confirm";
 pub const PAIRING_CANDIDATES_READ_OPERATION: &str = "callosum.pairing_candidates_read";
 /// Local management mutation that removes a peer from the profile and the roster.
 pub const UNPAIR_OPERATION: &str = "callosum.unpair";
+/// Local management mutation that opens a computer pairing window (fed-wire §3.8).
+pub const PAIRING_COMPUTER_OPEN_OPERATION: &str = "callosum.pairing_computer_open";
+/// Local management watch over one computer pairing window.
+pub const PAIRING_COMPUTER_WATCH_OPERATION: &str = "callosum.pairing_computer_watch";
+/// Local management mutation carrying the operator's answer to a computer pairing code.
+pub const PAIRING_COMPUTER_CONFIRM_OPERATION: &str = "callosum.pairing_computer_confirm";
+/// Local management mutation that cancels a QR or computer pairing window.
+pub const PAIRING_CANCEL_OPERATION: &str = "callosum.pairing_cancel";
 
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
@@ -38,6 +46,7 @@ mod backoff;
 pub mod blocking;
 pub mod cli;
 pub mod computer_pairing;
+pub mod cpair_runtime;
 pub mod devices_read;
 pub mod devices_watch;
 pub mod effect_status_list;

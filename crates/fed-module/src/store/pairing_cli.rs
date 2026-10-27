@@ -483,7 +483,7 @@ pub(super) fn pairing_roster_repair(
 /// old row was never retired. The refusal is an error, so the transaction
 /// rolls back and the ceremony writes nothing. The unique index would also
 /// refuse, but only with a raw constraint message.
-fn refuse_machine_id_clone_tx(
+pub(super) fn refuse_machine_id_clone_tx(
     transaction: &rusqlite::Transaction<'_>,
     peer_pubkey_hex: &str,
     machine_id: &MachineId,

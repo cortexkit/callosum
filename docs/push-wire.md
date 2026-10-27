@@ -1556,6 +1556,75 @@ already removed, and calling unpair again finishes the retirement. Retiring the
 row also drops the peer's registry name until the next registry sync, so the
 computer can be missing from `pairing_candidates_read` until then.
 
+## Local computer pairing ceremony: `callosum.pairing_computer_open`, `pairing_computer_watch`, `pairing_computer_confirm`, `pairing_cancel`
+
+These run the fed-wire §3.8 ceremony from the local side. All four require the
+daemon-stamped `Principal::Direct`; module, unverified and absent principals
+receive `fed_not_authorized` before anything is read. All four are never
+federated (`fed_not_exposed`), even when explicitly exposed, on the call,
+watch and share paths. Request and reply bytes, and a sample of every watch
+state, are pinned in `test-vectors/computer-pairing-ops-v1/` (the second
+slice of that folder).
+
+`callosum.pairing_computer_open` (mutate) takes `{"fingerprint": <32 lowercase
+hex>}` and replies `{"window_id": <integer>, "expires_at_ms": <integer>}`. The
+fingerprint must name a computer that `pairing_candidates_read` reports as
+`available` and that the profile doesn't already name; otherwise the reply is
+`fed_bad_request`. Opening ends any older computer pairing window, and its
+sessions get `bye {code:"fed_pairing_expired"}`. The window lives five minutes.
+Its role (dialer or acceptor) is frozen from the two keys, and the target's
+registry coordinates are pinned for the grant. A computer with no machine id
+yet receives `fed_not_ready`. Computer window ids start above 2^32, so an id
+names one window across QR and computer pairing.
+
+`callosum.pairing_computer_watch` (query, `delivery: "watch"`) takes
+`{"window_id": <integer>}`. It emits the window's current state at once, then
+each change, and ends after a terminal state. An unknown id receives
+`fed_pairing_not_found`. Each event is one object:
+
+| `state` | Members | Meaning |
+| --- | --- | --- |
+| `waiting_for_device` | | Nothing to reach yet (dialer), or waiting to be dialed (acceptor) |
+| `connecting` | | An attempt is under way; no code yet |
+| `code` | `code` (`"NNN NNN"`), `confirm_by_ms` | Compare this code; both operators must answer by `confirm_by_ms`, 120 s after the claim |
+| `peer_confirmed` | `code`, `confirm_by_ms` | The other computer's operator said the codes match |
+| `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
+| `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
+| `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
+| `failed` (terminal) | `reason` | See below |
+
+`reason` is exactly one of `commit_mismatch`, `protocol` (a frame refused
+under §3.8 Strictness, including an equal nonce), `device_changed` (the grant
+was refused because the pinned coordinates changed or the device is no longer
+a live account device), `confirm_failed` (the operator prompt was refused,
+broke or timed out), `peer_failed` (the other computer's
+`fed_pairing_failed`, or the connection dropped mid-exchange) and
+`interrupted` (the window was owned or consumed when this computer restarted
+or shut down, or a local store write failed after the claim; nothing reopens
+it).
+
+`callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
+"match": <boolean>}` and replies `{}`. It is valid only while the window shows
+its code (`code` or `peer_confirmed`), once; otherwise `fed_pairing_not_pending`
+(or `fed_pairing_not_found` for an unknown id). `match: false` needs no
+prompt. `match: true` first asks the daemon's operator confirmation with kind
+`enrollment`. An approval counts as `confirmed_with: "prompt"`. The daemon's
+answer that this platform has no prompt (`operator_presence_unavailable` with
+`reason: "unsupported_platform"`) leaves the direct caller's own answer as the
+operator act, `confirmed_with: "typed"`. Every other outcome, including a
+decline, a backoff, an unavailable prompt, a timeout or a cancelled request,
+fails the attempt (`failed {reason: "confirm_failed"}`) and replies
+`fed_operator_confirmation_refused`. The grant writes the peer to the roster as
+a verified `computer` with the transcript's machine id, and adds a profile
+entry with no `expose_profile`, so a new computer peer is granted nothing.
+
+`callosum.pairing_cancel` (mutate) takes `{"window_id": <integer>}` and replies
+`{}` for a QR window or a computer window. An active window ends as expired:
+a computer window's sessions get `bye {code:"fed_pairing_expired"}`, and a
+pending QR session sends the phone the same. A window that already ended is
+left as it is. An id that names neither kind receives `fed_pairing_not_found`.
+Cancelling only narrows access, so it needs no prompt.
+
 ## Local target discovery: `callosum.push_targets_read`
 
 Before each send, prefrontal-core requests
@@ -1605,6 +1674,10 @@ peer exposure list names it.
 | `callosum.pairing_qr_confirm` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_candidates_read` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.unpair` | Direct caller (SUBC terminal app, desktop app) | Never federated |
+| `callosum.pairing_computer_open` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.pairing_computer_watch` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.pairing_computer_confirm` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.pairing_cancel` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |

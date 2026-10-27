@@ -39,7 +39,9 @@ use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
     cli, computer_pairing, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
     DEVICES_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION,
-    PAIRING_CANDIDATES_READ_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
+    PAIRING_CANCEL_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
+    PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
+    PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
     PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
     PUSH_TARGETS_READ_OPERATION, UNPAIR_OPERATION,
 };
@@ -420,6 +422,26 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Removes a paired device from the profile and retires its roster row; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
+                ManagementOperation {
+                    name: PAIRING_COMPUTER_OPEN_OPERATION.to_string(),
+                    description: Some("Opens a computer pairing window for one available account computer; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: PAIRING_COMPUTER_WATCH_OPERATION.to_string(),
+                    description: Some("Watches a computer pairing window until it ends; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: PAIRING_COMPUTER_CONFIRM_OPERATION.to_string(),
+                    description: Some("Answers whether the two computers show the same pairing code, after operator confirmation; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: PAIRING_CANCEL_OPERATION.to_string(),
+                    description: Some("Cancels a QR or computer pairing window; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
             ],
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
@@ -439,7 +461,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         },
     ])
     .build();
-    for watch in [PAIRING_QR_WATCH_OPERATION, DEVICES_WATCH_OPERATION] {
+    for watch in [
+        PAIRING_QR_WATCH_OPERATION,
+        DEVICES_WATCH_OPERATION,
+        PAIRING_COMPUTER_WATCH_OPERATION,
+    ] {
         manifest.operation_delivery.insert(
             watch.into(),
             subc_protocol::manifest::OperationDelivery::Watch,
@@ -572,6 +598,7 @@ async fn run_module() -> Result<Stop, String> {
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
         local_pairing: std::sync::OnceLock::new(),
+        cpair: std::sync::OnceLock::new(),
         module_handle: std::sync::OnceLock::new(),
         health: Arc::clone(&health),
     });
@@ -689,6 +716,16 @@ async fn run_module() -> Result<Stop, String> {
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+    // Rule 4 of fed-wire §3.8, before the listener binds: a computer pairing
+    // window owned or consumed by the previous process is failed for good,
+    // and a hold its connection took is released.
+    let cpair_store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        cpair_store.cpair_recover_after_restart(fed_core::time::now_ms())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("computer pairing restart recovery: {e}"))?;
     let (relay_control, relay_requests) = relay_control_channel();
     let relay_control = if profile.rendezvous.is_some() {
         Some(relay_control)
@@ -769,6 +806,20 @@ async fn run_module() -> Result<Stop, String> {
     }
 
     let router = Arc::new(router);
+    let cpair = router.cpair();
+    cpair.configure(fed_module::cpair_runtime::CpairConfig {
+        keypair: Arc::clone(&keypair),
+        relay_control: shared.relay_control.clone(),
+        profile: handler_state.local_pairing.get().map(|pairing| {
+            fed_module::cpair_runtime::CpairProfile {
+                path: pairing.profile_path().to_path_buf(),
+                store_path: pairing.store_path().to_path_buf(),
+                lock: pairing.profile_writes(),
+            }
+        }),
+        shutdown: shutdown.clone(),
+    });
+    let _ = handler_state.cpair.set(Arc::clone(&cpair));
     let listener_families = listener
         .as_ref()
         .map(ListenerFamilies::from_listener)
@@ -902,10 +953,18 @@ async fn run_module() -> Result<Stop, String> {
         ],
     };
     finish_teardown_or_sigterm(&mut sigterm, async {
+        // On shutdown, computer pairing tasks release their holds and fail
+        // owned windows; wait for them, up to the shutdown budget.
+        let drain_cpair = async {
+            if !cpair.drain(SERVE_SHUTDOWN_TIMEOUT).await {
+                tracing::warn!(target: "callosum", "computer pairing tasks did not end within the shutdown budget");
+            }
+        };
         tokio::join!(
             tasks.join(),
             rendezvous_runtime.await_peer_shutdown(SERVE_SHUTDOWN_TIMEOUT),
             await_advertiser_shutdown(advertiser_task),
+            drain_cpair,
         );
         shared.store.flush_read_summaries().await;
     })
@@ -1075,6 +1134,9 @@ struct FedModuleHandlerState {
     /// Computer pairing candidates and unpair, set once the profile and
     /// store paths are known.
     local_pairing: std::sync::OnceLock<Arc<computer_pairing::LocalPairing>>,
+    /// The computer pairing hub (fed-wire §3.8), set once the listener's
+    /// router exists.
+    cpair: std::sync::OnceLock<Arc<fed_module::cpair_runtime::CpairHub>>,
     module_handle: std::sync::OnceLock<subc_client_rs::ModuleHandle>,
     health: Arc<HealthState>,
 }
@@ -1273,6 +1335,61 @@ impl ModuleHandler for FedModuleHandler {
                     &ctx,
                 )
                 .await
+            }
+            PAIRING_COMPUTER_OPEN_OPERATION => {
+                computer_pairing::open(
+                    self.state.local_pairing.get(),
+                    self.state.cpair.get(),
+                    caller.as_ref(),
+                    &request.value,
+                )
+                .await
+            }
+            PAIRING_COMPUTER_WATCH_OPERATION => {
+                // The SDK serves a watch as a held request: emit StreamData
+                // until the terminal state, then StreamEnd. Unsubscribe and
+                // route loss cancel the request.
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => HandlerOutcome::Streamed,
+                    outcome = computer_pairing::watch(
+                        self.state.cpair.get(),
+                        caller.as_ref(),
+                        &request.value,
+                        |state| async { ctx.emit(state).await.is_ok() },
+                    ) => outcome,
+                }
+            }
+            PAIRING_COMPUTER_CONFIRM_OPERATION => {
+                let route = ctx.route_handle();
+                if let Err(refusal) =
+                    computer_pairing::authorize(caller.as_ref(), PAIRING_COMPUTER_CONFIRM_OPERATION)
+                {
+                    finish!(operation.clone(), refusal);
+                }
+                let Some(handle) = self.state.module_handle.get() else {
+                    finish!(
+                        operation.clone(),
+                        HandlerOutcome::Error {
+                            code: "fed_not_ready".into(),
+                            message: "operator confirmation is not ready".into(),
+                        }
+                    );
+                };
+                // Pairing a computer is an enrollment: operator.confirm kind
+                // "enrollment", a prompt the daemon never skips.
+                computer_pairing::confirm(
+                    self.state.cpair.get(),
+                    caller.as_ref(),
+                    &request.value,
+                    |summary| async move { handle.confirm_enrollment(&summary, &route).await },
+                    ctx.cancelled(),
+                )
+                .await
+            }
+            PAIRING_CANCEL_OPERATION => {
+                computer_pairing::cancel(self.state.cpair.get(), caller.as_ref(), &request.value)
+                    .await
             }
             PAIRING_CANDIDATES_READ_OPERATION | UNPAIR_OPERATION => {
                 let route = ctx.route_handle();
@@ -2509,6 +2626,29 @@ mod tests {
     }
 
     #[test]
+    fn computer_pairing_ceremony_manifest_declares_mutations_and_watch() {
+        let manifest = local_manifest("callosum");
+        let wire = serde_json::to_value(&manifest).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        for (name, kind) in [
+            (PAIRING_COMPUTER_OPEN_OPERATION, "mutate"),
+            (PAIRING_COMPUTER_WATCH_OPERATION, "query"),
+            (PAIRING_COMPUTER_CONFIRM_OPERATION, "mutate"),
+            (PAIRING_CANCEL_OPERATION, "mutate"),
+        ] {
+            assert_eq!(
+                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
+                kind
+            );
+            assert_eq!(
+                manifest.is_watch_operation(name),
+                name == PAIRING_COMPUTER_WATCH_OPERATION,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn push_targets_manifest_is_query() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         let operations = wire["provides"][0]["operations"].as_array().unwrap();
@@ -2596,6 +2736,7 @@ mod tests {
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
             local_pairing: std::sync::OnceLock::new(),
+            cpair: std::sync::OnceLock::new(),
             module_handle: std::sync::OnceLock::new(),
             health: Arc::new(HealthState::default()),
         });
@@ -2774,6 +2915,7 @@ mod tests {
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
                 local_pairing: std::sync::OnceLock::new(),
+                cpair: std::sync::OnceLock::new(),
                 module_handle: std::sync::OnceLock::new(),
                 health: Arc::new(HealthState::default()),
             }),

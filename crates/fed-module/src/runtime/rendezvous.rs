@@ -243,6 +243,7 @@ impl AcceptRouter {
     ) -> Self {
         Self {
             inner: Arc::new(AcceptRouterInner {
+                cpair: crate::cpair_runtime::CpairHub::new(Arc::clone(&store)),
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::new(HashMap::new()),
                 transient_tombstones: StdMutex::new(HashMap::new()),
@@ -266,6 +267,11 @@ impl AcceptRouter {
                 before_route_store: StdMutex::new(None),
             }),
         }
+    }
+
+    /// This computer's computer pairing hub.
+    pub fn cpair(&self) -> Arc<crate::cpair_runtime::CpairHub> {
+        Arc::clone(&self.inner.cpair)
     }
 
     pub(super) fn register(&self, pubkey: PublicKey, tx: mpsc::Sender<AcceptedConnection>) {
@@ -2506,6 +2512,14 @@ impl RendezvousRuntime {
                 return;
             }
         };
+        // While a computer pairing window in the acceptor role names this
+        // key, its relay grant is admitted for that window (fed-wire §3.8),
+        // ahead of any peer runtime, which would refuse an unpaired device.
+        let cpair = self.router.cpair();
+        if cpair.admits_relay_grant(pubkey) {
+            cpair.accept_relay_grant(ticket, pubkey);
+            return;
+        }
         let control = self
             .peers
             .lock()
