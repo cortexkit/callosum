@@ -233,6 +233,12 @@ impl PairingQr {
         caller_route: &RouteHandle,
         ctx: &RequestCtx,
     ) -> HandlerOutcome {
+        // This confirmation pairs a device, so it should go out with
+        // operator.confirm kind "enrollment" (a prompt the daemon never
+        // skips). subc-client-rs exposes no public way to set that kind yet:
+        // `confirm_operator` omits it and `confirm_operation` sends kind
+        // "operation". Until the client publishes an enrollment helper, the
+        // kind stays omitted, which every daemon also answers with a prompt.
         self.confirm_cancellable_with(
             caller,
             value,
