@@ -31,6 +31,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              ALTER TABLE roster DROP COLUMN attest_counter;
              ALTER TABLE roster DROP COLUMN build_class;
              ALTER TABLE qr_pairing_windows DROP COLUMN attest_public_key;
+             ALTER TABLE qr_pairing_windows DROP COLUMN attest_target_pubkey;
              DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 52;"
         )?;
         insert_roster(conn, peer)

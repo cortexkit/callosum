@@ -3,7 +3,7 @@
 use crate::{
     cli::qr_pair,
     qr_pairing::now_ms,
-    store::{qr_cli_window, QrWindow, QrWindowWatch},
+    store::{qr_cli_check_words, qr_cli_window, QrWindow, QrWindowWatch},
 };
 use fed_core::pairing::display_safe;
 use serde::{Deserialize, Serialize};
@@ -283,15 +283,38 @@ impl PairingQr {
             return error("fed_target_unavailable", "pending device missing");
         };
         let fingerprint = key.fingerprint();
-        let summary = format!(
-            "Pair \"{}\" (key {} {}) as a {} with \"{}\" access{}?",
-            display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
-            &fingerprint[..4],
-            &fingerprint[4..8],
-            row.class,
-            display_safe(&row.group),
-            row.release_build_suffix()
-        );
+        let summary = if row.attest_target.is_some() {
+            // An attest-only window compares the words before it asks the
+            // operator anything; a mismatch declines it as usual.
+            let store = self.store.clone();
+            let words = p.words.clone();
+            match tokio::task::spawn_blocking(move || {
+                qr_cli_check_words(&store, p.window_id, &words, now_ms())
+            })
+            .await
+            {
+                Ok(Ok(Some(true))) => {}
+                Ok(Ok(Some(false))) => return response(json!({"result":"mismatch"})),
+                Ok(Ok(None)) => {
+                    return error(
+                        "fed_pairing_not_pending",
+                        "QR window is not pending confirmation",
+                    )
+                }
+                _ => return error("fed_target_unavailable", "could not read QR window"),
+            }
+            qr_pair::attest_prompt(&row, key)
+        } else {
+            format!(
+                "Pair \"{}\" (key {} {}) as a {} with \"{}\" access{}?",
+                display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
+                &fingerprint[..4],
+                &fingerprint[4..8],
+                row.class,
+                display_safe(&row.group),
+                row.release_build_suffix()
+            )
+        };
         tokio::pin!(cancelled);
         let approval = tokio::select! {
             biased;
@@ -551,6 +574,78 @@ mod tests {
                 .await;
             assert_eq!(code(result), "fed_operator_confirmation_refused");
         }
+    }
+
+    #[tokio::test]
+    async fn attest_only_prompt_follows_the_words_and_names_the_paired_phone() {
+        use crate::store::{
+            qr_cli_open_attest, rdv_cli_begin_pairing_ceremony_for_machine,
+            rdv_cli_confirm_pairing_ceremony_for_device,
+        };
+        let f = Fixture::new();
+        let service = setup(&f);
+        rdv_cli_begin_pairing_ceremony_for_machine(&f.path, f.phone, now_ms() + 60_000, None)
+            .unwrap();
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, f.phone, None, "phone").unwrap();
+        let id = qr_cli_open_attest(
+            &f.path,
+            &derive_psk(f.local.public(), &f.secret),
+            &f.phone.fingerprint(),
+            &[],
+            &f.credential,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        f.store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap();
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET device_name=?1 WHERE id=?2",
+                rusqlite::params!["i\u{202e}Phone\n\u{1b}[31m", id],
+            )
+            .unwrap();
+        let key = f.phone.fingerprint();
+        let expected = format!(
+            "Record a verified release build for \"iPhone[31m\" (key {} {})?",
+            &key[..4],
+            &key[4..8]
+        );
+        assert_eq!(
+            code(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":WORDS}}),
+                        |summary| async move {
+                            assert_eq!(summary, expected);
+                            Err(OperatorConfirmError::Declined)
+                        }
+                    )
+                    .await
+            ),
+            "fed_operator_confirmation_refused"
+        );
+        assert_eq!(f.row(id).state, "pending");
+        // The words are compared before the operator is asked anything.
+        assert_eq!(
+            reply(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":"wrong four words here"}}),
+                        |_| async { panic!("mismatched words must not prompt") }
+                    )
+                    .await
+            ),
+            json!({"result":"mismatch"})
+        );
+        assert_eq!(f.row(id).state, "declined");
     }
 
     #[tokio::test]

@@ -297,6 +297,9 @@ pub struct QrWindow {
     pub failed_trials: i64,
     /// Verified Production phone proof, staged until the operator grants trust.
     pub attest_public_key: Option<[u8; 65]>,
+    /// Set on an attest-only window: the already-paired phone that alone may
+    /// claim it, and whose roster row a confirmation may add a proof to.
+    pub attest_target: Option<PublicKey>,
 }
 
 impl QrWindow {
@@ -369,7 +372,8 @@ fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Opti
 macro_rules! window_columns {
     () => {
         "id, psk, device_class, expose_group, expires_at_ms, state,
-         peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials, attest_public_key"
+         peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials, attest_public_key,
+         attest_target_pubkey"
     };
 }
 
@@ -395,6 +399,10 @@ fn window_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QrWindow> {
         attest_public_key: row
             .get::<_, Option<Vec<u8>>>(12)?
             .map(|key| key.try_into().map_err(|_| rusqlite::Error::InvalidQuery))
+            .transpose()?,
+        attest_target: row
+            .get::<_, Option<String>>(13)?
+            .map(|hex| PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery))
             .transpose()?,
     })
 }
@@ -578,6 +586,99 @@ pub fn qr_cli_open(
     credential_path: &Path,
     now: u64,
 ) -> Result<i64, StoreError> {
+    open_window_row(path, psk, credential_path, now, |_| {
+        Ok((class.to_string(), group.to_string(), None))
+    })
+}
+
+/// Open an attest-only window for the already-paired phone whose key has
+/// `fingerprint`: the key of a profile peer in `profile_peers`, or of a
+/// roster row. Only that phone may claim the window, and confirming it adds
+/// a release-build proof to its roster row and changes nothing else. The
+/// device must be eligible now; the open window, if any, stays open when it
+/// isn't.
+pub fn qr_cli_open_attest(
+    path: &Path,
+    psk: &[u8; 32],
+    fingerprint: &str,
+    profile_peers: &[PublicKey],
+    credential_path: &Path,
+    now: u64,
+) -> Result<i64, StoreError> {
+    open_window_row(path, psk, credential_path, now, |tx| {
+        let Some(target) = key_with_fingerprint(tx, fingerprint, profile_peers)? else {
+            return Err(sql_error(QrPairingError::new(format!(
+                "no paired device has fingerprint {fingerprint}"
+            ))));
+        };
+        if let Some(reason) = attest_target_refusal(tx, target)? {
+            return Err(sql_error(QrPairingError::new(reason)));
+        }
+        // The group is never used: an attest-only confirmation writes only
+        // the proof, so the phone keeps the group it was paired with.
+        Ok(("phone".to_string(), String::new(), Some(target)))
+    })
+}
+
+fn key_with_fingerprint(
+    conn: &rusqlite::Connection,
+    fingerprint: &str,
+    profile_peers: &[PublicKey],
+) -> rusqlite::Result<Option<PublicKey>> {
+    if let Some(key) = profile_peers
+        .iter()
+        .find(|key| key.fingerprint() == fingerprint)
+    {
+        return Ok(Some(*key));
+    }
+    let rostered = conn
+        .prepare("SELECT peer_pubkey_hex FROM roster")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rostered
+        .iter()
+        .filter_map(|hex| PublicKey::from_hex(hex).ok())
+        .find(|key| key.fingerprint() == fingerprint))
+}
+
+/// Why `peer` can't receive an attest-only proof, or `None` when it can: it
+/// needs a roster row that is effectively verified, of class phone, and not
+/// tombstoned. Checked when the window opens and again inside the commit.
+fn attest_target_refusal(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<Option<&'static str>> {
+    let hex = peer.to_hex();
+    if rdv_is_tombstoned_conn(conn, &hex)? {
+        return Ok(Some("that device is tombstoned"));
+    }
+    let Some(entry) = super::roster::roster_entry_conn(conn, &hex)? else {
+        return Ok(Some("that device isn't verified on this computer"));
+    };
+    if !entry.effective_verified() {
+        return Ok(Some("that device isn't verified on this computer"));
+    }
+    if entry.device_class != Some(DeviceClass::Phone) {
+        return Ok(Some(
+            "that device isn't a phone; only a phone can prove a release build",
+        ));
+    }
+    Ok(None)
+}
+
+/// Insert a new open window, replacing any active one. `kind` runs in the
+/// same transaction, after the account binding is checked and before the
+/// replacement, and returns the window's class, group and attest target; an
+/// error from it leaves the store as it was.
+fn open_window_row(
+    path: &Path,
+    psk: &[u8; 32],
+    credential_path: &Path,
+    now: u64,
+    kind: impl FnOnce(
+        &rusqlite::Transaction<'_>,
+    ) -> rusqlite::Result<(String, String, Option<PublicKey>)>,
+) -> Result<i64, StoreError> {
     let mut conn = open_daemon_migrated_store(path)?;
     db((|| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -589,8 +690,9 @@ pub fn qr_cli_open(
                 "enroll and let the daemon sync, or use ck callosum pair with the typed code",
             )));
         }
+        let (class, group, target) = kind(&tx)?;
         expire(&tx, now, true)?;
-        tx.execute("INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state) VALUES (?1, ?2, ?3, ?4, ?5, 'open')", rusqlite::params![psk.as_slice(), class, group, now, now + QR_WINDOW_MS])?;
+        tx.execute("INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state, attest_target_pubkey) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)", rusqlite::params![psk.as_slice(), class, group, now, now + QR_WINDOW_MS, target.map(|key| key.to_hex())])?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
@@ -685,12 +787,23 @@ pub fn qr_cli_decline(path: &Path, id: i64, now: u64) -> Result<(), StoreError> 
 
 /// This is a separate ceremony from typed-code pairing: it consumes only a
 /// pending QR transcript, and grants through the same versioned roster writer.
+/// An attest-only window is never granted here: it goes to
+/// [`qr_cli_confirm_attest`], which writes only the proof.
 pub fn qr_cli_confirm(
     path: &Path,
     id: i64,
     typed: &str,
     now: u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    // The attest target is fixed when the window is inserted, so reading it
+    // outside the confirmation transaction can't race a change to it.
+    let attest_only = qr_cli_window(path, id, now)?.is_some_and(|row| row.attest_target.is_some());
+    if attest_only {
+        return Ok(match qr_cli_confirm_attest(path, id, typed, now)? {
+            QrAttestOutcome::Recorded => RdvPairingConfirmationOutcome::Granted,
+            _ => RdvPairingConfirmationOutcome::Stale,
+        });
+    }
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
@@ -705,9 +818,7 @@ pub fn qr_cli_confirm(
             return Ok(None);
         }
         let digest = typed_words_audit_hash(typed);
-        let matches = typed.split_whitespace().count() == 4
-            && row.words_hash.as_deref() == Some(digest.as_slice());
-        if !matches {
+        if !words_match(&row, typed, &digest) {
             decline(&tx, &row, "words_mismatch", &digest, now)?;
             tx.commit()?;
             return Ok(None);
@@ -762,6 +873,128 @@ pub fn qr_cli_confirm(
     } else {
         Ok(RdvPairingConfirmationOutcome::Stale)
     }
+}
+
+fn words_match(row: &QrWindow, typed: &str, digest: &[u8; 32]) -> bool {
+    typed.split_whitespace().count() == 4 && row.words_hash.as_deref() == Some(digest.as_slice())
+}
+
+/// How the confirmation of an attest-only window ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrAttestOutcome {
+    /// The proof is on the phone's roster row and the window is granted.
+    Recorded,
+    /// The window was no longer pending, or isn't an attest-only window.
+    NotPending,
+    /// The typed words didn't match; the window is declined.
+    WordsMismatch,
+    /// No verified Production key reached the window; it is declined.
+    NoProof,
+    /// The phone is no longer a verified, untombstoned phone on the roster;
+    /// the window is declined.
+    Ineligible,
+}
+
+impl QrAttestOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recorded => "release build recorded",
+            Self::NotPending => "not pending",
+            Self::WordsMismatch => "declined: the words didn't match",
+            Self::NoProof => "declined: no verified release build arrived",
+            Self::Ineligible => "declined: the device is no longer a verified phone",
+        }
+    }
+}
+
+/// Return whether `typed` matches a pending window's words, declining the
+/// window when it doesn't, or `None` when the window isn't pending. Lets a
+/// caller compare the words before it asks the operator anything else.
+pub fn qr_cli_check_words(
+    path: &Path,
+    id: i64,
+    typed: &str,
+    now: u64,
+) -> Result<Option<bool>, StoreError> {
+    let mut conn = open_daemon_migrated_store(path)?;
+    db((|| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now.max(crate::qr_pairing::now_ms());
+        invalidate(&tx, now)?;
+        expire(&tx, now, false)?;
+        let Some(row) = window(&tx, Some(id))?.filter(|row| row.state == "pending") else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let digest = typed_words_audit_hash(typed);
+        let matches = words_match(&row, typed, &digest);
+        if !matches {
+            decline(&tx, &row, "words_mismatch", &digest, now)?;
+        }
+        tx.commit()?;
+        Ok(Some(matches))
+    })())
+}
+
+/// Confirm an attest-only window: after the words match, record the staged
+/// release-build proof on the target phone's roster row and mark the window
+/// granted, in one transaction. Nothing else changes: not the profile, the
+/// pairing id or ceremony counter, the peer's keys, the retirements journal,
+/// nor the row's class or group. Without a staged proof, or when the phone is
+/// no longer eligible, nothing is recorded and the window is declined.
+pub fn qr_cli_confirm_attest(
+    path: &Path,
+    id: i64,
+    typed: &str,
+    now: u64,
+) -> Result<QrAttestOutcome, StoreError> {
+    let mut conn = open_daemon_migrated_store(path)?;
+    db((|| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now.max(crate::qr_pairing::now_ms());
+        invalidate(&tx, now)?;
+        expire(&tx, now, false)?;
+        let row = window(&tx, Some(id))?.ok_or(rusqlite::Error::InvalidQuery)?;
+        let ("pending", Some(target)) = (row.state.as_str(), row.attest_target) else {
+            tx.commit()?;
+            return Ok(QrAttestOutcome::NotPending);
+        };
+        let digest = typed_words_audit_hash(typed);
+        if !words_match(&row, typed, &digest) {
+            decline(&tx, &row, "words_mismatch", &digest, now)?;
+            tx.commit()?;
+            return Ok(QrAttestOutcome::WordsMismatch);
+        }
+        let outcome = if row.peer != Some(target) {
+            // The claim admits only the target; this is a guard, not a path.
+            QrAttestOutcome::Ineligible
+        } else if let ("phone", Some(public_key)) = (row.class.as_str(), row.attest_public_key) {
+            let key = fed_core::app_attest::AttestedKey {
+                public_key,
+                counter: 0,
+                environment: fed_core::app_attest::Environment::Production,
+            };
+            if attest_target_refusal(&tx, target)?.is_some()
+                || !super::roster::roster_set_attestation_conn(&tx, target, Some(&key))?
+            {
+                QrAttestOutcome::Ineligible
+            } else {
+                tx.execute(
+                    "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
+                    [id],
+                )?;
+                audit(&tx, &row, "attested", &digest, now)?;
+                QrAttestOutcome::Recorded
+            }
+        } else {
+            QrAttestOutcome::NoProof
+        };
+        if outcome != QrAttestOutcome::Recorded {
+            decline(&tx, &row, "declined", &digest, now)?;
+        }
+        tx.commit()?;
+        Ok(outcome)
+    })())
 }
 
 impl FedStore {
@@ -867,7 +1100,11 @@ impl FedStore {
                 });
             }
             tx.execute("UPDATE qr_pairing_windows SET failed_trials = MAX(failed_trials, ?2) WHERE id = ?1", rusqlite::params![id, failed_trials])?;
-            let Some(name) = live_device(tx, peer)? else {
+            // On an attest-only window, an account device other than the
+            // target is refused exactly as a device off the account is.
+            let member = live_device(tx, peer)?
+                .filter(|_| row.attest_target.is_none_or(|target| target == peer));
+            let Some(name) = member else {
                 row.peer = Some(peer);
                 row.source = Some(source.into());
                 let source_ip = source

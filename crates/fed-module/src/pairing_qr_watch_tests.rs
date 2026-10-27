@@ -16,6 +16,7 @@ fn window() -> QrWindow {
         words_hash: Some(vec![1; 32]),
         failed_trials: 0,
         attest_public_key: None,
+        attest_target: None,
     }
 }
 

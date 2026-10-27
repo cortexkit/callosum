@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::{
-    qr_cli_confirm, qr_cli_decline, qr_cli_open, qr_cli_window, QrWindow, QrWindowWatch,
-    RegistryPairingDevice, QR_WINDOW_MS,
+    qr_cli_confirm, qr_cli_confirm_attest, qr_cli_decline, qr_cli_open, qr_cli_open_attest,
+    qr_cli_window, QrAttestOutcome, QrWindow, QrWindowWatch, RegistryPairingDevice, QR_WINDOW_MS,
 };
 use fed_core::pairing::{derive_psk, QrPayload};
 use std::{
@@ -14,33 +14,66 @@ use std::{
 const PENDING: &str = "qr_pairing";
 const CONSUMED: &str = "A device used this code but wasn't added. If your phone couldn't connect, someone may have photographed the code.";
 
+/// What the window is for: pairing a new phone or simulator under a class
+/// and group, or recording a release-build proof for an already-paired phone.
+enum Purpose {
+    Pair { class: String, group: String },
+    Attest { fingerprint: String },
+}
+
 struct Options {
-    class: String,
-    group: String,
+    purpose: Purpose,
     store: Option<PathBuf>,
 }
 
+const USAGE: &str =
+    "use pair --qr --class <phone|sim> --expose-profile <group>, or pair --qr --attest <fingerprint>";
+
 fn parse(args: &[OsString]) -> Result<Options, CliError> {
     let (mut qr, mut class, mut group, mut store) = (false, None, None, None);
+    let mut attest = None;
     let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--qr" if !qr => { qr = true; i += 1; }
             "--class" => class = Some(parse_string_flag(args, &mut i, "--class")?),
             "--expose-profile" => group = Some(parse_string_flag(args, &mut i, "--expose-profile")?),
+            "--attest" => attest = Some(parse_string_flag(args, &mut i, "--attest")?),
             "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
             other => return Err(CliError::usage(format!("unexpected QR pairing argument {other:?}; QR and typed-code ceremonies cannot be combined"))),
         }
     }
+    if !qr {
+        return Err(CliError::usage(USAGE));
+    }
+    if let Some(fingerprint) = attest {
+        // An attest-only window keeps the phone's class and group as they
+        // are, so neither may be chosen here.
+        if class.is_some() || group.is_some() {
+            return Err(CliError::usage(
+                "--attest records a proof for a paired phone and can't be combined with --class or --expose-profile",
+            ));
+        }
+        let fingerprint = fingerprint.to_ascii_lowercase();
+        if fingerprint.len() != 32 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CliError::usage(
+                "--attest takes a device fingerprint of 32 hex digits",
+            ));
+        }
+        return Ok(Options {
+            purpose: Purpose::Attest { fingerprint },
+            store,
+        });
+    }
     let class = require_flag(class, "--class")?;
-    if !qr || !matches!(class.as_str(), "phone" | "sim") {
-        return Err(CliError::usage(
-            "use pair --qr --class <phone|sim> --expose-profile <group>",
-        ));
+    if !matches!(class.as_str(), "phone" | "sim") {
+        return Err(CliError::usage(USAGE));
     }
     Ok(Options {
-        class,
-        group: require_flag(group, "--expose-profile")?,
+        purpose: Purpose::Pair {
+            class,
+            group: require_flag(group, "--expose-profile")?,
+        },
         store,
     })
 }
@@ -58,7 +91,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     }
     let path = default_profile_path()?;
     let store = daemon_store_path(options.store).ok_or_else(|| failure("set FED_STORE_PATH"))?;
-    let opened = open_window(&path, &store, &options.class, &options.group, None)?;
+    let opened = match &options.purpose {
+        Purpose::Pair { class, group } => open_window(&path, &store, class, group, None)?,
+        Purpose::Attest { fingerprint } => open_attest_window(&path, &store, fingerprint, None)?,
+    };
     let id = opened.window_id;
     let text = opened.qr_payload;
     let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
@@ -104,6 +140,38 @@ pub(crate) fn open_window(
     }
     let loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     registry_pair::validate_exposure(&loaded, group)?;
+    open_with(&loaded, listen_addr, |psk, credential, now| {
+        qr_cli_open(store, psk, class, group, credential, now)
+    })
+}
+
+/// Open an attest-only window for the paired phone with `fingerprint`. The
+/// QR payload is the same as for a new pairing, so the phone does exactly
+/// what it does then; the store refuses before opening unless that phone is
+/// verified, of class phone and not tombstoned.
+pub(crate) fn open_attest_window(
+    profile: &Path,
+    store: &Path,
+    fingerprint: &str,
+    listen_addr: Option<&str>,
+) -> Result<OpenedWindow, CliError> {
+    let loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
+    let peers: Vec<_> = loaded
+        .profile
+        .peers
+        .iter()
+        .map(|peer| peer.public_key)
+        .collect();
+    open_with(&loaded, listen_addr, |psk, credential, now| {
+        qr_cli_open_attest(store, psk, fingerprint, &peers, credential, now)
+    })
+}
+
+fn open_with(
+    loaded: &LoadedProfile,
+    listen_addr: Option<&str>,
+    open: impl FnOnce(&[u8; 32], &Path, u64) -> Result<i64, cortexkit_store::StoreError>,
+) -> Result<OpenedWindow, CliError> {
     let credential = loaded.profile.rendezvous.as_ref().ok_or_else(|| failure("no account device list; enroll with rendezvous, or use ck callosum pair with the typed code"))?;
     let hints =
         crate::rdv_control::qr_lan_hints(listen_addr.or(loaded.profile.listen_addr.as_deref()))
@@ -124,11 +192,8 @@ pub(crate) fn open_window(
     };
     let text = payload.encode().map_err(failure)?;
     qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
-    let id = qr_cli_open(
-        store,
+    let id = open(
         &derive_psk(loaded.own_public_key, &secret),
-        class,
-        group,
         &credential.device_token_path,
         now,
     )
@@ -176,6 +241,9 @@ fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Resul
             "pending" => {
                 if input.is_none() {
                     writeln!(output, "{}", confirmation_line(&row)).map_err(failure)?;
+                    if let Some(target) = row.attest_target {
+                        writeln!(output, "{}", attest_prompt(&row, target)).map_err(failure)?;
+                    }
                     write!(
                         output,
                         "Type the four words shown on your phone (blank to decline): "
@@ -198,8 +266,24 @@ fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Resul
                     }
                 }
             }
+            "granted" if row.attest_target.is_some() => {
+                writeln!(
+                    output,
+                    "Release build recorded. Nothing else about the phone changed."
+                )
+                .map_err(failure)?;
+                return Ok(());
+            }
             "granted" => {
                 writeln!(output, "Phone paired.").map_err(failure)?;
+                return Ok(());
+            }
+            "declined" if row.attest_target.is_some() => {
+                writeln!(
+                    output,
+                    "Nothing recorded: declined, the words didn't match, or no verified release build arrived."
+                )
+                .map_err(failure)?;
                 return Ok(());
             }
             "declined" => {
@@ -233,6 +317,18 @@ fn confirmation_line(row: &QrWindow) -> String {
     )
 }
 
+/// The operator's question for an attest-only window, which names the
+/// already-paired phone `key`. The Touch ID prompt shows it as is.
+pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
+    let fingerprint = key.fingerprint();
+    format!(
+        "Record a verified release build for \"{}\" (key {} {})?",
+        safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
+        &fingerprint[..4],
+        &fingerprint[4..8]
+    )
+}
+
 fn computer_name() -> String {
     let mut name = safe_label(
         &hostname::get()
@@ -254,11 +350,12 @@ fn complete(
     output: &mut impl Write,
 ) -> Result<(), CliError> {
     if !confirm_window_with_output(profile, store, row, typed, output)? {
-        writeln!(
-            output,
+        let message = if row.attest_target.is_some() {
+            "Nothing was recorded: the words didn't match, no verified release build arrived, or the phone is no longer a verified phone."
+        } else {
             "Those words didn't match, or the window is no longer current. Nothing was paired."
-        )
-        .map_err(failure)?;
+        };
+        writeln!(output, "{message}").map_err(failure)?;
     }
     Ok(())
 }
@@ -282,6 +379,20 @@ fn confirm_window_with_output(
     output: &mut impl Write,
 ) -> Result<bool, CliError> {
     let key = row.peer.ok_or_else(|| failure("pending device missing"))?;
+    if row.attest_target.is_some() {
+        // The phone is already paired: its profile entry, pairing id and
+        // keys stay as they are, and only the store records the proof.
+        let outcome =
+            qr_cli_confirm_attest(store, row.id, typed, unix_now_ms()).map_err(failure)?;
+        tracing::info!(target: "runtime",
+            "QR attest-only window {} for {} (fp {}): {}",
+            row.id,
+            safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
+            &key.fingerprint()[..8],
+            outcome.label(),
+        );
+        return Ok(outcome == QrAttestOutcome::Recorded);
+    }
     let mut loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     let device = RegistryPairingDevice {
         public_key: key,
@@ -404,6 +515,38 @@ mod tests {
             &["--qr", "--class", "phone", "--expose-profile", "mobile"].map(OsString::from)
         )
         .is_ok());
+    }
+
+    #[test]
+    fn qr_attest_option_takes_a_fingerprint_and_no_class_or_group() {
+        let fingerprint = "0123456789abcdefABCDEF0123456789";
+        for args in [
+            vec!["--qr", "--attest", fingerprint, "--class", "phone"],
+            vec![
+                "--qr",
+                "--attest",
+                fingerprint,
+                "--expose-profile",
+                "mobile",
+            ],
+            vec!["--qr", "--class", "phone", "--attest", fingerprint],
+            vec!["--qr", "--attest", "0123"],
+            vec!["--qr", "--attest", "zz23456789abcdef0123456789abcdef"],
+            vec!["--attest", fingerprint],
+        ] {
+            let refused = parse(&args.into_iter().map(OsString::from).collect::<Vec<_>>());
+            assert!(refused.is_err());
+        }
+        let error =
+            parse(&["--qr", "--attest", fingerprint, "--class", "phone"].map(OsString::from))
+                .err()
+                .unwrap();
+        assert!(error.to_string().contains("can't be combined with --class"));
+        let options = parse(&["--qr", "--attest", fingerprint].map(OsString::from)).unwrap();
+        assert!(matches!(
+            options.purpose,
+            Purpose::Attest { fingerprint } if fingerprint == "0123456789abcdefabcdef0123456789"
+        ));
     }
 
     #[test]

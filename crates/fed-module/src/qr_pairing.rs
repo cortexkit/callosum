@@ -436,3 +436,7 @@ mod trial_limits_tests;
 #[cfg(test)]
 #[path = "qr_attestation_tests.rs"]
 pub(crate) mod attestation_tests;
+
+#[cfg(test)]
+#[path = "qr_attest_only_tests.rs"]
+mod attest_only_tests;

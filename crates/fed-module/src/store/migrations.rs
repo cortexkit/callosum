@@ -989,4 +989,15 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                     (typeof(attest_public_key) = 'blob' AND length(attest_public_key) = 65));
         ",
     },
+    Migration {
+        version: 55,
+        // An attest-only window names the already-paired phone it may record
+        // a release-build proof for; NULL on an ordinary pairing window.
+        statements: "
+            ALTER TABLE qr_pairing_windows ADD COLUMN attest_target_pubkey TEXT
+                CHECK (attest_target_pubkey IS NULL OR
+                    (typeof(attest_target_pubkey) = 'text' AND length(attest_target_pubkey) = 64
+                     AND attest_target_pubkey NOT GLOB '*[^0-9a-f]*'));
+        ",
+    },
 ];
