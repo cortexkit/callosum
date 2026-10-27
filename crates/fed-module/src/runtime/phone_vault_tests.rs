@@ -383,7 +383,7 @@ async fn watch_route_close_releases_both_build_class_binds() {
 #[tokio::test]
 async fn verified_phone_call_rebinds_its_route_on_the_wire() {
     use crate::forwarder::{CallSurfaceKind, DispatchOutcome, LocalDispatch};
-    use crate::subc::scripted_daemon::{self, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+    use crate::subc::scripted_daemon::{self, ScriptedDaemon, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
 
     async fn next_route_open(
         daemon: &mut scripted_daemon::ScriptedDaemon,
@@ -398,7 +398,7 @@ async fn verified_phone_call_rebinds_its_route_on_the_wire() {
         (identity, open.header.corr)
     }
 
-    fn accept_route(daemon: &scripted_daemon::ScriptedDaemon, corr: u64, channel: u16) {
+    fn accept_route(daemon: &ScriptedDaemon, corr: u64, channel: u16) {
         daemon.send(scripted_daemon::reply(
             subc_protocol::FrameType::Response,
             0,
@@ -528,7 +528,7 @@ async fn verified_phone_call_rebinds_its_route_on_the_wire() {
 #[tokio::test]
 async fn share_call_leaves_the_verified_app_route_alone() {
     use crate::forwarder::{CallSurfaceKind, DispatchOutcome, LocalDispatch};
-    use crate::subc::scripted_daemon::{self, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+    use crate::subc::scripted_daemon::{self, ScriptedDaemon, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
 
     async fn next_app_or_share_open(
         daemon: &mut scripted_daemon::ScriptedDaemon,
@@ -555,7 +555,7 @@ async fn share_call_leaves_the_verified_app_route_alone() {
         (identity, frame.header.corr)
     }
 
-    fn accept_route(daemon: &scripted_daemon::ScriptedDaemon, corr: u64, channel: u16) {
+    fn accept_route(daemon: &ScriptedDaemon, corr: u64, channel: u16) {
         daemon.send(scripted_daemon::reply(
             subc_protocol::FrameType::Response,
             0,

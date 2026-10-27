@@ -466,22 +466,30 @@ pub(super) fn peer_bind_identity(
     Arc::new(move || {
         // The roster poller publishes ceremony and backfill changes into this
         // admission cache. Calls never open SQLite to choose their identity.
-        let mut identity = subc_protocol::BindIdentity::new(
+        let identity = subc_protocol::BindIdentity::new(
             data_dir.clone(),
             super::stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
             peer.bind_identity.session.clone(),
         );
-        // The opener's release claim (fed-wire §3.6.1, subc-protocol
-        // `BindIdentity::build_class`): only a phone peer's stamped harness
-        // on a session whose own App Attest assertion verified stamps it.
-        // The flag belongs to this session alone — a new session starts
-        // unverified — and the class comes from the live roster entry, so a
-        // reclassification away from phone stops stamping at once.
-        if identity.harness.starts_with("fed-phone:") && release_build.load(Ordering::Acquire) {
-            identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.to_string());
-        }
-        identity
+        with_release_build_claim(identity, &release_build)
     })
+}
+
+/// The opener's release claim (fed-wire §3.6.1, subc-protocol
+/// `BindIdentity::build_class`): only a phone peer's stamped harness on a
+/// session whose own App Attest assertion verified stamps it. The flag belongs
+/// to that session alone (a new session starts unverified), and the class comes
+/// from the live roster entry through the stamped harness, so a
+/// reclassification away from phone stops stamping at once. Kept outside
+/// `peer_bind_identity`, which must never touch a harness field itself.
+fn with_release_build_claim(
+    mut identity: subc_protocol::BindIdentity,
+    release_build: &AtomicBool,
+) -> subc_protocol::BindIdentity {
+    if identity.harness.starts_with("fed-phone:") && release_build.load(Ordering::Acquire) {
+        identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.to_string());
+    }
+    identity
 }
 
 /// The bind identity of a share session's route: the same harness stamp as
