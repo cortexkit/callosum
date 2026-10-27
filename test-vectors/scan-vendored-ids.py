@@ -142,6 +142,16 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/app-attest-v1/sample-323.json": {
+        "sha256": "2558729131a7f21ecf9153e7903cb2ae82811c934177368128282c02dc838197",
+        "source_repo": "CKIOS capture from TestFlight 323 on a production iPhone build, 2026-10-27",
+        "source_path": "~/Work/Projects/CortexKit-scratch/app-attest-sample/sample-323.json",
+    },
+    "test-vectors/app-attest-v1/apple-app-attestation-root-ca.der": {
+        "sha256": "1cb9823ba28ba6ad2d33a006941de2ae4f513ef1d4e831b9f7e0fa7b6242c932",
+        "source_repo": "Apple PKI (https://www.apple.com/certificateauthority/)",
+        "source_path": "Apple_App_Attestation_Root_CA.pem, converted to DER",
+    },
     "test-vectors/rdv-wire/capabilities-put-replies.json": {
         "sha256": "6b66613edd098e96020ba1ef59f4f7d5a847650a1625aa0db698dcc10b57cb3e",
         "source_repo": "cortexkit-cloud@35b818d (real PUT /v1/device/capabilities replies)",
