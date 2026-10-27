@@ -1040,9 +1040,81 @@ struct FedModuleHandlerState {
     health: Arc<HealthState>,
 }
 
+/// Caller word for the local management call log: `reserved:<module>` for a
+/// module caller, `direct` for the operator, `none` for a missing route
+/// identity or an unverified caller. Neither of the last two attributes the
+/// call to anyone, and the log must not invent an identity.
+fn local_caller_detail(caller: Option<&subc_protocol::Principal>) -> String {
+    match caller {
+        Some(subc_protocol::Principal::Reserved { module_id }) => {
+            format!("reserved:{module_id}")
+        }
+        Some(subc_protocol::Principal::Direct) => "direct".to_string(),
+        Some(subc_protocol::Principal::Unverified) | None => "none".to_string(),
+    }
+}
+
+/// Outcome word for the local management call log: `response` for any
+/// answered call (including a watch that streams its answer), otherwise the
+/// refusal code that was sent.
+fn local_outcome_label(outcome: &HandlerOutcome) -> &str {
+    match outcome {
+        HandlerOutcome::Response(_) | HandlerOutcome::Streamed => "response",
+        HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => {
+            code.as_str()
+        }
+    }
+}
+
+/// One DEBUG line per local management call: operation, caller, outcome and
+/// elapsed time. The line carries no params, bodies or keys: it answers
+/// whether a local module's call reached callosum and how it ended, without
+/// recording what it asked.
+fn log_local_management_call(
+    operation: &str,
+    caller: Option<&subc_protocol::Principal>,
+    outcome: &HandlerOutcome,
+    elapsed_ms: u128,
+) {
+    let caller = local_caller_detail(caller);
+    let outcome = local_outcome_label(outcome);
+    tracing::debug!(target: "callosum.local",
+        "local {operation} caller {caller} {outcome} in {elapsed_ms}ms");
+}
+
 #[async_trait::async_trait]
 impl ModuleHandler for FedModuleHandler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        // One DEBUG line per local management call (see
+        // `log_local_management_call`): whether a local module's call reached
+        // callosum and how it ended. The timer starts before the store check
+        // so even a refused call reports its cost; the single caller lookup
+        // below is the identity every dispatch branch authorizes on, so the
+        // logged caller is the one that was actually checked.
+        let started = std::time::Instant::now();
+        let route = ctx.route_handle();
+        let caller = self
+            .state
+            .push_callers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(route.channel, route.epoch))
+            .cloned();
+        // Every exit below leaves through `finish!`, so the call log sees all
+        // paths including the early refusals. A bare `return` here would
+        // bypass the log line required for every call.
+        macro_rules! finish {
+            ($operation:expr, $outcome:expr) => {{
+                let outcome_value = $outcome;
+                log_local_management_call(
+                    $operation.as_ref(),
+                    caller.as_ref(),
+                    &outcome_value,
+                    started.elapsed().as_millis(),
+                );
+                return outcome_value;
+            }};
+        }
         let store = self
             .state
             .store
@@ -1050,21 +1122,34 @@ impl ModuleHandler for FedModuleHandler {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let Some(store) = store else {
-            return HandlerOutcome::Error {
-                code: "fed_not_ready".to_string(),
-                message: "federation store is not ready yet".to_string(),
-            };
+            // The store is not ready, so no operation runs; still name the
+            // attempted operation when the body decodes, so the log shows
+            // what the caller tried to reach.
+            let operation = LocalManagementRequest::decode(&body)
+                .map(|request| request.method)
+                .unwrap_or_else(|_| "unknown".to_string());
+            finish!(
+                operation,
+                HandlerOutcome::Error {
+                    code: "fed_not_ready".to_string(),
+                    message: "federation store is not ready yet".to_string(),
+                }
+            );
         };
         let request = match LocalManagementRequest::decode(&body) {
             Ok(request) => request,
             Err(message) => {
-                return HandlerOutcome::Error {
-                    code: "fed_bad_request".to_string(),
-                    message,
-                };
+                finish!(
+                    "unknown",
+                    HandlerOutcome::Error {
+                        code: "fed_bad_request".to_string(),
+                        message,
+                    }
+                );
             }
         };
-        match request.method.as_str() {
+        let operation = request.method.clone();
+        let outcome = match request.method.as_str() {
             "fed.effect_status" => local_effect_status(store, request.value).await,
             IDENTITY_READ_OPERATION => {
                 let keypair = self
@@ -1091,35 +1176,23 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                let route = ctx.route_handle();
-                let caller = self
-                    .state
-                    .push_callers
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&(route.channel, route.epoch))
-                    .cloned();
-                local_peer_keys_read(runtime, caller).await
+                local_peer_keys_read(runtime, caller.clone()).await
             }
             PAIRING_QR_OPEN_OPERATION
             | PAIRING_QR_WATCH_OPERATION
             | PAIRING_QR_CONFIRM_OPERATION => {
                 let route = ctx.route_handle();
-                let caller = self
-                    .state
-                    .push_callers
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&(route.channel, route.epoch))
-                    .cloned();
                 if let Err(refusal) = fed_module::pairing_qr::authorize(caller.as_ref()) {
-                    return refusal;
+                    finish!(operation.clone(), refusal);
                 }
                 let Some(pairing) = self.state.pairing_qr.get() else {
-                    return HandlerOutcome::Error {
-                        code: "fed_not_ready".into(),
-                        message: "QR pairing listener is not ready".into(),
-                    };
+                    finish!(
+                        operation.clone(),
+                        HandlerOutcome::Error {
+                            code: "fed_not_ready".into(),
+                            message: "QR pairing listener is not ready".into(),
+                        }
+                    );
                 };
                 match request.method.as_str() {
                     PAIRING_QR_OPEN_OPERATION => {
@@ -1130,10 +1203,13 @@ impl ModuleHandler for FedModuleHandler {
                     }
                     _ => {
                         let Some(handle) = self.state.module_handle.get() else {
-                            return HandlerOutcome::Error {
-                                code: "fed_not_ready".into(),
-                                message: "operator confirmation is not ready".into(),
-                            };
+                            finish!(
+                                operation.clone(),
+                                HandlerOutcome::Error {
+                                    code: "fed_not_ready".into(),
+                                    message: "operator confirmation is not ready".into(),
+                                }
+                            );
                         };
                         pairing
                             .confirm(caller.as_ref(), &request.value, handle, &route, &ctx)
@@ -1145,14 +1221,6 @@ impl ModuleHandler for FedModuleHandler {
             | PUSH_TARGETS_READ_OPERATION
             | PAIRED_DEVICES_READ_OPERATION
             | DEVICES_READ_OPERATION => {
-                let handle = ctx.route_handle();
-                let caller = self
-                    .state
-                    .push_callers
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&(handle.channel, handle.epoch))
-                    .cloned();
                 let reader = self
                     .state
                     .push_device_reader
@@ -1217,14 +1285,6 @@ impl ModuleHandler for FedModuleHandler {
                 }
             }
             PUSH_DEVICE_READ_OPERATION => {
-                let route = ctx.route_handle();
-                let caller = self
-                    .state
-                    .push_callers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&(route.channel, route.epoch))
-                    .cloned();
                 let reader = self
                     .state
                     .push_device_reader
@@ -1242,7 +1302,8 @@ impl ModuleHandler for FedModuleHandler {
                 code: "fed_bad_request".to_string(),
                 message: format!("unknown management method '{}'", request.method),
             },
-        }
+        };
+        finish!(operation, outcome);
     }
 
     async fn on_bind(
@@ -2398,6 +2459,194 @@ mod tests {
             .contains_key(&(7, 4)));
         handler.on_route_gone(&handle).await;
         assert!(handler.state.push_callers.lock().unwrap().is_empty());
+    }
+
+    /// Every local management call leaves one `callosum.local` DEBUG line with
+    /// the operation, the caller, the outcome and the elapsed time, and never
+    /// with params or body text. Driven through the real serve path (route
+    /// bind, request, reply) so the log wiring itself is what is tested, not a
+    /// formatting helper.
+    #[tokio::test]
+    async fn local_management_calls_log_operation_caller_outcome_and_no_params() {
+        use fed_module::rdv_control::test_log::{install_test_logger, test_records_since};
+
+        let mark = install_test_logger();
+        let root = temp_dir("local-management-log");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let incarnation = store.incarnation().to_string();
+        let state = Arc::new(FedModuleHandlerState {
+            storage_tx: std::sync::Mutex::new(None),
+            store: std::sync::Mutex::new(Some(Arc::clone(&store))),
+            push_device_reader: std::sync::Mutex::new(None),
+            account_credential_path: std::sync::Mutex::new(None),
+            push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            candidate_updates: std::sync::OnceLock::new(),
+            device_keypair: std::sync::Mutex::new(None),
+            peer_keys: std::sync::Mutex::new(None),
+            listen_addr: std::sync::OnceLock::new(),
+            pairing_qr: std::sync::OnceLock::new(),
+            module_handle: std::sync::OnceLock::new(),
+            health: Arc::new(HealthState::default()),
+        });
+        let mut module = subc_client_rs::test_support::ModuleHarness::start(
+            |_handle| FedModuleHandler {
+                state: Arc::clone(&state),
+            },
+            Vec::new(),
+        )
+        .await;
+
+        fn bind_request(
+            channel: u16,
+            epoch: u32,
+            principal: Option<subc_protocol::Principal>,
+        ) -> subc_client_rs::RouteBindRequest {
+            let request = subc_client_rs::RouteBindRequest::new(
+                subc_client_rs::RouteHandle::detached(channel, epoch),
+                subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                },
+                subc_protocol::BindIdentity::new("/tmp", "test", "test"),
+            );
+            match principal {
+                Some(principal) => request.with_principal(principal),
+                None => request,
+            }
+        }
+
+        async fn round_trip(
+            module: &mut subc_client_rs::test_support::ModuleHarness,
+            route: subc_client_rs::RouteHandle,
+            body: serde_json::Value,
+        ) -> subc_protocol::Frame {
+            let corr = module
+                .send_request(route, serde_json::to_vec(&body).unwrap())
+                .await;
+            module.read_reply(route, corr).await
+        }
+
+        let anonymous = module.bind_route(bind_request(7, 3, None)).await;
+        let direct = module
+            .bind_route(bind_request(8, 3, Some(subc_protocol::Principal::Direct)))
+            .await;
+        let prefrontal = module
+            .bind_route(bind_request(
+                9,
+                3,
+                Some(subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal-core".into(),
+                }),
+            ))
+            .await;
+
+        // Distinctive body text that must never appear in a log line: the
+        // operation name legitimately does, its params and bodies must not.
+        let shadow_param = "SHADOW-PARAM-LOCAL-MANAGEMENT";
+        let shadow_seq = 424241u64;
+        let effect_status = || {
+            json!({
+                "method": "fed.effect_status",
+                "params": { "incarnation": incarnation, "seq": shadow_seq },
+            })
+        };
+        let calls = vec![
+            (
+                anonymous,
+                json!({"method": "callosum.no_such_op", "params": {"probe": shadow_param}}),
+                "fed_bad_request",
+            ),
+            (
+                anonymous,
+                json!({"method": ACCOUNT_READ_OPERATION, "params": {}}),
+                "not_enrolled",
+            ),
+            (
+                anonymous,
+                json!({"method": PUSH_SUBMIT_OPERATION, "params": {"probe": shadow_param}}),
+                "fed_not_authorized",
+            ),
+            (
+                anonymous,
+                json!({"method": IDENTITY_READ_OPERATION, "params": {}}),
+                "fed_not_ready",
+            ),
+            (
+                direct,
+                json!({"method": DEVICES_READ_OPERATION, "params": {}}),
+                "fed_not_ready",
+            ),
+            (prefrontal, effect_status(), "response"),
+            (direct, effect_status(), "response"),
+        ];
+        let expected = vec![
+            ("callosum.no_such_op", "none", "fed_bad_request"),
+            (ACCOUNT_READ_OPERATION, "none", "not_enrolled"),
+            (PUSH_SUBMIT_OPERATION, "none", "fed_not_authorized"),
+            (IDENTITY_READ_OPERATION, "none", "fed_not_ready"),
+            (DEVICES_READ_OPERATION, "direct", "fed_not_ready"),
+            ("fed.effect_status", "reserved:prefrontal-core", "response"),
+            ("fed.effect_status", "direct", "response"),
+        ];
+        for (route, body, outcome) in calls {
+            let reply = round_trip(&mut module, route, body).await;
+            if outcome == "response" {
+                assert!(
+                    matches!(reply.header.ty, subc_protocol::FrameType::Response),
+                    "a successful call answers Response: {reply:?}"
+                );
+            } else {
+                assert!(
+                    matches!(reply.header.ty, subc_protocol::FrameType::Error),
+                    "a refused call answers Error: {reply:?}"
+                );
+                let code = serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()
+                    ["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert_eq!(code, outcome, "the logged outcome is the code sent");
+            }
+        }
+        module.shutdown().await;
+
+        let records = test_records_since(mark);
+        let local: Vec<_> = records
+            .iter()
+            .filter(|record| record.target == "callosum.local")
+            .collect();
+        assert_eq!(
+            local.len(),
+            expected.len(),
+            "one log line per management call: {local:?}"
+        );
+        for (operation, caller, outcome) in expected {
+            let line = local
+                .iter()
+                .find(|record| {
+                    record.level == tracing::Level::DEBUG
+                        && record.message.contains(operation)
+                        && record.message.contains(caller)
+                        && record.message.contains(outcome)
+                })
+                .unwrap_or_else(|| {
+                    panic!("no log line for {operation} {caller} {outcome}: {local:?}")
+                });
+            assert!(
+                line.message.contains(" in ") && line.message.ends_with("ms"),
+                "the line carries the elapsed time: {}",
+                line.message
+            );
+        }
+        for secret in [shadow_param, incarnation.as_str(), &shadow_seq.to_string()] {
+            assert!(
+                records
+                    .iter()
+                    .all(|record| !record.message.contains(secret)),
+                "a log line leaked params or body text: {secret}"
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
 
     fn test_handler() -> FedModuleHandler {

@@ -1717,6 +1717,7 @@
                 handshake_hash: [0; 32],
                 release_build: Arc::new(AtomicBool::new(false)),
                 session_assertion_handled: AtomicBool::new(false),
+                status_reconcile_logged: AtomicBool::new(false),
                 before_attest_counter_cas: StdMutex::new(None),
                 test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]

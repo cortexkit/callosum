@@ -1857,3 +1857,221 @@
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
+
+    /// Every status answer the serving side sends leaves one DEBUG line with
+    /// the peer's short fingerprint, the effect id and the answer word, and
+    /// the first status query on a session leaves exactly one INFO reconciling
+    /// line. The recorded body travels in the answer frame but must never
+    /// reach a log line.
+    #[tokio::test]
+    async fn effect_status_answers_log_fp8_effect_and_answer_with_one_reconciling_line() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut harness =
+            Harness::new(&[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2]).await;
+        let incarnation = "33333333-3333-4333-8333-333333333333";
+        let recorded = EffectRef {
+            incarnation: incarnation.into(),
+            seq: 1,
+        };
+        let missing = EffectRef {
+            incarnation: incarnation.into(),
+            seq: 2,
+        };
+        let body = br#"{"shadow-body-marker-effect-status-logging":true}"#.to_vec();
+        harness
+            .store
+            .ledger_admit_typed(
+                &harness.peer_fp,
+                &recorded,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
+        harness
+            .store
+            .ledger_record(&harness.peer_fp, &recorded, "response", &body, false, 0)
+            .unwrap();
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+
+        session.on_effect_status(recorded.clone()).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::Recorded,
+                ..
+            }
+        ));
+        session.on_effect_status(missing.clone()).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::NotFound,
+                ..
+            }
+        ));
+        session
+            .on_effect_status_list(7, vec![recorded.clone(), missing.clone()])
+            .await;
+        let frame = harness.next_peer_non_keepalive().await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::EffectStatusListResult {
+                query_id: 7,
+                busy: false,
+                ..
+            }
+        ));
+        timeout(Duration::from_secs(30), async {
+            while session.effect_status_limiter.lock().await.outstanding != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("status queries must release their limiter slots");
+        let fp8 = harness_peer_fp8(&harness);
+        drop(session);
+        harness.cleanup();
+
+        let records = crate::rdv_control::test_records_since(mark);
+        // One DEBUG line per answered effect: the two singles plus the two
+        // list items.
+        for (effect, answer) in [(&recorded, "recorded"), (&missing, "not_found")] {
+            let id = format!("{}/{}", effect.incarnation, effect.seq);
+            let lines: Vec<_> = records
+                .iter()
+                .filter(|record| {
+                    record.target == "runtime"
+                        && record.level == tracing::Level::DEBUG
+                        && record.message.contains(&fp8)
+                        && record.message.contains(&id)
+                        && record.message.contains(answer)
+                })
+                .collect();
+            assert_eq!(
+                lines.len(),
+                2,
+                "the single and the list query each answer {id} as {answer}"
+            );
+        }
+        // Exactly one INFO reconciling line for the session, naming the first
+        // query's effect count: the session's two singles came first.
+        let reconciling: Vec<_> = records
+            .iter()
+            .filter(|record| {
+                record.target == "runtime"
+                    && record.level == tracing::Level::INFO
+                    && record.message.contains(&format!("session with peer ({fp8})"))
+                    && record.message.contains("reconciling")
+            })
+            .collect();
+        assert_eq!(
+            reconciling.len(),
+            1,
+            "one session leaves one reconciling line: {reconciling:?}"
+        );
+        assert!(
+            reconciling[0].message.contains("reconciling 1 effect(s)"),
+            "the line names the first query's effect count: {}",
+            reconciling[0].message
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| !record.message.contains("shadow-body-marker-effect-status-logging")),
+            "an outcome body must never reach a log line"
+        );
+    }
+
+    /// A session whose first status query is a list reconciles with that
+    /// list's effect count, and later queries add no second INFO line.
+    #[tokio::test]
+    async fn effect_status_list_first_query_reconciles_with_the_list_count() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut harness =
+            Harness::new(&[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2]).await;
+        let first = EffectRef {
+            incarnation: "44444444-4444-4434-8444-444444444444".into(),
+            seq: 1,
+        };
+        let second = EffectRef {
+            incarnation: "44444444-4444-4434-8444-444444444444".into(),
+            seq: 2,
+        };
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        session
+            .on_effect_status_list(11, vec![first.clone(), second.clone()])
+            .await;
+        let frame = harness.next_peer_non_keepalive().await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::EffectStatusListResult {
+                query_id: 11,
+                busy: false,
+                ..
+            }
+        ));
+        session.on_effect_status(first.clone()).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::NotFound,
+                ..
+            }
+        ));
+        timeout(Duration::from_secs(30), async {
+            while session.effect_status_limiter.lock().await.outstanding != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("status queries must release their limiter slots");
+        let fp8 = harness_peer_fp8(&harness);
+        drop(session);
+        harness.cleanup();
+
+        let records = crate::rdv_control::test_records_since(mark);
+        let reconciling: Vec<_> = records
+            .iter()
+            .filter(|record| {
+                record.target == "runtime"
+                    && record.level == tracing::Level::INFO
+                    && record.message.contains(&format!("session with peer ({fp8})"))
+                    && record.message.contains("reconciling")
+            })
+            .collect();
+        assert_eq!(
+            reconciling.len(),
+            1,
+            "later queries add no second reconciling line: {reconciling:?}"
+        );
+        assert!(
+            reconciling[0].message.contains("reconciling 2 effect(s)"),
+            "the line names the first list query's effect count: {}",
+            reconciling[0].message
+        );
+        for effect in [&first, &second] {
+            let id = format!("{}/{}", effect.incarnation, effect.seq);
+            assert!(
+                records.iter().any(|record| {
+                    record.target == "runtime"
+                        && record.level == tracing::Level::DEBUG
+                        && record.message.contains(&fp8)
+                        && record.message.contains(&id)
+                        && record.message.contains("not_found")
+                }),
+                "each listed effect is answered in the log: {id}"
+            );
+        }
+    }
+
+    fn harness_peer_fp8(harness: &Harness) -> String {
+        harness.peer_fp[..8].to_string()
+    }

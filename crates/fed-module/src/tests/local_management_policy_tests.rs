@@ -89,6 +89,21 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
     let mut found_operations = Vec::new();
     let mut parsed_patterns = Vec::new();
 
+    // The route-principal lookup lives once in the `handle` wrapper above the
+    // dispatch, not in every arm: the logged caller is the same identity each
+    // arm authorizes on. Each non-open arm must still name that shared
+    // `caller` and delegate to its policy check.
+    let handle_marker =
+        "async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {";
+    let handle_start = structure
+        .find(handle_marker)
+        .expect("FedModuleHandler must serve management calls from handle");
+    let handle_head = &structure[handle_start..match_start];
+    assert!(
+        handle_head.contains("push_callers") && handle_head.contains(".cloned()"),
+        "the handle wrapper must resolve the caller principal once for the log and the dispatch"
+    );
+
     for (pattern, body) in arms {
         let pattern = compact(&pattern);
         parsed_patterns.push(pattern.clone());
@@ -98,9 +113,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         if DELIBERATELY_OPEN.contains(&pattern.as_str()) {
             found_open.push(pattern.clone());
         } else {
-            let has_route_principal = body.contains("push_callers")
-                && body.contains(".cloned()")
-                && body.contains("caller.as_ref()");
+            let names_shared_caller =
+                body.contains("caller.as_ref()") || body.contains("caller.clone()");
             let delegates_to_policy = body.contains("pairing_qr::authorize(")
                 || body.contains("devices_read::handle_value(")
                 || body.contains("push_targets::handle_value(")
@@ -111,8 +125,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                         "push_submit::authorize_caller(caller, PUSH_DEVICE_READ_OPERATION)",
                     ));
             assert!(
-                has_route_principal && delegates_to_policy,
-                "management arm {pattern:?} neither checks a caller principal nor appears in DELIBERATELY_OPEN; body={body:?}"
+                names_shared_caller && delegates_to_policy,
+                "management arm {pattern:?} neither names the shared caller principal nor delegates to a policy check; body={body:?}"
             );
         }
 
