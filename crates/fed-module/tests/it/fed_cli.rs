@@ -3824,6 +3824,79 @@ fn is_lower_hex(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A default profile that exposes the vault to a computer peer is valid only
+/// when the roster says that peer is a computer. With no `--store` or
+/// FED_STORE_PATH, `roster list` must read classes from the daemon store
+/// default rather than refuse the live profile as invalid.
+#[test]
+fn cli_defaults_roster_list_accepts_vault_exposure_for_a_default_store_computer() {
+    let temp = TempDir::new("cli-defaults-roster-computer");
+    let home = temp.path.join("home");
+    let data = temp.path.join("data");
+    let profile_path = home.join(".config/cortexkit/fed-profile.json");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    let store_path = data.join("cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let local_key = temp.path.join("local.key");
+    let (_local_pub, _) = keygen(&local_key);
+    let (computer_hex, _) = keygen(&temp.path.join("computer.key"));
+    std::fs::write(
+        &profile_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "device_key_path": local_key.to_str().unwrap(),
+            "listen_addr": "127.0.0.1:0",
+            "mdns_advertise": false,
+            "expose_profiles": {"computer-vault": {"expose": [
+                {"module": "claustrum", "operation": "federation.remote_token"}
+            ]}},
+            "peers": [{
+                "name": "computer",
+                "public_key_hex": computer_hex,
+                "expose_profile": "computer-vault",
+                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    initialize_store(&store_path);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let computer = PublicKey::from_hex(&computer_hex).unwrap();
+    let committed = store
+        .roster_commit(computer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    // Ordinary roster writes never set a class; the class comes only from the
+    // operator's class write, as `roster set-class` does.
+    fed_module::store::roster_cli_set_class(
+        &store_path,
+        computer,
+        committed.roster_version,
+        None,
+        "computer",
+    )
+    .unwrap();
+    let output = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env_remove("FED_STORE_PATH")
+        .env_remove("FED_PROFILE")
+        .args(["roster", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "roster list refused the live profile: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains(&format!("peer_pubkey_hex={computer_hex} ")),
+        "computer row missing: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 /// `roster list` without `--store` uses the daemon store default, and an
 /// explicit `--store` still wins. A missing default store is refused without
 /// creating a file.

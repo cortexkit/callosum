@@ -2043,7 +2043,11 @@ fn load_profile(path: &Path) -> Result<LoadedProfile, CliError> {
 fn computer_peers(
     store: Option<PathBuf>,
 ) -> Result<std::collections::HashSet<PublicKey>, CliError> {
-    let Some(store) = resolve_store_path(store) else {
+    // The daemon store default applies here as for the roster commands: a
+    // profile that exposes a consumed service to a computer is valid only once
+    // the roster says that peer is a computer, and with no store an otherwise
+    // valid live profile would be refused.
+    let Some(store) = daemon_store_path(store) else {
         return Ok(Default::default());
     };
     let entries = rdv_cli_roster_list(&store).map_err(|error| {
