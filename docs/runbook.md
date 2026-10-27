@@ -317,21 +317,27 @@ disclosure is inappropriate for the LAN.
 A computer joins the account's rendezvous registry with `ck callosum enroll`,
 which needs a fresh human sign-in by the account holder. The rendezvous refuses
 machine-key tokens here on purpose: adding a device to the account's dialable
-roster must not be possible with a stolen machine key. The sign-in token lives
-15 minutes, so enroll straight after signing in. Pass it in an owner-only file
-(`--account-file`), never on the command line, where other local users could
-read it with `ps`.
+roster must not be possible with a stolen machine key. Pass the sign-in token in
+an owner-only file (`--account-file`), never on the command line, where other
+local users could read it with `ps`.
+
+On an account with new-device approval enforced, enrollment also needs the
+sign-in context the account service returns with that login (`--signin-context-file`).
+The context is bound to that exact token and lasts five minutes from the
+sign-in, so enroll within five minutes. Without it, or once it expires, the
+challenge is refused with 403 `signin_context_required`; sign in again. The new
+computer then waits for approval from one of your existing devices.
 
 ```sh
 # 1. Sign in (add --no-browser on a headless machine; approve on any device).
-ck account human-token --output ~/.local/state/cortexkit/account/enroll.jwt
-#    Older ck-account builds without human-token: ck-account login --method github
-#    writes ~/.local/state/cortexkit/account/account.jwt instead.
+ck account human-token --output ~/.local/state/cortexkit/account/enroll.jwt \
+  --signin-context-output ~/.local/state/cortexkit/account/enroll.context
 
-# 2. Enroll within 15 minutes.
+# 2. Enroll within five minutes.
 ck callosum enroll <device-token-path> --key <device-key-path> \
   --control-url https://rdv.cortexkit.io \
   --account-file ~/.local/state/cortexkit/account/enroll.jwt \
+  --signin-context-file ~/.local/state/cortexkit/account/enroll.context \
   --device-name "<name the phone shows>" --platform <linux|macos|windows>
 ```
 
