@@ -327,6 +327,9 @@ pub struct NoiseSession {
     /// it here and the session driver reads it before the next record.
     pub(crate) unread_plaintext: Vec<u8>,
     transport: TransportState,
+    /// The final Noise handshake hash `h`, the same on both sides. Session
+    /// proofs such as the App Attest assertion (fed-wire §3.6.1) bind to it.
+    handshake_hash: [u8; 32],
     peer_static: PublicKey,
     /// Whether we were the Noise initiator (drives §2.1/§3.5 precedence rules).
     initiator: bool,
@@ -352,6 +355,11 @@ impl NoiseSession {
 
     pub fn is_initiator(&self) -> bool {
         self.initiator
+    }
+
+    /// This session's final handshake hash `h` (fed-wire §3.6.1).
+    pub fn handshake_hash(&self) -> [u8; 32] {
+        self.handshake_hash
     }
 
     /// Messages sent on this session (rekey accounting, §3.5).
@@ -661,10 +669,15 @@ fn finish(
     peer_static: PublicKey,
     initiator: bool,
 ) -> Result<NoiseSession, TransportError> {
+    let handshake_hash: [u8; 32] = hs
+        .get_handshake_hash()
+        .try_into()
+        .map_err(|_| TransportError::Noise("handshake hash is not 32 bytes".into()))?;
     let transport = hs.into_transport_mode().map_err(TransportError::noise)?;
     Ok(NoiseSession {
         unread_plaintext: Vec::new(),
         transport,
+        handshake_hash,
         peer_static,
         initiator,
         messages_sent: 0,
@@ -688,6 +701,7 @@ impl crate::pairing::CompletedHandshake {
         Ok(NoiseSession {
             unread_plaintext: Vec::new(),
             transport: self.transport,
+            handshake_hash: self.handshake_hash,
             peer_static: self.initiator_static,
             initiator: false,
             messages_sent: 0,

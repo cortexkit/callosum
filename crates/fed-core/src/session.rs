@@ -391,6 +391,11 @@ pub enum SessionEvent {
     },
     /// The send counter or initiator session age calls for rotation; the session remains open.
     RekeyDue { triggered_at: Instant },
+    /// The peer's first frame after `hello` on an ordinary session was a
+    /// well-formed `session_assertion` (fed-wire §3.6.1); `assertion` holds its
+    /// decoded bytes. At most one per session. Any other assertion is dropped
+    /// by the driver and never surfaces.
+    SessionAssertion { assertion: Vec<u8> },
     /// The session closed. Terminal: no further events follow.
     Closed(CloseReason),
 }
@@ -1065,6 +1070,9 @@ pub struct SessionDriver<S> {
     share_outstanding: bool,
     share_calls: u32,
     share_ready_sent: bool,
+    /// Whether any frame has arrived since `hello`. Only the first one may
+    /// carry the session assertion (fed-wire §3.6.1).
+    inbound_frame_seen: bool,
 }
 
 /// Channel capacities: outbound commands and inbound events. Bounded so a
@@ -1231,6 +1239,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_outstanding: false,
                 share_calls: 0,
                 share_ready_sent: false,
+                inbound_frame_seen: false,
             },
             SessionHandle {
                 peer_max_body_bytes,
@@ -1807,6 +1816,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     Dispatch::Event(Box::new(SessionEvent::Frame(frame)))
                 }
                 FedHeader::Keepalive { .. } => Dispatch::Continue,
+                // fed-wire §3.6.1: a share session never carries a build proof,
+                // and an assertion on one is ignored rather than a violation.
+                FedHeader::SessionAssertion { .. } => Dispatch::Continue,
                 FedHeader::Bye { code, .. } => {
                     Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
                 }
@@ -1815,6 +1827,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 }),
             };
         }
+        let first_frame = !std::mem::replace(&mut self.inbound_frame_seen, true);
         match &frame.header {
             FedHeader::Subscribe { .. }
             | FedHeader::Open { .. }
@@ -1883,6 +1896,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     what: "pairing_result on ordinary session".into(),
                 })
             }
+            FedHeader::SessionAssertion { assertion } => match assertion {
+                // Only a well-formed, bodyless assertion that is the first
+                // frame after hello counts. Anything else is ignored without
+                // an error, so the session itself is never affected (§3.6.1).
+                Some(assertion) if first_frame && frame.body.is_empty() => {
+                    Dispatch::Event(Box::new(SessionEvent::SessionAssertion {
+                        assertion: assertion.clone(),
+                    }))
+                }
+                _ => Dispatch::Continue,
+            },
             FedHeader::Unknown { .. } => {
                 // Unknown types are ignored entirely (§5) — capability gating
                 // means we never receive one that needed an answer.
@@ -2452,6 +2476,7 @@ mod tests {
     include!("session_notice_tests.rs");
     include!("session_send_permit_tests.rs");
     include!("session_share_tests.rs");
+    include!("session_assertion_tests.rs");
     include!("session_close_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;

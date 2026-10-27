@@ -271,11 +271,24 @@ pub enum FedHeader {
         kind: ShareResultKind,
         never_ran: bool,
     },
+    /// The phone's optional App Attest assertion for this session (fed-wire
+    /// §3.6.1). `assertion` holds the decoded bytes, or `None` when the header
+    /// is malformed: a member other than `type` and `assertion`, an assertion
+    /// that is not non-empty unpadded base64url, or a header over
+    /// [`MAX_SESSION_ASSERTION_HEADER`]. A malformed one is ignored, never a
+    /// violation, so it parses rather than failing the frame.
+    SessionAssertion {
+        assertion: Option<Vec<u8>>,
+    },
     /// A type this implementation does not know. Ignored per §5/§11.
     Unknown {
         type_name: String,
     },
 }
+
+/// Largest `session_assertion` header the receiver uses (fed-wire §3.6.1).
+/// A larger one is ignored like any other malformed assertion.
+pub const MAX_SESSION_ASSERTION_HEADER: usize = 16 * 1024;
 
 impl FedHeader {
     /// Subscription traffic is asymmetric: only origins send subscribe/unsubscribe.
@@ -300,6 +313,9 @@ impl FedHeader {
             Self::Catalog { .. } | Self::Call { .. } | Self::Unknown { .. } => true,
             Self::CallFrame { body_omitted, .. } => !*body_omitted,
             Self::ShareCall { .. } => true,
+            // A body makes the assertion malformed, which the session ignores
+            // instead of closing (fed-wire §3.6.1), so it must not fail framing.
+            Self::SessionAssertion { .. } => true,
             Self::ShareResult { kind, .. } => *kind != ShareResultKind::InProgress,
             Self::EffectStatusListResult { busy, .. } => !*busy,
             Self::EffectStatusResult {
@@ -942,6 +958,9 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             session_kind: obj.get("session_kind").cloned(),
         }),
         "share_ready" | "share_call" | "share_result" => parse_share_header(type_name, obj)?,
+        "session_assertion" => FedHeader::SessionAssertion {
+            assertion: parse_session_assertion(bytes.len(), obj),
+        },
         "subscribe" | "open" | "subscription_refused" | "notice" | "end" | "unsubscribe" => {
             let keys: &[&str] = match type_name {
                 "subscribe" => &["type", "id", "module", "op"],
@@ -1113,6 +1132,20 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
 }
 
 type Obj = serde_json::Map<String, Value>;
+
+/// The decoded assertion of a well-formed `session_assertion` header, or
+/// `None` when the header breaks its closed schema (fed-wire §3.6.1).
+fn parse_session_assertion(header_len: usize, obj: &Obj) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    // `type` is already present, so two members means exactly `type` and `assertion`.
+    if header_len > MAX_SESSION_ASSERTION_HEADER || obj.len() != 2 {
+        return None;
+    }
+    let assertion = URL_SAFE_NO_PAD
+        .decode(obj.get("assertion")?.as_str()?)
+        .ok()?;
+    (!assertion.is_empty()).then_some(assertion)
+}
 
 /// The three share headers are closed (fed-wire §3.7): a missing member, an
 /// extra member, a non-canonical `share_id`, or a `never_ran` other than an
@@ -1905,6 +1938,7 @@ fn header_type_name(header: &FedHeader) -> String {
         FedHeader::ShareReady => "share_ready".to_string(),
         FedHeader::ShareCall { .. } => "share_call".to_string(),
         FedHeader::ShareResult { .. } => "share_result".to_string(),
+        FedHeader::SessionAssertion { .. } => "session_assertion".to_string(),
         FedHeader::Unknown { type_name } => type_name.clone(),
     }
 }
