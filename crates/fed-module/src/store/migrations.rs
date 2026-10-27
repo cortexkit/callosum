@@ -1039,4 +1039,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             INSERT INTO sqlite_sequence (name, seq) VALUES ('cpair_windows', 4294967296);
         ",
     },
+    Migration {
+        version: 57,
+        // A computer pairing hold's own deadline: a `held` row past it reads
+        // as `open`, so a hold whose connection or caller vanished can never
+        // outlast its 10 s bound, whatever was cancelled.
+        statements: "
+            ALTER TABLE cpair_windows ADD COLUMN hold_expires_at_ms INTEGER NULL;
+        ",
+    },
 ];

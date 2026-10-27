@@ -88,6 +88,8 @@ pub struct CpairWindow {
     pub expires_at_ms: u64,
     pub state: CpairState,
     pub hold_token: Option<String>,
+    /// When a hold lapses by itself: a `held` window past this reads as open.
+    pub hold_expires_at_ms: Option<u64>,
     pub owner: Option<String>,
     pub claimed_at_ms: Option<u64>,
     pub own_machine_id: Option<String>,
@@ -128,7 +130,8 @@ macro_rules! cpair_columns {
     () => {
         "id, generation, target_pubkey_hex, target_name, role, pinned_roster_version,
          pinned_enrollment_id, pinned_supersession_generation, opened_at_ms, expires_at_ms,
-         state, hold_token, owner, claimed_at_ms, own_machine_id, peer_machine_id, end_detail"
+         state, hold_token, owner, claimed_at_ms, own_machine_id, peer_machine_id, end_detail,
+         hold_expires_at_ms"
     };
 }
 
@@ -158,6 +161,7 @@ fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
         own_machine_id: row.get(14)?,
         peer_machine_id: row.get(15)?,
         end_detail: row.get(16)?,
+        hold_expires_at_ms: row.get(17)?,
     })
 }
 
@@ -226,7 +230,8 @@ fn end_window(
 ) -> rusqlite::Result<bool> {
     debug_assert!(!state.is_active());
     let changed = tx.execute(
-        "UPDATE cpair_windows SET state = ?2, hold_token = NULL, end_detail = ?3,
+        "UPDATE cpair_windows SET state = ?2, hold_token = NULL, hold_expires_at_ms = NULL,
+             end_detail = ?3,
              ended_at_ms = ?4
          WHERE id = ?1 AND state IN ('open', 'held', 'owned', 'consumed')",
         rusqlite::params![row.id, state.as_str(), reason, now],
@@ -241,6 +246,13 @@ fn end_window(
 /// minutes, and an owned or consumed one well past its confirmation deadline
 /// (see [`SWEEP_SLACK_MS`]).
 fn sweep(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
+    // A hold past its own deadline is released, whoever was meant to
+    // release it: its connection, or a caller that was cancelled.
+    tx.execute(
+        "UPDATE cpair_windows SET state = 'open', hold_token = NULL, hold_expires_at_ms = NULL
+         WHERE state = 'held' AND (hold_expires_at_ms IS NULL OR hold_expires_at_ms <= ?1)",
+        [now],
+    )?;
     let Some(row) = cpair_active_conn(tx)? else {
         return Ok(());
     };
@@ -399,13 +411,15 @@ impl FedStore {
     /// the active window must be open, in the acceptor role, name exactly
     /// `initiator`, not be this computer's own key, and the key must still be
     /// a live device of the signed account list. Then the window is held under
-    /// `token`. `None` means message 2 must not be sent.
+    /// `token` until `now + hold_ms`, when it lapses by itself if nothing
+    /// released or claimed it first. `None` means message 2 must not be sent.
     pub fn cpair_hold(
         &self,
         own: PublicKey,
         initiator: PublicKey,
         token: &str,
         now: u64,
+        hold_ms: u64,
     ) -> Result<Option<CpairWindow>, StoreError> {
         with_write_transaction(self, |tx| {
             sweep(tx, now)?;
@@ -423,9 +437,10 @@ impl FedStore {
                 return Ok(None);
             }
             let held = tx.execute(
-                "UPDATE cpair_windows SET state = 'held', hold_token = ?3
+                "UPDATE cpair_windows SET state = 'held', hold_token = ?3,
+                     hold_expires_at_ms = ?4
                  WHERE id = ?1 AND generation = ?2 AND state = 'open'",
-                rusqlite::params![row.id, row.generation, token],
+                rusqlite::params![row.id, row.generation, token, now + hold_ms],
             )? == 1;
             if !held {
                 return Ok(None);
@@ -439,7 +454,8 @@ impl FedStore {
     pub fn cpair_release_hold(&self, id: i64, token: &str) -> Result<bool, StoreError> {
         with_write_transaction(self, |tx| {
             Ok(tx.execute(
-                "UPDATE cpair_windows SET state = 'open', hold_token = NULL
+                "UPDATE cpair_windows SET state = 'open', hold_token = NULL,
+                     hold_expires_at_ms = NULL
                  WHERE id = ?1 AND state = 'held' AND hold_token = ?2",
                 rusqlite::params![id, token],
             )? == 1)
@@ -461,7 +477,8 @@ impl FedStore {
         with_write_transaction(self, |tx| {
             sweep(tx, now)?;
             let owned = tx.execute(
-                "UPDATE cpair_windows SET state = 'owned', hold_token = NULL, owner = ?3,
+                "UPDATE cpair_windows SET state = 'owned', hold_token = NULL,
+                     hold_expires_at_ms = NULL, owner = ?3,
                      claimed_at_ms = ?5
                  WHERE id = ?1 AND generation = ?2 AND expires_at_ms > ?5
                    AND ((?4 IS NULL AND state = 'open' AND role = 'dialer')
@@ -541,7 +558,8 @@ impl FedStore {
                     }
                     CpairState::Held => {
                         tx.execute(
-                            "UPDATE cpair_windows SET state = 'open', hold_token = NULL
+                            "UPDATE cpair_windows SET state = 'open', hold_token = NULL,
+                                 hold_expires_at_ms = NULL
                              WHERE id = ?1 AND state = 'held'",
                             [row.id],
                         )?;
@@ -575,8 +593,22 @@ impl FedStore {
         confirmed_with: &str,
         now: u64,
     ) -> Result<CpairGrantOutcome, StoreError> {
-        let mut journal = lock_roster_retirement_journal(self.data_dir())?;
+        let mut journal = match lock_roster_retirement_journal(self.data_dir()) {
+            Ok(journal) => journal,
+            Err(error) => {
+                // Owned windows end only by a grant or for good: a grant that
+                // can't start fails the window.
+                tracing::warn!(target: "store", "computer pairing grant: {error}");
+                self.cpair_end(id, Some(attempt), CpairState::Failed, "interrupted", now)?;
+                return Ok(CpairGrantOutcome::Refused(
+                    "the roster retirement journal could not be locked",
+                ));
+            }
+        };
         let granted = with_write_transaction(self, |tx| {
+            // The deadline is judged by the clock now, after the journal and
+            // the write lock were taken, not by when the caller asked.
+            let now = now.max(crate::qr_pairing::now_ms());
             let Some(row) = cpair_window_conn(tx, id)? else {
                 return Ok(Err("the window is gone"));
             };
@@ -651,10 +683,8 @@ impl FedStore {
             Ok(granted) => granted,
             Err(error) => {
                 // The transaction rolled back, so the roster is unchanged.
-                // A grant that can't be written is refused like one whose
-                // device changed: fail the window in its own transaction.
-                let _ =
-                    self.cpair_end(id, Some(attempt), CpairState::Failed, "device_changed", now);
+                // Fail the window for good in a transaction of its own.
+                let _ = self.cpair_end(id, Some(attempt), CpairState::Failed, "interrupted", now);
                 return Err(error);
             }
         };

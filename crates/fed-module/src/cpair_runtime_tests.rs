@@ -30,6 +30,8 @@ pub(crate) struct Computer {
     pub(crate) addr: SocketAddr,
     pub(crate) profile: PathBuf,
     pub(crate) mid: MachineId,
+    /// The profile writer lock the grant takes.
+    pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
     shutdown: CancellationToken,
 }
 
@@ -69,6 +71,15 @@ fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
 
 impl Computer {
     async fn new(keypair: DeviceKeypair, peers: &[(PublicKey, &str)], mid: u8) -> Self {
+        Self::with_relay(keypair, peers, mid, None).await
+    }
+
+    async fn with_relay(
+        keypair: DeviceKeypair,
+        peers: &[(PublicKey, &str)],
+        mid: u8,
+        relay_control: Option<crate::rdv_relay::RelayControlHandle>,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("cpair-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let key_path = dir.join("key.json");
@@ -124,13 +135,14 @@ impl Computer {
         let hub = router.cpair();
         hub.test_hooks.no_dial.store(true, Ordering::SeqCst);
         let shutdown = CancellationToken::new();
+        let profile_lock = Arc::new(tokio::sync::Mutex::new(()));
         hub.configure(CpairConfig {
             keypair: Arc::clone(&keypair),
-            relay_control: None,
+            relay_control,
             profile: Some(CpairProfile {
                 path: profile.clone(),
                 store_path: store_path.clone(),
-                lock: Arc::new(tokio::sync::Mutex::new(())),
+                lock: Arc::clone(&profile_lock),
             }),
             shutdown: shutdown.clone(),
         });
@@ -153,6 +165,7 @@ impl Computer {
             addr,
             profile,
             mid,
+            profile_lock,
             shutdown,
         }
     }
@@ -1425,4 +1438,8 @@ async fn a_wrong_first_frame_releases_the_hold() {
         .wait_window(window_b.id, |row| row.state == CpairState::Open)
         .await;
     assert_eq!(row.owner, None);
+}
+
+mod audit {
+    include!("cpair_runtime_audit_tests.rs");
 }

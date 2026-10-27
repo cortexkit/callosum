@@ -1543,8 +1543,9 @@ was refused because the pinned coordinates changed or the device is no longer
 a live account device), `confirm_failed` (the operator prompt was refused,
 broke or timed out), `peer_failed` (the other computer's
 `fed_pairing_failed`, or the connection dropped mid-exchange) and
-`interrupted` (the window was owned or consumed when this computer restarted;
-nothing reopens it).
+`interrupted` (the window was owned or consumed when this computer restarted
+or shut down, or a local store write failed after the claim; nothing reopens
+it).
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
 "match": <boolean>}` and replies `{}`. It is valid only while the window shows

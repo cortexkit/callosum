@@ -93,7 +93,9 @@ Second slice (all callers are `direct` unless the id says otherwise):
   (the grant's pinned coordinates changed or the device is no longer live),
   `confirm_failed` (the prompt was refused, broke or timed out),
   `peer_failed` (the peer's `fed_pairing_failed`, or the connection dropped
-  mid-exchange) and `interrupted` (failed on restart).
+  mid-exchange) and `interrupted` (the window was owned or consumed when this
+  computer restarted or shut down, or a local store write failed after the
+  claim).
 - `cancel_not_direct`, `cancel_computer_window`, `cancel_qr_window`,
   `cancel_unknown_window`: `callosum.pairing_cancel` refuses a module caller,
   cancels a computer window and a QR window with `{}`, and refuses an id that

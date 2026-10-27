@@ -102,6 +102,18 @@ impl WatchState {
         serde_json::to_vec(self).expect("watch state serializes")
     }
 
+    /// The terminal state an attempt ending as `state` with `detail` shows,
+    /// as the store would record it.
+    fn terminal(state: CpairState, detail: &str) -> Self {
+        match state {
+            CpairState::Declined => Self::Declined { by: detail.into() },
+            CpairState::Expired => Self::Expired { by: detail.into() },
+            _ => Self::Failed {
+                reason: detail.into(),
+            },
+        }
+    }
+
     /// How a window stored as `row` looks to a watcher with no live session
     /// to ask (an ended window, or one from before a restart).
     pub fn from_window(row: &CpairWindow) -> Self {
@@ -208,6 +220,14 @@ pub struct CpairHub {
     store: Arc<FedStore>,
     live: StdMutex<HashMap<i64, Arc<LiveWindow>>>,
     config: OnceLock<CpairConfig>,
+    /// Held across every open and cancel, from the store write to the live
+    /// registration, so an older open can never retire a newer window.
+    windows: StdMutex<()>,
+    /// Every pairing task: dial loops, sessions, relay grants and window
+    /// timers. Each watches its window's cancellation, which shutdown also
+    /// cancels, and main waits for them, up to its shutdown budget, during
+    /// teardown.
+    tasks: tokio_util::task::TaskTracker,
     #[cfg(test)]
     pub(crate) test_hooks: TestHooks,
 }
@@ -233,6 +253,16 @@ pub(crate) struct TestHooks {
     pub(crate) dial_passes: std::sync::atomic::AtomicUsize,
     /// Don't start the dial loop, so a test drives the dialer's attempts.
     pub(crate) no_dial: std::sync::atomic::AtomicBool,
+    /// Sleep this long in the hold's blocking write, before it runs.
+    pub(crate) hold_write_delay: StdMutex<Option<Duration>>,
+    /// Make the consumed mark fail as a store error would.
+    pub(crate) fail_consume: std::sync::atomic::AtomicBool,
+    /// Pause one `open` after its store write: signal the first sender,
+    /// then wait for the second.
+    pub(crate) open_pause:
+        StdMutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Dial loops running now.
+    pub(crate) dial_loops: std::sync::atomic::AtomicIsize,
 }
 
 impl CpairHub {
@@ -247,6 +277,30 @@ impl CpairHub {
             return deadline;
         }
         HOLD_DEADLINE
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.config
+            .get()
+            .is_some_and(|config| config.shutdown.is_cancelled())
+    }
+
+    /// Run a pairing task under the hub, so shutdown can drain it.
+    pub(crate) fn spawn_tracked<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.tasks.spawn(task);
+    }
+
+    /// Wait up to `budget` for every pairing task to end after shutdown was
+    /// cancelled: each releases its hold or fails its owned window first.
+    /// Returns whether all of them ended.
+    pub async fn drain(&self, budget: Duration) -> bool {
+        self.tasks.close();
+        tokio::time::timeout(budget, self.tasks.wait())
+            .await
+            .is_ok()
     }
 
     fn clock_ms(&self) -> u64 {
@@ -292,6 +346,8 @@ impl CpairHub {
             store,
             live: StdMutex::new(HashMap::new()),
             config: OnceLock::new(),
+            windows: StdMutex::new(()),
+            tasks: tokio_util::task::TaskTracker::new(),
             #[cfg(test)]
             test_hooks: TestHooks::default(),
         })
@@ -317,6 +373,7 @@ impl CpairHub {
         if self.config.set(config).is_err() {
             return;
         }
+        let _windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
         if let Ok(Some(row)) = self.store.cpair_active(now_ms()) {
             if row.state == CpairState::Open {
                 self.register(row);
@@ -338,13 +395,33 @@ impl CpairHub {
             Ok(None) => return Err(CpairOpenError::NoMachineId),
             Err(error) => return Err(CpairOpenError::Store(error.to_string())),
         }
+        // One open at a time, from the store write to the registration.
+        let _windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
         let row = match self.store.cpair_open(own, target, self.clock_ms()) {
             Ok(Ok(row)) => row,
             Ok(Err(refusal)) => return Err(CpairOpenError::Refused(refusal)),
             Err(error) => return Err(CpairOpenError::Store(error.to_string())),
         };
+        #[cfg(test)]
+        if let Some((reached, resume)) = self
+            .test_hooks
+            .open_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = reached.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(5));
+        }
         // The store ended the older window; end its sessions and watchers.
-        let older: Vec<i64> = self.live().keys().copied().collect();
+        // Only older generations are retired, so this open can't end a
+        // window opened after it.
+        let older: Vec<i64> = self
+            .live()
+            .iter()
+            .filter(|(_, live)| live.window.generation < row.generation)
+            .map(|(id, _)| *id)
+            .collect();
         for id in older {
             self.retire(id);
         }
@@ -353,11 +430,25 @@ impl CpairHub {
     }
 
     fn register(self: &Arc<Self>, row: CpairWindow) {
+        if self
+            .live()
+            .values()
+            .any(|live| live.window.generation > row.generation)
+        {
+            // A newer window is live; this one already ended in the store.
+            return;
+        }
         let (status, _) = watch::channel(WatchState::WaitingForDevice);
+        // Shutdown cancels every window's token, so each pairing task sees
+        // shutdown the way it sees the window being replaced or cancelled.
+        let cancel = match self.config.get() {
+            Some(config) => config.shutdown.child_token(),
+            None => CancellationToken::new(),
+        };
         let live = Arc::new(LiveWindow {
             window: row.clone(),
             status,
-            cancel: CancellationToken::new(),
+            cancel,
             answer: StdMutex::new(None),
         });
         self.live().insert(row.id, Arc::clone(&live));
@@ -372,7 +463,8 @@ impl CpairHub {
             let id = row.id;
             let lifetime = Duration::from_millis(row.expires_at_ms.saturating_sub(now_ms()));
             let cancel = live.cancel.clone();
-            runtime.spawn(async move {
+            let _ = runtime;
+            self.tasks.spawn(async move {
                 tokio::select! {
                     () = cancel.cancelled() => {}
                     () = tokio::time::sleep(lifetime) => {
@@ -402,17 +494,9 @@ impl CpairHub {
         {
             return;
         }
-        if row.role == Role::Dialer {
-            if let Some(config) = self.config.get() {
-                let hub = Arc::clone(self);
-                let shutdown = config.shutdown.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = shutdown.cancelled() => {}
-                        () = dial_loop(Arc::clone(&hub), live) => {}
-                    }
-                });
-            }
+        if row.role == Role::Dialer && self.config.get().is_some() {
+            let hub = Arc::clone(self);
+            self.tasks.spawn(dial_loop(hub, live));
         }
     }
 
@@ -432,6 +516,7 @@ impl CpairHub {
     /// `callosum.pairing_cancel` for a computer window: `None` when no
     /// computer window has that id.
     pub fn cancel(&self, id: i64) -> Result<Option<bool>, String> {
+        let _windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
         let ended = self
             .store
             .cpair_cancel(id, now_ms())
@@ -478,6 +563,20 @@ impl CpairHub {
                 return;
             }
             _ => WatchState::Expired { by: "here".into() },
+        };
+        if let Some(live) = self.live().remove(&id) {
+            live.cancel.cancel();
+            live.status.send_replace(state);
+        }
+    }
+
+    /// Publish how an owned attempt ended and forget the window: the stored
+    /// end when the store has one, or `fallback` when the store couldn't
+    /// record it. Unlike [`Self::publish_end`], never goes back to waiting.
+    fn publish_terminal(&self, id: i64, fallback: WatchState) {
+        let state = match self.store.cpair_window(id, now_ms()) {
+            Ok(Some(row)) if !row.state.is_active() => WatchState::from_window(&row),
+            _ => fallback,
         };
         if let Some(live) = self.live().remove(&id) {
             live.cancel.cancel();
@@ -551,13 +650,22 @@ impl CpairHub {
                 "computer pairing: refusing a relay grant that would make the acceptor initiate");
             return;
         }
+        // The grant's window: replacing or cancelling it, or shutdown, ends
+        // the pipe's setup too.
+        let Some(cancel) = self
+            .live()
+            .values()
+            .find(|live| live.window.role == Role::Acceptor && live.window.target == peer)
+            .map(|live| live.cancel.clone())
+        else {
+            return;
+        };
         let hub = Arc::clone(self);
         let keypair = Arc::clone(&config.keypair);
-        let shutdown = config.shutdown.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let accepted_at = Instant::now();
             let store = Arc::clone(&hub.store);
-            let serve = async {
+            let setup = async {
                 let mut carrier = match crate::rdv_relay::connect_relay_carrier_for_pairing(
                     &keypair,
                     peer,
@@ -569,7 +677,7 @@ impl CpairHub {
                     Ok(carrier) => carrier,
                     Err(error) => {
                         tracing::debug!(target: "runtime", "computer pairing relay pipe failed: {error}");
-                        return;
+                        return None;
                     }
                 };
                 let accepted = tokio::time::timeout(HOLD_DEADLINE, async {
@@ -577,16 +685,23 @@ impl CpairHub {
                         fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut carrier)
                             .await
                             .ok()?;
-                    try_accept(&mut carrier, &message1, &keypair, &hub, accepted_at).await
+                    // A relay pipe isn't charged to the listener's limits: the
+                    // rendezvous service granted it for this window's key.
+                    try_accept(&mut carrier, &message1, &keypair, &hub, accepted_at, true).await
                 })
-                .await;
-                if let Ok(Some((noise, accepted))) = accepted {
-                    run_accepted(hub, carrier, noise, accepted).await;
-                }
+                .await
+                .ok()
+                .flatten()?;
+                Some((carrier, accepted))
             };
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                () = serve => {}
+            // Setup stops at once when the window ends. An accepted session
+            // watches the same token itself and releases its hold.
+            let accepted = tokio::select! {
+                () = cancel.cancelled() => return,
+                accepted = setup => accepted,
+            };
+            if let Some((carrier, (noise, accepted))) = accepted {
+                run_accepted(hub, carrier, noise, accepted).await;
             }
         });
     }
@@ -609,34 +724,59 @@ pub(crate) struct CpairAccepted {
 ///    computer's own and must still be a live device of the signed account
 ///    list; then a provisional hold is taken, at most one per window.
 /// 4. Only then is message 2 sent.
+///
+/// `admitted` is the listener's failed-trial limiter verdict for this
+/// source: the trial runs either way, so a refusal costs the same work, but
+/// a limited source never gets a hold or message 2.
+///
+/// A hold that is taken but not handed back to the caller (a failure, or
+/// this future being dropped mid-way) is released at once on a best-effort
+/// basis, and in any case lapses in the store at its own deadline.
 pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     message1: &[u8; MESSAGE_1_LEN],
     local: &DeviceKeypair,
     hub: &CpairHub,
     accepted_at: Instant,
+    admitted: bool,
 ) -> Option<(NoiseSession, CpairAccepted)> {
     let handshake = fed_core::pairing::computer_pairing_trial(message1, local).ok()??;
+    if !admitted {
+        return None;
+    }
     let initiator = handshake.initiator_static;
+    let hold_ms = hub.hold_deadline().as_millis() as u64;
     let token = uuid::Uuid::new_v4().to_string();
     let store = Arc::clone(&hub.store);
     let own = local.public();
     let hold_token = token.clone();
+    #[cfg(test)]
+    let delay = *hub
+        .test_hooks
+        .hold_write_delay
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let window = tokio::task::spawn_blocking(move || {
-        store.cpair_hold(own, initiator, &hold_token, now_ms())
+        #[cfg(test)]
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+        store.cpair_hold(own, initiator, &hold_token, now_ms(), hold_ms)
     })
     .await
     .ok()?
     .ok()??;
-    let release = |hub: &CpairHub| {
-        let _ = hub.store.cpair_release_hold(window.id, &token);
+    let mut release = HoldRelease {
+        store: Arc::clone(&hub.store),
+        id: window.id,
+        token: Some(token.clone()),
     };
     let Ok(completed) = handshake.finish() else {
-        release(hub);
         return None;
     };
     match completed.send_message2(stream).await {
         Ok(noise) => {
+            release.token = None;
             hub.publish(window.id, WatchState::Connecting);
             Some((
                 noise,
@@ -647,9 +787,32 @@ pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
                 },
             ))
         }
-        Err(_) => {
-            release(hub);
-            None
+        Err(_) => None,
+    }
+}
+
+/// Releases a hold when dropped unless it was handed on: on every failure
+/// after the hold is taken, including the accept future being cancelled.
+struct HoldRelease {
+    store: Arc<FedStore>,
+    id: i64,
+    token: Option<String>,
+}
+
+impl Drop for HoldRelease {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let (store, id) = (Arc::clone(&self.store), self.id);
+        let release = move || {
+            let _ = store.cpair_release_hold(id, &token);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(release);
+            }
+            Err(_) => release(),
         }
     }
 }
@@ -695,39 +858,80 @@ enum ReadEnd {
 }
 
 /// Reads whole computer pairing frames off a Noise session. Cancel-safe:
-/// a partly read record stays in the [`RecordReader`], and decoded bytes
-/// stay in `buffer` until a whole frame is there.
+/// a partly read record stays in the [`RecordReader`], and a decrypted
+/// record is split into frames before the next await.
+///
+/// A frame is assembled in `partial`, which never holds more than one
+/// length prefix, a header within [`CPAIR_HEADER_MAX`] and a body length: a
+/// `header_len` over the cap is refused as soon as its four bytes are read,
+/// before any header byte is copied.
 struct FrameReader {
     reader: RecordReader,
-    buffer: Vec<u8>,
+    /// One decrypted record, held only while it is split into frames.
+    record: Vec<u8>,
+    /// The frame being assembled.
+    partial: Vec<u8>,
+    /// Frames decoded and not yet read, or the refusal that stopped
+    /// decoding; nothing after a refusal is decoded.
+    ready: std::collections::VecDeque<Result<CpairFrame, ReadEnd>>,
+    /// The most bytes `partial` has held, for tests.
+    #[cfg(test)]
+    peak: usize,
 }
 
 impl FrameReader {
     fn new() -> Self {
         Self {
             reader: RecordReader::new(),
-            buffer: Vec::new(),
+            record: Vec::new(),
+            partial: Vec::new(),
+            ready: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            peak: 0,
         }
     }
 
-    /// One frame from the buffer, if a whole one is there. A `header_len`
-    /// over the cap is refused as soon as its four bytes are read, before
-    /// any header byte is looked at.
-    fn take(&mut self) -> Result<Option<CpairFrame>, ReadEnd> {
-        let Some(len) = self.buffer.get(..4) else {
-            return Ok(None);
-        };
-        let header_len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
-        if header_len > CPAIR_HEADER_MAX {
-            return Err(ReadEnd::Protocol);
+    /// Whether a frame, or a refusal, is already decoded and waiting.
+    fn pending(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    /// Split the decrypted record into frames.
+    fn split_record(&mut self) {
+        let bytes = std::mem::take(&mut self.record);
+        let mut at = 0;
+        while at < bytes.len() && !matches!(self.ready.back(), Some(Err(_))) {
+            if self.partial.len() < 4 {
+                let take = (4 - self.partial.len()).min(bytes.len() - at);
+                self.partial.extend_from_slice(&bytes[at..at + take]);
+                at += take;
+                if self.partial.len() == 4 && self.header_len() > CPAIR_HEADER_MAX {
+                    self.ready.push_back(Err(ReadEnd::Protocol));
+                    self.partial.clear();
+                }
+                continue;
+            }
+            let total = 4 + self.header_len() + 4;
+            let take = (total - self.partial.len()).min(bytes.len() - at);
+            self.partial.extend_from_slice(&bytes[at..at + take]);
+            at += take;
+            #[cfg(test)]
+            {
+                self.peak = self.peak.max(self.partial.len());
+            }
+            if self.partial.len() == total {
+                let frame = CpairFrame::decode(&self.partial).map_err(|_| ReadEnd::Protocol);
+                self.ready.push_back(frame);
+                self.partial.clear();
+            }
         }
-        let total = 4 + header_len + 4;
-        if self.buffer.len() < total {
-            return Ok(None);
-        }
-        let frame = CpairFrame::decode(&self.buffer[..total]).map_err(|_| ReadEnd::Protocol)?;
-        self.buffer.drain(..total);
-        Ok(Some(frame))
+        // Keep the allocation for the next record.
+        self.record = bytes;
+        self.record.clear();
+    }
+
+    fn header_len(&self) -> usize {
+        u32::from_le_bytes(self.partial[..4].try_into().expect("four bytes")) as usize
     }
 
     async fn next<S: AsyncRead + Unpin>(
@@ -736,17 +940,17 @@ impl FrameReader {
         stream: &mut S,
     ) -> Result<CpairFrame, ReadEnd> {
         loop {
-            if let Some(frame) = self.take()? {
-                return Ok(frame);
+            if let Some(item) = self.ready.pop_front() {
+                return item;
             }
             self.reader
-                .recv_chunk(noise, stream, &mut self.buffer)
+                .recv_chunk(noise, stream, &mut self.record)
                 .await
                 .map_err(|_: TransportError| ReadEnd::Lost)?;
+            self.split_record();
         }
     }
 }
-
 async fn send<S: AsyncWrite + Unpin>(
     noise: &mut NoiseSession,
     stream: &mut S,
@@ -850,22 +1054,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     /// End the owned window: send `bye` (if any), record how it ended, and
     /// tell its watchers.
     async fn end(&mut self, bye: Option<ByeCode>, state: CpairState, detail: &'static str) {
+        let (id, attempt) = (self.id, self.attempt.clone());
+        // The durable end comes first; a bye write can take its whole budget.
+        self.blocking(move |store| store.cpair_end(id, Some(&attempt), state, detail, now_ms()))
+            .await;
         if let Some(code) = bye {
             self.send(CpairFrame::Bye(code)).await;
         }
-        let (id, attempt) = (self.id, self.attempt.clone());
-        self.blocking(move |store| store.cpair_end(id, Some(&attempt), state, detail, now_ms()))
-            .await;
         tracing::info!(target: "runtime",
             "computer pairing window {}: attempt ended {} ({detail})", self.id, state.as_str());
-        self.hub.publish_end(self.id);
+        // Watchers see this end even if the store write failed: an owned
+        // window never goes back to waiting.
+        self.hub
+            .publish_terminal(self.id, WatchState::terminal(state, detail));
     }
 
     /// The window ended under this attempt (cancelled, replaced or past its
-    /// deadline in the store): tell the peer it expired.
+    /// deadline in the store): tell the peer it expired. On shutdown an owned
+    /// attempt instead fails its window for good, as a restart would.
     async fn end_window_gone(&mut self) {
+        if self.owned && self.hub.shutting_down() {
+            return self
+                .end(Some(ByeCode::Failed), CpairState::Failed, "interrupted")
+                .await;
+        }
         self.send(CpairFrame::Bye(ByeCode::Expired)).await;
         self.hub.publish_end(self.id);
+    }
+
+    /// The consumed mark wasn't written. If the window ended under this
+    /// attempt, it expired; otherwise the write failed, and an owned window
+    /// that can't go on fails for good.
+    async fn consume_failed(&mut self) {
+        let id = self.id;
+        let active = self
+            .blocking(move |store| store.cpair_window(id, now_ms()))
+            .await
+            .flatten()
+            .is_some_and(|row| row.state.is_active());
+        if active {
+            self.end(Some(ByeCode::Failed), CpairState::Failed, "interrupted")
+                .await
+        } else {
+            self.end_window_gone().await
+        }
     }
 
     async fn run(&mut self, hold: Option<(String, Instant)>) {
@@ -895,6 +1127,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     }
 
     async fn run_dialer(&mut self, own_mid: MachineId, mid_i: MidBytes) {
+        // The confirmation deadline is anchored here, before the claim is
+        // written, so time spent in the write counts against it.
+        let claimed = Instant::now();
+        let confirm_by_ms = now_ms() + CONFIRM_DEADLINE_MS;
         // Rule 2: take ownership before the first pair_commit is sent.
         let (id, generation, attempt) = (self.id, self.window.generation, self.attempt.clone());
         let owned = self
@@ -910,9 +1146,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             return;
         }
         self.owned = true;
-        let claimed = Instant::now();
         let deadline = claimed + Duration::from_millis(CONFIRM_DEADLINE_MS);
-        let confirm_by_ms = now_ms() + CONFIRM_DEADLINE_MS;
         let cancel = self.cancel_token();
         let h = self.noise.handshake_hash();
         let n_i = fresh_nonce(&self.hub);
@@ -947,7 +1181,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         }
         // Rule 3: durably consumed before pair_reveal is sent.
         if !self.consume().await {
-            return self.end_window_gone().await;
+            return self.consume_failed().await;
         }
         if !self
             .send(CpairFrame::Reveal {
@@ -983,8 +1217,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             return true;
         }
         let (id, generation, attempt) = (self.id, self.window.generation, self.attempt.clone());
-        self.blocking(move |store| store.cpair_consume(id, generation, &attempt))
-            .await
+        #[cfg(test)]
+        let fail = self
+            .hub
+            .test_hooks
+            .fail_consume
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.blocking(move |store| {
+            #[cfg(test)]
+            if fail {
+                return Err(cortexkit_store::StoreError::Backend(
+                    "injected consume failure".into(),
+                ));
+            }
+            store.cpair_consume(id, generation, &attempt)
+        })
+        .await
             == Some(true)
     }
 
@@ -1011,21 +1259,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         let commit = match frame {
             Ok(commit) => commit,
             Err(bye) => {
-                if let Some(code) = bye {
-                    self.send(CpairFrame::Bye(code)).await;
-                }
-                if cancel.is_cancelled() {
-                    self.send(CpairFrame::Bye(ByeCode::Expired)).await;
-                }
+                // Release first: a bye write can take its whole budget.
                 let id = self.id;
                 self.blocking(move |store| store.cpair_release_hold(id, &hold_token))
                     .await;
+                if let Some(code) = bye {
+                    self.send(CpairFrame::Bye(code)).await;
+                } else if cancel.is_cancelled() && !self.hub.shutting_down() {
+                    self.send(CpairFrame::Bye(ByeCode::Expired)).await;
+                }
                 tracing::debug!(target: "runtime",
                     "computer pairing window {}: a hold lapsed without pair_commit; the window stays open", self.id);
                 self.hub.publish_end(self.id);
                 return;
             }
         };
+        // The confirmation deadline is anchored before the claim is written.
+        let claimed = Instant::now();
+        let confirm_by_ms = now_ms() + CONFIRM_DEADLINE_MS;
         // Rule 2: the first valid pair_commit received takes ownership.
         let (id, generation, attempt) = (self.id, self.window.generation, self.attempt.clone());
         let owned = self
@@ -1038,12 +1289,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             return self.end_window_gone().await;
         }
         self.owned = true;
-        let claimed = Instant::now();
         let deadline = claimed + Duration::from_millis(CONFIRM_DEADLINE_MS);
-        let confirm_by_ms = now_ms() + CONFIRM_DEADLINE_MS;
         // Rule 3: durably consumed before pair_nonce is sent.
         if !self.consume().await {
-            return self.end_window_gone().await;
+            return self.consume_failed().await;
         }
         #[cfg(test)]
         if self
@@ -1138,6 +1387,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         let mut answered = false;
         loop {
             if let (Some(confirmed_with), true) = (local, peer_confirmed) {
+                // A frame already decoded behind the peer's confirmation (a
+                // second confirm in the same record, say) is out of order:
+                // refuse it before anything is granted.
+                if self.frames.pending() {
+                    return self
+                        .end(Some(ByeCode::Failed), CpairState::Failed, "protocol")
+                        .await;
+                }
                 return self.grant(&exchange, confirmed_with, cancel).await;
             }
             enum Event {
@@ -1227,8 +1484,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 .await;
         };
         let outcome = self
-            .commit_grant(peer_mid, exchange.own_mid.clone(), confirmed_with)
+            .commit_grant(
+                peer_mid,
+                exchange.own_mid.clone(),
+                confirmed_with,
+                exchange.deadline,
+                &cancel,
+            )
             .await;
+        let outcome = match outcome {
+            GrantWait::Done(outcome) => outcome,
+            GrantWait::Deadline => {
+                return self
+                    .end(Some(ByeCode::Expired), CpairState::Expired, "here")
+                    .await
+            }
+            GrantWait::Cancelled => return self.end_window_gone().await,
+        };
         match outcome {
             Some(CpairGrantOutcome::Granted) => {}
             Some(CpairGrantOutcome::GrantedJournalRepairFailed(reason)) => {
@@ -1246,8 +1518,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 return self.hub.publish_end(self.id);
             }
             None => {
-                self.send(CpairFrame::Bye(ByeCode::Failed)).await;
-                return self.hub.publish_end(self.id);
+                // The grant couldn't be run or its result read: an owned
+                // window that ends without a grant fails for good.
+                return self
+                    .end(Some(ByeCode::Failed), CpairState::Failed, "interrupted")
+                    .await;
             }
         }
         tracing::info!(target: "runtime",
@@ -1257,25 +1532,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         if !self.send(CpairFrame::Granted).await {
             return;
         }
-        // Close once the peer's pairing_result or bye arrives, or at the
-        // deadline. Nothing it sends now can change this side's grant.
-        let _ = tokio::time::timeout_at(
-            exchange.deadline,
-            self.frames.next(&mut self.noise, &mut self.stream),
-        )
-        .await;
+        // Close once the peer's pairing_result or bye arrives, at the
+        // deadline, or on shutdown. Nothing it sends now can change this
+        // side's grant, and no bye follows this side's pairing_result.
+        let shutdown = self
+            .hub
+            .config
+            .get()
+            .map(|config| config.shutdown.clone())
+            .unwrap_or_default();
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = tokio::time::sleep_until(exchange.deadline) => {}
+            _ = self.frames.next(&mut self.noise, &mut self.stream) => {}
+        }
     }
 
     /// The grant transaction, with the profile entry around it: a pending
     /// entry with no permission group is published first, the store grant
     /// commits, then only that entry's marker is removed (or the entry, when
     /// the grant was refused), under the profile writer lock.
+    ///
+    /// Waiting for the profile lock gives way to the confirmation deadline
+    /// and to the window ending. Once the blocking grant runs, its result is
+    /// awaited: the grant transaction rechecks the deadline by the clock
+    /// when it runs, so it can't commit late however long it waited.
     async fn commit_grant(
         &mut self,
         peer_mid: MachineId,
         own_mid: MachineId,
         confirmed_with: &'static str,
-    ) -> Option<CpairGrantOutcome> {
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> GrantWait {
         let store = Arc::clone(&self.hub.store);
         let (id, generation, attempt) = (self.id, self.window.generation, self.attempt.clone());
         let peer = self.window.target;
@@ -1299,14 +1588,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             .get()
             .and_then(|config| config.profile.as_ref());
         let Some(profile) = profile else {
-            return tokio::task::spawn_blocking(move || grant(&store).ok())
-                .await
-                .ok()
-                .flatten();
+            return GrantWait::Done(
+                tokio::task::spawn_blocking(move || grant(&store).ok())
+                    .await
+                    .ok()
+                    .flatten(),
+            );
         };
-        let guard = Arc::clone(&profile.lock).lock_owned().await;
+        let guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return GrantWait::Cancelled,
+            () = tokio::time::sleep_until(deadline) => return GrantWait::Deadline,
+            guard = Arc::clone(&profile.lock).lock_owned() => guard,
+        };
         let (path, store_path) = (profile.path.clone(), profile.store_path.clone());
-        tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             let _guard = guard;
             if let Err(error) =
                 crate::cli::computer_pair::add_pending_peer(&path, &store_path, peer, &name)
@@ -1339,8 +1635,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         })
         .await
         .ok()
-        .flatten()
+        .flatten();
+        GrantWait::Done(outcome)
     }
+}
+
+/// How waiting for a grant ended.
+enum GrantWait {
+    /// The grant ran; `None` when it couldn't run or its result was lost.
+    Done(Option<CpairGrantOutcome>),
+    /// The confirmation deadline passed before the grant could start.
+    Deadline,
+    /// The window ended, or shutdown began, before the grant could start.
+    Cancelled,
 }
 
 /// The dialer: try the target's direct candidates, then the relay, until
@@ -1350,6 +1657,8 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
     let Some(config) = hub.config.get() else {
         return;
     };
+    #[cfg(test)]
+    let _running = DialLoopCount::new(&hub);
     let window = live.window.clone();
     let mut last_relay: Option<Instant> = None;
     loop {
@@ -1402,8 +1711,12 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
             if live.cancel.is_cancelled() {
                 return;
             }
-            let Some((stream, noise)) = dial_direct(&config.keypair, target, &candidate).await
-            else {
+            // Setup gives way at once to the window ending (or shutdown).
+            let dialed = tokio::select! {
+                () = live.cancel.cancelled() => return,
+                dialed = dial_direct(&config.keypair, target, &candidate) => dialed,
+            };
+            let Some((stream, noise)) = dialed else {
                 continue;
             };
             if attempt(&hub, &window, stream, noise).await == SessionResult::Owned {
@@ -1412,7 +1725,11 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
         }
         if relay_due {
             last_relay = Some(Instant::now());
-            if let Some((stream, noise)) = dial_relay(&hub, config, target).await {
+            let dialed = tokio::select! {
+                () = live.cancel.cancelled() => return,
+                dialed = dial_relay(&hub, config, target) => dialed,
+            };
+            if let Some((stream, noise)) = dialed {
                 if attempt(&hub, &window, stream, noise).await == SessionResult::Owned {
                     return;
                 }
@@ -1423,6 +1740,30 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
             () = live.cancel.cancelled() => return,
             () = tokio::time::sleep(DIAL_RETRY) => {}
         }
+    }
+}
+
+/// Counts a running dial loop for tests, until it is dropped.
+#[cfg(test)]
+struct DialLoopCount(Arc<CpairHub>);
+
+#[cfg(test)]
+impl DialLoopCount {
+    fn new(hub: &Arc<CpairHub>) -> Self {
+        hub.test_hooks
+            .dial_loops
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(hub))
+    }
+}
+
+#[cfg(test)]
+impl Drop for DialLoopCount {
+    fn drop(&mut self) {
+        self.0
+            .test_hooks
+            .dial_loops
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

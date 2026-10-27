@@ -811,7 +811,7 @@ async fn run_module() -> Result<Stop, String> {
         }),
         shutdown: shutdown.clone(),
     });
-    let _ = handler_state.cpair.set(cpair);
+    let _ = handler_state.cpair.set(Arc::clone(&cpair));
     let listener_families = listener
         .as_ref()
         .map(ListenerFamilies::from_listener)
@@ -945,10 +945,18 @@ async fn run_module() -> Result<Stop, String> {
         ],
     };
     finish_teardown_or_sigterm(&mut sigterm, async {
+        // On shutdown, computer pairing tasks release their holds and fail
+        // owned windows; wait for them, up to the shutdown budget.
+        let drain_cpair = async {
+            if !cpair.drain(SERVE_SHUTDOWN_TIMEOUT).await {
+                tracing::warn!(target: "callosum", "computer pairing tasks did not end within the shutdown budget");
+            }
+        };
         tokio::join!(
             tasks.join(),
             rendezvous_runtime.await_peer_shutdown(SERVE_SHUTDOWN_TIMEOUT),
             await_advertiser_shutdown(advertiser_task),
+            drain_cpair,
         );
         shared.store.flush_read_summaries().await;
     })

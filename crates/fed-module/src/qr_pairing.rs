@@ -84,6 +84,13 @@ impl TrialLimits {
         *used += 1;
         Some(previous)
     }
+    /// The limiter check a message 1 from `source` makes, recording a
+    /// failed trial when `failed`.
+    #[cfg(test)]
+    pub(crate) fn allowed_for_test(&self, source: IpAddr, failed: bool) -> bool {
+        self.allowed(source, failed)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_barrier(barrier: Arc<tokio::sync::Barrier>) -> Self {
         Self {
@@ -322,9 +329,17 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
         }
         None => {
             if let Some((hub, accepted_at)) = cpair {
-                if let Some((noise, accepted)) =
-                    crate::cpair_runtime::try_accept(stream, &message1, local, hub, accepted_at)
-                        .await
+                // The limiters gate computer pairing too: a limited source
+                // runs the same trial and gets the same zero bytes.
+                if let Some((noise, accepted)) = crate::cpair_runtime::try_accept(
+                    stream,
+                    &message1,
+                    local,
+                    hub,
+                    accepted_at,
+                    allowed,
+                )
+                .await
                 {
                     return Ok(Accepted {
                         noise,

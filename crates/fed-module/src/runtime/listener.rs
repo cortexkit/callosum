@@ -232,8 +232,11 @@ pub(super) async fn run_listener_with_pairing_limits(
             match result {
                 Ok(Ok(Some((stream, session)))) => {
                     if let Some(accepted) = session.cpair {
-                        tokio::spawn(crate::cpair_runtime::run_accepted(
-                            cpair,
+                        // Tracked by the hub, so shutdown drains it; the
+                        // session itself watches its window's cancellation.
+                        let hub = Arc::clone(&cpair);
+                        cpair.spawn_tracked(crate::cpair_runtime::run_accepted(
+                            hub,
                             stream,
                             session.noise,
                             accepted,
