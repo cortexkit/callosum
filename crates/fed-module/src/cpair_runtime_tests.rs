@@ -1184,7 +1184,10 @@ fn only_an_unsupported_platform_counts_as_the_typed_act() {
         E::NotPermitted,
         E::Unsupported,
     ] {
-        assert!(!presence_unavailable_is_platform_absence(&refusal), "{refusal:?}");
+        assert!(
+            !presence_unavailable_is_platform_absence(&refusal),
+            "{refusal:?}"
+        );
     }
 }
 
@@ -1246,7 +1249,12 @@ async fn a_declined_prompt_fails_the_attempt() {
     let (a, b) = pair().await;
     let (id_a, id_b) = to_code(&a, &b).await;
     assert!(matches!(
-        confirm_with(&a, id_a, Err(subc_client_rs::OperatorConfirmError::Declined)).await,
+        confirm_with(
+            &a,
+            id_a,
+            Err(subc_client_rs::OperatorConfirmError::Declined)
+        )
+        .await,
         subc_client_rs::HandlerOutcome::Error { .. }
     ));
     assert_eq!(

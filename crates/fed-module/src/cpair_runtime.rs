@@ -485,6 +485,28 @@ impl CpairHub {
         }
     }
 
+    /// Publish a live state, as a session would.
+    #[cfg(test)]
+    pub(crate) fn test_publish(&self, id: i64, state: WatchState) {
+        self.publish(id, state);
+    }
+
+    /// Publish how the store says the window ended, as a session would.
+    #[cfg(test)]
+    pub(crate) fn test_publish_end(&self, id: i64) {
+        self.publish_end(id);
+    }
+
+    /// Open the answer slot a session opens when it shows the code.
+    #[cfg(test)]
+    pub(crate) fn test_offer_answer(&self, id: i64) -> oneshot::Receiver<OperatorAnswer> {
+        let (sender, receiver) = oneshot::channel();
+        if let Some(live) = self.live_window(id) {
+            *live.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(sender);
+        }
+        receiver
+    }
+
     /// Take the window's answer slot for `callosum.pairing_computer_confirm`.
     /// Only one caller gets it, and only while the code is shown.
     pub fn take_answer_slot(&self, id: i64) -> Result<AnswerSlot, AnswerSlotError> {
