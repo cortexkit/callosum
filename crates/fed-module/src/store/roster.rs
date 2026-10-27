@@ -1,5 +1,85 @@
 use super::*;
+
+/// Only a production App Attest proof can earn a build class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildClass {
+    Production,
+}
+
+/// Durable proof state, separate from the operator's device-class projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterAttestation {
+    pub public_key: Option<[u8; 65]>,
+    pub counter: Option<u32>,
+    pub build_class: Option<BuildClass>,
+}
+
 impl FedStore {
+    /// Read proof state without publishing it into runtime/session projections.
+    /// A missing roster row is distinct from an existing row with NULL proof.
+    pub fn roster_attestation(
+        &self,
+        peer: PublicKey,
+    ) -> Result<Option<RosterAttestation>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT attest_public_key, attest_counter, build_class FROM roster WHERE peer_pubkey_hex = ?1",
+                [peer.to_hex()],
+                |row| {
+                    let bytes: Option<Vec<u8>> = row.get(0)?;
+                    let public_key = bytes.map(|bytes| bytes.try_into().map_err(|_| rusqlite::Error::InvalidQuery)).transpose()?;
+                    let class: Option<String> = row.get(2)?;
+                    let build_class = match class.as_deref() {
+                        None => None,
+                        Some("production") => Some(BuildClass::Production),
+                        Some(_) => return Err(rusqlite::Error::InvalidQuery),
+                    };
+                    Ok(RosterAttestation { public_key, counter: row.get(1)?, build_class })
+                },
+            ).optional()
+        })
+    }
+
+    /// Replace or clear proof at enrollment. Generic roster commits deliberately
+    /// do not write these fields. The QR grant path will own this write.
+    pub fn roster_set_attestation(
+        &self,
+        peer: PublicKey,
+        key: Option<&fed_core::app_attest::AttestedKey>,
+    ) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let public_key = key.map(|key| key.public_key.as_slice());
+            let counter = key.map(|key| key.counter);
+            let build_class = key.filter(|key| key.environment == fed_core::app_attest::Environment::Production)
+                .map(|_| "production");
+            conn.execute(
+                "UPDATE roster SET attest_public_key = ?2, attest_counter = ?3, build_class = ?4 WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex(), public_key, counter, build_class],
+            ).map(|changed| changed == 1)
+        })
+    }
+
+    /// Persist a verified assertion only if both its key and prior counter still
+    /// match. Including the key fences an assertion racing with re-enrollment.
+    pub fn roster_advance_attest_counter(
+        &self,
+        peer: PublicKey,
+        public_key: &[u8; 65],
+        previous: u32,
+        next: u32,
+    ) -> Result<bool, StoreError> {
+        if next <= previous {
+            return Ok(false);
+        }
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE roster SET attest_counter = ?4
+                 WHERE peer_pubkey_hex = ?1 AND attest_public_key = ?2 AND attest_counter = ?3 AND attest_counter < ?4",
+                rusqlite::params![peer.to_hex(), public_key.as_slice(), previous, next],
+            ).map(|changed| changed == 1)
+        })
+    }
+
     /// Load every durable roster row in a stable order for the startup replay
     /// barrier. The full entry is returned so runtime publication cannot lose
     /// provenance or version information.

@@ -968,4 +968,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 ON rdv_device_notice_seen (received_at_ms);
         ",
     },
+    Migration {
+        version: 53,
+        statements: "
+            ALTER TABLE roster ADD COLUMN attest_public_key BLOB
+                CHECK (attest_public_key IS NULL OR
+                    (typeof(attest_public_key) = 'blob' AND length(attest_public_key) = 65));
+            ALTER TABLE roster ADD COLUMN attest_counter INTEGER
+                CHECK (attest_counter IS NULL OR
+                    (typeof(attest_counter) = 'integer' AND attest_counter BETWEEN 0 AND 4294967295));
+            ALTER TABLE roster ADD COLUMN build_class TEXT
+                CHECK (build_class IS NULL OR build_class IN ('production'));
+        ",
+    },
 ];

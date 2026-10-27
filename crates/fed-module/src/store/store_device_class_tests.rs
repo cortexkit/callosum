@@ -73,12 +73,12 @@ fn upgrade_rewrites_a_stored_mac_class_as_computer() {
                 |row| row.get(0),
             )?;
             assert_eq!(facts, 1, "peer_facts row must survive the migration");
-            let last_column: String = conn.query_row(
-                "SELECT name FROM pragma_table_info('roster') ORDER BY cid DESC LIMIT 1",
+            let class_columns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('roster') WHERE name = 'device_class'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(last_column, "device_class");
+            assert_eq!(class_columns, 1);
             // The old spelling is no longer a storable class.
             let refused = conn.execute(
                 "UPDATE roster SET device_class = 'mac' WHERE peer_pubkey_hex = ?1",

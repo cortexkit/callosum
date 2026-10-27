@@ -173,6 +173,9 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             // starts every row at 0, and no session survives an import.
             "peer_machine_id",
             "device_class",
+            "attest_public_key",
+            "attest_counter",
+            "build_class",
         ],
         order_by: "peer_pubkey_hex",
     },
@@ -1793,8 +1796,8 @@ mod rendezvous;
 use rendezvous::*;
 
 mod roster;
-pub use roster::roster_cli_effective_verified;
 use roster::*;
+pub use roster::{roster_cli_effective_verified, BuildClass, RosterAttestation};
 
 mod send_log;
 #[cfg(test)]
@@ -1852,6 +1855,7 @@ source_files!(
         "store/engram_catalog_tests_01_tests.rs",
         "store/store_cli_tests.rs",
         "store/store_device_class_tests.rs",
+        "store/store_app_attest_tests.rs",
         "store/store_import_gate_tests.rs",
         "store/store_ledger_read_tests.rs",
         "store/store_registry_cleanup_tests.rs",

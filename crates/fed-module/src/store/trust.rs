@@ -272,12 +272,21 @@ fn export_table_rows(
     let roster_unbound =
         spec.name == "roster" && !table_has_column(conn, "roster", "peer_machine_id")?;
     let class_missing = spec.name == "roster" && !table_has_column(conn, "roster", "device_class")?;
+    let mut attest_missing = Vec::new();
+    if spec.name == "roster" {
+        for column in ["attest_public_key", "attest_counter", "build_class"] {
+            if !table_has_column(conn, "roster", column)? {
+                attest_missing.push(column);
+            }
+        }
+    }
     let selected = spec
         .columns
         .iter()
         .map(|column| {
             if (roster_unbound && *column == "peer_machine_id")
                 || (class_missing && *column == "device_class")
+                || attest_missing.contains(column)
             {
                 "NULL"
             } else {
@@ -403,7 +412,15 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             // Older documents omit the subsequently added roster bindings.
             // Missing bindings import as NULL; every other column stays exact.
             let optional = |column: &str| {
-                spec.name == "roster" && matches!(column, "peer_machine_id" | "device_class")
+                spec.name == "roster"
+                    && matches!(
+                        column,
+                        "peer_machine_id"
+                            | "device_class"
+                            | "attest_public_key"
+                            | "attest_counter"
+                            | "build_class"
+                    )
             };
             let expected_len = spec
                 .columns

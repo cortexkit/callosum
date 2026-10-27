@@ -43,6 +43,10 @@
         include!("store_device_class_tests.rs");
     }
     #[cfg(test)]
+    mod app_attest {
+        include!("store_app_attest_tests.rs");
+    }
+    #[cfg(test)]
     mod schema_indexes {
         include!("store_schema_index_tests.rs");
     }

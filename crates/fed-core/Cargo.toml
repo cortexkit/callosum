@@ -12,6 +12,11 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["unbounded_depth"] }
 snow = { workspace = true }
 sha2 = { workspace = true }
+ciborium = { workspace = true }
+der = { workspace = true }
+x509-cert = { workspace = true }
+p256 = { workspace = true }
+p384 = { workspace = true }
 blake3 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }

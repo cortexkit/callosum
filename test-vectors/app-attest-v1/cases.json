@@ -1,0 +1,195 @@
+[
+  {
+    "expected": "ok",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation"
+    },
+    "name": "production_attestation"
+  },
+  {
+    "expected": "ok",
+    "inputs": {
+      "assertion": "sample-323.json#/assertions/0",
+      "prev_counter": 0
+    },
+    "name": "assertion_1"
+  },
+  {
+    "expected": "ok",
+    "inputs": {
+      "assertion": "sample-323.json#/assertions/1",
+      "prev_counter": 1
+    },
+    "name": "assertion_2"
+  },
+  {
+    "expected": "Counter",
+    "inputs": {
+      "assertion": "sample-323.json#/assertions/1",
+      "prev_counter": 2
+    },
+    "name": "assertion_2_replay"
+  },
+  {
+    "expected": "Counter",
+    "inputs": {
+      "assertion": "sample-323.json#/assertions/0",
+      "prev_counter": 2
+    },
+    "name": "assertion_1_rollback"
+  },
+  {
+    "expected": "Signature",
+    "inputs": {
+      "assertion": "sample-323.json#/assertions/0",
+      "client_data_hash": "04adea2ece801561117ef55d7d76d3725d7a69c100e06d38261a07978fdfcf03"
+    },
+    "name": "assertion_pairing_hash"
+  },
+  {
+    "expected": "Signature",
+    "inputs": {
+      "assertion": "sample-323.json#/assertions/0",
+      "client_data_hash": "ca6a63df844c08802700f141d1d3e9655e77bbbf891bb6722e5a44d6850b3b34"
+    },
+    "name": "assertion_other_session"
+  },
+  {
+    "expected": "Nonce",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation",
+      "handshake_hash": "zero32"
+    },
+    "name": "attestation_other_pairing"
+  },
+  {
+    "expected": "RpIdHash",
+    "inputs": {
+      "app_id": "wrong.app",
+      "attestation": "sample-323.json#/attestation"
+    },
+    "name": "attestation_wrong_app"
+  },
+  {
+    "expected": "RpIdHash",
+    "inputs": {
+      "app_id": "wrong.app",
+      "assertion": "sample-323.json#/assertions/0"
+    },
+    "name": "assertion_wrong_app"
+  },
+  {
+    "expected": "KeyId",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation",
+      "key_id": "zero32"
+    },
+    "name": "attestation_wrong_key_id"
+  },
+  {
+    "expected": "Nonce",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation",
+      "flip": "authData[0] ^= 1"
+    },
+    "name": "attestation_flipped_auth"
+  },
+  {
+    "expected": "Signature",
+    "inputs": {
+      "assertion": "sample-323.json#/assertions/0",
+      "flip": "authenticatorData[0] ^= 1"
+    },
+    "name": "assertion_flipped_auth"
+  },
+  {
+    "expected": "Format",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation",
+      "fmt": "other"
+    },
+    "name": "wrong_format"
+  },
+  {
+    "expected": "Cbor",
+    "inputs": {
+      "source": "truncated"
+    },
+    "name": "attestation_truncated"
+  },
+  {
+    "expected": "Cbor",
+    "inputs": {
+      "source": "truncated"
+    },
+    "name": "assertion_truncated"
+  },
+  {
+    "expected": "Cbor",
+    "inputs": {
+      "source": "garbage"
+    },
+    "name": "attestation_garbage"
+  },
+  {
+    "expected": "Cbor",
+    "inputs": {
+      "source": "garbage"
+    },
+    "name": "assertion_garbage"
+  },
+  {
+    "expected": "CertificateChain",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation",
+      "root": "generated-self-signed-P384-CA"
+    },
+    "name": "different_root"
+  },
+  {
+    "expected": "CertificateChain",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation",
+      "flip": "x5c[0].signature[last] ^= 1"
+    },
+    "name": "leaf_signature"
+  },
+  {
+    "expected": "CertificateChain",
+    "inputs": {
+      "attestation": "sample-323.json#/attestation",
+      "flip": "x5c[1].signature[last] ^= 1"
+    },
+    "name": "intermediate_signature"
+  },
+  {
+    "expected": "ok",
+    "inputs": {
+      "aaguid": "sample-323.json#/attestation/authData[37..53]"
+    },
+    "name": "production_aaguid"
+  },
+  {
+    "expected": "ok",
+    "inputs": {
+      "aaguid": "appattestdevelop"
+    },
+    "name": "development_aaguid"
+  },
+  {
+    "expected": "Aaguid",
+    "inputs": {
+      "aaguid": "zero16"
+    },
+    "name": "unknown_aaguid"
+  },
+  {
+    "expected": "ok",
+    "inputs": {
+      "app_id": "synthetic.app",
+      "assertion": "generated-P256-signed-37-byte-authData",
+      "client_data_hash": "07*32"
+    },
+    "name": "assertion_without_ed"
+  }
+]
