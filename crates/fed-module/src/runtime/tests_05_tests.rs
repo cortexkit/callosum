@@ -777,6 +777,7 @@
             },
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            own_record_generation: 0,
         };
         let mut dormant = None;
         tokio::time::timeout(
@@ -869,6 +870,7 @@
             },
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            own_record_generation: 0,
         };
         manager
             .link
@@ -1095,6 +1097,7 @@
             candidate,
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            own_record_generation: 0,
         };
         // Session 1's task stays parked at its barrier until the new session's
         // admission has begun, so when the manager decides whether to accept

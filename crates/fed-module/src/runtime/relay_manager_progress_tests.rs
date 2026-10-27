@@ -1059,4 +1059,434 @@ mod relay_manager_progress {
         }
         finish(fixture, task).await;
     }
+
+    /// This machine's own key record, read from a scripted vault, and what a
+    /// change to it does to live sessions: a computer peer's session rotates
+    /// (fed-wire §3.5) so the successor's hello carries the new record; a
+    /// phone's is left alone; a re-read of the same record changes nothing.
+    mod own_record_rotation {
+        use super::*;
+
+        /// A stand-in for the vault's management surface. A key it does not
+        /// hold is answered as the vault answers one: a status with no
+        /// version and `last_error_code: not_found`, then a `not_found`
+        /// refusal for the public key. While `transfer_failure` is set, every
+        /// transfer-key call fails with it instead, as an unreachable vault
+        /// route does.
+        #[derive(Default)]
+        struct Vault {
+            msgsig: StdMutex<Option<(String, u64)>>,
+            transfer: StdMutex<Option<(String, u64)>>,
+            transfer_failure: StdMutex<Option<String>>,
+        }
+
+        impl Vault {
+            fn serving(msgsig: (&str, u64)) -> Self {
+                let vault = Self::default();
+                *vault.msgsig.lock().unwrap() = Some((msgsig.0.to_string(), msgsig.1));
+                vault
+            }
+
+            fn set_transfer(&self, transfer: Option<(&str, u64)>) {
+                *self.transfer.lock().unwrap() =
+                    transfer.map(|(public, version)| (public.to_string(), version));
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::subc::LocalManagementCall for Vault {
+            async fn call_management(
+                &self,
+                module_id: &str,
+                body: Vec<u8>,
+                _deadline: Duration,
+            ) -> Result<Vec<u8>, String> {
+                assert_eq!(module_id, crate::subc::VAULT_MODULE_ID);
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let credential_id = request["params"]["credential_id"].as_str().unwrap();
+                let key = match credential_id {
+                    crate::subc::MSGSIG_CREDENTIAL_ID => self.msgsig.lock().unwrap().clone(),
+                    crate::subc::VAULT_TRANSFER_CREDENTIAL_ID => {
+                        if let Some(reason) = self.transfer_failure.lock().unwrap().clone() {
+                            return Err(reason);
+                        }
+                        self.transfer.lock().unwrap().clone()
+                    }
+                    other => panic!("unexpected credential {other}"),
+                };
+                let result = match (request["method"].as_str().unwrap(), key) {
+                    ("credential.status", Some((_, version))) => serde_json::json!({
+                        "ready": true,
+                        "last_error_code": null,
+                        "lease_held": true,
+                        "credential_id": credential_id,
+                        "record_version": version,
+                        "stale_pending": false,
+                    }),
+                    ("credential.status", None) => serde_json::json!({
+                        "ready": false,
+                        "last_error_code": "not_found",
+                        "lease_held": true,
+                    }),
+                    ("credential.public_key", Some((public, _))) => serde_json::json!({
+                        "public_key_hex": public,
+                        "key_id": "k1",
+                        "algorithm": "test",
+                    }),
+                    ("credential.public_key", None) => serde_json::json!({
+                        "error": { "code": "not_found", "class": "permanent" },
+                    }),
+                    (other, _) => panic!("unexpected vault method {other}"),
+                };
+                Ok(serde_json::to_vec(&serde_json::json!({ "result": result })).unwrap())
+            }
+        }
+
+        fn record(keys: &[(&str, &str, u64)]) -> KeyRecord {
+            KeyRecord::new(keys.iter().map(|(kind, public, version)| {
+                (
+                    kind.to_string(),
+                    fed_core::frame::VersionedKey::new(*public, *version),
+                )
+            }))
+            .unwrap()
+        }
+
+        /// Dial the manager as its peer, as `connect_peer` does, and return
+        /// the key record the manager's hello announced.
+        async fn connect(fixture: &ActiveFixture) -> (WirePeer, Option<KeyRecord>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let remote = async {
+                let mut stream = TcpStream::connect(address).await.unwrap();
+                let mut noise = initiate(
+                    &mut stream,
+                    &fixture.peer_key,
+                    fixture.shared.keypair.public(),
+                )
+                .await
+                .unwrap();
+                let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+                let negotiated = timeout(HANG_GUARD, exchange_hello(&mut stream, &mut noise, &ours))
+                    .await
+                    .expect("the manager never answered our hello")
+                    .unwrap();
+                let wire = WirePeer {
+                    stream: Box::new(stream),
+                    noise,
+                    records: RecordReader::new(),
+                    assembler: FrameAssembler::new(negotiated.peer_max_body_bytes as usize),
+                    pending: VecDeque::new(),
+                };
+                (wire, negotiated.peer_announcement.key_record)
+            };
+            let local = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let noise = respond(
+                    &mut stream,
+                    &fixture.shared.keypair,
+                    &[fixture.peer_key.public()],
+                )
+                .await
+                .unwrap();
+                fixture
+                    .accepted_tx
+                    .send((Box::new(stream), noise, RemoteEndpoint::Unknown))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(remote, local).0
+        }
+
+        /// The next frame other than a keepalive.
+        async fn next_frame(wire: &mut WirePeer) -> FedFrame {
+            loop {
+                let frame = wire.frame().await;
+                if !matches!(frame.header, FedHeader::Keepalive { .. }) {
+                    return frame;
+                }
+            }
+        }
+
+        /// The manager running with one established session to a peer of
+        /// `class`, its own record read from `vault` by a source wired to
+        /// rotate sessions as production wires it.
+        struct Live {
+            fixture: ActiveFixture,
+            source: Arc<VaultOwnKeyRecord>,
+            wire: WirePeer,
+            announced: Option<KeyRecord>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        async fn live_session(class: DeviceClass, vault: &Vault) -> Live {
+            let (fixture, manager) = idle_fixture();
+            let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+            entry.device_class = Some(class);
+            fixture.admission.lock_state().roster_entry = Some(entry);
+            let source = Arc::new(VaultOwnKeyRecord::rotating(Arc::clone(
+                fixture.shared.health.own_record_sessions(),
+            )));
+            fixture
+                .shared
+                .health
+                .set_own_key_record_source(Arc::clone(&source) as Arc<dyn OwnKeyRecordSource>);
+            source.refresh(vault).await;
+            let task = tokio::spawn(manager.run());
+            let (mut wire, announced) = connect(&fixture).await;
+            assert!(
+                matches!(next_frame(&mut wire).await.header, FedHeader::Catalog { .. }),
+                "catalog proves the session finished activating"
+            );
+            Live {
+                fixture,
+                source,
+                wire,
+                announced,
+                task,
+            }
+        }
+
+        /// How long a session that should not rotate is watched for a bye. An
+        /// idle session that does rotate sends its bye within milliseconds.
+        const NO_ROTATION_WINDOW: Duration = Duration::from_secs(2);
+
+        /// The vault gains a transfer key while a computer peer's session is
+        /// up: the session rotates (this side answered the peer's dial, so
+        /// its bye is `fed_rekey_needed`), and the hello of the session the
+        /// peer dials next announces the new key.
+        #[tokio::test]
+        async fn own_record_change_rotates_a_computer_session_and_the_successor_hello_carries_it() {
+            let vault = Vault::serving(("abcd", 7));
+            let mut live = live_session(DeviceClass::Computer, &vault).await;
+            assert_eq!(
+                live.announced,
+                Some(record(&[(MSGSIG_KIND, "abcd", 7)])),
+                "a transfer key the vault does not hold is not announced"
+            );
+
+            vault.set_transfer(Some(("0011", 3)));
+            live.source.refresh(&vault).await;
+            match next_frame(&mut live.wire).await.header {
+                FedHeader::Bye { code, .. } => assert_eq!(code, FED_REKEY_NEEDED_BYE),
+                other => panic!("expected the rotation bye, got {other:?}"),
+            }
+
+            let (mut successor, announced) = connect(&live.fixture).await;
+            assert_eq!(
+                announced,
+                Some(record(&[
+                    (MSGSIG_KIND, "abcd", 7),
+                    (VAULT_TRANSFER_KIND, "0011", 3)
+                ])),
+                "the successor's hello carries the changed record"
+            );
+            assert!(matches!(
+                next_frame(&mut successor).await.header,
+                FedHeader::Catalog { .. }
+            ));
+            finish(live.fixture, live.task).await;
+        }
+
+        /// A periodic re-read that finds the same record is not a change: no
+        /// generation is spent and the session is not rotated.
+        #[tokio::test]
+        async fn unchanged_own_record_reread_rotates_nothing() {
+            let vault = Vault::serving(("abcd", 7));
+            vault.set_transfer(Some(("0011", 3)));
+            let mut live = live_session(DeviceClass::Computer, &vault).await;
+            let sessions = Arc::clone(live.fixture.shared.health.own_record_sessions());
+            let generation = sessions.generation();
+
+            live.source.refresh(&vault).await;
+            live.source.refresh(&vault).await;
+            assert_eq!(sessions.generation(), generation, "a same-record re-read is a change");
+            assert!(
+                timeout(NO_ROTATION_WINDOW, next_frame(&mut live.wire))
+                    .await
+                    .is_err(),
+                "the session sent a frame after a same-record re-read"
+            );
+            assert!(!live.fixture.admission.is_rotating());
+            finish(live.fixture, live.task).await;
+        }
+
+        /// Phones don't use these keys, so a change does not rotate a phone's
+        /// session, even though the change itself is registered.
+        #[tokio::test]
+        async fn own_record_change_leaves_a_phone_session_alone() {
+            let vault = Vault::serving(("abcd", 7));
+            let mut live = live_session(DeviceClass::Phone, &vault).await;
+            let sessions = Arc::clone(live.fixture.shared.health.own_record_sessions());
+            let generation = sessions.generation();
+
+            vault.set_transfer(Some(("0011", 3)));
+            live.source.refresh(&vault).await;
+            assert_eq!(sessions.generation(), generation + 1, "the change was seen");
+            assert!(
+                timeout(NO_ROTATION_WINDOW, next_frame(&mut live.wire))
+                    .await
+                    .is_err(),
+                "the phone's session sent a frame after the record changed"
+            );
+            assert!(!live.fixture.admission.is_rotating());
+            finish(live.fixture, live.task).await;
+        }
+
+        /// A peer keeps a stored key when a later hello omits its kind, so
+        /// the msgsig read failing (as during a vault restart) gives the
+        /// peer nothing to correct: the record drops the kind, the log says
+        /// so, and no session rotates. The kind coming back with the same
+        /// key and version is not new either.
+        #[tokio::test]
+        async fn a_kind_dropping_out_and_returning_unchanged_rotates_nothing() {
+            const MSGSIG_VERSION: u64 = 5_310_781;
+            const TRANSFER_VERSION: u64 = 5_310_782;
+            let mark = crate::rdv_control::install_test_logger();
+            let vault = Vault::serving(("abcd", MSGSIG_VERSION));
+            vault.set_transfer(Some(("0011", TRANSFER_VERSION)));
+            let mut live = live_session(DeviceClass::Computer, &vault).await;
+            let both = record(&[
+                (MSGSIG_KIND, "abcd", MSGSIG_VERSION),
+                (VAULT_TRANSFER_KIND, "0011", TRANSFER_VERSION),
+            ]);
+            assert_eq!(live.announced, Some(both.clone()));
+            let sessions = Arc::clone(live.fixture.shared.health.own_record_sessions());
+            let generation = sessions.generation();
+
+            *vault.msgsig.lock().unwrap() = None;
+            live.source.refresh(&vault).await;
+            assert_eq!(
+                live.source.current(),
+                Some(record(&[(VAULT_TRANSFER_KIND, "0011", TRANSFER_VERSION)])),
+                "the failed msgsig read dropped the kind"
+            );
+            *vault.msgsig.lock().unwrap() = Some(("abcd".to_string(), MSGSIG_VERSION));
+            live.source.refresh(&vault).await;
+            assert_eq!(live.source.current(), Some(both));
+
+            assert_eq!(
+                sessions.generation(),
+                generation,
+                "a dropped or returning kind was taken for a new key"
+            );
+            assert!(
+                timeout(NO_ROTATION_WINDOW, next_frame(&mut live.wire))
+                    .await
+                    .is_err(),
+                "the session sent a frame after a kind dropped out and came back"
+            );
+            assert!(!live.fixture.admission.is_rotating());
+            // The log still records both changes to the announced set.
+            let announcing: Vec<String> = crate::rdv_control::test_records_since(mark)
+                .into_iter()
+                .map(|record| record.message)
+                .filter(|message| {
+                    message.starts_with("announcing key records: ")
+                        && message.contains(&TRANSFER_VERSION.to_string())
+                })
+                .collect();
+            assert_eq!(
+                announcing,
+                vec![
+                    format!(
+                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                    ),
+                    format!("announcing key records: {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"),
+                    format!(
+                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                    ),
+                ],
+            );
+            finish(live.fixture, live.task).await;
+        }
+
+        /// Each change to the announced set is logged once at INFO, naming
+        /// kinds and versions only; a same-record re-read logs nothing.
+        #[tokio::test]
+        async fn announced_record_changes_are_logged_without_key_bytes() {
+            // The log sink is process-wide, so match only lines carrying this
+            // test's own version numbers and key bytes.
+            const MSGSIG_VERSION: u64 = 5_310_771;
+            const TRANSFER_VERSION: u64 = 5_310_772;
+            const MSGSIG_PUBLIC: &str = "a1b2c3d4e5f60718";
+            const TRANSFER_PUBLIC: &str = "f9e8d7c6b5a49382";
+            let mark = crate::rdv_control::install_test_logger();
+            let source = VaultOwnKeyRecord::default();
+            let vault = Vault::serving((MSGSIG_PUBLIC, MSGSIG_VERSION));
+            source.refresh(&vault).await;
+            source.refresh(&vault).await;
+            vault.set_transfer(Some((TRANSFER_PUBLIC, TRANSFER_VERSION)));
+            source.refresh(&vault).await;
+            source.refresh(&vault).await;
+
+            let records = crate::rdv_control::test_records_since(mark);
+            let ours: Vec<&str> = records
+                .iter()
+                .map(|record| record.message.as_str())
+                .filter(|message| message.contains(&MSGSIG_VERSION.to_string()))
+                .collect();
+            let announcing: Vec<&str> = ours
+                .iter()
+                .copied()
+                .filter(|message| message.starts_with("announcing key records: "))
+                .collect();
+            assert_eq!(
+                announcing,
+                vec![
+                    format!("announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}"),
+                    format!(
+                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                    ),
+                ],
+                "{ours:?}"
+            );
+            assert!(
+                records.iter().all(|record| !record.message.contains(MSGSIG_PUBLIC)
+                    && !record.message.contains(TRANSFER_PUBLIC)),
+                "a log line carries key bytes"
+            );
+        }
+
+        /// A transfer-key read that fails is warned about once per reason and
+        /// then stays quiet while it repeats; a transfer key the vault does not
+        /// hold is the normal state and is not a failure at all.
+        #[tokio::test]
+        async fn transfer_key_read_failure_warns_once_and_a_missing_key_is_silent() {
+            const FAILURE: &str = "vault route lost 5310773";
+            let mark = crate::rdv_control::install_test_logger();
+            let source = VaultOwnKeyRecord::default();
+            let vault = Vault::serving(("abcd", 7));
+            let transfer_failure = || source.last_transfer_failure.lock().unwrap().clone();
+
+            source.refresh(&vault).await;
+            assert_eq!(transfer_failure(), None, "a missing key was taken for a failure");
+
+            *vault.transfer_failure.lock().unwrap() = Some(FAILURE.to_string());
+            source.refresh(&vault).await;
+            source.refresh(&vault).await;
+            assert!(transfer_failure().is_some_and(|reason| reason.contains(FAILURE)));
+            assert_eq!(
+                source.current(),
+                Some(record(&[(MSGSIG_KIND, "abcd", 7)])),
+                "a failed transfer read leaves the msgsig key announced"
+            );
+
+            *vault.transfer_failure.lock().unwrap() = None;
+            source.refresh(&vault).await;
+            assert_eq!(transfer_failure(), None);
+
+            let warnings: Vec<String> = crate::rdv_control::test_records_since(mark)
+                .into_iter()
+                .filter(|record| record.level == tracing::Level::WARN)
+                .map(|record| record.message)
+                .filter(|message| message.contains(FAILURE))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(VAULT_TRANSFER_KIND), "{warnings:?}");
+        }
+    }
 }

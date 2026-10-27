@@ -2065,6 +2065,7 @@ impl ConnectionManager {
                 .health
                 .last_seen_observer_for_peer(peer.public_key, &peer.name),
         );
+        let rotate = driver.rekey_trigger();
         let driver_task = tokio::spawn(driver.run());
         let poisoned = self
             .runtime
@@ -2114,6 +2115,14 @@ impl ConnectionManager {
             .shared
             .health
             .track_release_build(peer.public_key, &release_build);
+        // This session's hello carried our own key record; a later change to
+        // that record rotates it so the peer hears the new one.
+        self.runtime.shared.health.own_record_sessions().track(
+            peer.public_key,
+            &self.link.admission,
+            rotate,
+            prepared.own_record_generation,
+        );
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&self.runtime.peer),

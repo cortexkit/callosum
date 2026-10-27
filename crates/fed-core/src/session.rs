@@ -1073,6 +1073,46 @@ pub struct SessionDriver<S> {
     /// Whether any frame has arrived since `hello`. Only the first one may
     /// carry the session assertion (fed-wire §3.6.1).
     inbound_frame_seen: bool,
+    /// Woken by a [`RekeyTrigger`] to start the rotation early.
+    rekey_request: Arc<Notify>,
+}
+
+/// Starts a session's rotation (fed-wire §3.5) before its own message-count
+/// or age trigger fires.
+///
+/// A composition layer uses this when something the driver cannot see makes
+/// a fresh handshake worth having: for example, a change to what this side's
+/// `hello` announces, which the peer learns only from a new hello. The
+/// request takes the same path as the driver's own triggers: one
+/// [`SessionEvent::RekeyDue`], then the caller's drain-then-redial. A request
+/// made after the session already raised `RekeyDue`, while it is closing, or
+/// on a share session (which never rotates) does nothing.
+///
+/// The trigger holds the driver only weakly, so keeping one does not keep a
+/// session alive.
+#[derive(Clone)]
+pub struct RekeyTrigger {
+    signal: std::sync::Weak<Notify>,
+}
+
+impl RekeyTrigger {
+    /// Ask the session to rotate. Returns false when its driver has stopped.
+    pub fn request(&self) -> bool {
+        match self.signal.upgrade() {
+            Some(signal) => {
+                // `notify_one` keeps the wake-up until the driver next waits,
+                // so a request made while it is busy is not lost.
+                signal.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the session's driver is still running.
+    pub fn is_live(&self) -> bool {
+        self.signal.strong_count() > 0
+    }
 }
 
 /// Channel capacities: outbound commands and inbound events. Bounded so a
@@ -1240,6 +1280,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_calls: 0,
                 share_ready_sent: false,
                 inbound_frame_seen: false,
+                rekey_request: Arc::new(Notify::new()),
             },
             SessionHandle {
                 peer_max_body_bytes,
@@ -1265,6 +1306,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// by default. Empty or rejected records do not renew this liveness signal.
     pub fn observe_last_seen(&mut self, timestamp: Arc<AtomicU64>) {
         self.last_seen_unix_ms = Some(timestamp);
+    }
+
+    /// A handle that starts this session's rotation early; see [`RekeyTrigger`].
+    pub fn rekey_trigger(&self) -> RekeyTrigger {
+        RekeyTrigger {
+            signal: Arc::downgrade(&self.rekey_request),
+        }
     }
 
     /// The session loop. Consumes the driver; resolves when the session ends.
@@ -1322,6 +1370,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         }
         let fence = Arc::clone(&self.fence);
         let shutdown = Arc::clone(&self.shutdown);
+        let rekey_request = Arc::clone(&self.rekey_request);
         let events = self.events.clone();
 
         let reason = 'pump: loop {
@@ -1622,6 +1671,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                 },
                 () = sleep_until(rekey_at), if !self.share_serving && !rekey_notified => {
+                    rekey_notified = true;
+                    rekey_at = far_future();
+                    staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
+                },
+                () = rekey_request.notified(), if !self.share_serving && !rekey_notified && closing.is_none() => {
                     rekey_notified = true;
                     rekey_at = far_future();
                     staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
@@ -5200,6 +5254,51 @@ mod tests {
                 Some(SessionEvent::Closed(CloseReason::LocalBye { .. }))
             ));
             task.await.unwrap();
+        }
+    }
+
+    /// A `RekeyTrigger` request starts the same one-shot rotation notice as
+    /// the driver's own triggers, on either role, and a second request (or
+    /// the driver's own trigger afterwards) raises no second one. Once the
+    /// driver has stopped, the trigger reports it.
+    #[tokio::test]
+    async fn requested_rekey_notifies_once_and_the_trigger_dies_with_the_driver() {
+        for initiator in [true, false] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(CarrierKind::Tcp).await;
+            let (stream, noise, negotiated, peer) = if initiator {
+                (sa, na, ra, (sb, nb, rb))
+            } else {
+                (sb, nb, rb, (sa, na, ra))
+            };
+            let ours = if initiator {
+                params("alice", INC_A)
+            } else {
+                params("bob", INC_B)
+            };
+            let (driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, ours);
+            let trigger = driver.rekey_trigger();
+            let task = tokio::spawn(driver.run());
+            let _peer = peer;
+            assert!(trigger.is_live());
+            assert!(trigger.request());
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::RekeyDue { .. })
+            ));
+            assert!(!handle.is_closed(), "a rekey request does not close");
+            assert!(trigger.request());
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(events.try_recv().is_err(), "rekey notice must be one-shot");
+            handle.bye("fed_rekey").await.unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::Closed(CloseReason::LocalBye { .. }))
+            ));
+            task.await.unwrap();
+            assert!(!trigger.is_live());
+            assert!(!trigger.request());
         }
     }
 

@@ -395,6 +395,9 @@ pub struct HealthState {
     /// Per peer, the release-build mark of its current session (fed-wire
     /// §3.6.1). Weak, so a dropped session reads as not verified.
     release_builds: std::sync::Mutex<HashMap<PublicKey, std::sync::Weak<AtomicBool>>>,
+    /// The sessions to rotate when this machine's own key record changes.
+    /// It lives here for the same reason as `own_key_record`.
+    own_record_sessions: Arc<OwnRecordSessions>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,
 }
@@ -440,6 +443,44 @@ pub struct VaultOwnKeyRecord {
     /// The reason of the last failed read, so a failure that repeats on every
     /// refresh is logged once, and its end is logged too.
     last_failure: std::sync::Mutex<Option<String>>,
+    /// The same for the `vault_transfer_x25519` read. A transfer key that does
+    /// not exist yet is not a failure and is never recorded here.
+    last_transfer_failure: std::sync::Mutex<Option<String>>,
+    /// The sessions told when the record changes, so a peer learns of the
+    /// change without waiting for its next ordinary reconnect.
+    sessions: Arc<OwnRecordSessions>,
+    /// Each kind's key as of the last rotation it caused (or the first read
+    /// announcing it). A kind stays here after it drops out of the record.
+    rotated_for:
+        std::sync::Mutex<std::collections::BTreeMap<String, fed_core::frame::VersionedKey>>,
+}
+
+/// The live ordinary sessions that announced this machine's own key record
+/// in their `hello`, by peer.
+///
+/// The record rides only the hello, so a session established before a
+/// change keeps showing its peer the old record. When the record gains a
+/// kind or a kind's key changes, each such session with a `computer` peer is
+/// rotated (fed-wire §3.5: drain, bye, redial), and the successor's hello
+/// carries the new record. Phones and share sessions do not use these keys,
+/// so they are left alone.
+#[derive(Default)]
+pub(crate) struct OwnRecordSessions {
+    state: StdMutex<OwnRecordSessionsState>,
+}
+
+#[derive(Default)]
+struct OwnRecordSessionsState {
+    /// Bumped on every change that rotates sessions. A session prepared
+    /// under an older value announced a record that may already be stale.
+    generation: u64,
+    sessions: HashMap<PublicKey, OwnRecordSession>,
+}
+
+struct OwnRecordSession {
+    rotate: fed_core::session::RekeyTrigger,
+    /// Read at rotation time, so the peer's current device class decides.
+    admission: std::sync::Weak<PeerAdmission>,
 }
 
 struct OwnKeyWatchFallback {
@@ -920,6 +961,8 @@ struct PreparedSession {
     candidate: SessionCandidate,
     source: CandidateSource,
     carrier: CarrierKind,
+    /// [`OwnRecordSessions::generation`] read before our hello was built.
+    own_record_generation: u64,
 }
 
 /// This struct owns the manager's live session task. Dropping it does not stop
