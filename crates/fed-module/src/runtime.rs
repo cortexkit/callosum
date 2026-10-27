@@ -2230,6 +2230,7 @@ source_files!(
         "runtime/authority.rs",
         "runtime/catalog.rs",
         "runtime/compaction.rs",
+        "runtime/cpair_dial.rs",
         "runtime/dial.rs",
         "runtime/health.rs",
         "runtime/listener.rs",
