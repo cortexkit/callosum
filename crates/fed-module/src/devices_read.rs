@@ -39,11 +39,26 @@ pub async fn handle_value(
             message: "callosum.devices_read requires a direct caller".into(),
         };
     }
+    match read_reply(runtime, listen_addr, lan_addrs).await {
+        Ok(reply) => HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap()),
+        Err(refusal) => refusal,
+    }
+}
+
+/// The complete inventory reply for a caller that has already been
+/// authorized, or the typed refusal to send instead. `callosum.devices_watch`
+/// reads its snapshots through this too, so each of its notices is exactly a
+/// `callosum.devices_read` reply.
+pub async fn read_reply(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    listen_addr: Option<SocketAddr>,
+    lan_addrs: Option<Vec<String>>,
+) -> Result<Value, HandlerOutcome> {
     let (Some(runtime), Some(lan_addrs)) = (runtime.cloned(), lan_addrs) else {
-        return HandlerOutcome::Error {
+        return Err(HandlerOutcome::Error {
             code: "fed_not_ready".into(),
             message: "device inventory is not ready yet".into(),
-        };
+        });
     };
     // A panicking lookup becomes the same typed refusal as a store error,
     // rather than taking the management handler down with it.
@@ -53,12 +68,12 @@ pub async fn handle_value(
             reply["self"]["listen_addr"] =
                 serde_json::json!(listen_addr.map(|addr| addr.to_string()));
             reply["self"]["lan_addrs"] = serde_json::json!(lan_addrs);
-            HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap())
+            Ok(reply)
         }
-        None => HandlerOutcome::Error {
+        None => Err(HandlerOutcome::Error {
             code: "fed_target_unavailable".into(),
             message: "could not read device inventory".into(),
-        },
+        }),
     }
 }
 
@@ -144,33 +159,7 @@ mod tests {
             "fed_bad_request"
         );
     }
-    use crate::{
-        runtime::{
-            build_runtimes_with_control, new_catalog_watch, AuthorityDomains, HealthState,
-            RendezvousHealth, Shared,
-        },
-        store::FedStore,
-        subc::{CatalogClient, ConsumerDispatchShared},
-    };
-    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
-    use fed_core::{identity::DeviceKeypair, profile::Profile};
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    fn descriptor(root: &std::path::Path) -> StorageDescriptor {
-        StorageDescriptor {
-            module_id: "devices-read-test".into(),
-            storage_namespace: "default".into(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: root.join("store.db").to_string_lossy().into_owned(),
-            },
-        }
-    }
+    use crate::runtime::RendezvousHealth;
 
     fn response_value(outcome: HandlerOutcome) -> Value {
         match outcome {
@@ -180,96 +169,11 @@ mod tests {
     }
     #[tokio::test]
     async fn devices_read_direct_caller_gets_full_shape_from_runtime_sources() {
-        use crate::roster::{
-            DeviceClass, LocalMembershipAuthority, LocalTrust, RosterAuthority, RosterEntry,
-        };
-        use crate::runtime::{
-            new_catalog_credit_pool, new_catalog_parse_permits, new_startup_buffer_budget,
-        };
-        use fed_core::catalog::{
-            LocalModule, ManagementOp, ManagementSurface, WireConcurrency, WireOpKind,
-        };
-        let root = temp_dir("devices-read");
-        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
-        let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+        use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
+        use fed_core::identity::DeviceKeypair;
         let peer = DeviceKeypair::generate().unwrap().public();
-        let profile_raw = serde_json::json!({
-            "device_key_path": "/tmp/key",
-            "expose_profiles": {
-                "zeta": {"expose": []},
-                "mobile": {"expose": [
-                    {"module": "remote", "tool": "read"},
-                    {"module": "remote", "tool": "write"}
-                ]}
-            },
-            "peers": [{
-                "name": "phone",
-                "public_key_hex": peer.to_hex(),
-                "expose_profile": "mobile",
-                "bind_identity": {"project_root": ".", "session": "test"}
-            }]
-        })
-        .to_string();
-        let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
-        let health = Arc::new(HealthState::default());
-        let catalog_tx = new_catalog_watch();
-        catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
-            generation: 1,
-            modules: vec![LocalModule {
-                module_id: "inventory".into(),
-                module_version: "1".into(),
-                concurrency: None,
-                tools: vec![],
-                management: Some(ManagementSurface {
-                    operations: vec![
-                        ManagementOp {
-                            name: "watch".into(),
-                            kind: WireOpKind::Query,
-                        },
-                        ManagementOp {
-                            name: "mutate".into(),
-                            kind: WireOpKind::Mutate,
-                        },
-                        ManagementOp {
-                            name: "unary".into(),
-                            kind: WireOpKind::Query,
-                        },
-                    ],
-                    config_schema: serde_json::json!({}),
-                }),
-                management_concurrency: WireConcurrency::Serial,
-                operation_payload: Default::default(),
-                operation_delivery: [
-                    ("watch".into(), "watch".into()),
-                    ("mutate".into(), "watch".into()),
-                    ("ghost".into(), "watch".into()),
-                ]
-                .into(),
-            }],
-        }))));
-        let shared = Arc::new(Shared {
-            keypair,
-            profile,
-            roster: RosterAuthority::new(),
-            local_membership: LocalMembershipAuthority::new(),
-            authority_domains: AuthorityDomains::reconstruct(&store),
-            store: Arc::clone(&store),
-            catalog: CatalogClient::new(&root.join("missing.json")),
-            catalog_tx,
-            active_peers: Default::default(),
-            catalog_hub_wake: Default::default(),
-            dispatch: ConsumerDispatchShared::disconnected(),
-            relay_control: None,
-            connection_file: root.join("missing.json"),
-            own_module_id: "callosum".into(),
-            health: Arc::clone(&health),
-            probe_watch: Default::default(),
-            shutdown: Default::default(),
-            catalog_credit_pool: new_catalog_credit_pool(),
-            catalog_parse_permits: new_catalog_parse_permits(),
-            startup_buffer_budget: new_startup_buffer_budget(),
-        });
-        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        let fixture = super::fixture::InventoryFixture::new("devices-read", peer);
+        let (runtime, health) = (&fixture.runtime, Arc::clone(&fixture.shared.health));
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = Some(DeviceClass::Phone);
         runtime.publish_roster_entry_startup(peer, entry);
@@ -278,7 +182,7 @@ mod tests {
         let source = health.snapshot();
         let reply = response_value(
             handle_value(
-                Some(&runtime),
+                Some(runtime),
                 Some(&subc_protocol::Principal::Direct),
                 &serde_json::json!({"method": DEVICES_READ_OPERATION, "params": {}}),
                 Some("127.0.0.1:7841".parse().unwrap()),
@@ -300,7 +204,144 @@ mod tests {
             })
         );
         assert!(reply["devices"][0]["since_unix_ms"].as_u64().unwrap() > 0);
-        shared.shutdown.cancel();
-        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A rendezvous runtime over a fresh store, shared by the inventory tests and
+/// by `callosum.devices_watch`. The profile names `peer` as "phone" using
+/// the "mobile" expose profile (two operations) beside an empty "zeta"
+/// profile; the local catalog offers exactly one watch operation. Nothing is
+/// on the roster and no health is recorded yet.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use crate::{
+        roster::{LocalMembershipAuthority, RosterAuthority},
+        runtime::{
+            build_runtimes_with_control, new_catalog_credit_pool, new_catalog_parse_permits,
+            new_catalog_watch, new_startup_buffer_budget, AuthorityDomains, HealthState,
+            RendezvousRuntime, Shared,
+        },
+        store::FedStore,
+        subc::{CatalogClient, ConsumerDispatchShared},
+    };
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use fed_core::{
+        catalog::{LocalModule, ManagementOp, ManagementSurface, WireConcurrency, WireOpKind},
+        identity::{DeviceKeypair, PublicKey},
+        profile::Profile,
+    };
+    use std::sync::Arc;
+
+    pub(crate) struct InventoryFixture {
+        pub(crate) root: std::path::PathBuf,
+        pub(crate) shared: Arc<Shared>,
+        pub(crate) runtime: Arc<RendezvousRuntime>,
+    }
+
+    impl InventoryFixture {
+        pub(crate) fn new(tag: &str, peer: PublicKey) -> Self {
+            let root = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let store = Arc::new(
+                FedStore::open(&StorageDescriptor {
+                    module_id: "devices-read-test".into(),
+                    storage_namespace: "default".into(),
+                    isolation: Isolation::Module,
+                    backend: StorageBackend::Sqlite {
+                        path: root.join("store.db").to_string_lossy().into_owned(),
+                    },
+                })
+                .unwrap(),
+            );
+            let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+            let profile_raw = serde_json::json!({
+                "device_key_path": "/tmp/key",
+                "expose_profiles": {
+                    "zeta": {"expose": []},
+                    "mobile": {"expose": [
+                        {"module": "remote", "tool": "read"},
+                        {"module": "remote", "tool": "write"}
+                    ]}
+                },
+                "peers": [{
+                    "name": "phone",
+                    "public_key_hex": peer.to_hex(),
+                    "expose_profile": "mobile",
+                    "bind_identity": {"project_root": ".", "session": "test"}
+                }]
+            })
+            .to_string();
+            let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
+            let catalog_tx = new_catalog_watch();
+            catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
+                generation: 1,
+                modules: vec![LocalModule {
+                    module_id: "inventory".into(),
+                    module_version: "1".into(),
+                    concurrency: None,
+                    tools: vec![],
+                    management: Some(ManagementSurface {
+                        operations: vec![
+                            ManagementOp {
+                                name: "watch".into(),
+                                kind: WireOpKind::Query,
+                            },
+                            ManagementOp {
+                                name: "mutate".into(),
+                                kind: WireOpKind::Mutate,
+                            },
+                            ManagementOp {
+                                name: "unary".into(),
+                                kind: WireOpKind::Query,
+                            },
+                        ],
+                        config_schema: serde_json::json!({}),
+                    }),
+                    management_concurrency: WireConcurrency::Serial,
+                    operation_payload: Default::default(),
+                    operation_delivery: [
+                        ("watch".into(), "watch".into()),
+                        ("mutate".into(), "watch".into()),
+                        ("ghost".into(), "watch".into()),
+                    ]
+                    .into(),
+                }],
+            }))));
+            let shared = Arc::new(Shared {
+                keypair,
+                profile,
+                roster: RosterAuthority::new(),
+                local_membership: LocalMembershipAuthority::new(),
+                authority_domains: AuthorityDomains::reconstruct(&store),
+                store: Arc::clone(&store),
+                catalog: CatalogClient::new(&root.join("missing.json")),
+                catalog_tx,
+                active_peers: Default::default(),
+                catalog_hub_wake: Default::default(),
+                dispatch: ConsumerDispatchShared::disconnected(),
+                relay_control: None,
+                connection_file: root.join("missing.json"),
+                own_module_id: "callosum".into(),
+                health: Arc::new(HealthState::default()),
+                probe_watch: Default::default(),
+                shutdown: Default::default(),
+                catalog_credit_pool: new_catalog_credit_pool(),
+                catalog_parse_permits: new_catalog_parse_permits(),
+                startup_buffer_budget: new_startup_buffer_budget(),
+            });
+            let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+            Self {
+                root,
+                shared,
+                runtime,
+            }
+        }
+    }
+
+    impl Drop for InventoryFixture {
+        fn drop(&mut self) {
+            self.shared.shutdown.cancel();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 }

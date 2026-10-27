@@ -2,7 +2,10 @@
 // unpair, and the generated request/reply vectors the desktop app pins.
 
 use super::*;
+use crate::devices_read::fixture::InventoryFixture;
+use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
 use crate::runtime::qr_pairing_tests::Fixture;
+use crate::DEVICES_WATCH_OPERATION;
 use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -30,6 +33,9 @@ fn tombstoned() -> PublicKey {
 }
 fn pending() -> PublicKey {
     key(0x55)
+}
+fn partly_unpaired() -> PublicKey {
+    key(0x66)
 }
 
 fn direct() -> Principal {
@@ -159,6 +165,10 @@ struct Case {
     request: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply: Option<Value>,
+    /// A watch's notices, in order; a notice body is the compact
+    /// serialization of its JSON, like a reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notices: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ErrorBody>,
 }
@@ -187,6 +197,73 @@ async fn run(
         caller: caller_label(caller),
         request,
         reply,
+        notices: None,
+        error,
+    }
+}
+
+/// The watched device in the devices_watch sample: on the roster but not in
+/// the profile, so no peer runtime records a tunnel for it and every field in
+/// its row is fixed (a profile peer's row carries the wall-clock time its
+/// runtime started).
+fn watched_phone() -> PublicKey {
+    key(0x77)
+}
+
+/// The devices_watch sample's one profile peer, named "phone". It has no
+/// roster row, so it is not listed; it only fills `self.expose_profiles`.
+fn profile_only_peer() -> PublicKey {
+    key(0x88)
+}
+
+/// Run the production `callosum.devices_watch` until its first notice, then
+/// stop reading, which ends the watch.
+async fn run_devices_watch(
+    id: &'static str,
+    runtime: &Arc<crate::runtime::RendezvousRuntime>,
+    caller: &Principal,
+    request: Value,
+) -> Case {
+    let mut notices = Vec::new();
+    let outcome = crate::devices_watch::serve(
+        Some(runtime),
+        Some(caller),
+        &request,
+        Some("192.168.1.2:7841".parse().unwrap()),
+        || Some(vec!["192.168.1.2:7841".to_string()]),
+        |notice: Vec<u8>| {
+            notices.push(notice);
+            async { false }
+        },
+        std::future::pending(),
+        crate::devices_watch::NOTICE_INTERVAL,
+    )
+    .await;
+    let error = match outcome {
+        HandlerOutcome::Streamed => None,
+        HandlerOutcome::Error { code, message } => Some(ErrorBody { code, message }),
+        other => panic!("{id}: unexpected outcome {other:?}"),
+    };
+    let notices = (error.is_none()).then(|| {
+        notices
+            .iter()
+            .map(|body| {
+                let notice: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(
+                    &serde_json::to_vec(&notice).unwrap(),
+                    body,
+                    "{id}: a notice body is the compact serialization of its JSON"
+                );
+                notice
+            })
+            .collect()
+    });
+    Case {
+        id,
+        caller: caller_label(caller),
+        request,
+        reply: None,
+        notices,
         error,
     }
 }
@@ -258,6 +335,59 @@ async fn generated_cases() -> String {
         .await,
     );
 
+    // The profile entry goes first, then the roster retirement fails before
+    // it commits. The key is used by no other test, so no parallel test can
+    // consume the armed fault.
+    let f = Fixture::new();
+    let pairing = paired_peer(&f, partly_unpaired());
+    crate::store::arm_roster_retirement_before_commit_fault(&partly_unpaired().to_hex());
+    cases.push(
+        run(
+            "unpair_partly_done",
+            &pairing,
+            &direct(),
+            unpair_request(partly_unpaired()),
+        )
+        .await,
+    );
+    assert!(profile_keys(&f.dir.join("profile.json")).is_empty());
+    assert!(f.store.roster_entry(partly_unpaired()).unwrap().is_some());
+
+    let fixture = InventoryFixture::new("devices-watch-vector", profile_only_peer());
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    fixture
+        .runtime
+        .publish_roster_entry_startup(watched_phone(), entry);
+    let watch = || json!({"method": DEVICES_WATCH_OPERATION, "params": {}});
+    cases.push(
+        run_devices_watch(
+            "devices_watch_first_notice",
+            &fixture.runtime,
+            &direct(),
+            watch(),
+        )
+        .await,
+    );
+    cases.push(
+        run_devices_watch(
+            "devices_watch_not_direct",
+            &fixture.runtime,
+            &module_caller(),
+            watch(),
+        )
+        .await,
+    );
+    cases.push(
+        run_devices_watch(
+            "devices_watch_bad_params",
+            &fixture.runtime,
+            &direct(),
+            json!({"method": DEVICES_WATCH_OPERATION, "params": {"since": 0}}),
+        )
+        .await,
+    );
+
     #[derive(Serialize)]
     struct Document {
         version: &'static str,
@@ -301,7 +431,7 @@ async fn vectors_match_production() {
         "regenerate with {UPDATE_ENV}=1 cargo test -p fed-module --lib computer_pairing::tests::vectors_match_production"
     );
     let document: Value = serde_json::from_str(&committed).unwrap();
-    assert_eq!(document["cases"].as_array().unwrap().len(), 6);
+    assert_eq!(document["cases"].as_array().unwrap().len(), 10);
 }
 
 #[test]
@@ -397,8 +527,10 @@ async fn unpair_removes_profile_entry_and_roster_row_once_and_only_for_direct_ca
     let journal = std::fs::read_to_string(f.dir.join("roster-retirements.jsonl")).unwrap();
     assert!(journal.contains(&peer.to_hex()), "retirement is journalled");
 
+    // Unpairing a device that is already gone is its own outcome, not a
+    // malformed request.
     let again = run("again", &pairing, &direct(), unpair_request(peer)).await;
-    assert_eq!(again.error.unwrap().code, "fed_bad_request");
+    assert_eq!(again.error.unwrap().code, "fed_not_paired");
 }
 
 #[tokio::test]

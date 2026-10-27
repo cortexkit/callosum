@@ -383,7 +383,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v1/cases.json": {
-        "sha256": "b4588ae1651742ff933e9508f1e5cd5ca2c772dc22f39f79f0f32fbbc78cb0a2",
+        "sha256": "5db5d9c1b392b9cf5e9f14139bb6451906a804416de8eccdc158b73d505a1b26",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
     },

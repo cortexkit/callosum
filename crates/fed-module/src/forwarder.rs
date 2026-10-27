@@ -72,6 +72,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PUSH_DEVICE_READ_OPERATION,
     crate::PUSH_TARGETS_READ_OPERATION,
     crate::DEVICES_READ_OPERATION,
+    crate::DEVICES_WATCH_OPERATION,
     crate::PAIRING_QR_OPEN_OPERATION,
     crate::PAIRING_QR_WATCH_OPERATION,
     crate::PAIRING_QR_CONFIRM_OPERATION,
@@ -8692,26 +8693,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn federated_devices_read_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            crate::DEVICES_READ_OPERATION
-        ));
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-devices-read");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(peer, 1, "callosum", crate::DEVICES_READ_OPERATION),
-        )
-        .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
+    async fn federated_devices_read_and_watch_are_refused_even_when_exposed() {
+        for op in [crate::DEVICES_READ_OPERATION, crate::DEVICES_WATCH_OPERATION] {
+            let profile = profile_with_expose(&format!(
+                r#"{{ "module": "callosum", "operation": "{op}" }}"#
+            ));
+            let peer = &profile.peers[0];
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: vec![],
+                binary: false,
+            }));
+            let (store, dir) = temp_store("never-federate-devices-read");
+            let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+            fwd.on_call(
+                peer,
+                management_call_with_boot_snapshot(peer, 1, "callosum", op),
+            )
+            .await;
+            assert_eq!(
+                error_code(&rx.recv().await.unwrap()),
+                "fed_not_exposed",
+                "{op}"
+            );
+            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test]

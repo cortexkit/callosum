@@ -22,6 +22,7 @@ use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
 use fed_module::blocking::run_blocking;
 use fed_module::devices_read;
+use fed_module::devices_watch;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::rdv_control::{
     bind_candidate_listener, load_credential, spawn_control_client,
@@ -37,7 +38,7 @@ use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
     cli, computer_pairing, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
-    IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
+    DEVICES_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
     PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION,
     PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
     UNPAIR_OPERATION,
@@ -390,6 +391,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: DEVICES_WATCH_OPERATION.to_string(),
+                    description: Some("Watches paired devices and local connectivity: the devices_read reply at once, then a fresh one when device status changes; direct operator only.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: PAIRING_QR_OPEN_OPERATION.to_string(),
                     description: Some("Opens a local phone pairing window and returns its QR payload; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -433,10 +439,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         },
     ])
     .build();
-    manifest.operation_delivery.insert(
-        PAIRING_QR_WATCH_OPERATION.into(),
-        subc_protocol::manifest::OperationDelivery::Watch,
-    );
+    for watch in [PAIRING_QR_WATCH_OPERATION, DEVICES_WATCH_OPERATION] {
+        manifest
+            .operation_delivery
+            .insert(watch.into(), subc_protocol::manifest::OperationDelivery::Watch);
+    }
     manifest
 }
 
@@ -1247,6 +1254,24 @@ impl ModuleHandler for FedModuleHandler {
                             .await
                     }
                 }
+            }
+            DEVICES_WATCH_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let candidate_updates = self.state.candidate_updates.get();
+                devices_watch::handle_value(
+                    runtime.as_ref(),
+                    caller.as_ref(),
+                    &request.value,
+                    self.state.listen_addr.get().copied(),
+                    || candidate_updates.map(devices_read::lan_addrs_from_candidates),
+                    &ctx,
+                )
+                .await
             }
             PAIRING_CANDIDATES_READ_OPERATION | UNPAIR_OPERATION => {
                 let route = ctx.route_handle();
@@ -2444,6 +2469,25 @@ mod tests {
             "watch"
         );
         assert!(local_manifest("callosum").is_watch_operation(PAIRING_QR_WATCH_OPERATION));
+    }
+
+    #[test]
+    fn devices_watch_manifest_is_a_module_managed_watch_query() {
+        let manifest = local_manifest("callosum");
+        let wire = serde_json::to_value(&manifest).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        assert_eq!(
+            operations
+                .iter()
+                .find(|op| op["name"] == DEVICES_WATCH_OPERATION)
+                .unwrap()["kind"],
+            "query"
+        );
+        assert_eq!(wire["operation_delivery"][DEVICES_WATCH_OPERATION], "watch");
+        assert!(manifest.is_watch_operation(DEVICES_WATCH_OPERATION));
+        // A held watch request needs the surface to run requests concurrently;
+        // a serial surface would block every other management call behind it.
+        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
     }
 
     #[test]

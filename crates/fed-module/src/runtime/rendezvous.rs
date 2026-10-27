@@ -1553,6 +1553,19 @@ impl RendezvousRuntime {
         Ok(serde_json::json!({"devices": devices, "self": own}))
     }
 
+    /// Cancelled when the process starts shutting down, so a long-held local
+    /// request such as `callosum.devices_watch` can end itself cleanly.
+    pub fn shutdown_signal(&self) -> CancellationToken {
+        self.shared.shutdown.clone()
+    }
+
+    /// The latch set by the daemon's drain notice (`module.draining`), which
+    /// the daemon sends to this module while it tells subscribers their
+    /// routes are closing.
+    pub fn serving_drain(&self) -> Arc<crate::forwarder::ServingDrain> {
+        Arc::clone(self.shared.health.serving_drain())
+    }
+
     /// One peer through the one accessor.
     pub fn peer_keys(&self, pubkey: PublicKey) -> Option<PeerKeys> {
         let admission = self

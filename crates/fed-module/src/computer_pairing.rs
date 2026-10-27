@@ -170,8 +170,12 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
     .await;
     match outcome {
         Ok(Ok(())) => response(json!({})),
+        // A well-formed fingerprint that names nothing gets its own code, so
+        // an app's forget screen can treat "already gone" as done instead of
+        // as a malformed request. callosum.unpair is never federated, so this
+        // `fed_` code only ever reaches a local caller.
         Ok(Err(UnpairError::UnknownPeer)) => error(
-            "fed_bad_request",
+            "fed_not_paired",
             "no device with that fingerprint is in the profile or on the roster",
         ),
         Ok(Err(UnpairError::Storage(message))) => {

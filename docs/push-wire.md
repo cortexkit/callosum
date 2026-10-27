@@ -1246,6 +1246,47 @@ profile or an edit that has not yet been applied. `operation_count` is the numbe
 of entries in that profile's `expose` list; `peers_using` counts configured peers
 whose `expose_profile` names it.
 
+### Watching the inventory: `callosum.devices_watch`
+
+The desktop app and the `ck` terminal can follow device status instead of
+polling `callosum.devices_read`. Subscribe (not `call`) with
+`RouteTarget::ManagementSurface` for `callosum` and the body
+`{"method":"callosum.devices_watch","params":{}}`. The manifest declares a
+query with `operation_delivery["callosum.devices_watch"] = "watch"` on the
+`module_managed` management surface. Callers and params follow the
+`devices_read` rules above: only the daemon-stamped `Principal::Direct` is
+served, everyone else receives `fed_not_authorized`; params other than an
+empty object receive `fed_bad_request`. Federation always receives
+`fed_not_exposed`, even when an expose list names the operation. Refusals are
+sent before any notice.
+
+Each notice is a complete inventory snapshot, byte for byte the reply body
+`devices_read` would send at that moment. The first notice is sent at once.
+After that callosum re-reads the inventory once a second and sends a fresh
+snapshot when a device appears or leaves, or when any device's `trust`,
+`tunnel`, `carrier`, `release_build`, `name` or `device_class`, or anything
+in `self`, has changed since the last notice. Changes to only
+`since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
+their own, but every notice carries their current values. Notices are at
+least one second apart, so changes inside that second arrive as one
+snapshot, and a snapshot identical to the previous notice is never sent.
+No per-field change signal exists in the runtime for this inventory, so the
+once-a-second re-read is the change detection; it runs the same lookup as
+`devices_read` off the async workers, and only while a watch is open.
+
+The watch ends with `StreamEnd` (`HandlerOutcome::Streamed`) when the
+subscriber unsubscribes, when the daemon starts draining callosum (the
+`module.draining` notice the daemon sends callosum while it tells
+subscribers `route.closing`), and when callosum shuts down; it never ends
+with a `Response`. Ending at the drain notice lets the `StreamEnd` arrive
+before the route is torn down. If the route or connection is lost first,
+the watch stops without a terminal frame, because none can be delivered. A
+re-read that fails
+ends it with the refusal `devices_read` would send (`fed_target_unavailable`)
+and the client may subscribe again. Startup returns `fed_not_ready`, as for
+`devices_read`. The first-notice and refusal bytes are pinned in
+`test-vectors/computer-pairing-ops-v1/`.
+
 ### Profile health in `health.check`
 
 The `ck` terminal also reads the `profile` object of callosum's `health.check`
@@ -1493,8 +1534,12 @@ atomically through the CLI's profile writer so live reload drops it, and then
 retires its roster row with the same journal-first retirement as
 `ck callosum roster retire`, pinned to the row's current version. The profile
 edit comes first because retirement refuses a key the profile still names. A
-fingerprint that is malformed or names a peer in neither the profile nor the
-roster receives `fed_bad_request`. A storage failure receives
+malformed fingerprint or extra params receive `fed_bad_request`. A well-formed
+fingerprint that names a peer in neither the profile nor the roster receives
+`fed_not_paired`, so a client can treat it as already unpaired. That code only
+ever reaches a local caller: `callosum.unpair` is never federated, so it never
+passes through the federation relay's reserved `fed_*` error handling. A
+storage failure receives
 `fed_target_unavailable`; its message says whether the profile entry was
 already removed, and calling unpair again finishes the retirement. Retiring the
 row also drops the peer's registry name until the next registry sync, so the
@@ -1543,6 +1588,7 @@ peer exposure list names it.
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; peer key records with `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
+| `callosum.devices_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (SUBC terminal app) | Never federated |
@@ -1673,6 +1719,11 @@ after review and dependency confirmation; generation does not create the tag.
 
 ## Changelog
 
+- **`computer-pairing-ops-v1.1`:** adds `callosum.devices_watch`, a
+  direct-caller watch of the device inventory. `callosum.unpair` for a
+  well-formed fingerprint that names no paired device now returns
+  `fed_not_paired` instead of `fed_bad_request`; malformed input is still
+  `fed_bad_request`.
 - **`push-submit-vectors-v3.0`:** `callosum.push_submit` now refuses sealed-push
   envelope v1 as `fed_bad_request` / `params.sealed_payload_base64 has unknown version`
   before network I/O. The current iOS beta client no longer opens v1, so accepting

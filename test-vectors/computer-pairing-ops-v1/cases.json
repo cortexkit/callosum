@@ -103,8 +103,95 @@
         }
       },
       "error": {
-        "code": "fed_bad_request",
+        "code": "fed_not_paired",
         "message": "no device with that fingerprint is in the profile or on the roster"
+      }
+    },
+    {
+      "id": "unpair_partly_done",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.unpair",
+        "params": {
+          "fingerprint": "352302489bc2fcf025cf00cda8308033"
+        }
+      },
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "the profile entry was removed, but the roster row could not be retired (storage backend: injected fault after journal append and before commit); unpair again to finish"
+      }
+    },
+    {
+      "id": "devices_watch_first_notice",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.devices_watch",
+        "params": {}
+      },
+      "notices": [
+        {
+          "devices": [
+            {
+              "device_class": "phone",
+              "fingerprint": "e29442e61ad354e5cb0831e2e8359e8f",
+              "last_seen_unix_ms": null,
+              "name": "e29442e61ad354e5cb0831e2e8359e8f",
+              "release_build": false,
+              "since_unix_ms": 0,
+              "subscriptions_live": 0,
+              "trust": "verified",
+              "tunnel": "closed:not_running"
+            }
+          ],
+          "self": {
+            "expose_profiles": [
+              {
+                "name": "mobile",
+                "operation_count": 2,
+                "peers_using": 1
+              },
+              {
+                "name": "zeta",
+                "operation_count": 0,
+                "peers_using": 0
+              }
+            ],
+            "lan_addrs": [
+              "192.168.1.2:7841"
+            ],
+            "listen_addr": "192.168.1.2:7841",
+            "rendezvous": "disabled",
+            "wan_port_mapping": "unsupported",
+            "wan_reachability": null,
+            "watch_ops_offered": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "devices_watch_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.devices_watch",
+        "params": {}
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.devices_watch requires a direct caller"
+      }
+    },
+    {
+      "id": "devices_watch_bad_params",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.devices_watch",
+        "params": {
+          "since": 0
+        }
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "callosum.devices_watch requires empty object params"
       }
     }
   ]

@@ -12,6 +12,9 @@ pub const ACCOUNT_READ_OPERATION: &str = "callosum.account_read";
 
 /// Local management inventory for the operator's Devices and Home screens.
 pub const DEVICES_READ_OPERATION: &str = "callosum.devices_read";
+/// The same inventory as a watch: a full snapshot at once, then a fresh one
+/// whenever device status changes.
+pub const DEVICES_WATCH_OPERATION: &str = "callosum.devices_watch";
 
 pub const PAIRING_QR_OPEN_OPERATION: &str = "callosum.pairing_qr_open";
 pub const PAIRING_QR_WATCH_OPERATION: &str = "callosum.pairing_qr_watch";
@@ -36,6 +39,7 @@ pub mod blocking;
 pub mod cli;
 pub mod computer_pairing;
 pub mod devices_read;
+pub mod devices_watch;
 pub mod effect_status_list;
 pub mod forwarder;
 pub mod ledger;

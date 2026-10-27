@@ -1,0 +1,368 @@
+// `callosum.devices_watch`: the first notice is the devices_read reply, a
+// tunnel change sends one notice, changes inside one interval are folded into
+// one notice, the watch ends with StreamEnd when its request or route ends or
+// the process shuts down, and callers and params are checked like devices_read.
+
+use super::*;
+use crate::devices_read::fixture::InventoryFixture;
+use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
+use fed_core::identity::{DeviceKeypair, PublicKey};
+use serde_json::json;
+use std::sync::Mutex;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+const LISTEN: &str = "127.0.0.1:7841";
+const LAN: &str = "192.168.1.2:7841";
+
+fn request() -> Value {
+    json!({"method": DEVICES_WATCH_OPERATION, "params": {}})
+}
+
+/// A fixture whose one profile peer is a verified phone on the roster.
+fn fixture_with_phone(tag: &str) -> (InventoryFixture, PublicKey) {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let fixture = InventoryFixture::new(tag, peer);
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    fixture.runtime.publish_roster_entry_startup(peer, entry);
+    (fixture, peer)
+}
+
+/// Run the production watch for `caller` on its own task. Notices arrive on
+/// the returned channel; cancelling the token stands in for the request's
+/// cancellation.
+fn start(
+    fixture: &InventoryFixture,
+    caller: Principal,
+    value: Value,
+) -> (
+    mpsc::UnboundedReceiver<Vec<u8>>,
+    CancellationToken,
+    JoinHandle<HandlerOutcome>,
+) {
+    let runtime = Arc::clone(&fixture.runtime);
+    let (notices, received) = mpsc::unbounded_channel();
+    let ended = CancellationToken::new();
+    let stop = ended.clone();
+    let task = tokio::spawn(async move {
+        serve(
+            Some(&runtime),
+            Some(&caller),
+            &value,
+            Some(LISTEN.parse().unwrap()),
+            || Some(vec![LAN.to_string()]),
+            move |notice| {
+                let sent = notices.send(notice).is_ok();
+                async move { sent }
+            },
+            stop.cancelled_owned(),
+            NOTICE_INTERVAL,
+        )
+        .await
+    });
+    (received, ended, task)
+}
+
+async fn next_notice(received: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Value {
+    let body = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .expect("a notice within five seconds")
+        .expect("the watch is still running");
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn devices_read_reply(fixture: &InventoryFixture) -> Vec<u8> {
+    match devices_read::handle_value(
+        Some(&fixture.runtime),
+        Some(&Principal::Direct),
+        &json!({"method": crate::DEVICES_READ_OPERATION, "params": {}}),
+        Some(LISTEN.parse().unwrap()),
+        Some(vec![LAN.to_string()]),
+    )
+    .await
+    {
+        HandlerOutcome::Response(body) => body,
+        other => panic!("devices_read refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn first_notice_is_the_devices_read_reply_body() {
+    let (fixture, peer) = fixture_with_phone("devices-watch-first");
+    fixture.shared.health.set_for_peer(peer, "phone", "dialing");
+    let (mut received, ended, task) = start(&fixture, Principal::Direct, request());
+    let first = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(first).unwrap(),
+        String::from_utf8(devices_read_reply(&fixture).await).unwrap(),
+        "the first notice is byte for byte the devices_read reply"
+    );
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+#[tokio::test]
+async fn a_tunnel_change_sends_exactly_one_notice() {
+    let (fixture, peer) = fixture_with_phone("devices-watch-tunnel");
+    let health = Arc::clone(&fixture.shared.health);
+    health.set_for_peer(peer, "phone", "dialing");
+    let (mut received, ended, task) = start(&fixture, Principal::Direct, request());
+    assert_eq!(
+        next_notice(&mut received).await["devices"][0]["tunnel"],
+        "dialing"
+    );
+    health.set_for_peer(peer, "phone", "established");
+    let changed = next_notice(&mut received).await;
+    assert_eq!(changed["devices"][0]["tunnel"], "established");
+    assert_eq!(
+        serde_json::to_vec(&changed).unwrap(),
+        devices_read_reply(&fixture).await,
+        "a later notice is a fresh full devices_read snapshot"
+    );
+    // Nothing else changed, so the next re-reads send nothing.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2500), received.recv())
+            .await
+            .is_err(),
+        "an unchanged inventory sends no further notice"
+    );
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+/// An in-memory inventory the watch loop re-reads, with each notice's send
+/// time recorded on the paused test clock.
+#[derive(Clone, Default)]
+struct FakeInventory {
+    current: Arc<Mutex<Value>>,
+    sent: Arc<Mutex<Vec<(tokio::time::Instant, Value)>>>,
+}
+
+impl FakeInventory {
+    fn set(&self, path: &[&str], value: Value) {
+        let mut current = self.current.lock().unwrap();
+        let mut slot = &mut *current;
+        for step in path {
+            slot = match step.parse::<usize>() {
+                Ok(index) => &mut slot[index],
+                Err(_) => &mut slot[*step],
+            };
+        }
+        *slot = value;
+    }
+
+    fn sent(&self) -> Vec<(tokio::time::Instant, Value)> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    fn spawn(&self, ended: CancellationToken) -> JoinHandle<HandlerOutcome> {
+        let current = Arc::clone(&self.current);
+        let sent = Arc::clone(&self.sent);
+        tokio::spawn(async move {
+            run(
+                move || {
+                    let snapshot = current.lock().unwrap().clone();
+                    async move { Ok(snapshot) }
+                },
+                move |notice| {
+                    sent.lock().unwrap().push((
+                        tokio::time::Instant::now(),
+                        serde_json::from_slice(&notice).unwrap(),
+                    ));
+                    async { true }
+                },
+                ended.cancelled_owned(),
+                NOTICE_INTERVAL,
+            )
+            .await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_inside_one_interval_send_one_coalesced_notice() {
+    let inventory = FakeInventory::default();
+    *inventory.current.lock().unwrap() = json!({
+        "devices": [{"fingerprint": "aa", "trust": "verified", "tunnel": "closed:stale",
+            "since_unix_ms": 1, "last_seen_unix_ms": null, "subscriptions_live": 0,
+            "release_build": false}],
+        "self": {"rendezvous": "connected"},
+    });
+    let ended = CancellationToken::new();
+    let task = inventory.spawn(ended.clone());
+    let started = tokio::time::Instant::now();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(inventory.sent().len(), 1, "the first notice is sent at once");
+    inventory.set(&["devices", "0", "tunnel"], json!("dialing"));
+    inventory.set(&["devices", "0", "since_unix_ms"], json!(2));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    inventory.set(&["devices", "0", "tunnel"], json!("established"));
+    inventory.set(&["devices", "0", "carrier"], json!("direct"));
+    inventory.set(&["devices", "0", "since_unix_ms"], json!(3));
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+
+    let sent = inventory.sent();
+    assert_eq!(sent.len(), 2, "two changes in one interval send one notice");
+    assert_eq!(sent[1].1["devices"][0]["tunnel"], "established");
+    assert_eq!(sent[1].1["devices"][0]["carrier"], "direct");
+    assert_eq!(sent[1].1["devices"][0]["since_unix_ms"], 3);
+    assert!(
+        sent[1].0 - sent[0].0 >= NOTICE_INTERVAL,
+        "notices are at least one interval apart"
+    );
+    assert!(sent[0].0 - started < Duration::from_millis(1));
+
+    // Fields that change without anything a client shows changing send
+    // nothing on their own.
+    inventory.set(&["devices", "0", "last_seen_unix_ms"], json!(99));
+    inventory.set(&["devices", "0", "subscriptions_live"], json!(1));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(inventory.sent().len(), 2);
+
+    // A change to the self section is a change, and its notice carries the
+    // other fields' current values too.
+    inventory.set(&["self", "rendezvous"], json!("unreachable"));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let sent = inventory.sent();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2].1["self"]["rendezvous"], "unreachable");
+    assert_eq!(sent[2].1["devices"][0]["last_seen_unix_ms"], 99);
+
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+#[tokio::test]
+async fn non_direct_callers_and_bad_params_are_refused_before_any_notice() {
+    let (fixture, _) = fixture_with_phone("devices-watch-refusals");
+    let refusal = |outcome: HandlerOutcome| match outcome {
+        HandlerOutcome::Error { code, .. } => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    for caller in [
+        Principal::Unverified,
+        Principal::Reserved {
+            module_id: "ck".into(),
+        },
+        Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        },
+    ] {
+        let (mut received, _ended, task) = start(&fixture, caller, request());
+        assert_eq!(refusal(task.await.unwrap()), "fed_not_authorized");
+        assert!(received.try_recv().is_err(), "no notice before a refusal");
+    }
+    for value in [
+        json!({"method": DEVICES_WATCH_OPERATION}),
+        json!({"method": DEVICES_WATCH_OPERATION, "params": null}),
+        json!({"method": DEVICES_WATCH_OPERATION, "params": []}),
+        json!({"method": DEVICES_WATCH_OPERATION, "params": {"extra": true}}),
+    ] {
+        let (mut received, _ended, task) = start(&fixture, Principal::Direct, value);
+        assert_eq!(refusal(task.await.unwrap()), "fed_bad_request");
+        assert!(received.try_recv().is_err(), "no notice before a refusal");
+    }
+    // An absent route principal is refused too.
+    let outcome = serve(
+        Some(&fixture.runtime),
+        None,
+        &request(),
+        None,
+        || Some(vec![]),
+        |_| async { true },
+        std::future::pending(),
+        NOTICE_INTERVAL,
+    )
+    .await;
+    assert_eq!(refusal(outcome), "fed_not_authorized");
+}
+
+/// Serves `callosum.devices_watch` through the real SDK request path, as the
+/// direct operator, so the test sees the frames a client would.
+struct WatchHandler {
+    runtime: Arc<RendezvousRuntime>,
+}
+
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for WatchHandler {
+    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        handle_value(
+            Some(&self.runtime),
+            Some(&Principal::Direct),
+            &value,
+            None,
+            || Some(vec![]),
+            &ctx,
+        )
+        .await
+    }
+}
+
+/// How a test ends a running watch.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// The subscriber unsubscribes; the SDK signals the same cancellation
+    /// when the route is torn down.
+    Cancel,
+    /// The daemon's drain notice, sent to this module while subscribers are
+    /// told `route.closing`.
+    Drain,
+    /// The process starts shutting down.
+    Shutdown,
+}
+
+#[tokio::test]
+async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
+    use subc_client_rs::test_support::{BindIdentity, FrameType, ModuleHarness, RouteTarget};
+
+    async fn first_notice(module: &mut ModuleHarness, corr: u64) -> Value {
+        loop {
+            let frame = module.next_frame().await.expect("module still connected");
+            if frame.header.corr == corr {
+                assert_eq!(frame.header.ty, FrameType::StreamData, "{frame:?}");
+                return serde_json::from_slice(&frame.body).unwrap();
+            }
+        }
+    }
+
+    for end in [End::Cancel, End::Drain, End::Shutdown] {
+        let (fixture, _) = fixture_with_phone("devices-watch-end");
+        let runtime = Arc::clone(&fixture.runtime);
+        let mut module = ModuleHarness::start(|_| WatchHandler { runtime }, []).await;
+        let route = module
+            .bind_route(
+                subc_client_rs::RouteBindRequest::new(
+                    subc_client_rs::RouteHandle::detached(7, 1),
+                    RouteTarget::ManagementSurface {
+                        module_id: "callosum".into(),
+                    },
+                    BindIdentity::new("/tmp", "test", "test"),
+                )
+                .with_principal(Principal::Direct),
+            )
+            .await;
+        let corr = module
+            .send_request(route, serde_json::to_vec(&request()).unwrap())
+            .await;
+        assert!(first_notice(&mut module, corr).await["devices"].is_array());
+        match end {
+            End::Cancel => module.cancel_request(route, corr).await,
+            End::Drain => {
+                fixture.shared.health.serving_drain().begin_draining();
+            }
+            End::Shutdown => fixture.shared.shutdown.cancel(),
+        }
+        let terminal = tokio::time::timeout(Duration::from_secs(5), module.read_reply(route, corr))
+            .await
+            .unwrap_or_else(|_| panic!("the watch did not end promptly after {end:?}"));
+        assert_eq!(terminal.header.ty, FrameType::StreamEnd, "{end:?}: {terminal:?}");
+        module.shutdown().await;
+    }
+}
