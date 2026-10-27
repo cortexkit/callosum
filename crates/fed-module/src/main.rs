@@ -2549,6 +2549,7 @@ mod tests {
             peer_keys: std::sync::Mutex::new(None),
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
+            local_pairing: std::sync::OnceLock::new(),
             module_handle: std::sync::OnceLock::new(),
             health: Arc::new(HealthState::default()),
         });
