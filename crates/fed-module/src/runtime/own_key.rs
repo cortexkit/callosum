@@ -30,8 +30,10 @@ impl VaultOwnKeyRecord {
     ///
     /// When the result differs from the held record in any way (a kind added
     /// or removed, or a kind's version or public key changed), the new set is
-    /// logged and every live session with a computer peer is rotated so the
-    /// peer hears it. A re-read that returns the same record does neither.
+    /// logged. Live sessions with computer peers are rotated only when the
+    /// result carries a kind whose key differs from the one last rotated for,
+    /// or one never announced before: see [`Self::takes_new_keys`]. A re-read
+    /// that returns the same record does neither.
     pub async fn refresh(&self, vault: &dyn crate::subc::LocalManagementCall) {
         let transfer = self.read_transfer_key(vault).await;
         let read = crate::subc::read_own_msgsig_key(vault)
@@ -89,8 +91,33 @@ impl VaultOwnKeyRecord {
                 "announcing key records: {}",
                 announced_kinds(now.as_ref())
             );
+        }
+        if self.takes_new_keys(now.as_ref()) {
             self.sessions.record_changed();
         }
+    }
+
+    /// Whether `record` carries a kind whose key a peer may not hold yet:
+    /// one never announced, or one whose version or public key differs from
+    /// the one last rotated for. Remembers `record`'s keys as rotated for.
+    ///
+    /// A kind merely missing from `record` does not count. A peer keeps the
+    /// key it stored when a later hello omits that kind, so a kind dropped
+    /// for a while (the msgsig read failing while the vault restarts) leaves
+    /// nothing to correct, and rotating for it would only drop every
+    /// computer session. For the same reason the dropped kind's last key is
+    /// kept here, so its return with the same key and version doesn't count
+    /// either.
+    fn takes_new_keys(&self, record: Option<&KeyRecord>) -> bool {
+        let mut rotated_for = self.rotated_for.lock().unwrap_or_else(|p| p.into_inner());
+        let mut new = false;
+        for (kind, key) in record.into_iter().flat_map(|record| record.keys()) {
+            if rotated_for.get(kind) != Some(key) {
+                rotated_for.insert(kind.clone(), key.clone());
+                new = true;
+            }
+        }
+        new
     }
 
     /// This machine's `vault_transfer_x25519` key as a record entry, or
@@ -200,8 +227,9 @@ impl OwnRecordSessions {
         state.sessions.insert(peer, session);
     }
 
-    /// The announced record changed: rotate every live session whose peer is
-    /// a computer. Returns how many were asked to rotate.
+    /// The announced record gained a kind or changed a kind's key: rotate
+    /// every live session whose peer is a computer. Returns how many were
+    /// asked to rotate.
     pub(crate) fn record_changed(&self) -> usize {
         let mut state = self.lock();
         state.generation = state.generation.wrapping_add(1);

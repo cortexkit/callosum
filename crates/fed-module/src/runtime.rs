@@ -449,16 +449,21 @@ pub struct VaultOwnKeyRecord {
     /// The sessions told when the record changes, so a peer learns of the
     /// change without waiting for its next ordinary reconnect.
     sessions: Arc<OwnRecordSessions>,
+    /// Each kind's key as of the last rotation it caused (or the first read
+    /// announcing it). A kind stays here after it drops out of the record.
+    rotated_for:
+        std::sync::Mutex<std::collections::BTreeMap<String, fed_core::frame::VersionedKey>>,
 }
 
 /// The live ordinary sessions that announced this machine's own key record
 /// in their `hello`, by peer.
 ///
 /// The record rides only the hello, so a session established before a
-/// change keeps showing its peer the old record. When the record changes,
-/// each such session with a `computer` peer is rotated (fed-wire §3.5: drain,
-/// bye, redial), and the successor's hello carries the new record. Phones and
-/// share sessions do not use these keys, so they are left alone.
+/// change keeps showing its peer the old record. When the record gains a
+/// kind or a kind's key changes, each such session with a `computer` peer is
+/// rotated (fed-wire §3.5: drain, bye, redial), and the successor's hello
+/// carries the new record. Phones and share sessions do not use these keys,
+/// so they are left alone.
 #[derive(Default)]
 pub(crate) struct OwnRecordSessions {
     state: StdMutex<OwnRecordSessionsState>,
@@ -466,7 +471,7 @@ pub(crate) struct OwnRecordSessions {
 
 #[derive(Default)]
 struct OwnRecordSessionsState {
-    /// Bumped on every change to the announced record. A session prepared
+    /// Bumped on every change that rotates sessions. A session prepared
     /// under an older value announced a record that may already be stale.
     generation: u64,
     sessions: HashMap<PublicKey, OwnRecordSession>,

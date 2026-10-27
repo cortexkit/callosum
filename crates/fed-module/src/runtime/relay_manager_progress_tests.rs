@@ -1333,6 +1333,76 @@ mod relay_manager_progress {
             finish(live.fixture, live.task).await;
         }
 
+        /// A peer keeps a stored key when a later hello omits its kind, so
+        /// the msgsig read failing (as during a vault restart) gives the
+        /// peer nothing to correct: the record drops the kind, the log says
+        /// so, and no session rotates. The kind coming back with the same
+        /// key and version is not new either.
+        #[tokio::test]
+        async fn a_kind_dropping_out_and_returning_unchanged_rotates_nothing() {
+            const MSGSIG_VERSION: u64 = 5_310_781;
+            const TRANSFER_VERSION: u64 = 5_310_782;
+            let mark = crate::rdv_control::install_test_logger();
+            let vault = Vault::serving(("abcd", MSGSIG_VERSION));
+            vault.set_transfer(Some(("0011", TRANSFER_VERSION)));
+            let mut live = live_session(DeviceClass::Computer, &vault).await;
+            let both = record(&[
+                (MSGSIG_KIND, "abcd", MSGSIG_VERSION),
+                (VAULT_TRANSFER_KIND, "0011", TRANSFER_VERSION),
+            ]);
+            assert_eq!(live.announced, Some(both.clone()));
+            let sessions = Arc::clone(live.fixture.shared.health.own_record_sessions());
+            let generation = sessions.generation();
+
+            *vault.msgsig.lock().unwrap() = None;
+            live.source.refresh(&vault).await;
+            assert_eq!(
+                live.source.current(),
+                Some(record(&[(VAULT_TRANSFER_KIND, "0011", TRANSFER_VERSION)])),
+                "the failed msgsig read dropped the kind"
+            );
+            *vault.msgsig.lock().unwrap() = Some(("abcd".to_string(), MSGSIG_VERSION));
+            live.source.refresh(&vault).await;
+            assert_eq!(live.source.current(), Some(both));
+
+            assert_eq!(
+                sessions.generation(),
+                generation,
+                "a dropped or returning kind was taken for a new key"
+            );
+            assert!(
+                timeout(NO_ROTATION_WINDOW, next_frame(&mut live.wire))
+                    .await
+                    .is_err(),
+                "the session sent a frame after a kind dropped out and came back"
+            );
+            assert!(!live.fixture.admission.is_rotating());
+            // The log still records both changes to the announced set.
+            let announcing: Vec<String> = crate::rdv_control::test_records_since(mark)
+                .into_iter()
+                .map(|record| record.message)
+                .filter(|message| {
+                    message.starts_with("announcing key records: ")
+                        && message.contains(&TRANSFER_VERSION.to_string())
+                })
+                .collect();
+            assert_eq!(
+                announcing,
+                vec![
+                    format!(
+                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                    ),
+                    format!("announcing key records: {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"),
+                    format!(
+                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                    ),
+                ],
+            );
+            finish(live.fixture, live.task).await;
+        }
+
         /// Each change to the announced set is logged once at INFO, naming
         /// kinds and versions only; a same-record re-read logs nothing.
         #[tokio::test]
