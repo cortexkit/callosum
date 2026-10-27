@@ -588,6 +588,8 @@ impl ConnectionManager {
             enter_dormant_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             dormant_dial_attempts: StdMutex::new(None),
+            #[cfg(test)]
+            test_handshake_hash: None,
         }
     }
 
@@ -2047,6 +2049,9 @@ impl ConnectionManager {
             );
             return None;
         }
+        let handshake_hash = prepared.noise.handshake_hash();
+        #[cfg(test)]
+        let handshake_hash = self.test_handshake_hash.unwrap_or(handshake_hash);
         let (mut driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
             prepared.stream,
             prepared.noise,
@@ -2101,6 +2106,14 @@ impl ConnectionManager {
         let (barrier_tx, startup_barrier) = activation_startup_barrier(pending_status);
 
         let driver_abort = driver_task.abort_handle();
+        // A new session starts unverified and replaces the previous session's
+        // mark at once, so a release build is never shown for a session that
+        // has not proved it.
+        let release_build = Arc::new(AtomicBool::new(false));
+        self.runtime
+            .shared
+            .health
+            .track_release_build(peer.public_key, &release_build);
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&self.runtime.peer),
@@ -2125,6 +2138,11 @@ impl ConnectionManager {
                 &self.link.admission,
                 admission_generation,
             ),
+            handshake_hash,
+            release_build,
+            session_assertion_handled: AtomicBool::new(false),
+            #[cfg(test)]
+            before_attest_counter_cas: StdMutex::new(None),
             #[cfg(test)]
             test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]

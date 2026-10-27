@@ -20,6 +20,7 @@ impl Default for HealthState {
             identity_alerts: std::sync::Mutex::new(IdentityAlerts::default()),
             serving_drain: crate::forwarder::ServingDrain::new(),
             serving_subscriptions: crate::subscription::SubscriptionLimits::new(),
+            release_builds: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
             #[cfg(test)]
@@ -125,6 +126,30 @@ impl HealthState {
     /// The process's per-peer subscription limits.
     pub(crate) fn serving_subscriptions(&self) -> &Arc<crate::subscription::SubscriptionLimits> {
         &self.serving_subscriptions
+    }
+
+    /// Make `flag` the peer's current session's release-build mark, replacing
+    /// any earlier session's. Only a weak reference is kept.
+    pub(super) fn track_release_build(&self, peer_key: PublicKey, flag: &Arc<AtomicBool>) {
+        let mut flags = self
+            .release_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Drop entries whose sessions are gone, so peers that come and go do
+        // not grow the map.
+        flags.retain(|_, weak| weak.strong_count() > 0);
+        flags.insert(peer_key, Arc::downgrade(flag));
+    }
+
+    /// Whether the peer's current session proved a release build (fed-wire
+    /// §3.6.1). False once that session is dropped or replaced.
+    pub(super) fn release_build_verified(&self, peer_key: PublicKey) -> bool {
+        self.release_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_key)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     pub fn set_for_peer(&self, peer_key: PublicKey, peer_name: &str, tunnel: impl Into<String>) {

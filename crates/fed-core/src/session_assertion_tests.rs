@@ -126,6 +126,15 @@ mod session_assertion {
     }
 
     #[tokio::test]
+    async fn both_ends_expose_the_same_handshake_hash() {
+        let ((_sa, na, _ra), (_sb, nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
+        assert_eq!(na.handshake_hash(), nb.handshake_hash());
+        assert_ne!(na.handshake_hash(), [0; 32]);
+        let ((_sc, nc, _rc), _) = establish_pair(CarrierKind::Tcp).await;
+        assert_ne!(na.handshake_hash(), nc.handshake_hash(), "h differs per session");
+    }
+
+    #[tokio::test]
     async fn assertion_on_a_share_session_is_ignored_not_a_violation() {
         let ((stream, noise, negotiated), _peer) = establish_pair(CarrierKind::Tcp).await;
         let (driver, _handle, _events) =

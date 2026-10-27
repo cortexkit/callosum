@@ -1714,6 +1714,10 @@
                     &self.admission,
                     generation,
                 ),
+                handshake_hash: [0; 32],
+                release_build: Arc::new(AtomicBool::new(false)),
+                session_assertion_handled: AtomicBool::new(false),
+                before_attest_counter_cas: StdMutex::new(None),
                 test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 before_confirmation_store: StdMutex::new(None),
@@ -1837,7 +1841,8 @@
                         }
                         SessionEvent::CatalogFrame { .. }
                         | SessionEvent::Keepalive { .. }
-                        | SessionEvent::RekeyDue { .. } => {}
+                        | SessionEvent::RekeyDue { .. }
+                        | SessionEvent::SessionAssertion { .. } => {}
                         SessionEvent::Closed(_) => {
                             let mut pending = outbound.lock().await;
                             let effects = std::mem::take(&mut *pending);

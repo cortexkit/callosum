@@ -136,7 +136,9 @@ pub(crate) struct Pending {
     pub handshake_hash: [u8; 32],
 }
 
-const ALFONSO_APP_ID: &str = "5R5846NBPW.io.cortexkit.alfonso";
+/// The App ID whose `rpIdHash` every App Attest attestation and assertion
+/// from the Alfonso phone app must carry (fed-wire §3.6, §3.6.1).
+pub(crate) const ALFONSO_APP_ID: &str = "5R5846NBPW.io.cortexkit.alfonso";
 
 pub(crate) fn verify_pairing_attestation_with(
     h: &[u8; 32],

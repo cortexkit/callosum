@@ -1251,7 +1251,8 @@
                     Some(SessionEvent::Frame(_))
                     | Some(SessionEvent::CatalogFrame { .. })
                     | Some(SessionEvent::Keepalive { .. })
-                    | Some(SessionEvent::RekeyDue { .. }) => {}
+                    | Some(SessionEvent::RekeyDue { .. })
+                    | Some(SessionEvent::SessionAssertion { .. }) => {}
                     None => {
                         driver_task.await.unwrap();
                         return CloseReason::Transport {

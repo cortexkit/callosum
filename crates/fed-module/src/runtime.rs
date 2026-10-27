@@ -27,14 +27,11 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak,
     },
     time::{Duration, Instant},
 };
-
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
 use fed_core::frame::encode_frame;
@@ -395,6 +392,9 @@ pub struct HealthState {
     /// the drain state: every peer runtime already shares this value, and the
     /// limits must outlast each session so a reconnect does not reset them.
     serving_subscriptions: Arc<crate::subscription::SubscriptionLimits>,
+    /// Per peer, the release-build mark of its current session (fed-wire
+    /// §3.6.1). Weak, so a dropped session reads as not verified.
+    release_builds: std::sync::Mutex<HashMap<PublicKey, std::sync::Weak<AtomicBool>>>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,
 }
@@ -1573,6 +1573,10 @@ struct ConnectionManager {
     enter_dormant_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     dormant_dial_attempts: StdMutex<Option<TestDormantDialAttempts>>,
+    /// Replaces the activated session's handshake hash, so a test can verify
+    /// an assertion captured over a fixed hash.
+    #[cfg(test)]
+    test_handshake_hash: Option<[u8; 32]>,
 }
 
 // The listener bounds unauthenticated Noise handshakes, not authenticated
@@ -1678,6 +1682,19 @@ struct PeerSession {
     /// This session's subscriptions. Dropped with the session, which
     /// unsubscribes every module side and releases its limits without frames.
     subscriptions: Arc<crate::subscription::SubscriptionRelay>,
+    /// This session's final Noise handshake hash `h`, which the phone's
+    /// session assertion is bound to (fed-wire §3.6.1).
+    handshake_hash: [u8; 32],
+    /// Set only after this session's App Attest assertion verified and its
+    /// counter was durably advanced. It belongs to this session alone: a new
+    /// session starts with a fresh `false`, and health holds only a weak
+    /// reference, so the mark ends when the session is dropped.
+    release_build: Arc<AtomicBool>,
+    /// Whether this session already handled (and logged) an assertion, so
+    /// the close-time "not verified" line is not logged a second time.
+    session_assertion_handled: AtomicBool,
+    #[cfg(test)]
+    before_attest_counter_cas: StdMutex<Option<OneShotTestHook>>,
     #[cfg(test)]
     test_effect_status_lookup_panics: Arc<AtomicBool>,
     #[cfg(test)]
@@ -1994,6 +2011,10 @@ mod tests {
     mod catalog_drop_tests {
         include!("runtime/catalog_drop_tests.rs");
     }
+
+    mod session_assertion_tests {
+        include!("runtime/session_assertion_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2211,6 +2232,7 @@ source_files!(
         "runtime/runtime_retention_tests.rs",
         "runtime/serving_effects_v2_tests.rs",
         "runtime/serving_session_close_tests.rs",
+        "runtime/session_assertion_tests.rs",
         "runtime/share_serving_tests.rs",
         "runtime/subscription_session_replay_tests.rs",
         "runtime/tests_01_tests.rs",

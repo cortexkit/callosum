@@ -225,6 +225,9 @@ impl StartupEventQueue {
             SessionEvent::Keepalive { .. }
             | SessionEvent::Closed(_)
             | SessionEvent::RekeyDue { .. } => 0,
+            SessionEvent::SessionAssertion { assertion } => {
+                u64::try_from(assertion.len()).unwrap_or(u64::MAX)
+            }
         }
     }
 
@@ -801,6 +804,7 @@ impl PeerSession {
         // The session can carry no more frames: release every subscription's
         // module side and record its end as `session_closed`.
         self.subscriptions.close_session().await;
+        self.log_missing_session_assertion().await;
         #[cfg(test)]
         {
             *self
@@ -991,7 +995,8 @@ impl PeerSession {
                             buffered.notify_waiters();
                         }
                     }
-                    Some(event @ SessionEvent::RekeyDue { .. }) => {
+                    Some(event @ SessionEvent::RekeyDue { .. })
+                    | Some(event @ SessionEvent::SessionAssertion { .. }) => {
                         if let Err(overflow) = buffered_events.try_push(event) {
                             return Some(self.startup_buffer_overflow(buffered_events, &barrier.pending_status, overflow).await);
                         }
@@ -1240,6 +1245,13 @@ impl PeerSession {
                 if let Some(tx) = notice_tx {
                     let _ = tx.send(SessionNotice::RekeyDue(triggered_at)).await;
                 }
+                None
+            }
+            Some(SessionEvent::SessionAssertion { .. }) if *state == PeerSessionState::Closing => {
+                None
+            }
+            Some(SessionEvent::SessionAssertion { assertion }) => {
+                self.on_session_assertion(assertion).await;
                 None
             }
             Some(SessionEvent::Keepalive { .. }) if *state == PeerSessionState::Closing => None,
@@ -1883,7 +1895,10 @@ impl PeerSession {
                 }
                 // No outbound list query exists yet; unsolicited results have no recipient.
             }
-            FedHeader::Unknown { .. } => {}
+            // Unknown types are ignored (§5). The session driver delivers a
+            // valid first-frame assertion as its own event, never as a frame,
+            // and drops every other `session_assertion` (fed-wire §3.6.1).
+            FedHeader::Unknown { .. } | FedHeader::SessionAssertion { .. } => {}
             // The session driver already closes an ordinary session that
             // receives a share frame (fed-wire §3.7, §12). Should one ever get
             // here, it is still a protocol violation, never an ignored frame.
@@ -2147,5 +2162,145 @@ fn terminal_kind_from_store(kind: &str) -> Option<CallFrameKind> {
         "response" => Some(CallFrameKind::Response),
         "error" => Some(CallFrameKind::Error),
         _ => None,
+    }
+}
+
+/// What one session assertion proved (fed-wire §3.6.1).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SessionAssertionOutcome {
+    /// The roster row has no attested key, so there is nothing to check.
+    NoAttestedKey,
+    /// The assertion verified and the stored counter advanced to this value.
+    Verified(u32),
+    /// The session stays unverified. The reason names a check, never bytes
+    /// from the assertion.
+    NotVerified(String),
+}
+
+/// Verify `assertion` against the peer's stored attested key and counter,
+/// then advance the stored counter. Blocking: it reads and writes the store
+/// and checks an ECDSA signature. The counter update is a compare-and-swap on
+/// both the key and the previous counter, so a replayed assertion, a racing
+/// session or a re-enrollment that replaced the key all lose.
+pub(super) fn check_session_assertion(
+    store: &FedStore,
+    peer: PublicKey,
+    handshake_hash: &[u8; 32],
+    assertion: &[u8],
+    before_counter_cas: impl FnOnce(),
+) -> SessionAssertionOutcome {
+    use SessionAssertionOutcome::{NoAttestedKey, NotVerified, Verified};
+    let attestation = match store.roster_attestation(peer) {
+        Ok(attestation) => attestation,
+        Err(error) => return NotVerified(format!("roster read failed: {error}")),
+    };
+    let Some(public_key) = attestation.as_ref().and_then(|row| row.public_key) else {
+        return NoAttestedKey;
+    };
+    let Some(previous) = attestation.and_then(|row| row.counter) else {
+        return NotVerified("no recorded counter".into());
+    };
+    let next = match fed_core::app_attest::verify_assertion(
+        assertion,
+        &public_key,
+        previous,
+        &fed_core::app_attest::session_client_data_hash(handshake_hash),
+        crate::qr_pairing::ALFONSO_APP_ID,
+    ) {
+        Ok(next) => next,
+        Err(error) => return NotVerified(format!("{error} check failed")),
+    };
+    before_counter_cas();
+    match store.roster_advance_attest_counter(peer, &public_key, previous, next) {
+        Ok(true) => Verified(next),
+        Ok(false) => NotVerified("attested key or counter changed before the update".into()),
+        Err(error) => NotVerified(format!("counter update failed: {error}")),
+    }
+}
+
+impl PeerSession {
+    /// Whether this peer's roster row is of class `phone`, the only class a
+    /// session assertion can mark.
+    fn is_phone(&self) -> bool {
+        self.link
+            .admission
+            .roster_entry()
+            .and_then(|entry| entry.device_class)
+            == Some(DeviceClass::Phone)
+    }
+
+    fn log_release_build(&self, outcome: &str) {
+        let peer = self.peer();
+        tracing::info!(target: "runtime",
+            "session with {} ({}): {outcome}",
+            peer.name,
+            &peer.public_key.fingerprint()[..8]
+        );
+    }
+
+    /// Handle the session's first-frame assertion (fed-wire §3.6.1). The
+    /// session is marked only after verification and the durable counter
+    /// update both succeed; every other outcome leaves it unmarked and the
+    /// session itself unaffected.
+    pub(super) async fn on_session_assertion(&self, assertion: Vec<u8>) {
+        if !self.is_phone() {
+            return;
+        }
+        self.session_assertion_handled
+            .store(true, Ordering::Release);
+        let store = Arc::clone(&self.shared.store);
+        let peer = self.peer().public_key;
+        let handshake_hash = self.handshake_hash;
+        #[cfg(test)]
+        let hook = self
+            .before_attest_counter_cas
+            .lock()
+            .expect("attest hook lock poisoned")
+            .take();
+        #[cfg(not(test))]
+        let hook: Option<Box<dyn FnOnce() + Send>> = None;
+        // The signature check and the store work stay off the async workers.
+        let outcome = run_blocking("session assertion", move || {
+            check_session_assertion(&store, peer, &handshake_hash, &assertion, || {
+                if let Some(hook) = hook {
+                    hook();
+                }
+            })
+        })
+        .await
+        .unwrap_or_else(|_| {
+            SessionAssertionOutcome::NotVerified("verification task failed".into())
+        });
+        match outcome {
+            SessionAssertionOutcome::NoAttestedKey => {}
+            SessionAssertionOutcome::Verified(_) => {
+                self.release_build.store(true, Ordering::Release);
+                self.log_release_build("release build verified");
+            }
+            SessionAssertionOutcome::NotVerified(reason) => {
+                self.log_release_build(&format!("release build not verified: {reason}"));
+            }
+        }
+    }
+
+    /// A phone with an attested key whose session never sent a usable first
+    /// frame assertion still gets its one line per session, at close.
+    async fn log_missing_session_assertion(&self) {
+        if self.session_assertion_handled.load(Ordering::Acquire) || !self.is_phone() {
+            return;
+        }
+        let store = Arc::clone(&self.shared.store);
+        let peer = self.peer().public_key;
+        let attested = run_blocking("session assertion key read", move || {
+            store
+                .roster_attestation(peer)
+                .map(|row| row.is_some_and(|row| row.public_key.is_some()))
+        })
+        .await;
+        if matches!(attested, Ok(Ok(true))) {
+            self.log_release_build(
+                "release build not verified: no session assertion as the first frame",
+            );
+        }
     }
 }

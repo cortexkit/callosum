@@ -1170,7 +1170,8 @@ Example reply (timestamps and addresses are illustrative):
     "carrier": "direct",
     "since_unix_ms": 1792500000000,
     "last_seen_unix_ms": 1792500001000,
-    "subscriptions_live": 2
+    "subscriptions_live": 2,
+    "release_build": true
   }],
   "self": {
     "listen_addr": "0.0.0.0:7841",
@@ -1210,6 +1211,16 @@ authenticates a nonempty inbound record; it updates even when that record's
 plaintext ends partway through a Fed frame, excludes idle/outbound/empty/rejected
 records, and survives reconnects and tunnel
 state changes in memory. It is not persisted across process restarts.
+
+`release_build` is `true` only while the device's current session has proved a
+release build: its first frame after `hello` was a `session_assertion` (fed-wire
+§3.6.1) that verified against the App Attest key recorded for a `phone` row at
+pairing, and the advanced assertion counter was stored durably before the
+session was marked. It is `false` for every other device and session: no
+recorded key, a class other than `phone`, no assertion or one that was not the
+first frame, a failed check or replayed counter, and before the first session.
+A new session starts `false`, and the mark ends with the session that earned
+it; it is never persisted and never changes `device_class`.
 
 `self.listen_addr` is the actual bound socket (null without a listener), and
 `self.lan_addrs` comes from the existing candidate-advertisement watch. The

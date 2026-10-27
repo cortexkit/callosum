@@ -1247,7 +1247,8 @@ mod tests {
                     }
                     SessionEvent::CatalogFrame { .. }
                     | SessionEvent::Keepalive { .. }
-                    | SessionEvent::RekeyDue { .. } => {}
+                    | SessionEvent::RekeyDue { .. }
+                    | SessionEvent::SessionAssertion { .. } => {}
                     SessionEvent::Closed(_) => {
                         pending.lock().await.clear();
                         break;

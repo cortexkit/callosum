@@ -1504,6 +1504,9 @@ impl RendezvousRuntime {
                 "since_unix_ms": live["since_unix_ms"].as_u64().unwrap_or(0),
                 "last_seen_unix_ms": live["last_seen_unix_ms"],
                 "subscriptions_live": live["subscriptions_live"].as_u64().unwrap_or(0),
+                // True only while this device's current session proved a
+                // release build with an App Attest assertion (fed-wire §3.6.1).
+                "release_build": self.shared.health.release_build_verified(key),
             });
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
