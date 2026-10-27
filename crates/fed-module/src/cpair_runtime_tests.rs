@@ -1,0 +1,1351 @@
+//! Computer pairing sessions (fed-wire §3.8) against the real runtime: the
+//! listener's responder order, both roles' sessions, the store's window
+//! rules, and the state-machine cases in
+//! `test-vectors/computer-pairing-v1/state-machine.json`, one test per case.
+//!
+//! A computer here is a real store, a real hub and the production listener on
+//! loopback. Where a case needs a peer that misbehaves (a replayer, a
+//! reflected nonce, a repeated frame), that peer is scripted with the same
+//! fed-core handshake and frame codec the runtime uses.
+
+use super::*;
+use crate::{reachability::ProbeWatch, runtime::AcceptRouter, store::CpairState};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+use fed_core::cpair::{commitment, CpairFrame, MESSAGE_2_LEN};
+use std::{net::SocketAddr, path::Path, sync::atomic::Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// One computer: a store bound to a signed account device list that names
+/// both computers, a configured hub, and the production listener.
+pub(crate) struct Computer {
+    pub(crate) dir: PathBuf,
+    pub(crate) store_path: PathBuf,
+    pub(crate) store: Arc<FedStore>,
+    pub(crate) keypair: Arc<DeviceKeypair>,
+    pub(crate) hub: Arc<CpairHub>,
+    pub(crate) addr: SocketAddr,
+    pub(crate) profile: PathBuf,
+    pub(crate) mid: MachineId,
+    shutdown: CancellationToken,
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn store_at(path: &Path) -> Arc<FedStore> {
+    Arc::new(
+        FedStore::open(&StorageDescriptor {
+            module_id: "cpair-test".into(),
+            storage_namespace: "default".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap(),
+    )
+}
+
+/// The two computers' keypairs, lower key first: the first dials.
+fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
+    loop {
+        let a = DeviceKeypair::generate().unwrap();
+        let b = DeviceKeypair::generate().unwrap();
+        match a.public().as_bytes().cmp(b.public().as_bytes()) {
+            std::cmp::Ordering::Less => return (a, b),
+            std::cmp::Ordering::Greater => return (b, a),
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+}
+
+impl Computer {
+    async fn new(keypair: DeviceKeypair, peers: &[(PublicKey, &str)], mid: u8) -> Self {
+        let dir = std::env::temp_dir().join(format!("cpair-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("key.json");
+        keypair.save(&key_path).unwrap();
+        let profile = dir.join("profile.json");
+        std::fs::write(
+            &profile,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "device_key_path": key_path,
+                "peers": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store_path = dir.join("store.db");
+        let store = store_at(&store_path);
+        let credential = dir.join("credential.json");
+        let own = keypair.public();
+        let body = URL_SAFE_NO_PAD.encode(serde_json::json!({"account_id":"account-a","x25519_pubkey_hex":own.to_hex(),"token_id":"test","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
+        std::fs::write(&credential, serde_json::json!({"device_token":format!("{body}.test"),"account_signing_key":{"key_id":"account-a","ed25519_pubkey_hex":"11".repeat(32)}}).to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        store
+            .qr_select_credential(Some(&credential), now_ms())
+            .unwrap();
+        let mut devices = vec![(own, "This computer")];
+        devices.extend_from_slice(peers);
+        let rows: Vec<_> = devices
+            .iter()
+            .map(|(key, _)| (*key, &[][..], None, None, false))
+            .collect();
+        let platforms: Vec<_> = devices.iter().map(|(key, _)| (*key, "linux")).collect();
+        let binding = crate::rdv_control::selected_qr_credential_binding(&credential)
+            .unwrap()
+            .unwrap();
+        store
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &rows,
+                1,
+                &platforms,
+                &devices,
+                Some(&binding),
+                &[],
+            )
+            .unwrap();
+        let mid = MachineId::from_bytes([mid; 16]);
+        store.record_machine_id(&mid).unwrap();
+        let keypair = Arc::new(keypair);
+        let router = Arc::new(AcceptRouter::new(Arc::clone(&store)));
+        let hub = router.cpair();
+        hub.test_hooks.no_dial.store(true, Ordering::SeqCst);
+        let shutdown = CancellationToken::new();
+        hub.configure(CpairConfig {
+            keypair: Arc::clone(&keypair),
+            relay_control: None,
+            profile: Some(CpairProfile {
+                path: profile.clone(),
+                store_path: store_path.clone(),
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+            }),
+            shutdown: shutdown.clone(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::runtime::run_listener(
+            listener,
+            Arc::clone(&keypair),
+            vec![],
+            router,
+            ProbeWatch::default(),
+            shutdown.clone(),
+        ));
+        Self {
+            dir,
+            store_path,
+            store,
+            keypair,
+            hub,
+            addr,
+            profile,
+            mid,
+            shutdown,
+        }
+    }
+
+    fn key(&self) -> PublicKey {
+        self.keypair.public()
+    }
+
+    fn open(&self, target: PublicKey) -> CpairWindow {
+        self.hub.open(target).unwrap()
+    }
+
+    fn window(&self, id: i64) -> CpairWindow {
+        self.store.cpair_window(id, now_ms()).unwrap().unwrap()
+    }
+
+    fn status(&self, id: i64) -> WatchState {
+        self.hub.watch(id).unwrap().unwrap().borrow().clone()
+    }
+
+    async fn wait_status(&self, id: i64, done: impl Fn(&WatchState) -> bool) -> WatchState {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let state = self.status(id);
+                if done(&state) {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("window {id} stuck at {:?}", self.status(id)))
+    }
+
+    async fn wait_window(&self, id: i64, done: impl Fn(&CpairWindow) -> bool) -> CpairWindow {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let row = self.window(id);
+                if done(&row) {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("window {id} stuck at {:?}", self.window(id)))
+    }
+
+    /// The roster row for `peer`, as `(provenance, device_class, machine id)`.
+    fn roster(&self, peer: PublicKey) -> Option<(String, Option<String>, Option<String>)> {
+        let conn = rusqlite::Connection::open(&self.store_path).unwrap();
+        rusqlite::OptionalExtension::optional(conn.query_row(
+            "SELECT provenance, device_class, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ))
+        .unwrap()
+    }
+
+    fn profile_peers(&self) -> Vec<serde_json::Value> {
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.profile).unwrap()).unwrap();
+        document["peers"].as_array().unwrap().clone()
+    }
+
+    /// A process restart, as far as the window is concerned: the startup
+    /// recovery runs on the store (the store is single-open, so on the same
+    /// handle), and a fresh hub with no live sessions serves the window.
+    fn restart(&self) -> (Arc<FedStore>, Arc<CpairHub>) {
+        let store = Arc::clone(&self.store);
+        store.cpair_recover_after_restart(now_ms()).unwrap();
+        let hub = CpairHub::new(Arc::clone(&store));
+        hub.test_hooks.no_dial.store(true, Ordering::SeqCst);
+        hub.configure(CpairConfig {
+            keypair: Arc::clone(&self.keypair),
+            relay_control: None,
+            profile: None,
+            shutdown: self.shutdown.clone(),
+        });
+        (store, hub)
+    }
+
+    /// [`Self::dial`] in a task of its own, for a session that goes on to
+    /// wait for the operators.
+    fn spawn_dial(
+        &self,
+        window: &CpairWindow,
+        addr: SocketAddr,
+    ) -> tokio::task::JoinHandle<Option<SessionResult>> {
+        let (hub, keypair, window) = (
+            Arc::clone(&self.hub),
+            Arc::clone(&self.keypair),
+            window.clone(),
+        );
+        tokio::spawn(async move {
+            let (stream, noise) = dial_direct(&keypair, window.target, &addr.to_string()).await?;
+            Some(attempt(&hub, &window, stream, noise).await)
+        })
+    }
+
+    /// A test-driven dial of `addr` for this computer's window: the same
+    /// connect, handshake and session the dial loop runs for one candidate.
+    async fn dial(&self, window: &CpairWindow, addr: SocketAddr) -> Option<SessionResult> {
+        let (stream, noise) = dial_direct(&self.keypair, window.target, &addr.to_string()).await?;
+        Some(attempt(&self.hub, window, stream, noise).await)
+    }
+}
+
+/// A (the dialer) and B (the acceptor), each listing the other.
+async fn pair() -> (Computer, Computer) {
+    let (a, b) = ordered_keys();
+    let (key_a, key_b) = (a.public(), b.public());
+    let a = Computer::new(a, &[(key_b, "Computer B")], 0xaa).await;
+    let b = Computer::new(b, &[(key_a, "Computer A")], 0xbb).await;
+    (a, b)
+}
+
+async fn send_record(stream: &mut TcpStream, bytes: &[u8]) {
+    let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
+    framed.extend_from_slice(bytes);
+    stream.write_all(&framed).await.unwrap();
+}
+
+/// Every byte the far side sends until it closes, or `None` if it keeps
+/// the connection open past the wait.
+async fn read_to_close(stream: &mut TcpStream, wait: Duration) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    tokio::time::timeout(wait, stream.read_to_end(&mut bytes))
+        .await
+        .ok()
+        .map(|_| bytes)
+}
+
+/// A message 1 `from` sent to `to` under the computer pairing prologue, as
+/// someone on the network would have recorded it. Its ephemeral private key
+/// is gone with the handshake state.
+async fn recorded_message_1(from: &DeviceKeypair, to: PublicKey) -> [u8; MESSAGE_1_LEN] {
+    let (mut ours, mut theirs) = tokio::io::duplex(4096);
+    let dial = async {
+        let _ = fed_core::transport::initiate_computer_pairing(&mut ours, from, to).await;
+    };
+    let read = async {
+        let message = fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut theirs)
+            .await
+            .unwrap();
+        drop(theirs);
+        message
+    };
+    let ((), message) = tokio::join!(dial, read);
+    message
+}
+
+/// A dialer that speaks whatever frames the test says.
+struct ScriptedDialer {
+    stream: TcpStream,
+    noise: NoiseSession,
+    frames: FrameReader,
+}
+
+impl ScriptedDialer {
+    async fn connect(keypair: &DeviceKeypair, addr: SocketAddr, to: PublicKey) -> Option<Self> {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let noise = tokio::time::timeout(
+            WAIT,
+            fed_core::transport::initiate_computer_pairing(&mut stream, keypair, to),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(Self {
+            stream,
+            noise,
+            frames: FrameReader::new(),
+        })
+    }
+
+    async fn send(&mut self, frame: CpairFrame) {
+        assert!(send(&mut self.noise, &mut self.stream, frame).await);
+    }
+
+    /// The next frame, or `None` when the far side closed.
+    async fn recv(&mut self) -> Option<CpairFrame> {
+        tokio::time::timeout(WAIT, self.frames.next(&mut self.noise, &mut self.stream))
+            .await
+            .expect("a frame or a close")
+            .ok()
+    }
+}
+
+/// An acceptor that answers one computer pairing handshake and then speaks
+/// whatever frames the test says.
+struct ScriptedAcceptor {
+    listener: TcpListener,
+    keypair: DeviceKeypair,
+}
+
+impl ScriptedAcceptor {
+    async fn new(keypair: DeviceKeypair) -> Self {
+        Self {
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            keypair,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.listener.local_addr().unwrap()
+    }
+
+    async fn accept(&self) -> ScriptedDialer {
+        let (mut stream, _) = self.listener.accept().await.unwrap();
+        let message1 = fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut stream)
+            .await
+            .unwrap();
+        let completed = fed_core::pairing::computer_pairing_trial(&message1, &self.keypair)
+            .unwrap()
+            .unwrap()
+            .finish()
+            .unwrap();
+        let noise = completed.send_message2(&mut stream).await.unwrap();
+        ScriptedDialer {
+            stream,
+            noise,
+            frames: FrameReader::new(),
+        }
+    }
+}
+
+fn set_nonce(hub: &CpairHub, nonce: Nonce) {
+    *hub.test_hooks.next_nonce.lock().unwrap() = Some(nonce);
+}
+
+fn shorten_hold(hub: &CpairHub, deadline: Duration) {
+    *hub.test_hooks.hold_deadline.lock().unwrap() = Some(deadline);
+}
+
+fn failed(reason: &str) -> WatchState {
+    WatchState::Failed {
+        reason: reason.into(),
+    }
+}
+
+// ---- state-machine.json, one test per case ----
+
+/// `replayed_message_1_never_consumes_window`: a replayed message 1 gets
+/// message 2 and a hold, never the window; garbage on the held connection
+/// gets nothing; the real dialer then takes the window.
+#[tokio::test]
+async fn state_machine_replayed_message_1_never_consumes_window() {
+    let (a, b) = pair().await;
+    let window_a = a.open(b.key());
+    let window_b = b.open(a.key());
+    let replay = recorded_message_1(&a.keypair, b.key()).await;
+
+    let mut m = TcpStream::connect(b.addr).await.unwrap();
+    send_record(&mut m, &replay).await;
+    let mut message2 = [0; 4 + MESSAGE_2_LEN];
+    tokio::time::timeout(WAIT, m.read_exact(&mut message2))
+        .await
+        .unwrap()
+        .unwrap();
+    let held = b.window(window_b.id);
+    assert_eq!(held.state, CpairState::Held, "the replay holds the window");
+    assert_eq!(held.owner, None);
+    // The replayer can't speak the transport: one record of garbage.
+    send_record(&mut m, &[0x55; 64]).await;
+    assert_eq!(
+        read_to_close(&mut m, WAIT).await,
+        Some(Vec::new()),
+        "garbage gets zero bytes and a close"
+    );
+    let row = b
+        .wait_window(window_b.id, |row| row.state == CpairState::Open)
+        .await;
+    assert_eq!(row.owner, None);
+    assert_eq!(row.generation, window_b.generation, "generation unchanged");
+
+    let dial = a.spawn_dial(&window_a, b.addr);
+    let owned = b
+        .wait_window(window_b.id, |row| row.state == CpairState::Consumed)
+        .await;
+    assert!(owned.owner.is_some(), "the real dial owns the window");
+    a.wait_window(window_a.id, |row| row.state == CpairState::Consumed)
+        .await;
+    dial.abort();
+}
+
+/// `replay_hold_delays_but_never_takes_window`: while a replay holds the
+/// window the real dialer gets zero bytes and keeps its window open; after
+/// the hold lapses the next dial takes it.
+#[tokio::test]
+async fn state_machine_replay_hold_delays_but_never_takes_window() {
+    let (a, b) = pair().await;
+    shorten_hold(&b.hub, Duration::from_millis(600));
+    let window_a = a.open(b.key());
+    let window_b = b.open(a.key());
+    let replay = recorded_message_1(&a.keypair, b.key()).await;
+    let mut m = TcpStream::connect(b.addr).await.unwrap();
+    send_record(&mut m, &replay).await;
+    let mut message2 = [0; 4 + MESSAGE_2_LEN];
+    m.read_exact(&mut message2).await.unwrap();
+    assert_eq!(b.window(window_b.id).state, CpairState::Held);
+
+    assert_eq!(
+        a.dial(&window_a, b.addr).await,
+        None,
+        "a second handshake gets zero bytes while the hold stands"
+    );
+    assert_eq!(
+        a.window(window_a.id).state,
+        CpairState::Open,
+        "A keeps dialing"
+    );
+
+    // The hold lapses at its deadline without pair_commit; M sent nothing.
+    let row = b
+        .wait_window(window_b.id, |row| row.state == CpairState::Open)
+        .await;
+    assert_eq!(row.owner, None);
+    assert_eq!(read_to_close(&mut m, WAIT).await, Some(Vec::new()));
+
+    let dial = a.spawn_dial(&window_a, b.addr);
+    let row = b
+        .wait_window(window_b.id, |row| row.state == CpairState::Consumed)
+        .await;
+    assert!(row.owner.is_some());
+    a.wait_window(window_a.id, |row| row.state == CpairState::Consumed)
+        .await;
+    dial.abort();
+}
+
+/// `acceptor_refuses_reflected_nonce`: a reveal that carries the acceptor's
+/// own nonce is refused with `fed_pairing_failed` and no code is shown.
+#[tokio::test]
+async fn state_machine_acceptor_refuses_reflected_nonce() {
+    let (a, b) = pair().await;
+    let window_b = b.open(a.key());
+    let n_r = [0x42; 32];
+    set_nonce(&b.hub, n_r);
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let mid_a = [0xaa; 16];
+    let h = dialer.noise.handshake_hash();
+    dialer
+        .send(CpairFrame::Commit {
+            commit: commitment(&h, &n_r, &mid_a),
+        })
+        .await;
+    assert!(matches!(dialer.recv().await, Some(CpairFrame::Nonce { nonce, .. }) if nonce == n_r));
+    assert_eq!(b.window(window_b.id).state, CpairState::Consumed);
+    dialer
+        .send(CpairFrame::Reveal {
+            nonce: n_r,
+            machine_id: mid_a,
+        })
+        .await;
+    assert_eq!(dialer.recv().await, Some(CpairFrame::Bye(ByeCode::Failed)));
+    assert_eq!(dialer.recv().await, None, "closed");
+    let state = b.wait_status(window_b.id, WatchState::is_terminal).await;
+    assert_eq!(state, failed("protocol"));
+    assert_eq!(b.window(window_b.id).state, CpairState::Failed);
+    assert_eq!(b.roster(a.key()), None, "no roster write");
+}
+
+/// `dialer_refuses_reflected_nonce`: a `pair_nonce` equal to the dialer's
+/// own nonce is refused before `pair_reveal` and before any code.
+#[tokio::test]
+async fn state_machine_dialer_refuses_reflected_nonce() {
+    let (a, b_keys) = ordered_keys();
+    let b_key = b_keys.public();
+    let a = Computer::new(a, &[(b_key, "Computer B")], 0xaa).await;
+    let acceptor = ScriptedAcceptor::new(b_keys).await;
+    let window_a = a.open(b_key);
+    let n_i = [0x17; 32];
+    set_nonce(&a.hub, n_i);
+    let dial = a.dial(&window_a, acceptor.addr());
+    let script = async {
+        let mut peer = acceptor.accept().await;
+        assert!(matches!(peer.recv().await, Some(CpairFrame::Commit { .. })));
+        peer.send(CpairFrame::Nonce {
+            nonce: n_i,
+            machine_id: [0xbb; 16],
+        })
+        .await;
+        let mut seen = Vec::new();
+        while let Some(frame) = peer.recv().await {
+            seen.push(frame);
+        }
+        seen
+    };
+    let (result, seen) = tokio::join!(dial, script);
+    assert_eq!(result, Some(SessionResult::Owned));
+    assert_eq!(
+        seen,
+        vec![CpairFrame::Bye(ByeCode::Failed)],
+        "no pair_reveal"
+    );
+    assert_eq!(a.status(window_a.id), failed("protocol"));
+    let row = a.window(window_a.id);
+    assert_eq!(row.state, CpairState::Failed);
+    assert_eq!(a.roster(b_key), None);
+}
+
+/// `second_nonce_frame_refused`: once the reveal is accepted and the code
+/// shown, a second `pair_reveal` is refused, not read as a new nonce.
+#[tokio::test]
+async fn state_machine_second_nonce_frame_refused() {
+    let (a, b) = pair().await;
+    let window_b = b.open(a.key());
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let (n_i, mid_a) = ([0x01; 32], [0xaa; 16]);
+    let h = dialer.noise.handshake_hash();
+    dialer
+        .send(CpairFrame::Commit {
+            commit: commitment(&h, &n_i, &mid_a),
+        })
+        .await;
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Nonce { .. })
+    ));
+    dialer
+        .send(CpairFrame::Reveal {
+            nonce: n_i,
+            machine_id: mid_a,
+        })
+        .await;
+    b.wait_status(window_b.id, |state| {
+        matches!(state, WatchState::Code { .. })
+    })
+    .await;
+    dialer
+        .send(CpairFrame::Reveal {
+            nonce: [0x02; 32],
+            machine_id: mid_a,
+        })
+        .await;
+    assert_eq!(dialer.recv().await, Some(CpairFrame::Bye(ByeCode::Failed)));
+    assert_eq!(
+        b.wait_status(window_b.id, WatchState::is_terminal).await,
+        failed("protocol")
+    );
+    assert_eq!(b.roster(a.key()), None);
+}
+
+/// `crash_after_pair_nonce_leaves_window_consumed`: the acceptor's window is
+/// consumed before `pair_nonce` goes out, and a restart after it fails the
+/// window for good; a later dial gets zero bytes.
+#[tokio::test]
+async fn state_machine_crash_after_pair_nonce_leaves_window_consumed() {
+    let (a, b) = pair().await;
+    let window_b = b.open(a.key());
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let h = dialer.noise.handshake_hash();
+    dialer
+        .send(CpairFrame::Commit {
+            commit: commitment(&h, &[1; 32], &[0xaa; 16]),
+        })
+        .await;
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Nonce { .. })
+    ));
+    // Durable before pair_nonce: the frame is here, so the mark is too.
+    assert_eq!(b.window(window_b.id).state, CpairState::Consumed);
+
+    // B crashes and restarts.
+    let (store, hub) = b.restart();
+    let row = store.cpair_window(window_b.id, now_ms()).unwrap().unwrap();
+    assert_eq!(row.state, CpairState::Failed);
+    assert_eq!(row.end_detail.as_deref(), Some("interrupted"));
+    assert_eq!(
+        *hub.watch(window_b.id).unwrap().unwrap().borrow(),
+        failed("interrupted")
+    );
+    assert_eq!(store.cpair_active(now_ms()).unwrap(), None, "not reopened");
+    drop(dialer);
+
+    // A test-only redial: zero bytes.
+    let replay = recorded_message_1(&a.keypair, b.key()).await;
+    let mut redial = TcpStream::connect(b.addr).await.unwrap();
+    send_record(&mut redial, &replay).await;
+    assert_eq!(read_to_close(&mut redial, WAIT).await, Some(Vec::new()));
+    assert_eq!(b.roster(a.key()), None);
+}
+
+/// `crash_after_consume_before_pair_nonce`: a crash between the consumed
+/// mark and `pair_nonce` still restarts into a failed window.
+#[tokio::test]
+async fn state_machine_crash_after_consume_before_pair_nonce() {
+    let (a, b) = pair().await;
+    let window_b = b.open(a.key());
+    b.hub
+        .test_hooks
+        .stop_after_consume
+        .store(true, Ordering::SeqCst);
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let h = dialer.noise.handshake_hash();
+    dialer
+        .send(CpairFrame::Commit {
+            commit: commitment(&h, &[1; 32], &[0xaa; 16]),
+        })
+        .await;
+    assert_eq!(dialer.recv().await, None, "no pair_nonce was sent");
+    let (store, hub) = b.restart();
+    let row = store.cpair_window(window_b.id, now_ms()).unwrap().unwrap();
+    assert_eq!(row.state, CpairState::Failed, "never reusable");
+    assert_eq!(
+        *hub.watch(window_b.id).unwrap().unwrap().borrow(),
+        failed("interrupted")
+    );
+    assert_eq!(b.roster(a.key()), None);
+}
+
+/// `dialer_crash_after_pair_reveal`: the dialer's window is consumed before
+/// `pair_reveal`, a restart fails it, and an acceptor whose dialer vanished
+/// fails its window and grants nothing.
+#[tokio::test]
+async fn state_machine_dialer_crash_after_pair_reveal() {
+    // The dialer's half: consumed durably before the reveal arrives.
+    let (a_keys, b_keys) = ordered_keys();
+    let b_key = b_keys.public();
+    let a = Computer::new(a_keys, &[(b_key, "Computer B")], 0xaa).await;
+    let acceptor = ScriptedAcceptor::new(b_keys).await;
+    let window_a = a.open(b_key);
+    let dial = a.dial(&window_a, acceptor.addr());
+    let script = async {
+        let mut peer = acceptor.accept().await;
+        assert!(matches!(peer.recv().await, Some(CpairFrame::Commit { .. })));
+        peer.send(CpairFrame::Nonce {
+            nonce: [0x33; 32],
+            machine_id: [0xbb; 16],
+        })
+        .await;
+        assert!(matches!(peer.recv().await, Some(CpairFrame::Reveal { .. })));
+        let row = a.window(window_a.id);
+        assert_eq!(
+            row.state,
+            CpairState::Consumed,
+            "consumed before the reveal"
+        );
+        // A crashes now.
+        let (store, hub) = a.restart();
+        let row = store.cpair_window(window_a.id, now_ms()).unwrap().unwrap();
+        assert_eq!(row.state, CpairState::Failed);
+        assert_eq!(
+            *hub.watch(window_a.id).unwrap().unwrap().borrow(),
+            failed("interrupted")
+        );
+    };
+    tokio::select! {
+        _ = dial => panic!("the dialer's session waits for the operators"),
+        () = script => {}
+    }
+    assert_eq!(a.roster(b_key), None);
+
+    // The acceptor's half: its dialer is gone after the reveal.
+    let (a, b) = pair().await;
+    let window_b = b.open(a.key());
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let h = dialer.noise.handshake_hash();
+    let (n_i, mid_a) = ([0x05; 32], [0xaa; 16]);
+    dialer
+        .send(CpairFrame::Commit {
+            commit: commitment(&h, &n_i, &mid_a),
+        })
+        .await;
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Nonce { .. })
+    ));
+    dialer
+        .send(CpairFrame::Reveal {
+            nonce: n_i,
+            machine_id: mid_a,
+        })
+        .await;
+    b.wait_status(window_b.id, |state| {
+        matches!(state, WatchState::Code { .. })
+    })
+    .await;
+    drop(dialer);
+    assert_eq!(
+        b.wait_status(window_b.id, WatchState::is_terminal).await,
+        failed("peer_failed")
+    );
+    assert_eq!(b.window(window_b.id).state, CpairState::Failed);
+    assert_eq!(b.roster(a.key()), None);
+}
+
+/// `one_owner_per_window`: of two completed handshakes for one dialer
+/// window, the first to send `pair_commit` owns it; the other is closed
+/// with `fed_pairing_failed` and the window keeps its owner.
+#[tokio::test]
+async fn state_machine_one_owner_per_window() {
+    let (a_keys, b_keys) = ordered_keys();
+    let b_key = b_keys.public();
+    let b_copy = DeviceKeypair::load(&{
+        let path = std::env::temp_dir().join(format!("cpair-key-{}", uuid::Uuid::new_v4()));
+        b_keys.save(&path).unwrap();
+        path
+    })
+    .unwrap();
+    let a = Computer::new(a_keys, &[(b_key, "Computer B")], 0xaa).await;
+    let lan = ScriptedAcceptor::new(b_keys).await;
+    let relay = ScriptedAcceptor::new(b_copy).await;
+    let window_a = a.open(b_key);
+
+    let first = a.spawn_dial(&window_a, lan.addr());
+    let mut lan_peer = lan.accept().await;
+    assert!(matches!(
+        lan_peer.recv().await,
+        Some(CpairFrame::Commit { .. })
+    ));
+    let owner = a.window(window_a.id).owner.clone();
+    assert!(owner.is_some(), "the lan attempt owns the window");
+
+    // The relay attempt completes its handshake after that.
+    let second = a.dial(&window_a, relay.addr());
+    let relay_script = async {
+        let mut peer = relay.accept().await;
+        peer.recv().await
+    };
+    let (second, relay_frame) = tokio::join!(second, relay_script);
+    assert_eq!(second, Some(SessionResult::NotOwned));
+    assert_eq!(relay_frame, Some(CpairFrame::Bye(ByeCode::Failed)));
+    assert_eq!(a.window(window_a.id).owner, owner, "owner unchanged");
+    first.abort();
+}
+
+/// `both_dialers_end_with_no_pairing`: a dialer answers every inbound
+/// computer pairing message 1 with zero bytes, so two dialers never pair,
+/// and both windows expire.
+#[tokio::test]
+async fn state_machine_both_dialers_end_with_no_pairing() {
+    let (a, b) = pair().await;
+    let window_a = a.open(b.key());
+    let window_b = b.open(a.key());
+    // The registry lied to B: it froze the dialer role too.
+    rusqlite::Connection::open(&b.store_path)
+        .unwrap()
+        .execute(
+            "UPDATE cpair_windows SET role = 'dialer' WHERE id = ?1",
+            [window_b.id],
+        )
+        .unwrap();
+    for (from, to, window) in [(&a, &b, &window_b), (&b, &a, &window_a)] {
+        let message1 = recorded_message_1(&from.keypair, to.key()).await;
+        let mut stream = TcpStream::connect(to.addr).await.unwrap();
+        send_record(&mut stream, &message1).await;
+        assert_eq!(read_to_close(&mut stream, WAIT).await, Some(Vec::new()));
+        assert_eq!(to.window(window.id).state, CpairState::Open);
+    }
+    for (computer, window) in [(&a, &window_a), (&b, &window_b)] {
+        let later = window.opened_at_ms + fed_core::cpair::WINDOW_LIFETIME_MS;
+        let row = computer
+            .store
+            .cpair_window(window.id, later)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, CpairState::Expired);
+        assert_eq!(
+            WatchState::from_window(&row),
+            WatchState::Expired { by: "here".into() }
+        );
+        assert_eq!(computer.roster(window.target), None);
+    }
+}
+
+/// `both_acceptors_end_with_no_pairing`: an acceptor never dials, so two
+/// acceptors never pair, and both windows expire.
+#[tokio::test]
+async fn state_machine_both_acceptors_end_with_no_pairing() {
+    let (a, b) = pair().await;
+    // A real dial loop would start for a dialer window; let it.
+    a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
+    b.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
+    // The registry lied to A: it sees a lower key and accepts. Open B first
+    // (an acceptor); flip A's role before its window registers by opening
+    // it in the store and registering the acceptor row.
+    let window_b = b.open(a.key());
+    let row = a
+        .store
+        .cpair_open(a.key(), b.key(), now_ms())
+        .unwrap()
+        .unwrap();
+    rusqlite::Connection::open(&a.store_path)
+        .unwrap()
+        .execute(
+            "UPDATE cpair_windows SET role = 'acceptor' WHERE id = ?1",
+            [row.id],
+        )
+        .unwrap();
+    let window_a = a.window(row.id);
+    a.hub.register(window_a.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.hub.test_hooks.dial_passes.load(Ordering::SeqCst), 0);
+    assert_eq!(b.hub.test_hooks.dial_passes.load(Ordering::SeqCst), 0);
+    for (computer, window) in [(&a, &window_a), (&b, &window_b)] {
+        let later = window.opened_at_ms + fed_core::cpair::WINDOW_LIFETIME_MS;
+        let row = computer
+            .store
+            .cpair_window(window.id, later)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, CpairState::Expired);
+        assert_eq!(computer.roster(window.target), None);
+    }
+}
+
+/// Every case in state-machine.json has a test here, by name.
+#[test]
+fn every_state_machine_case_is_replayed() {
+    let cases: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/computer-pairing-v1/state-machine.json"
+    ))
+    .unwrap();
+    let source = include_str!("cpair_runtime_tests.rs");
+    for case in cases["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        assert!(
+            source.contains(&format!("fn state_machine_{name}()")),
+            "no test replays {name}"
+        );
+    }
+}
+
+// ---- end to end and the remaining safety properties ----
+
+fn direct() -> subc_protocol::Principal {
+    subc_protocol::Principal::Direct
+}
+
+async fn confirm(computer: &Computer, id: i64, matched: bool) -> subc_client_rs::HandlerOutcome {
+    crate::computer_pairing::confirm(
+        Some(&computer.hub),
+        Some(&direct()),
+        &serde_json::json!({"method": "callosum.pairing_computer_confirm",
+            "params": {"window_id": id, "match": matched}}),
+        |_| async { Ok(()) },
+        std::future::pending(),
+    )
+    .await
+}
+
+/// Both computers, through their real listeners and the dial loop, reach
+/// the same code; both operators confirm; each rosters the other as a
+/// verified computer with the transcript's machine id, and adds a profile
+/// entry that grants nothing.
+#[tokio::test]
+async fn two_computers_pair_end_to_end_over_loopback() {
+    let (a, b) = pair().await;
+    *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
+    a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
+    let pairing_a = crate::computer_pairing::LocalPairing::new(
+        a.profile.clone(),
+        a.store_path.clone(),
+        a.key(),
+    );
+    let pairing_b = crate::computer_pairing::LocalPairing::new(
+        b.profile.clone(),
+        b.store_path.clone(),
+        b.key(),
+    );
+    let id_b = open_via_op(&pairing_b, &b.hub, a.key()).await;
+    let id_a = open_via_op(&pairing_a, &a.hub, b.key()).await;
+
+    let is_code = |state: &WatchState| matches!(state, WatchState::Code { .. });
+    let code_a = a.wait_status(id_a, is_code).await;
+    let code_b = b.wait_status(id_b, is_code).await;
+    let (WatchState::Code { code: ca, .. }, WatchState::Code { code: cb, .. }) = (&code_a, &code_b)
+    else {
+        unreachable!()
+    };
+    assert_eq!(ca, cb, "both screens show the same code");
+
+    assert!(matches!(
+        confirm(&b, id_b, true).await,
+        subc_client_rs::HandlerOutcome::Response(_)
+    ));
+    assert!(matches!(
+        a.wait_status(id_a, |state| matches!(
+            state,
+            WatchState::PeerConfirmed { .. }
+        ))
+        .await,
+        WatchState::PeerConfirmed { .. }
+    ));
+    assert!(matches!(
+        confirm(&a, id_a, true).await,
+        subc_client_rs::HandlerOutcome::Response(_)
+    ));
+    for (computer, id, name) in [(&a, id_a, "Computer B"), (&b, id_b, "Computer A")] {
+        assert_eq!(
+            computer.wait_status(id, WatchState::is_terminal).await,
+            WatchState::Paired {
+                name: name.into(),
+                confirmed_with: "prompt".into()
+            }
+        );
+    }
+    assert_eq!(
+        a.roster(b.key()),
+        Some((
+            "local_verified".into(),
+            Some("computer".into()),
+            Some(b.mid.as_str().into())
+        ))
+    );
+    assert_eq!(
+        b.roster(a.key()),
+        Some((
+            "local_verified".into(),
+            Some("computer".into()),
+            Some(a.mid.as_str().into())
+        ))
+    );
+    for (computer, peer, name) in [(&a, b.key(), "Computer B"), (&b, a.key(), "Computer A")] {
+        let peers = computer.profile_peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0]["public_key_hex"], peer.to_hex());
+        assert_eq!(peers[0]["name"], name);
+        assert!(
+            peers[0].get("expose_profile").is_none(),
+            "no permission group"
+        );
+        assert!(peers[0].get("computer_pairing").is_none(), "marker removed");
+    }
+    assert_eq!(a.window(id_a).end_detail.as_deref(), Some("prompt"));
+}
+
+async fn open_via_op(
+    pairing: &Arc<crate::computer_pairing::LocalPairing>,
+    hub: &Arc<CpairHub>,
+    key: PublicKey,
+) -> i64 {
+    let outcome = crate::computer_pairing::open(
+        Some(pairing),
+        Some(hub),
+        Some(&direct()),
+        &serde_json::json!({"method": "callosum.pairing_computer_open",
+            "params": {"fingerprint": key.fingerprint()}}),
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = outcome else {
+        panic!("open refused: {outcome:?}");
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["window_id"]
+        .as_i64()
+        .unwrap()
+}
+
+async fn to_code(a: &Computer, b: &Computer) -> (i64, i64) {
+    *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
+    a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
+    let id_b = b.open(a.key()).id;
+    let id_a = a.open(b.key()).id;
+    let is_code = |state: &WatchState| matches!(state, WatchState::Code { .. });
+    a.wait_status(id_a, is_code).await;
+    b.wait_status(id_b, is_code).await;
+    (id_a, id_b)
+}
+
+/// An operator who answers "They don't match" ends both sides with nothing
+/// granted, whatever the other operator said.
+#[tokio::test]
+async fn mismatching_codes_grant_nothing_on_either_side() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    confirm(&b, id_b, true).await;
+    confirm(&a, id_a, false).await;
+    assert_eq!(
+        a.wait_status(id_a, WatchState::is_terminal).await,
+        WatchState::Declined { by: "here".into() }
+    );
+    assert_eq!(
+        b.wait_status(id_b, WatchState::is_terminal).await,
+        WatchState::Declined { by: "peer".into() }
+    );
+    assert_eq!(a.roster(b.key()), None);
+    assert_eq!(b.roster(a.key()), None);
+    assert!(a.profile_peers().is_empty());
+    assert!(b.profile_peers().is_empty());
+}
+
+/// The grant compares the coordinates pinned at opening: a roster change
+/// for the target after message 2 refuses B's grant however both operators
+/// answered, and B ends `failed {device_changed}` with nothing granted.
+#[tokio::test]
+async fn grant_is_refused_when_the_pinned_coordinates_change() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    rusqlite::Connection::open(&b.store_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch)
+             VALUES (?1, 'local_pending', 1, 0)",
+            [a.key().to_hex()],
+        )
+        .unwrap();
+    confirm(&a, id_a, true).await;
+    confirm(&b, id_b, true).await;
+    assert_eq!(
+        b.wait_status(id_b, WatchState::is_terminal).await,
+        failed("device_changed")
+    );
+    assert_eq!(
+        b.roster(a.key()).map(|(provenance, ..)| provenance),
+        Some("local_pending".into()),
+        "B granted nothing"
+    );
+    assert!(
+        b.profile_peers().is_empty(),
+        "the pending entry was removed"
+    );
+}
+
+/// The same refusal at the store, for each pinned coordinate: the
+/// supersession lineage and the target's liveness.
+#[tokio::test]
+async fn store_grant_compares_lineage_and_liveness() {
+    for change in ["supersession", "tombstone"] {
+        let (a, b) = pair().await;
+        let window = a
+            .store
+            .cpair_open(a.key(), b.key(), now_ms())
+            .unwrap()
+            .unwrap();
+        assert!(a
+            .store
+            .cpair_take_ownership(window.id, window.generation, "a1", None, now_ms())
+            .unwrap());
+        assert!(a
+            .store
+            .cpair_consume(window.id, window.generation, "a1")
+            .unwrap());
+        let conn = rusqlite::Connection::open(&a.store_path).unwrap();
+        match change {
+            "supersession" => conn
+                .execute(
+                    "INSERT INTO rdv_supersession VALUES (?1, '2', 'enrollment-2', '9')",
+                    [b.key().to_hex()],
+                )
+                .unwrap(),
+            _ => conn
+                .execute(
+                    "DELETE FROM qr_account_devices WHERE peer_pubkey_hex = ?1",
+                    [b.key().to_hex()],
+                )
+                .unwrap(),
+        };
+        let outcome = a
+            .store
+            .cpair_grant(
+                window.id,
+                window.generation,
+                "a1",
+                b.key(),
+                &a.mid,
+                &b.mid,
+                "prompt",
+                now_ms(),
+            )
+            .unwrap();
+        assert!(matches!(outcome, CpairGrantOutcome::Refused(_)), "{change}");
+        let row = a.window(window.id);
+        assert_eq!(row.state, CpairState::Failed, "{change}");
+        assert_eq!(row.end_detail.as_deref(), Some("device_changed"));
+        assert_eq!(a.roster(b.key()), None, "{change}");
+    }
+}
+
+/// A prompt that can't be collected fails the attempt; on this SDK no
+/// refusal counts as the operator's act.
+#[tokio::test]
+async fn presence_unavailable_fails_the_attempt() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    let outcome = crate::computer_pairing::confirm(
+        Some(&a.hub),
+        Some(&direct()),
+        &serde_json::json!({"method": "callosum.pairing_computer_confirm",
+            "params": {"window_id": id_a, "match": true}}),
+        |_| async { Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable) },
+        std::future::pending(),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        subc_client_rs::HandlerOutcome::Error { ref code, .. }
+            if code == "fed_operator_confirmation_refused"
+    ));
+    assert_eq!(
+        a.wait_status(id_a, WatchState::is_terminal).await,
+        failed("confirm_failed")
+    );
+    assert_eq!(
+        b.wait_status(id_b, WatchState::is_terminal).await,
+        failed("peer_failed")
+    );
+    assert_eq!(a.roster(b.key()), None);
+    assert_eq!(b.roster(a.key()), None);
+}
+
+/// Only the daemon's "this platform has no prompt" counts as the typed
+/// operator act; every other refusal fails closed.
+#[test]
+fn only_an_unsupported_platform_counts_as_the_typed_act() {
+    use subc_client_rs::OperatorConfirmError as E;
+    assert!(presence_unavailable_is_platform_absence(
+        &E::PresenceUnsupportedPlatform
+    ));
+    for refusal in [
+        E::Declined,
+        E::Backoff {
+            retry_after_ms: None,
+        },
+        E::PresenceUnavailable,
+        E::SummaryInvalid,
+        E::OperationInvalid,
+        E::NotPermitted,
+        E::Unsupported,
+    ] {
+        assert!(!presence_unavailable_is_platform_absence(&refusal), "{refusal:?}");
+    }
+}
+
+async fn confirm_with(
+    computer: &Computer,
+    id: i64,
+    outcome: Result<(), subc_client_rs::OperatorConfirmError>,
+) -> subc_client_rs::HandlerOutcome {
+    crate::computer_pairing::confirm(
+        Some(&computer.hub),
+        Some(&direct()),
+        &serde_json::json!({"method": "callosum.pairing_computer_confirm",
+            "params": {"window_id": id, "match": true}}),
+        move |_| async move { outcome },
+        std::future::pending(),
+    )
+    .await
+}
+
+/// Where the platform has no prompt, the direct caller's typed "they
+/// match" stands, and the grant records that it was typed.
+#[tokio::test]
+async fn an_unsupported_platform_pairs_with_the_typed_answer() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    confirm(&b, id_b, true).await;
+    assert!(matches!(
+        confirm_with(
+            &a,
+            id_a,
+            Err(subc_client_rs::OperatorConfirmError::PresenceUnsupportedPlatform)
+        )
+        .await,
+        subc_client_rs::HandlerOutcome::Response(_)
+    ));
+    assert_eq!(
+        a.wait_status(id_a, WatchState::is_terminal).await,
+        WatchState::Paired {
+            name: "Computer B".into(),
+            confirmed_with: "typed".into()
+        }
+    );
+    assert_eq!(
+        b.wait_status(id_b, WatchState::is_terminal).await,
+        WatchState::Paired {
+            name: "Computer A".into(),
+            confirmed_with: "prompt".into()
+        }
+    );
+    assert_eq!(
+        a.roster(b.key()).map(|(provenance, ..)| provenance),
+        Some("local_verified".into())
+    );
+}
+
+/// A declined prompt fails the attempt like any other refusal.
+#[tokio::test]
+async fn a_declined_prompt_fails_the_attempt() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    assert!(matches!(
+        confirm_with(&a, id_a, Err(subc_client_rs::OperatorConfirmError::Declined)).await,
+        subc_client_rs::HandlerOutcome::Error { .. }
+    ));
+    assert_eq!(
+        a.wait_status(id_a, WatchState::is_terminal).await,
+        failed("confirm_failed")
+    );
+    assert_eq!(
+        b.wait_status(id_b, WatchState::is_terminal).await,
+        failed("peer_failed")
+    );
+    assert_eq!(a.roster(b.key()), None);
+}
+
+/// Zero bytes for a key the window doesn't name, with and without a
+/// window, and for the named key with no window or under the ordinary
+/// prologue.
+#[tokio::test]
+async fn unnamed_keys_get_zero_bytes_with_and_without_a_window() {
+    let (a, b) = pair().await;
+    let stranger = DeviceKeypair::generate().unwrap();
+    let probe = |message: [u8; MESSAGE_1_LEN]| async move {
+        let mut stream = TcpStream::connect(b.addr).await.unwrap();
+        send_record(&mut stream, &message).await;
+        read_to_close(&mut stream, WAIT).await
+    };
+    // No window at all.
+    assert_eq!(
+        probe(recorded_message_1(&stranger, b.key()).await).await,
+        Some(Vec::new())
+    );
+    assert_eq!(
+        probe(recorded_message_1(&a.keypair, b.key()).await).await,
+        Some(Vec::new()),
+        "the account key gets nothing without a window"
+    );
+    // A window naming A.
+    let window_b = b.open(a.key());
+    assert_eq!(
+        probe(recorded_message_1(&stranger, b.key()).await).await,
+        Some(Vec::new())
+    );
+    assert_eq!(b.window(window_b.id).state, CpairState::Open);
+    // B's own key, as the initiator.
+    assert_eq!(
+        probe(recorded_message_1(&b.keypair, b.key()).await).await,
+        Some(Vec::new())
+    );
+    assert_eq!(b.window(window_b.id).state, CpairState::Open);
+}
+
+/// Opening a window ends the older one and its live session, and a window
+/// for this computer's own key, or for a key that isn't an available
+/// computer, is refused.
+#[tokio::test]
+async fn opening_replaces_the_older_window_and_refuses_bad_targets() {
+    let (a, b) = pair().await;
+    let first = b.open(a.key());
+    let second = b.open(a.key());
+    assert_ne!(first.id, second.id);
+    assert_eq!(b.window(first.id).state, CpairState::Expired);
+    assert_eq!(
+        b.status(first.id),
+        WatchState::Expired { by: "here".into() }
+    );
+    assert_eq!(
+        b.hub.open(b.key()).unwrap_err(),
+        CpairOpenError::Refused(CpairOpenRefusal::OwnKey)
+    );
+    let stranger = DeviceKeypair::generate().unwrap().public();
+    assert_eq!(
+        b.hub.open(stranger).unwrap_err(),
+        CpairOpenError::Refused(CpairOpenRefusal::NotAvailable)
+    );
+    assert_eq!(
+        b.window(second.id).state,
+        CpairState::Open,
+        "refusals change nothing"
+    );
+    assert_eq!(b.hub.cancel(second.id).unwrap(), Some(true));
+    assert_eq!(
+        b.status(second.id),
+        WatchState::Expired { by: "here".into() }
+    );
+}
+
+/// Strictness on the acceptor before the claim: a frame other than
+/// `pair_commit` releases the hold with `fed_pairing_failed`, and the
+/// window stays open and unowned.
+#[tokio::test]
+async fn a_wrong_first_frame_releases_the_hold() {
+    let (a, b) = pair().await;
+    let window_b = b.open(a.key());
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    dialer.send(CpairFrame::Confirm { matched: true }).await;
+    assert_eq!(dialer.recv().await, Some(CpairFrame::Bye(ByeCode::Failed)));
+    let row = b
+        .wait_window(window_b.id, |row| row.state == CpairState::Open)
+        .await;
+    assert_eq!(row.owner, None);
+}

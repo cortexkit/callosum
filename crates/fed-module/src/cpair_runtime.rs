@@ -223,6 +223,44 @@ pub(crate) struct TestHooks {
     pub(crate) stop_after_consume: std::sync::atomic::AtomicBool,
     /// Skip the consumed mark, to show its test fails without it.
     pub(crate) skip_consume: std::sync::atomic::AtomicBool,
+    /// A shorter hold deadline than the 10 s from accept.
+    pub(crate) hold_deadline: StdMutex<Option<Duration>>,
+    /// Addresses the dialer tries instead of the store's candidates.
+    pub(crate) direct_candidates: StdMutex<Option<Vec<String>>>,
+    /// The clock `open` reads, so generated samples are stable.
+    pub(crate) now_ms: StdMutex<Option<u64>>,
+    /// Dial passes the dialer made.
+    pub(crate) dial_passes: std::sync::atomic::AtomicUsize,
+    /// Don't start the dial loop, so a test drives the dialer's attempts.
+    pub(crate) no_dial: std::sync::atomic::AtomicBool,
+}
+
+impl CpairHub {
+    fn hold_deadline(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(deadline) = *self
+            .test_hooks
+            .hold_deadline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return deadline;
+        }
+        HOLD_DEADLINE
+    }
+
+    fn clock_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now) = *self
+            .test_hooks
+            .now_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return now;
+        }
+        now_ms()
+    }
 }
 
 fn fresh_nonce(hub: &CpairHub) -> Nonce {
@@ -300,7 +338,7 @@ impl CpairHub {
             Ok(None) => return Err(CpairOpenError::NoMachineId),
             Err(error) => return Err(CpairOpenError::Store(error.to_string())),
         }
-        let row = match self.store.cpair_open(own, target, now_ms()) {
+        let row = match self.store.cpair_open(own, target, self.clock_ms()) {
             Ok(Ok(row)) => row,
             Ok(Err(refusal)) => return Err(CpairOpenError::Refused(refusal)),
             Err(error) => return Err(CpairOpenError::Store(error.to_string())),
@@ -327,6 +365,43 @@ impl CpairHub {
             "computer pairing window {} opened for {} (fp {}) as the {}",
             row.id, display_name(&row), &row.target.fingerprint()[..8], row.role.as_str()
         );
+        // Watchers see an open window expire at its five minutes even when
+        // nothing dials it; an owned window ends by its session's deadline.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let hub = Arc::downgrade(self);
+            let id = row.id;
+            let lifetime = Duration::from_millis(row.expires_at_ms.saturating_sub(now_ms()));
+            let cancel = live.cancel.clone();
+            runtime.spawn(async move {
+                tokio::select! {
+                    () = cancel.cancelled() => {}
+                    () = tokio::time::sleep(lifetime) => {
+                        let Some(hub) = hub.upgrade() else { return };
+                        let store = Arc::clone(&hub.store);
+                        let ended = tokio::task::spawn_blocking(move || {
+                            store
+                                .cpair_window(id, now_ms())
+                                .ok()
+                                .flatten()
+                                .is_some_and(|row| !row.state.is_active())
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if ended {
+                            hub.publish_end(id);
+                        }
+                    }
+                }
+            });
+        }
+        #[cfg(test)]
+        if self
+            .test_hooks
+            .no_dial
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         if row.role == Role::Dialer {
             if let Some(config) = self.config.get() {
                 let hub = Arc::clone(self);
@@ -546,7 +621,7 @@ pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
                 CpairAccepted {
                     window,
                     hold_token: token,
-                    hold_deadline: accepted_at + HOLD_DEADLINE,
+                    hold_deadline: accepted_at + hub.hold_deadline(),
                 },
             ))
         }
@@ -1276,11 +1351,26 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
             return;
         }
         let store = Arc::clone(&hub.store);
-        let candidates = tokio::task::spawn_blocking(move || {
+        let candidates: Vec<String> = tokio::task::spawn_blocking(move || {
             crate::runtime::cpair_direct_candidates(&store, target, now_ms())
+                .into_iter()
+                .map(|candidate| candidate.addr)
+                .collect()
         })
         .await
         .unwrap_or_default();
+        #[cfg(test)]
+        let candidates = {
+            hub.test_hooks
+                .dial_passes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hub.test_hooks
+                .direct_candidates
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .unwrap_or(candidates)
+        };
         let relay_due = config.relay_control.is_some()
             && last_relay.is_none_or(|at| at.elapsed() >= RELAY_RETRY);
         if !candidates.is_empty() || relay_due {
@@ -1290,7 +1380,7 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
             if live.cancel.is_cancelled() {
                 return;
             }
-            let Some((stream, noise)) = dial_direct(&config.keypair, target, &candidate.addr).await
+            let Some((stream, noise)) = dial_direct(&config.keypair, target, &candidate).await
             else {
                 continue;
             };
@@ -1388,14 +1478,29 @@ async fn dial_relay(
 /// platform has no prompt, which (by the maintainer's 2026-10-27 ruling) leaves the
 /// direct caller's own typed answer as the operator act.
 ///
-/// Always false today. The daemon reports a missing prompt as
-/// `operator_presence_unavailable` with `reason: "unsupported_platform"`,
-/// but subc-client-rs 0.32.9 folds that into `PresenceUnavailable` together
-/// with a dropped connection, a timeout and a malformed reply, none of which
-/// may ever count as consent. Once the SDK exposes the platform reason as its
-/// own variant, match only that variant here.
+/// Only `PresenceUnsupportedPlatform` counts: the SDK returns it only when
+/// the daemon answers `operator_presence_unavailable` with
+/// `reason: "unsupported_platform"`. Everything else fails closed, above all
+/// `PresenceUnavailable`, which also covers a dropped daemon connection, a
+/// timeout and a malformed reply; none of those may ever count as consent.
+/// The enum is non-exhaustive, so a variant added later fails closed too.
 pub fn presence_unavailable_is_platform_absence(
-    _error: &subc_client_rs::OperatorConfirmError,
+    error: &subc_client_rs::OperatorConfirmError,
 ) -> bool {
-    false
+    use subc_client_rs::OperatorConfirmError as E;
+    match error {
+        E::PresenceUnsupportedPlatform => true,
+        E::Declined
+        | E::Backoff { .. }
+        | E::PresenceUnavailable
+        | E::SummaryInvalid
+        | E::OperationInvalid
+        | E::NotPermitted
+        | E::Unsupported => false,
+        _ => false,
+    }
 }
+
+#[cfg(test)]
+#[path = "cpair_runtime_tests.rs"]
+mod tests;
