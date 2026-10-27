@@ -3694,8 +3694,12 @@ mod tests {
         let messages = || {
             test_records_since(mark)
                 .into_iter()
+                // INFO only: the shared sink also records our DEBUG lines, and
+                // the unchanged-verdict lines this test excludes are DEBUG.
                 .filter(|record| {
-                    record.target == "wan-mapping" && record.message.contains("on port 49173;")
+                    record.level == tracing::Level::INFO
+                        && record.target == "wan-mapping"
+                        && record.message.contains("on port 49173;")
                 })
                 .map(|record| record.message)
                 .collect::<Vec<_>>()

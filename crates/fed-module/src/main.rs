@@ -1109,7 +1109,7 @@ fn log_local_management_call(
 ) {
     let caller = local_caller_detail(caller);
     let outcome = local_outcome_label(outcome);
-    tracing::debug!(target: "callosum.local",
+    tracing::debug!(target: "callosum",
         "local {operation} caller {caller} {outcome} in {elapsed_ms}ms");
 }
 
@@ -2525,7 +2525,8 @@ mod tests {
         assert!(handler.state.push_callers.lock().unwrap().is_empty());
     }
 
-    /// Every local management call leaves one `callosum.local` DEBUG line with
+    /// Every local management call leaves one `callosum` DEBUG line starting
+    /// `local ` with
     /// the operation, the caller, the outcome and the elapsed time, and never
     /// with params or body text. Driven through the real serve path (route
     /// bind, request, reply) so the log wiring itself is what is tested, not a
@@ -2677,7 +2678,7 @@ mod tests {
         let records = test_records_since(mark);
         let local: Vec<_> = records
             .iter()
-            .filter(|record| record.target == "callosum.local")
+            .filter(|record| record.target == "callosum" && record.message.starts_with("local "))
             .collect();
         assert_eq!(
             local.len(),

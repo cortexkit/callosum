@@ -4838,7 +4838,7 @@ pub mod test_log {
                 return true;
             }
             // Our components log with explicit short targets (`runtime`,
-            // `callosum.local`, ...); dependency crates carry their module path
+            // `callosum`, ...); dependency crates carry their module path
             // (`hyper::...`), which always contains `::`.
             *metadata.level() == tracing::Level::DEBUG && !metadata.target().contains("::")
         }
