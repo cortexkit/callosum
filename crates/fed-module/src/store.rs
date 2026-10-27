@@ -1784,6 +1784,7 @@ use pairing_cli::*;
 mod rdv_cli;
 pub use rdv_cli::rdv_cli_delete_pairing_window;
 pub use rdv_cli::rdv_cli_join_notices;
+pub use rdv_cli::rdv_cli_pairing_candidates;
 pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
 pub use rdv_cli::rdv_cli_registry_pairing_devices;
 pub use rdv_cli::rdv_cli_registry_removal_card;
@@ -1791,6 +1792,7 @@ pub use rdv_cli::rdv_cli_request_join_acks;
 pub use rdv_cli::rdv_cli_roster_list;
 pub use rdv_cli::rdv_cli_upsert_pairing_window;
 use rdv_cli::*;
+pub use rdv_cli::{PairingCandidate, PairingCandidateState, PairingCandidates, COMPUTER_PLATFORMS};
 
 mod rendezvous;
 use rendezvous::*;

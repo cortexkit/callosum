@@ -179,7 +179,9 @@ pub(crate) fn credential_reads_for_test() -> usize {
     CREDENTIAL_READS.with(std::cell::Cell::get)
 }
 
-fn bound(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+/// Whether this computer holds a signed account device list: a verified
+/// registry snapshot bound to the account of the selected credential.
+pub(super) fn bound(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT binding FROM qr_account_snapshot WHERE id = 1",

@@ -36,10 +36,11 @@ use fed_module::runtime::{
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
-    cli, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
-    IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION, PAIRING_QR_CONFIRM_OPERATION,
-    PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION,
-    PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
+    cli, computer_pairing, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
+    IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
+    PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION,
+    PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
+    UNPAIR_OPERATION,
 };
 mod push_submit;
 mod push_targets;
@@ -403,6 +404,16 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Confirms a pending QR pairing after operator approval and word verification; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
+                ManagementOperation {
+                    name: PAIRING_CANDIDATES_READ_OPERATION.to_string(),
+                    description: Some("Lists the account's other computers and whether each is available, paired or unavailable here; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: UNPAIR_OPERATION.to_string(),
+                    description: Some("Removes a paired device from the profile and retires its roster row; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
             ],
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
@@ -552,6 +563,7 @@ async fn run_module() -> Result<Stop, String> {
         peer_keys: std::sync::Mutex::new(None),
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
+        local_pairing: std::sync::OnceLock::new(),
         module_handle: std::sync::OnceLock::new(),
         health: Arc::clone(&health),
     });
@@ -593,6 +605,15 @@ async fn run_module() -> Result<Stop, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&keypair));
     let profile_raw = migrate_profile_legacy_verified(&store, &profile_raw, &profile_path)?;
+    if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+        let _ = handler_state
+            .local_pairing
+            .set(computer_pairing::LocalPairing::new(
+                PathBuf::from(&profile_path),
+                PathBuf::from(path),
+                keypair.public(),
+            ));
+    }
     let roster_store = Arc::clone(&store);
     let is_computer: Arc<dyn Fn(fed_core::identity::PublicKey) -> bool + Send + Sync> =
         Arc::new(move |key| {
@@ -756,13 +777,20 @@ async fn run_module() -> Result<Stop, String> {
                 let _ = handler_state.listen_addr.set(listen_addr);
                 if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend
                 {
-                    let _ = handler_state
-                        .pairing_qr
-                        .set(fed_module::pairing_qr::PairingQr::new(
+                    let _ = handler_state.pairing_qr.set(
+                        fed_module::pairing_qr::PairingQr::with_profile_lock(
                             PathBuf::from(&profile_path),
                             PathBuf::from(path),
                             listen_addr,
-                        ));
+                            // QR confirmations and unpair both edit the
+                            // profile, so they take the same lock.
+                            handler_state
+                                .local_pairing
+                                .get()
+                                .map(|pairing| pairing.profile_writes())
+                                .unwrap_or_default(),
+                        ),
+                    );
                 }
                 tracing::info!(target: "callosum", "fed listener on {listen_addr}");
             }
@@ -1036,6 +1064,9 @@ struct FedModuleHandlerState {
     peer_keys: std::sync::Mutex<Option<Arc<RendezvousRuntime>>>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
+    /// Computer pairing candidates and unpair, set once the profile and
+    /// store paths are known.
+    local_pairing: std::sync::OnceLock<Arc<computer_pairing::LocalPairing>>,
     module_handle: std::sync::OnceLock<subc_client_rs::ModuleHandle>,
     health: Arc<HealthState>,
 }
@@ -1216,6 +1247,22 @@ impl ModuleHandler for FedModuleHandler {
                             .await
                     }
                 }
+            }
+            PAIRING_CANDIDATES_READ_OPERATION | UNPAIR_OPERATION => {
+                let route = ctx.route_handle();
+                let caller = self
+                    .state
+                    .push_callers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&(route.channel, route.epoch))
+                    .cloned();
+                computer_pairing::handle_value(
+                    self.state.local_pairing.get(),
+                    caller.as_ref(),
+                    &request.value,
+                )
+                .await
             }
             PUSH_SUBMIT_OPERATION
             | PUSH_TARGETS_READ_OPERATION
@@ -2400,6 +2447,23 @@ mod tests {
     }
 
     #[test]
+    fn computer_pairing_manifest_declares_candidates_query_and_unpair_mutation() {
+        let manifest = local_manifest("callosum");
+        let wire = serde_json::to_value(&manifest).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        for (name, kind) in [
+            (PAIRING_CANDIDATES_READ_OPERATION, "query"),
+            (UNPAIR_OPERATION, "mutate"),
+        ] {
+            assert_eq!(
+                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
+                kind
+            );
+            assert!(!manifest.is_watch_operation(name), "{name} is unary");
+        }
+    }
+
+    #[test]
     fn push_targets_manifest_is_query() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         let operations = wire["provides"][0]["operations"].as_array().unwrap();
@@ -2662,6 +2726,7 @@ mod tests {
                 peer_keys: std::sync::Mutex::new(None),
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
+                local_pairing: std::sync::OnceLock::new(),
                 module_handle: std::sync::OnceLock::new(),
                 health: Arc::new(HealthState::default()),
             }),

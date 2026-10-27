@@ -1467,6 +1467,38 @@ CALLOSUM_OPERATOR_TEST_DAEMON="$(realpath ../subconscious/target/debug/ck-subc-u
 If `CARGO_TARGET_DIR` is set, use the actual daemon artifact path instead. Run
 without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 
+## Local computer pairing: `callosum.pairing_candidates_read`, `callosum.unpair`
+
+Both operations require the daemon-stamped `Principal::Direct`; module,
+unverified and absent principals receive `fed_not_authorized`. Both are never
+federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
+bytes are pinned in `test-vectors/computer-pairing-ops-v1/`.
+
+`callosum.pairing_candidates_read` (query) takes `{}` and replies
+`{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}]}`.
+The rows are the account registry names the `ck callosum pair` picker lists,
+limited to computer platforms (`macos`, `windows`, `linux`), without this
+computer's own key, ordered by name. `name` passes through
+`fed_core::pairing::display_safe`. `state` is `available` (no roster row, or a
+pending one), `paired` (effectively verified on the roster) or `unavailable`
+(tombstoned, or revoked, dissolved or suspended on the roster). `registry` is
+`waiting`, with no devices, until this computer holds a signed account device
+list for its selected credential. Other params receive `fed_bad_request`; a
+store failure receives `fed_target_unavailable`.
+
+`callosum.unpair` (mutate) takes `{"fingerprint": <32 lowercase hex>}` and
+replies `{}`. It removes that peer's entry from the live profile, written
+atomically through the CLI's profile writer so live reload drops it, and then
+retires its roster row with the same journal-first retirement as
+`ck callosum roster retire`, pinned to the row's current version. The profile
+edit comes first because retirement refuses a key the profile still names. A
+fingerprint that is malformed or names a peer in neither the profile nor the
+roster receives `fed_bad_request`. A storage failure receives
+`fed_target_unavailable`; its message says whether the profile entry was
+already removed, and calling unpair again finishes the retirement. Retiring the
+row also drops the peer's registry name until the next registry sync, so the
+computer can be missing from `pairing_candidates_read` until then.
+
 ## Local target discovery: `callosum.push_targets_read`
 
 Before each send, prefrontal-core requests
@@ -1513,6 +1545,8 @@ peer exposure list names it.
 | `callosum.pairing_qr_open` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (SUBC terminal app) | Never federated |
+| `callosum.pairing_candidates_read` | Direct caller (SUBC terminal app, desktop app) | Never federated |
+| `callosum.unpair` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |
