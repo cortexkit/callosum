@@ -12,8 +12,8 @@ async fn configured_and_discovered_routes_use_the_store_directory() {
         &session.shared, peer.public_key, &snapshot_registry_row(peer.public_key),
     );
     for candidate in [peer, &synthetic] {
-        let calls = peer_bind_identity(candidate, session.link.admission.clone(), directory)();
-        let watches = watch_bind_identity(candidate, session.link.admission.clone(), directory)();
+        let calls = peer_bind_identity(candidate, session.link.admission.clone(), directory, Arc::clone(&session.release_build))();
+        let watches = watch_bind_identity(candidate, session.link.admission.clone(), directory, Arc::clone(&session.release_build))();
         assert_eq!(calls.project_root, directory, "peer routes must use the store directory");
         assert_eq!(watches.project_root, directory);
         assert_eq!(calls.session, candidate.bind_identity.session);

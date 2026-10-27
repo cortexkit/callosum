@@ -206,19 +206,28 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
     assert_eq!(harness.peer_public, harness.phone_keypair.public());
     assert_ne!(harness.peer_public, impostor);
     let (context, session, _events, dispatch) = context(&mut harness);
-    let identity = peer_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir());
     for (class, label) in [(Some(DeviceClass::Computer), "computer"), (Some(DeviceClass::Phone), "phone"), (Some(DeviceClass::Sim), "sim"), (None, "unknown")] {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);
         let expected = format!("fed-{label}:{}", harness.peer_public.fingerprint());
-        assert_eq!(identity().harness, expected);
-        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir())().harness, expected);
+        let share = share_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir())();
+        assert_eq!(share.harness, expected);
+        assert_eq!(share.build_class, None, "a share bind never stamps a release claim");
+        assert_eq!(
+            share.session,
+            format!("{}{}", session.peer.bind_identity.session, crate::subscription::SHARE_ROUTE_SESSION_SUFFIX),
+            "a share call runs on its own route, apart from the app session's"
+        );
+        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir(), Arc::new(AtomicBool::new(false)))().harness, expected);
         let mut phone = Phone::open_with_claims(&context, &harness.phone_keypair, false, Some("share"), &claims).await;
         phone.ready().await;
         let frame = phone.call(&share_id(dispatch.dispatched_calls() as u64 + 1), "messages.send").await;
         assert!(matches!(frame.header, FedHeader::ShareResult { kind: ShareResultKind::Response, .. }), "{frame:?}");
-        assert_eq!(dispatch.dispatched_identities().last().unwrap().harness, expected);
+        let bound = dispatch.dispatched_identities().last().unwrap().clone();
+        assert_eq!(bound.harness, expected);
+        assert_eq!(bound.build_class, None, "a share bind never stamps a release claim");
+        assert_eq!(bound.session, share.session);
         phone.send(&fed_core::session::bye_header(BYE_SHARE_DONE, "done"), &[]).await;
     }
     drop(session);

@@ -143,6 +143,11 @@ pub(crate) const WATCH_ROUTE_HEADROOM: u64 = 4;
 /// peer's `fed-<class>:<fingerprint>` stamp, so the module applies the same
 /// device-class rules to both.
 pub(crate) const WATCH_ROUTE_SESSION_SUFFIX: &str = "#fed-watch";
+/// Appended to the peer's configured bind-identity session to name its share
+/// route, for the same reason as the watch suffix: the SDK keys a route on
+/// its bind identity, so share calls get their own route and never share —
+/// or close, through the build-class rebind — the app session's cached one.
+pub(crate) const SHARE_ROUTE_SESSION_SUFFIX: &str = "#fed-share";
 
 /// Requests a module accepts in flight on one route, by its declared
 /// management concurrency: serial 1, module_managed 32, stateless_parallel
@@ -520,6 +525,18 @@ impl PeerWatchRoutes {
             identity,
             opened: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// The binds one module's watch route opened with, oldest first, so a
+    /// test can check that a rebind retains every bind until the idle close.
+    #[cfg(test)]
+    pub(crate) fn opened_identities(&self, module: &str) -> Vec<BindIdentity> {
+        self.opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(module)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 

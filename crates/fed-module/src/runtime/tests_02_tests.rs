@@ -1687,6 +1687,7 @@
                 (session.generation, session.fence.clone())
             };
             link.session.install(self.handle.clone());
+            let release_build = Arc::new(AtomicBool::new(false));
             let session = PeerSession {
                 shared: Arc::clone(&runtime.shared),
                 peer: Arc::clone(&runtime.peer),
@@ -1713,9 +1714,10 @@
                     &self.handle,
                     &self.admission,
                     generation,
+                    &release_build,
                 ),
                 handshake_hash: [0; 32],
-                release_build: Arc::new(AtomicBool::new(false)),
+                release_build,
                 session_assertion_handled: AtomicBool::new(false),
                 status_reconcile_logged: AtomicBool::new(false),
                 before_attest_counter_cas: StdMutex::new(None),
