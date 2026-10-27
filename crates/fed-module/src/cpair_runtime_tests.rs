@@ -517,6 +517,42 @@ async fn state_machine_acceptor_refuses_reflected_nonce() {
     assert_eq!(b.roster(a.key()), None, "no roster write");
 }
 
+/// Step 4 of the exchange: a reveal that doesn't open the commitment ends
+/// the attempt with `fed_pairing_failed` before any code is shown.
+#[tokio::test]
+async fn a_reveal_that_does_not_match_the_commitment_is_refused() {
+    let (a, b) = pair().await;
+    let window_b = b.open(a.key());
+    let mut dialer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let h = dialer.noise.handshake_hash();
+    let mid_a = [0xaa; 16];
+    dialer
+        .send(CpairFrame::Commit {
+            commit: commitment(&h, &[0x01; 32], &mid_a),
+        })
+        .await;
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Nonce { .. })
+    ));
+    // A man in the middle that learned the acceptor's nonce reveals a nonce
+    // other than the one it committed to.
+    dialer
+        .send(CpairFrame::Reveal {
+            nonce: [0x02; 32],
+            machine_id: mid_a,
+        })
+        .await;
+    assert_eq!(dialer.recv().await, Some(CpairFrame::Bye(ByeCode::Failed)));
+    assert_eq!(
+        b.wait_status(window_b.id, WatchState::is_terminal).await,
+        failed("commit_mismatch")
+    );
+    assert_eq!(b.roster(a.key()), None);
+}
+
 /// `dialer_refuses_reflected_nonce`: a `pair_nonce` equal to the dialer's
 /// own nonce is refused before `pair_reveal` and before any code.
 #[tokio::test]
@@ -799,7 +835,8 @@ async fn state_machine_both_dialers_end_with_no_pairing() {
     let (a, b) = pair().await;
     let window_a = a.open(b.key());
     let window_b = b.open(a.key());
-    // The registry lied to B: it froze the dialer role too.
+    // B's higher key makes it the acceptor; force its stored role to dialer,
+    // as a registry that showed it a higher peer key would have.
     rusqlite::Connection::open(&b.store_path)
         .unwrap()
         .execute(
@@ -838,9 +875,10 @@ async fn state_machine_both_acceptors_end_with_no_pairing() {
     // A real dial loop would start for a dialer window; let it.
     a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
     b.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
-    // The registry lied to A: it sees a lower key and accepts. Open B first
-    // (an acceptor); flip A's role before its window registers by opening
-    // it in the store and registering the acceptor row.
+    // A's lower key makes its window a dialer; force the stored role to
+    // acceptor, as a registry that showed it a lower peer key would have.
+    // Open B (an acceptor) first, then A's window straight in the store,
+    // override its role, and register it with the hub.
     let window_b = b.open(a.key());
     let row = a
         .store
@@ -1084,11 +1122,21 @@ async fn grant_is_refused_when_the_pinned_coordinates_change() {
 async fn store_grant_compares_lineage_and_liveness() {
     for change in ["supersession", "tombstone"] {
         let (a, b) = pair().await;
+        // B was enrolled once already, so the window pins a lineage.
+        rusqlite::Connection::open(&a.store_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO rdv_supersession VALUES (?1, '1', 'enrollment-1', '1')",
+                [b.key().to_hex()],
+            )
+            .unwrap();
         let window = a
             .store
             .cpair_open(a.key(), b.key(), now_ms())
             .unwrap()
             .unwrap();
+        assert_eq!(window.pinned_enrollment_id.as_deref(), Some("enrollment-1"));
+        assert_eq!(window.pinned_supersession_generation.as_deref(), Some("1"));
         assert!(a
             .store
             .cpair_take_ownership(window.id, window.generation, "a1", None, now_ms())
@@ -1099,9 +1147,12 @@ async fn store_grant_compares_lineage_and_liveness() {
             .unwrap());
         let conn = rusqlite::Connection::open(&a.store_path).unwrap();
         match change {
+            // Superseded again under the same enrollment id: only the pinned
+            // supersession generation tells.
             "supersession" => conn
                 .execute(
-                    "INSERT INTO rdv_supersession VALUES (?1, '2', 'enrollment-2', '9')",
+                    "UPDATE rdv_supersession SET superseded_through_generation = '2'
+                     WHERE peer_pubkey_hex = ?1",
                     [b.key().to_hex()],
                 )
                 .unwrap(),
@@ -1303,6 +1354,24 @@ async fn unnamed_keys_get_zero_bytes_with_and_without_a_window() {
         Some(Vec::new())
     );
     assert_eq!(b.window(window_b.id).state, CpairState::Open);
+}
+
+/// A live device of the same account that the window doesn't name gets
+/// zero bytes too, and the window stays open for the computer it names.
+#[tokio::test]
+async fn another_account_computer_gets_zero_bytes() {
+    let (a, b) = ordered_keys();
+    let c = DeviceKeypair::generate().unwrap();
+    let (key_a, key_c) = (a.public(), c.public());
+    let b = Computer::new(b, &[(key_a, "Computer A"), (key_c, "Computer C")], 0xbb).await;
+    let window_b = b.open(key_a);
+    let mut stream = TcpStream::connect(b.addr).await.unwrap();
+    send_record(&mut stream, &recorded_message_1(&c, b.key()).await).await;
+    assert_eq!(read_to_close(&mut stream, WAIT).await, Some(Vec::new()));
+    let row = b.window(window_b.id);
+    assert_eq!(row.state, CpairState::Open);
+    assert_eq!(row.target, key_a);
+    drop(a);
 }
 
 /// Opening a window ends the older one and its live session, and a window

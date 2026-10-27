@@ -1497,8 +1497,9 @@ async fn dial_relay(
 }
 
 /// Whether an operator-confirmation refusal is the daemon saying this
-/// platform has no prompt, which (by the maintainer's 2026-10-27 ruling) leaves the
-/// direct caller's own typed answer as the operator act.
+/// platform has no operator prompt. Then the direct caller's own typed answer
+/// counts as the operator act, and the watch reports the pairing as
+/// `confirmed_with: "typed"` so the product can say so.
 ///
 /// Only `PresenceUnsupportedPlatform` counts: the SDK returns it only when
 /// the daemon answers `operator_presence_unavailable` with
