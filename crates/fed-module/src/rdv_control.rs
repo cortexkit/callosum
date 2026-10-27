@@ -4790,8 +4790,113 @@ fn unanswered_request_retry_delay(unanswered: u32) -> Duration {
 
 // Other modules' tests share this module's mark-based log reader and its one
 // process-wide sink. A second global subscriber would fight over the sink.
+// The `fault-hooks` gate (not bare `test`) is what lets the `ck-callosum`
+// binary's own unit tests reach the same sink: the binary links the library
+// without `cfg(test)`, and the self dev-dependency turns the feature on for
+// every test build without touching production builds.
 #[cfg(test)]
-pub(crate) use tests::{install_test_logger, test_records_since};
+pub(crate) use test_log::{install_test_logger, test_records_since};
+
+/// Process-wide `tracing` sink for unit tests, shared by every test module
+/// (and by the `ck-callosum` binary's tests) in this crate's test builds.
+///
+/// A test installs the sink once and reads only what was recorded after its
+/// own mark. Reads never remove lines: every test in the binary shares this
+/// sink and tests run in parallel, so a reading test that cleared the log
+/// would take lines another test had emitted but not yet read. Other tests'
+/// lines can still appear after a mark, so assertions match on content unique
+/// to the test (a peer fingerprint, a name).
+///
+/// DEBUG is captured only from our own component targets (no `::` in the
+/// target): dependency chatter through the `tracing` facade stays out, while
+/// the DEBUG lines under test are all emitted with explicit short targets.
+#[cfg(any(test, feature = "fault-hooks"))]
+pub mod test_log {
+    /// One captured `tracing` event: its target, severity and rendered message.
+    #[derive(Clone, Debug)]
+    pub struct TestLogRecord {
+        pub target: String,
+        pub level: tracing::Level,
+        pub message: String,
+    }
+
+    /// A process-wide sink that records every event the filter keeps, so tests
+    /// can assert on what the control path SAYS. It is installed as the GLOBAL
+    /// subscriber because the lines under test may be emitted from spawned
+    /// tasks on other threads, which a thread-scoped subscriber would miss.
+    static TEST_LOG: std::sync::Mutex<Vec<TestLogRecord>> = std::sync::Mutex::new(Vec::new());
+
+    struct TestLogLayer;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TestLogLayer {
+        fn enabled(
+            &self,
+            metadata: &tracing::Metadata<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) -> bool {
+            if metadata.is_span() || *metadata.level() <= tracing::Level::INFO {
+                return true;
+            }
+            // Our components log with explicit short targets (`runtime`,
+            // `callosum.local`, ...); dependency crates carry their module path
+            // (`hyper::...`), which always contains `::`.
+            *metadata.level() == tracing::Level::DEBUG && !metadata.target().contains("::")
+        }
+
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = MessageVisitor(String::new());
+            event.record(&mut message);
+            TEST_LOG.lock().unwrap().push(TestLogRecord {
+                target: event.metadata().target().to_owned(),
+                level: *event.metadata().level(),
+                message: message.0,
+            });
+        }
+    }
+
+    /// Collects the `message` field, which is where `tracing`'s macros put
+    /// the formatted text.
+    struct MessageVisitor(String);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    /// Installs the sink once and returns the current end of the shared log.
+    /// A test reads only what was recorded after its own mark.
+    pub fn install_test_logger() -> usize {
+        use tracing_subscriber::layer::SubscriberExt;
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        // Only the first caller installs; every later caller shares the same
+        // static sink, so parallel tests all capture into TEST_LOG.
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::Registry::default().with(TestLogLayer);
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in the unit-test binary");
+        });
+        TEST_LOG.lock().unwrap().len()
+    }
+
+    pub fn test_records_since(mark: usize) -> Vec<TestLogRecord> {
+        TEST_LOG.lock().unwrap()[mark..].to_vec()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_log_since(mark: usize) -> Vec<String> {
+        test_records_since(mark)
+            .into_iter()
+            .map(|record| record.message)
+            .collect()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -9977,90 +10082,7 @@ mod tests {
         assert!(receive.await.unwrap().is_ok());
     }
 
-    /// One captured `tracing` event: its target, severity and rendered message.
-    #[derive(Clone)]
-    pub(crate) struct TestLogRecord {
-        pub(crate) target: String,
-        pub(crate) level: tracing::Level,
-        pub(crate) message: String,
-    }
-
-    /// A process-wide sink that records every INFO-or-louder event so tests
-    /// can assert on what the control path SAYS. It is installed as the GLOBAL
-    /// subscriber because the lines under test may be emitted from spawned
-    /// tasks on other threads, which a thread-scoped subscriber would miss.
-    static TEST_LOG: std::sync::Mutex<Vec<TestLogRecord>> = std::sync::Mutex::new(Vec::new());
-
-    struct TestLogLayer;
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TestLogLayer {
-        fn enabled(
-            &self,
-            metadata: &tracing::Metadata<'_>,
-            _context: tracing_subscriber::layer::Context<'_, S>,
-        ) -> bool {
-            metadata.is_span() || *metadata.level() <= tracing::Level::INFO
-        }
-
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _context: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let mut message = MessageVisitor(String::new());
-            event.record(&mut message);
-            TEST_LOG.lock().unwrap().push(TestLogRecord {
-                target: event.metadata().target().to_owned(),
-                level: *event.metadata().level(),
-                message: message.0,
-            });
-        }
-    }
-
-    /// Collects the `message` field, which is where `tracing`'s macros put
-    /// the formatted text.
-    struct MessageVisitor(String);
-
-    impl tracing::field::Visit for MessageVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-    }
-
-    /// Installs the sink once and returns the current end of the shared log.
-    /// A test reads only what was recorded after its own mark.
-    ///
-    /// Reads never remove lines. Every test in the binary shares this sink and
-    /// tests run in parallel, so a reading test that cleared the log would
-    /// take lines another test had emitted but not yet read; that is how
-    /// `relay_grant_routed_to_waiter_logs_peer_and_seq` saw an empty log under
-    /// load. Other tests' lines can still appear after a mark, so assertions
-    /// match on content unique to the test (a peer fingerprint, a name).
-    pub(crate) fn install_test_logger() -> usize {
-        use tracing_subscriber::layer::SubscriberExt;
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        // Only the first caller installs; every later caller shares the same
-        // static sink, so parallel tests all capture into TEST_LOG.
-        INSTALL.call_once(|| {
-            let subscriber = tracing_subscriber::Registry::default().with(TestLogLayer);
-            tracing::subscriber::set_global_default(subscriber)
-                .expect("no other global subscriber in the unit-test binary");
-        });
-        TEST_LOG.lock().unwrap().len()
-    }
-
-    pub(crate) fn test_records_since(mark: usize) -> Vec<TestLogRecord> {
-        TEST_LOG.lock().unwrap()[mark..].to_vec()
-    }
-
-    fn test_log_since(mark: usize) -> Vec<String> {
-        test_records_since(mark)
-            .into_iter()
-            .map(|record| record.message)
-            .collect()
-    }
+    use super::test_log::{install_test_logger, test_log_since, test_records_since};
 
     #[test]
     fn signed_payload_refusal_classification_is_structural() {

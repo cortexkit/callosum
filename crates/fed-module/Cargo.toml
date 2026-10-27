@@ -26,10 +26,11 @@ path = "src/main.rs"
 [features]
 default = []
 # Compiles in the store's fault points and the CLI's environment-variable
-# fault seams (`CK_CALLOSUM_TEST_*`). Release and plain debug builds leave it
-# off, so a deployed binary has no way to inject a fault; every test build
-# turns it on through the self dev-dependency below.
-fault-hooks = []
+# fault seams (`CK_CALLOSUM_TEST_*`), plus the shared test-log sink the
+# `ck-callosum` binary's unit tests read through. Release and plain debug
+# builds leave it off, so a deployed binary has no way to inject a fault;
+# every test build turns it on through the self dev-dependency below.
+fault-hooks = ["dep:tracing-subscriber"]
 
 [dependencies]
 fed-core = { path = "../fed-core" }
@@ -60,6 +61,10 @@ ed25519-dalek = { workspace = true }
 # target; `tracing-log` bridges dependencies that still use the `log` facade.
 tracing = "0.1"
 tracing-log = "0.2"
+# Only the `fault-hooks` test seams use it (the shared test-log sink); it
+# stays out of production builds, and unit-test builds already see it through
+# the dev-dependency below.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
 rusqlite = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 default-net = "0.22"
@@ -105,4 +110,10 @@ cortexkit-test-support = "0.1.1"
 # features; a test target's requirements are declared here, not inherited.
 tokio = { workspace = true, features = ["process", "test-util"] }
 # Test log captures are `tracing` layers installed as the global subscriber.
+# Unit tests reach the same crate through the optional dependency above (the
+# feature turns it on); integration tests through this dev-dependency.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# The `ck-callosum` binary's unit tests drive the real management handler
+# through the SDK's in-process harness. The feature is enabled here, on a
+# dev-dependency only, so production builds never compile the harness in.
+subc-client-rs = { workspace = true, features = ["test-support"] }

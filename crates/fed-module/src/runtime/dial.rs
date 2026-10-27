@@ -2141,6 +2141,7 @@ impl ConnectionManager {
             handshake_hash,
             release_build,
             session_assertion_handled: AtomicBool::new(false),
+            status_reconcile_logged: AtomicBool::new(false),
             #[cfg(test)]
             before_attest_counter_cas: StdMutex::new(None),
             #[cfg(test)]

@@ -1693,6 +1693,10 @@ struct PeerSession {
     /// Whether this session already handled (and logged) an assertion, so
     /// the close-time "not verified" line is not logged a second time.
     session_assertion_handled: AtomicBool,
+    /// Whether this session already logged its first status query (single or
+    /// list). Set once per session, so a reconciling phone leaves exactly one
+    /// INFO line even across reconnects of the query stream.
+    status_reconcile_logged: AtomicBool,
     #[cfg(test)]
     before_attest_counter_cas: StdMutex<Option<OneShotTestHook>>,
     #[cfg(test)]

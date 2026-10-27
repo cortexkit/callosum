@@ -8,6 +8,25 @@ use fed_core::{
 
 use crate::store::{CappedLedgerAnswer, CappedLedgerBody};
 
+/// One DEBUG line per effect the serving side answers, so an unsettled call's
+/// reconciliation is visible without dumping the ledger. The line carries only
+/// the peer's short fingerprint, the effect id and the answer word: never the
+/// outcome body.
+pub(crate) fn log_effect_status_answer(
+    peer_fp: &str,
+    effect: &EffectRef,
+    status: EffectStatusKind,
+) {
+    // Fingerprints are 32 hex chars, but a short test fixture must not panic
+    // serving-side logging.
+    let fp8 = peer_fp.get(..8).unwrap_or(peer_fp);
+    tracing::debug!(target: "runtime",
+        "effect_status answer for {fp8} {}/{}: {}",
+        effect.incarnation,
+        effect.seq,
+        status.as_str());
+}
+
 /// Pack answers in request order without reading more than one frame's worth of
 /// outcome bodies. The caller supplies the ledger lookup so the same budget is
 /// enforced by the store's capped SQL projection and by in-memory fixtures.
@@ -18,9 +37,11 @@ pub fn pack_effect_status_list(
     ledger_epoch: &str,
     effects: &[EffectRef],
     negotiated_cap: u64,
+    peer_fp: &str,
     mut lookup: impl FnMut(&EffectRef, u64) -> Result<CappedLedgerAnswer, StoreError>,
 ) -> Result<OutboundFrame, StoreError> {
     let mut entries = Vec::with_capacity(effects.len());
+    let mut answered = Vec::with_capacity(effects.len());
     let mut remaining = negotiated_cap;
     for effect in effects {
         let (item, bytes) = match lookup(effect, remaining)? {
@@ -101,7 +122,15 @@ pub fn pack_effect_status_list(
                 Vec::new(),
             ),
         };
+        let status = item.status;
         entries.push((item, bytes));
+        answered.push((effect, status));
+    }
+    // Log only after every effect packed: a lookup error aborts the whole
+    // reply into one busy result, and per-effect lines for answers that were
+    // never sent would rewrite that history.
+    for (effect, status) in answered {
+        log_effect_status_answer(peer_fp, effect, status);
     }
     Ok(effect_status_list_result_frame(
         query_id,

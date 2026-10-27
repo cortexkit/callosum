@@ -1910,6 +1910,7 @@ impl PeerSession {
     }
 
     pub(super) async fn on_effect_status_list(&self, query_id: u64, effects: Vec<EffectRef>) {
+        self.log_status_reconcile_once(effects.len());
         let epoch = self.shared.store.ledger_epoch().to_string();
         let admission = self.effect_status_limiter.lock().await.admit(effects.len());
         match admission {
@@ -1934,6 +1935,7 @@ impl PeerSession {
                             &lookup_epoch,
                             &effects,
                             cap,
+                            &peer_fp,
                             |effect, remaining| {
                                 store.ledger_lookup_capped(&peer_fp, effect, remaining)
                             },
@@ -1961,6 +1963,16 @@ impl PeerSession {
                 });
             }
             EffectStatusAdmission::Busy => {
+                // The whole reply is busy, so every effect in the query is
+                // answered busy.
+                let peer_fp = self.peer().public_key.fingerprint();
+                for effect in &effects {
+                    crate::effect_status_list::log_effect_status_answer(
+                        &peer_fp,
+                        effect,
+                        EffectStatusKind::Busy,
+                    );
+                }
                 let frame = fed_core::session::effect_status_list_result_frame(
                     query_id,
                     &epoch,
@@ -1977,6 +1989,7 @@ impl PeerSession {
     }
 
     pub(super) async fn on_effect_status(&self, effect: EffectRef) {
+        self.log_status_reconcile_once(1);
         match self.effect_status_limiter.lock().await.admit(1) {
             EffectStatusAdmission::Admit => {
                 let store = Arc::clone(&self.shared.store);
@@ -2014,6 +2027,11 @@ impl PeerSession {
                                 fallback_effect.seq,
                                 fallback_peer_fp
                             );
+                            crate::effect_status_list::log_effect_status_answer(
+                                &fallback_peer_fp,
+                                &fallback_effect,
+                                EffectStatusKind::Busy,
+                            );
                             busy_effect_status(&fallback_effect, &fallback_ledger_epoch)
                         }
                     };
@@ -2027,6 +2045,11 @@ impl PeerSession {
                 });
             }
             EffectStatusAdmission::Busy => {
+                crate::effect_status_list::log_effect_status_answer(
+                    &self.peer().public_key.fingerprint(),
+                    &effect,
+                    EffectStatusKind::Busy,
+                );
                 let (header, body) = busy_effect_status(&effect, self.shared.store.ledger_epoch());
                 let _ = self
                     .handle
@@ -2065,33 +2088,38 @@ pub(super) fn effect_status_answer_for_session(
     peer_max_body: u64,
     v2: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    match store.ledger_lookup_capped(peer_fp, effect, peer_max_body) {
-        Ok(CappedLedgerAnswer::Recorded { kind, body }) => {
-            let Some(kind) = terminal_kind_from_store(&kind) else {
+    // The answer word is computed with the frame so the DEBUG line below can
+    // never name a different answer than the one sent.
+    let (header, body, status) = match store.ledger_lookup_capped(peer_fp, effect, peer_max_body) {
+        Ok(CappedLedgerAnswer::Recorded { kind, body }) => match terminal_kind_from_store(&kind) {
+            Some(kind) => {
+                let (body_omitted, body) = match body {
+                    CappedLedgerBody::Present(body) => (false, body),
+                    CappedLedgerBody::Omitted { .. } => (true, Vec::new()),
+                };
+                let header = effect_status_result_header(
+                    &effect.incarnation,
+                    effect.seq,
+                    store.ledger_epoch(),
+                    EffectStatusKind::Recorded,
+                    Some(kind),
+                    body_omitted,
+                    true,
+                );
+                (header, body, EffectStatusKind::Recorded)
+            }
+            None => {
                 tracing::error!(target: "runtime",
                     "ledger row for {}:{} has invalid recorded kind '{kind}'",
                     effect.incarnation,
                     effect.seq
                 );
-                return busy_effect_status(effect, store.ledger_epoch());
-            };
-            let (body_omitted, body) = match body {
-                CappedLedgerBody::Present(body) => (false, body),
-                CappedLedgerBody::Omitted { .. } => (true, Vec::new()),
-            };
+                let (header, body) = busy_effect_status(effect, store.ledger_epoch());
+                (header, body, EffectStatusKind::Busy)
+            }
+        },
+        Ok(CappedLedgerAnswer::NotFound { ledger_complete }) => {
             let header = effect_status_result_header(
-                &effect.incarnation,
-                effect.seq,
-                store.ledger_epoch(),
-                EffectStatusKind::Recorded,
-                Some(kind),
-                body_omitted,
-                true,
-            );
-            (header, body)
-        }
-        Ok(CappedLedgerAnswer::NotFound { ledger_complete }) => (
-            effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
                 store.ledger_epoch(),
@@ -2099,11 +2127,11 @@ pub(super) fn effect_status_answer_for_session(
                 None,
                 false,
                 ledger_complete,
-            ),
-            Vec::new(),
-        ),
-        Ok(CappedLedgerAnswer::Confirmed) if v2 => (
-            effect_status_result_header(
+            );
+            (header, Vec::new(), EffectStatusKind::NotFound)
+        }
+        Ok(CappedLedgerAnswer::Confirmed) if v2 => {
+            let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
                 store.ledger_epoch(),
@@ -2111,11 +2139,11 @@ pub(super) fn effect_status_answer_for_session(
                 None,
                 false,
                 true,
-            ),
-            Vec::new(),
-        ),
-        Ok(CappedLedgerAnswer::Confirmed) | Ok(CappedLedgerAnswer::Expired) => (
-            effect_status_result_header(
+            );
+            (header, Vec::new(), EffectStatusKind::Confirmed)
+        }
+        Ok(CappedLedgerAnswer::Confirmed) | Ok(CappedLedgerAnswer::Expired) => {
+            let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
                 store.ledger_epoch(),
@@ -2123,18 +2151,21 @@ pub(super) fn effect_status_answer_for_session(
                 None,
                 false,
                 true,
-            ),
-            Vec::new(),
-        ),
+            );
+            (header, Vec::new(), EffectStatusKind::Expired)
+        }
         Err(e) => {
             tracing::error!(target: "runtime",
                 "ledger lookup failed for {}:{} from {peer_fp}: {e}",
                 effect.incarnation,
                 effect.seq
             );
-            busy_effect_status(effect, store.ledger_epoch())
+            let (header, body) = busy_effect_status(effect, store.ledger_epoch());
+            (header, body, EffectStatusKind::Busy)
         }
-    }
+    };
+    crate::effect_status_list::log_effect_status_answer(peer_fp, effect, status);
+    (header, body)
 }
 
 /// The `busy` answer to an `effect_status` query this daemon cannot answer
@@ -2236,6 +2267,25 @@ impl PeerSession {
             peer.name,
             &peer.public_key.fingerprint()[..8]
         );
+    }
+
+    /// One INFO line per session, the first time this session sends any status
+    /// query (a single `effect_status` or an effects-v2 list), so a phone
+    /// reconciling unsettled calls is visible without debug logging. Later
+    /// queries on the same session leave only the per-effect DEBUG lines.
+    fn log_status_reconcile_once(&self, count: usize) {
+        if self
+            .status_reconcile_logged
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let peer = self.peer();
+            tracing::info!(target: "runtime",
+                "session with {} ({}): reconciling {count} effect(s)",
+                peer.name,
+                &peer.public_key.fingerprint()[..8]
+            );
+        }
     }
 
     /// Handle the session's first-frame assertion (fed-wire §3.6.1). The
