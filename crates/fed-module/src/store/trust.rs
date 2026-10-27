@@ -1237,30 +1237,28 @@ pub(crate) fn arm_trust_import_fault(
     };
     let mut pending = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(
-        pending.is_none(),
+        !pending
+            .iter()
+            .any(|(directory, _)| directory == store_directory),
         "an import fault is already armed for {}",
         store_directory.display()
     );
-    *pending = Some((store_directory.to_path_buf(), Box::new(fault)));
+    pending.push((store_directory.to_path_buf(), Box::new(fault)));
 }
 
 /// Run the armed fault for `store_directory` at `point`, if there is one.
 #[cfg(test)]
 fn run_trust_import_fault(
-    slot: &Mutex<Option<TrustImportFaultHook>>,
+    slot: &Mutex<Vec<TrustImportFaultHook>>,
     store_directory: &Path,
 ) -> Option<StoreError> {
     let hook = {
         let mut pending = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pending
-            .as_ref()
-            .is_some_and(|(directory, _)| directory == store_directory)
-        {
-            pending.take()
-        } else {
-            None
-        }
-    }?;
+        let index = pending
+            .iter()
+            .position(|(directory, _)| directory == store_directory)?;
+        pending.swap_remove(index)
+    };
     (hook.1)()
 }
 

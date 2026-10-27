@@ -560,7 +560,9 @@ static TRUST_IMPORT_AFTER_EMPTY_CHECK_HOOK: Mutex<Option<TrustImportAfterEmptyCh
     Mutex::new(None);
 
 /// Test points inside a trust import, keyed by the store directory the import
-/// is writing, so a test arms only the directory it owns.
+/// is writing, so a test arms only the directory it owns. Each slot holds one
+/// entry per directory: tests run in parallel, and a single shared entry made
+/// one test's arm collide with another test's still-armed fault.
 ///
 /// A hook returns the fault an import must report, or `None` to import
 /// normally.
@@ -573,13 +575,13 @@ type TrustImportFaultHook = (
 /// Armed by [`arm_trust_import_fault`]: runs once, after the target store has
 /// taken its lease and before the import reads anything from it.
 #[cfg(test)]
-static TRUST_IMPORT_AFTER_LEASE_HOOK: Mutex<Option<TrustImportFaultHook>> = Mutex::new(None);
+static TRUST_IMPORT_AFTER_LEASE_HOOK: Mutex<Vec<TrustImportFaultHook>> = Mutex::new(Vec::new());
 
 /// Armed by [`arm_trust_import_fault`]: runs once, after the import's
 /// transaction has committed and before the post-commit verification reads the
 /// store back.
 #[cfg(test)]
-static TRUST_IMPORT_AFTER_COMMIT_HOOK: Mutex<Option<TrustImportFaultHook>> = Mutex::new(None);
+static TRUST_IMPORT_AFTER_COMMIT_HOOK: Mutex<Vec<TrustImportFaultHook>> = Mutex::new(Vec::new());
 
 /// Where in an import [`arm_trust_import_fault`] arms the fault.
 #[cfg(test)]
