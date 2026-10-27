@@ -75,6 +75,8 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_QR_OPEN_OPERATION,
     crate::PAIRING_QR_WATCH_OPERATION,
     crate::PAIRING_QR_CONFIRM_OPERATION,
+    crate::PAIRING_CANDIDATES_READ_OPERATION,
+    crate::UNPAIR_OPERATION,
     crate::PUSH_SUBMIT_OPERATION,
     PEER_KEYS_READ_OPERATION,
     crate::PAIRED_DEVICES_READ_OPERATION,
@@ -8740,6 +8742,37 @@ mod tests {
                 "{op}"
             );
             assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn federated_computer_pairing_operations_are_refused_even_when_exposed() {
+        for op in [
+            crate::PAIRING_CANDIDATES_READ_OPERATION,
+            crate::UNPAIR_OPERATION,
+        ] {
+            let profile = profile_with_expose(&format!(
+                r#"{{ "module": "callosum", "operation": "{op}" }}"#
+            ));
+            let peer = &profile.peers[0];
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: vec![],
+                binary: false,
+            }));
+            let (store, dir) = temp_store("never-federate-computer-pairing");
+            let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), store, 4);
+            fwd.on_call(
+                peer,
+                management_call_with_boot_snapshot(peer, 1, "callosum", op),
+            )
+            .await;
+            assert_eq!(
+                error_code(&rx.recv().await.unwrap()),
+                "fed_not_exposed",
+                "{op}"
+            );
+            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0, "{op}");
             std::fs::remove_dir_all(&dir).ok();
         }
     }

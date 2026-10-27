@@ -1,0 +1,111 @@
+{
+  "version": "computer-pairing-ops-v1",
+  "cases": [
+    {
+      "id": "candidates_synced",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_candidates_read",
+        "params": {}
+      },
+      "reply": {
+        "devices": [
+          {
+            "fingerprint": "02d449a31fbb267c8f352e9968a79e3e",
+            "name": "Build box",
+            "platform": "linux",
+            "state": "available"
+          },
+          {
+            "fingerprint": "9f72ea0cf49536e3c66c787f705186df",
+            "name": "Office Mac",
+            "platform": "macos",
+            "state": "paired"
+          },
+          {
+            "fingerprint": "deb0e38ced1e41de6f92e70e80c418d2",
+            "name": "Old laptop",
+            "platform": "windows",
+            "state": "unavailable"
+          },
+          {
+            "fingerprint": "bb391415c05e39d77ca17381d3be3f7d",
+            "name": "Retired server",
+            "platform": "linux",
+            "state": "unavailable"
+          },
+          {
+            "fingerprint": "84126d0dd850199be29021aadbaee68c",
+            "name": "Studio PC",
+            "platform": "windows",
+            "state": "available"
+          }
+        ],
+        "registry": "synced"
+      }
+    },
+    {
+      "id": "candidates_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.pairing_candidates_read",
+        "params": {}
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.pairing_candidates_read requires a direct caller"
+      }
+    },
+    {
+      "id": "candidates_waiting",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.pairing_candidates_read",
+        "params": {}
+      },
+      "reply": {
+        "devices": [],
+        "registry": "waiting"
+      }
+    },
+    {
+      "id": "unpair_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.unpair",
+        "params": {
+          "fingerprint": "9f72ea0cf49536e3c66c787f705186df"
+        }
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.unpair requires a direct caller"
+      }
+    },
+    {
+      "id": "unpair_success",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.unpair",
+        "params": {
+          "fingerprint": "9f72ea0cf49536e3c66c787f705186df"
+        }
+      },
+      "reply": {}
+    },
+    {
+      "id": "unpair_unknown_fingerprint",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.unpair",
+        "params": {
+          "fingerprint": "9f72ea0cf49536e3c66c787f705186df"
+        }
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "no device with that fingerprint is in the profile or on the roster"
+      }
+    }
+  ]
+}

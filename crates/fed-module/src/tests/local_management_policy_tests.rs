@@ -63,6 +63,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_qr_open", "direct caller"),
         ("callosum.pairing_qr_watch", "direct caller"),
         ("callosum.pairing_qr_confirm", "direct caller"),
+        ("callosum.pairing_candidates_read", "direct caller"),
+        ("callosum.unpair", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal-core"),
         ("callosum.push_targets_read", "reserved:prefrontal-core"),
         ("callosum.push_submit", "reserved:prefrontal-core"),
@@ -103,6 +105,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 && body.contains("caller.as_ref()");
             let delegates_to_policy = body.contains("pairing_qr::authorize(")
                 || body.contains("devices_read::handle_value(")
+                || body.contains("computer_pairing::handle_value(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("paired_devices_read::handle_value(")
@@ -126,6 +129,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_QR_OPEN_OPERATION" => "callosum.pairing_qr_open",
                 "PAIRING_QR_WATCH_OPERATION" => "callosum.pairing_qr_watch",
                 "PAIRING_QR_CONFIRM_OPERATION" => "callosum.pairing_qr_confirm",
+                "PAIRING_CANDIDATES_READ_OPERATION" => "callosum.pairing_candidates_read",
+                "UNPAIR_OPERATION" => "callosum.unpair",
                 "PUSH_DEVICE_READ_OPERATION" => "callosum.push_device_read",
                 "PUSH_TARGETS_READ_OPERATION" => "callosum.push_targets_read",
                 "PUSH_SUBMIT_OPERATION" => "callosum.push_submit",

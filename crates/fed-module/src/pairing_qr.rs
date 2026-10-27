@@ -104,11 +104,23 @@ fn watch_id(caller: Option<&Principal>, value: &Value) -> Result<i64, HandlerOut
 
 impl PairingQr {
     pub fn new(profile: PathBuf, store: PathBuf, listen_addr: SocketAddr) -> Arc<Self> {
+        Self::with_profile_lock(profile, store, listen_addr, Arc::new(Mutex::new(())))
+    }
+
+    /// [`Self::new`] sharing `profile_lock` with the process's other profile
+    /// writers, so a confirmation and an unpair never overwrite each other's
+    /// profile edit.
+    pub fn with_profile_lock(
+        profile: PathBuf,
+        store: PathBuf,
+        listen_addr: SocketAddr,
+        profile_lock: Arc<Mutex<()>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             profile,
             store,
             listen_addr,
-            confirms: Arc::new(Mutex::new(())),
+            confirms: profile_lock,
         })
     }
 

@@ -17,6 +17,11 @@ pub const PAIRING_QR_OPEN_OPERATION: &str = "callosum.pairing_qr_open";
 pub const PAIRING_QR_WATCH_OPERATION: &str = "callosum.pairing_qr_watch";
 pub const PAIRING_QR_CONFIRM_OPERATION: &str = "callosum.pairing_qr_confirm";
 
+/// Local management query listing the account's computers this one could pair with.
+pub const PAIRING_CANDIDATES_READ_OPERATION: &str = "callosum.pairing_candidates_read";
+/// Local management mutation that removes a peer from the profile and the roster.
+pub const UNPAIR_OPERATION: &str = "callosum.unpair";
+
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
@@ -29,6 +34,7 @@ pub mod admission;
 mod backoff;
 pub mod blocking;
 pub mod cli;
+pub mod computer_pairing;
 pub mod devices_read;
 pub mod effect_status_list;
 pub mod forwarder;

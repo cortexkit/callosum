@@ -27,6 +27,7 @@ use subc_protocol::MachineId;
 mod device_approval;
 pub(crate) mod qr_pair;
 mod registry_pair;
+pub(crate) mod unpair;
 
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};

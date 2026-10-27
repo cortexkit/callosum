@@ -203,6 +203,133 @@ pub fn rdv_cli_registry_pairing_devices(
         .collect()
 }
 
+/// Registry platforms that name a computer running callosum. Only these rows
+/// are offered for computer pairing; phones pair through the QR flow.
+pub const COMPUTER_PLATFORMS: [&str; 3] = ["macos", "windows", "linux"];
+
+/// Where one registry computer stands on this computer's roster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingCandidateState {
+    /// No trust is held for it yet, so it can be paired.
+    Available,
+    /// Its roster row is effectively verified.
+    Paired,
+    /// It is revoked, tombstoned, dissolved or suspended, so it can't be
+    /// paired from here.
+    Unavailable,
+}
+
+impl PairingCandidateState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Paired => "paired",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingCandidate {
+    pub public_key: PublicKey,
+    /// The registry name exactly as stored; callers make it display-safe.
+    pub name: String,
+    pub platform: String,
+    pub state: PairingCandidateState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingCandidates {
+    /// False until this computer holds a signed account device list; the
+    /// device list is then always empty.
+    pub registry_synced: bool,
+    pub devices: Vec<PairingCandidate>,
+}
+
+/// The account registry's computers, other than `own`, each classified
+/// against the roster, all read in one snapshot. The rows are the same
+/// registry names the `ck callosum pair` picker lists. Without a signed
+/// account device list nothing is offered, because the registry rows can't
+/// yet be tied to this account.
+pub fn rdv_cli_pairing_candidates(
+    path: &Path,
+    own: PublicKey,
+) -> Result<PairingCandidates, StoreError> {
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
+    if !table_has_column(&conn, "rdv_registry_platform", "registry_name")? {
+        return Err(StoreError::Backend(
+            "registry names are unavailable; start the daemon once so it migrates and syncs the store".into(),
+        ));
+    }
+    let snapshot = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| StoreError::Backend(format!("begin pairing candidates read: {error}")))?;
+    let read = (|| -> rusqlite::Result<PairingCandidates> {
+        if !pairing::bound(&snapshot)? {
+            return Ok(PairingCandidates {
+                registry_synced: false,
+                devices: Vec::new(),
+            });
+        }
+        let rows = snapshot
+            .prepare(
+                "SELECT peer_pubkey_hex, registry_name, platform FROM rdv_registry_platform
+                 WHERE registry_name IS NOT NULL AND platform IN (?1, ?2, ?3)
+                 ORDER BY registry_name, peer_pubkey_hex",
+            )?
+            .query_map(rusqlite::params_from_iter(COMPUTER_PLATFORMS), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut devices = Vec::with_capacity(rows.len());
+        for (hex, name, platform) in rows {
+            let public_key = PublicKey::from_hex(&hex).map_err(|error| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(format!(
+                    "invalid registry key {hex}: {error}"
+                ))))
+            })?;
+            if public_key == own {
+                continue;
+            }
+            let entry = super::roster::roster_entry_conn(&snapshot, &hex)?;
+            let state = if rdv_is_tombstoned_conn(&snapshot, &hex)? {
+                PairingCandidateState::Unavailable
+            } else {
+                match entry.map(|entry| entry.provenance) {
+                    None | Some(Provenance::Local(LocalTrust::Pending)) => {
+                        PairingCandidateState::Available
+                    }
+                    Some(Provenance::Local(LocalTrust::Verified))
+                    | Some(Provenance::OrgGrant(OrgMembership::Member)) => {
+                        PairingCandidateState::Paired
+                    }
+                    Some(Provenance::Local(LocalTrust::Revoked))
+                    | Some(Provenance::OrgGrant(
+                        OrgMembership::Suspended
+                        | OrgMembership::Dissolved
+                        | OrgMembership::Tombstoned,
+                    )) => PairingCandidateState::Unavailable,
+                }
+            };
+            devices.push(PairingCandidate {
+                public_key,
+                name,
+                platform,
+                state,
+            });
+        }
+        Ok(PairingCandidates {
+            registry_synced: true,
+            devices,
+        })
+    })();
+    read.map_err(|error| StoreError::Backend(format!("read pairing candidates: {error}")))
+}
+
 /// Read a removal comparison card only from the currently selected account's
 /// verified full-key projection, in one snapshot with its revocation state.
 pub fn rdv_cli_registry_removal_card(
