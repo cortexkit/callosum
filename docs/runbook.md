@@ -155,8 +155,9 @@ operators resolve the mismatch.
    machine before confirming. Every confirmation is bound to the enrollment ID
    and roster version captured by that ceremony; a raced re-enrollment makes the
    confirmation stale instead of restoring trust to the replacement lineage.
-   Set `FED_STORE_PATH` to that machine's fed SQLite store before running these
-   commands.
+   These commands default to the daemon store (`--store`, else `FED_STORE_PATH`,
+   else the daemon's data-home path), so setting `FED_STORE_PATH` is optional
+   when the daemon store is in its usual place.
 
    **The daemon must have run once on each machine first.** Only the daemon
    creates and migrates the store. `pair`, `verify-code --confirm` and
@@ -264,11 +265,14 @@ authority. A NULL class on a legacy row is stamped `fed-unknown:`.
 
 Only NULL classes may be backfilled. Changing an existing declaration requires
 re-pairing. The daemon must first migrate the store (schema v39); neither this
-command nor `pair` migrates it. Set `FED_PROFILE` to resolve a peer name and to
-show its configured name alongside the fingerprint and bound machine id:
+command nor `pair` migrates it. The store defaults to `--store`, else
+`FED_STORE_PATH`, else the daemon store; a peer name resolves via
+`FED_PROFILE`, else `~/.config/cortexkit/fed-profile.json`, and the resolved
+name is shown alongside the fingerprint and bound machine id (setting
+`FED_PROFILE` is optional when the default profile holds the peer):
 
 ```sh
-FED_PROFILE=<profile> ck callosum roster set-class <peer-name-or-fingerprint> phone --store <store.db>
+ck callosum roster set-class <peer-name-or-fingerprint> phone --store <store.db>
 ```
 
 Inspect the printed name, fingerprint and machine id, then answer `yes` on stdin.
@@ -1187,10 +1191,14 @@ is the reason to do this rather than wipe and re-migrate.
 
 After step 1, the old key is no longer in the profile. Once the new key has
 paired successfully, list the durable roster with the profile path available to
-the CLI:
+the CLI (both commands default to `--store`, else `FED_STORE_PATH`, else the
+daemon store, and to `FED_PROFILE`, else
+`~/.config/cortexkit/fed-profile.json`; the `FED_PROFILE=` and `--store`
+overrides below are optional when those defaults already point at the right
+files):
 
 ```
-FED_PROFILE=<profile> ck callosum roster list --store <store.db>
+ck callosum roster list --store <store.db>
 ```
 
 Copy the old key's full `peer_pubkey_hex` and its `roster_version` from that
@@ -1198,7 +1206,7 @@ output. The `profile_peer` column must say `no` for the key being retired. Then
 retire that exact row with the version you just inspected:
 
 ```
-FED_PROFILE=<profile> ck callosum roster retire \
+ck callosum roster retire \
     --pubkey <old-peer_pubkey_hex> --expect-version <roster_version> \
     --store <store.db>
 ```

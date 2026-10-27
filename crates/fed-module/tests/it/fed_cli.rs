@@ -3393,7 +3393,16 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     assert!(!after_stdout.contains(&retired_peer_hex));
     assert!(after_stdout.contains(&configured_peer_hex));
 
-    let unavailable = run_with_store(&["roster", "list"], &store_path);
+    // Without FED_PROFILE and without a default profile file, the profile_peer
+    // column is unavailable rather than an error. Isolate HOME so a developer
+    // machine's real default profile cannot leak into this assertion.
+    let unavailable = cli_command()
+        .env("FED_STORE_PATH", &store_path)
+        .env_remove("FED_PROFILE")
+        .env("HOME", temp.path.join("empty-home"))
+        .args(["roster", "list"])
+        .output()
+        .unwrap();
     assert!(unavailable.status.success());
     assert!(String::from_utf8_lossy(&unavailable.stdout)
         .contains("profile_peer=unavailable (FED_PROFILE is not set)"));
@@ -3813,4 +3822,405 @@ fn is_lower_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `roster list` without `--store` uses the daemon store default, and an
+/// explicit `--store` still wins. A missing default store is refused without
+/// creating a file.
+#[test]
+fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
+    let temp = TempDir::new("cli-defaults-roster-list");
+    let home = temp.path.join("home");
+    let data = temp.path.join("data");
+    let profile_path = home.join(".config/cortexkit/fed-profile.json");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    let store_path = data.join("cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let local_key = temp.path.join("local.key");
+    let (_local_pub, _) = keygen(&local_key);
+    let (configured_hex, _) = keygen(&temp.path.join("configured.key"));
+    let (other_hex, _) = keygen(&temp.path.join("other.key"));
+    std::fs::write(
+        &profile_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "device_key_path": local_key.to_str().unwrap(),
+            "peers": [{
+                "name": "configured",
+                "public_key_hex": configured_hex,
+                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    initialize_store(&store_path);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let configured = PublicKey::from_hex(&configured_hex).unwrap();
+    let committed = store
+        .roster_commit(configured, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    // No flag and no variables: the daemon store and default profile apply.
+    let output = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env_remove("FED_STORE_PATH")
+        .env_remove("FED_PROFILE")
+        .args(["roster", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "roster list with defaults failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains(&format!(
+            "peer_pubkey_hex={configured_hex} provenance=local_verified roster_version={} profile_peer=yes",
+            committed.roster_version
+        )),
+        "default store/profile not used: {stdout}"
+    );
+    // An explicit --store overrides the default store.
+    let other_store = temp.path.join("other.db");
+    initialize_store(&other_store);
+    let other_store_handle = FedStore::open(&store_descriptor(&other_store)).unwrap();
+    let other = PublicKey::from_hex(&other_hex).unwrap();
+    let other_committed = other_store_handle
+        .roster_commit(other, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(other_store_handle);
+    let explicit = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env_remove("FED_STORE_PATH")
+        .env_remove("FED_PROFILE")
+        .args(["roster", "list", "--store", other_store.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(explicit.status.success());
+    let explicit_stdout = String::from_utf8_lossy(&explicit.stdout).into_owned();
+    assert!(
+        explicit_stdout.contains(&format!(
+            "peer_pubkey_hex={other_hex} provenance=local_verified roster_version={} profile_peer=no",
+            other_committed.roster_version
+        )),
+        "explicit --store did not win: {explicit_stdout}"
+    );
+    assert!(
+        !explicit_stdout.contains(&configured_hex),
+        "explicit --store listed the default store: {explicit_stdout}"
+    );
+    // FED_STORE_PATH wins over the default store, and an explicit --store
+    // wins over FED_STORE_PATH.
+    let via_env = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env("FED_STORE_PATH", &other_store)
+        .env_remove("FED_PROFILE")
+        .args(["roster", "list"])
+        .output()
+        .unwrap();
+    assert!(via_env.status.success());
+    let via_env_stdout = String::from_utf8_lossy(&via_env.stdout).into_owned();
+    assert!(
+        via_env_stdout.contains(&other_hex) && !via_env_stdout.contains(&configured_hex),
+        "FED_STORE_PATH did not win over the default: {via_env_stdout}"
+    );
+    let explicit_beats_env = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env("FED_STORE_PATH", &other_store)
+        .env_remove("FED_PROFILE")
+        .args(["roster", "list", "--store", store_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(explicit_beats_env.status.success());
+    let explicit_beats_env_stdout =
+        String::from_utf8_lossy(&explicit_beats_env.stdout).into_owned();
+    assert!(
+        explicit_beats_env_stdout.contains(&configured_hex)
+            && !explicit_beats_env_stdout.contains(&other_hex),
+        "explicit --store did not win over FED_STORE_PATH: {explicit_beats_env_stdout}"
+    );
+    // A missing default store is refused and nothing is created.
+    let missing_data = temp.path.join("missing-data");
+    std::fs::create_dir_all(&missing_data).unwrap();
+    let missing_default = missing_data.join("cortexkit/callosum/store.db");
+    let refused = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &missing_data)
+        .env_remove("FED_STORE_PATH")
+        .env_remove("FED_PROFILE")
+        .args(["roster", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "missing default store must be refused"
+    );
+    assert!(
+        !missing_default.exists(),
+        "refusing a missing default store must not create it"
+    );
+}
+
+/// `expose show` without a file uses the default profile, and an explicit
+/// file still wins.
+#[test]
+fn cli_defaults_expose_show_uses_default_profile() {
+    let temp = TempDir::new("cli-defaults-expose-show");
+    let home = temp.path.join("home");
+    let data = temp.path.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let default_profile = home.join(".config/cortexkit/fed-profile.json");
+    std::fs::create_dir_all(default_profile.parent().unwrap()).unwrap();
+    let local_key = temp.path.join("local.key");
+    let (_local_pub, _) = keygen(&local_key);
+    let (default_hex, _) = keygen(&temp.path.join("default-peer.key"));
+    let (explicit_hex, _) = keygen(&temp.path.join("explicit-peer.key"));
+    let write_profile = |path: &Path, name: &str, hex: &str| {
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "device_key_path": local_key.to_str().unwrap(),
+                "peers": [{
+                    "name": name,
+                    "public_key_hex": hex,
+                    "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_profile(&default_profile, "default-peer", &default_hex);
+    let explicit_profile = temp.path.join("explicit.json");
+    write_profile(&explicit_profile, "explicit-peer", &explicit_hex);
+    // No file argument: the default profile applies.
+    let output = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env_remove("FED_PROFILE")
+        .env_remove("FED_STORE_PATH")
+        .args(["expose", "show"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "expose show with defaults failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("default-peer") && stdout.contains(&default_hex),
+        "default profile not used: {stdout}"
+    );
+    assert!(
+        !stdout.contains("explicit-peer"),
+        "default show listed the explicit profile: {stdout}"
+    );
+    // An explicit file overrides the default profile.
+    let explicit = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env_remove("FED_PROFILE")
+        .env_remove("FED_STORE_PATH")
+        .args(["expose", "show", explicit_profile.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(explicit.status.success());
+    let explicit_stdout = String::from_utf8_lossy(&explicit.stdout).into_owned();
+    assert!(
+        explicit_stdout.contains("explicit-peer") && explicit_stdout.contains(&explicit_hex),
+        "explicit file did not win: {explicit_stdout}"
+    );
+    assert!(
+        !explicit_stdout.contains("default-peer"),
+        "explicit show listed the default profile: {explicit_stdout}"
+    );
+    // FED_PROFILE wins over the default file when no path argument is given.
+    let via_env = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env("FED_PROFILE", &explicit_profile)
+        .env_remove("FED_STORE_PATH")
+        .args(["expose", "show"])
+        .output()
+        .unwrap();
+    assert!(via_env.status.success());
+    let via_env_stdout = String::from_utf8_lossy(&via_env.stdout).into_owned();
+    assert!(
+        via_env_stdout.contains("explicit-peer") && !via_env_stdout.contains("default-peer"),
+        "FED_PROFILE did not win over the default file: {via_env_stdout}"
+    );
+}
+
+/// `roster retire` without flags uses the daemon store and default profile,
+/// and an explicit `--store` still wins. A missing default store is refused
+/// without creating a file.
+#[test]
+fn cli_defaults_roster_retire_uses_daemon_paths() {
+    let temp = TempDir::new("cli-defaults-roster-retire");
+    let home = temp.path.join("home");
+    let data = temp.path.join("data");
+    let profile_path = home.join(".config/cortexkit/fed-profile.json");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    let store_path = data.join("cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let local_key = temp.path.join("local.key");
+    let (_local_pub, _) = keygen(&local_key);
+    let (keep_hex, _) = keygen(&temp.path.join("keep.key"));
+    let (retire_hex, _) = keygen(&temp.path.join("retire.key"));
+    std::fs::write(
+        &profile_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "device_key_path": local_key.to_str().unwrap(),
+            "peers": [{
+                "name": "keep",
+                "public_key_hex": keep_hex,
+                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    initialize_store(&store_path);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let keep = PublicKey::from_hex(&keep_hex).unwrap();
+    let retire = PublicKey::from_hex(&retire_hex).unwrap();
+    store
+        .roster_commit(keep, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    let retired = store
+        .roster_commit(retire, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    let version = retired.roster_version.to_string();
+    let output = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env_remove("FED_STORE_PATH")
+        .env_remove("FED_PROFILE")
+        .args([
+            "roster",
+            "retire",
+            "--pubkey",
+            &retire_hex,
+            "--expect-version",
+            &version,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "roster retire with defaults failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("retired {retire_hex}")),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert!(store.roster_entry(retire).unwrap().is_none());
+    assert!(store.roster_entry(keep).unwrap().is_some());
+    drop(store);
+    // A missing default store is refused and nothing is created.
+    let missing_data = temp.path.join("missing-data");
+    std::fs::create_dir_all(&missing_data).unwrap();
+    let missing_default = missing_data.join("cortexkit/callosum/store.db");
+    let refused = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &missing_data)
+        .env_remove("FED_STORE_PATH")
+        .env_remove("FED_PROFILE")
+        .args([
+            "roster",
+            "retire",
+            "--pubkey",
+            &retire_hex,
+            "--expect-version",
+            &version,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "missing default store must be refused"
+    );
+    assert!(
+        !missing_default.exists(),
+        "refusing a missing default store must not create it"
+    );
+}
+
+/// `roster set-class <name>` without variables resolves the name via the
+/// default profile and the daemon store default.
+#[test]
+fn cli_defaults_set_class_resolves_name_via_default_profile() {
+    use std::io::Write as _;
+    let temp = TempDir::new("cli-defaults-set-class");
+    let home = temp.path.join("home");
+    let data = temp.path.join("data");
+    let profile_path = home.join(".config/cortexkit/fed-profile.json");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    let store_path = data.join("cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let local_key = temp.path.join("local.key");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_hex, _) = keygen(&temp.path.join("peer.key"));
+    std::fs::write(
+        &profile_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "device_key_path": local_key.to_str().unwrap(),
+            "peers": [{
+                "name": "peer",
+                "public_key_hex": peer_hex,
+                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    initialize_store(&store_path);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let peer = PublicKey::from_hex(&peer_hex).unwrap();
+    store
+        .roster_upsert(peer, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    drop(store);
+    let mut child = cli_command()
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env_remove("FED_STORE_PATH")
+        .env_remove("FED_PROFILE")
+        .args(["roster", "set-class", "peer", "phone"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "set-class with defaults failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("name: peer") && stdout.contains(&peer.fingerprint()),
+        "default profile name not resolved: {stdout}"
+    );
+    let stored: Option<String> = rusqlite::Connection::open(&store_path)
+        .unwrap()
+        .query_row(
+            "SELECT device_class FROM roster WHERE peer_pubkey_hex = ?1",
+            [&peer_hex],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some("phone"));
 }
