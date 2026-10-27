@@ -1845,6 +1845,7 @@ source_files!(
         "store/audit.rs",
         "store/authority.rs",
         "store/core.rs",
+        "store/cpair.rs",
         "store/ledger.rs",
         "store/migrations.rs",
         "store/pairing.rs",
