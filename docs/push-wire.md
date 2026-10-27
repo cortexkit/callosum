@@ -1387,8 +1387,9 @@ See that directory's README for regeneration and reader rules.
 ```
 
 The window must first be pending. Before checking the words, callosum requests
-per-call operator approval via `ModuleHandle::confirm_operator` on the original
-caller route. The prompt is
+per-call operator approval via `ModuleHandle::confirm_enrollment` (an
+`operator.confirm` with kind `"enrollment"`, which the daemon always prompts
+for) on the original caller route. The prompt is
 `Pair "iPhone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
 device name and operator-chosen profile group pass through
 `fed_core::pairing::display_safe`, and its short key is the first eight

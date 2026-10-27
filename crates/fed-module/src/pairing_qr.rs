@@ -245,16 +245,12 @@ impl PairingQr {
         caller_route: &RouteHandle,
         ctx: &RequestCtx,
     ) -> HandlerOutcome {
-        // This confirmation pairs a device, so it should go out with
-        // operator.confirm kind "enrollment" (a prompt the daemon never
-        // skips). subc-client-rs exposes no public way to set that kind yet:
-        // `confirm_operator` omits it and `confirm_operation` sends kind
-        // "operation". Until the client publishes an enrollment helper, the
-        // kind stays omitted, which every daemon also answers with a prompt.
+        // This confirmation pairs a device, so it goes out as operator.confirm
+        // kind "enrollment": a prompt the daemon never skips.
         self.confirm_cancellable_with(
             caller,
             value,
-            |summary| async move { handle.confirm_operator(&summary, caller_route).await },
+            |summary| async move { handle.confirm_enrollment(&summary, caller_route).await },
             ctx.cancelled(),
         )
         .await
@@ -810,6 +806,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(grants, 1);
+    }
+
+    /// Pairing a device must reach the daemon as an `operator.confirm` with
+    /// kind "enrollment", the kind the daemon always prompts for, rather than
+    /// an untyped confirmation. Driven through the real `confirm` and the
+    /// SDK's serve path so the request bytes the module sends are checked.
+    #[tokio::test]
+    async fn confirm_asks_the_operator_with_kind_enrollment() {
+        use subc_client_rs::test_support::{
+            BindIdentity, FrameType, ModuleHarness, OperatorAnswer, RouteTarget,
+        };
+        use subc_client_rs::{async_trait, ModuleHandler, RouteBindRequest};
+        use subc_protocol::session::OperatorConfirmKind;
+
+        struct Confirmer {
+            service: Arc<PairingQr>,
+            handle: ModuleHandle,
+        }
+        #[async_trait]
+        impl ModuleHandler for Confirmer {
+            async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+                let value: Value = serde_json::from_slice(&body).unwrap();
+                self.service
+                    .confirm(
+                        Some(&Principal::Direct),
+                        &value,
+                        &self.handle,
+                        &ctx.route_handle(),
+                        &ctx,
+                    )
+                    .await
+            }
+        }
+
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let mut module = ModuleHarness::start(
+            |handle| Confirmer {
+                service: Arc::clone(&service),
+                handle,
+            },
+            [OperatorAnswer::Confirmed],
+        )
+        .await;
+        let route = module
+            .bind_route(RouteBindRequest::new(
+                RouteHandle::detached(7, 3),
+                RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                },
+                BindIdentity::new("/tmp", "test", "test"),
+            ))
+            .await;
+        let body = json!({"params":{"window_id":id,"words":WORDS}});
+        let corr = module
+            .send_request(route, serde_json::to_vec(&body).unwrap())
+            .await;
+        let answer = module.read_reply(route, corr).await;
+        assert_eq!(answer.header.ty, FrameType::Response, "{answer:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&answer.body).unwrap(),
+            json!({"result":"granted"})
+        );
+        let requests: Vec<_> = module.confirm_requests().map(|(_, r)| r).collect();
+        assert_eq!(requests.len(), 1, "exactly one operator prompt");
+        assert_eq!(requests[0].kind, Some(OperatorConfirmKind::Enrollment));
+        assert_eq!(requests[0].operation, None);
+        assert_eq!((requests[0].route_channel, requests[0].route_epoch), (7, 3));
+        module.shutdown().await;
+        assert_eq!(f.row(id).state, "granted");
     }
 
     #[tokio::test]
