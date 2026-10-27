@@ -235,10 +235,11 @@ ck callosum expose add /etc/fed/serving-profile.json \
 Management exposure uses the same command with `--operation usage.get` instead
 of `--tool ...`.
 
-Consumed services remain unexposable except for seven `claustrum` management
-operations: `secret.phone_keys_register`, `secret.deposit_keys`, `secret.deposit`,
-`secret.approve`, `secret.list`, `secret.delete`, and `secret.revoke_grant`. Phones
-deposit sealed secrets and post signed approvals straight to the vault. Each
+Consumed services remain unexposable except for eight `claustrum` management
+operations: `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
+`secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`, and
+`secret.revoke_grant`. Phones deposit sealed secrets and post signed approvals
+straight to the vault, and ask any vault which computer holds the secrets. Each
 operation must be exposed explicitly, and each call checks the current roster
 class: only `phone` may invoke these operations, never `computer`, `sim`, or an
 unknown class. Reclassifying a phone removes this access on its next call after

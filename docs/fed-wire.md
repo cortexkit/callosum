@@ -553,10 +553,12 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 
 **Consumed services and the phone vault exception.** Modules callosum consumes
 (`claustrum`) may expose static management operations to current roster computers,
-except for these seven phone-only management operations:
-`secret.phone_keys_register`, `secret.deposit_keys`, `secret.deposit`,
-`secret.approve`, `secret.list`, `secret.delete`, and `secret.revoke_grant`.
-Phones deposit sealed secrets and post signed approvals straight to the vault.
+except for these eight phone-only management operations:
+`secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
+`secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`, and
+`secret.revoke_grant`. Phones deposit sealed secrets and post signed approvals
+straight to the vault, and ask any vault which computer holds the account's
+secrets.
 Each operation must still appear in the peer's effective exposure, and each call
 checks the current roster cache through its `fed-phone:<fingerprint>` identity;
 the forwarded harness is never `callosum-self`, the identity reserved for
@@ -870,7 +872,7 @@ The one exception is a session that is gone: a closed session carries no frames,
 | 3 | `module` is configured for the peer | `fed_unknown_module` |
 | 4 | a local catalog is held and lists the module | `fed_target_unavailable` |
 | 5 | the peer's exposure is determinate | `fed_target_unavailable` |
-| 6 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything) and is not on the never-federate list. A consumed service additionally requires static operation exposure, current roster class `computer`, and route harness `fed-computer:` (§8.4); the seven phone-only operations cannot be watched | `fed_not_exposed` |
+| 6 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything) and is not on the never-federate list. A consumed service additionally requires static operation exposure, current roster class `computer`, and route harness `fed-computer:` (§8.4); the eight phone-only operations cannot be watched | `fed_not_exposed` |
 | 7 | `op` is a watch operation (§7.1) | `fed_not_exposed` |
 | 8 | the module's management concurrency is not `serial` (one held watch would take a serial module's only route credit) | `fed_not_exposed` |
 | 9 | the body is valid (above) | `fed_bad_call` |

@@ -57,8 +57,10 @@ pub const DEFAULT_WAN_PORT_MAPPING: bool = true;
 /// Modules callosum consumes: only static operations may be exposed, with live roster gates.
 pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 
-/// Phones deposit sealed secrets and post signed approvals straight to the vault.
+/// Phones deposit sealed secrets and post signed approvals straight to the vault,
+/// and ask a vault which computer holds the account's secrets (`secret.home`).
 pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
+    "secret.home",
     "secret.phone_keys_register",
     "secret.deposit_keys",
     "secret.deposit",
@@ -1724,10 +1726,11 @@ impl Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn phone_vault_operations_are_exactly_the_seven_management_names() {
+    fn phone_vault_operations_are_exactly_the_eight_management_names() {
         assert_eq!(
             PHONE_VAULT_OPERATIONS,
             &[
+                "secret.home",
                 "secret.phone_keys_register",
                 "secret.deposit_keys",
                 "secret.deposit",
@@ -1740,7 +1743,7 @@ mod tests {
     }
 
     #[test]
-    fn phone_vault_profile_allows_the_seven_without_computer_authority() {
+    fn phone_vault_profile_allows_the_eight_without_computer_authority() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
         for operation in PHONE_VAULT_OPERATIONS {

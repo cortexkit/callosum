@@ -110,7 +110,10 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
             b"vault reply"
         );
     }
-    assert_eq!(peer.dispatch.dispatched_calls(), 7);
+    assert_eq!(
+        peer.dispatch.dispatched_calls(),
+        fed_core::profile::PHONE_VAULT_OPERATIONS.len()
+    );
     for identity in peer.dispatch.dispatched_identities() {
         assert_eq!(
             identity.harness,
@@ -119,6 +122,19 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
         assert_ne!(identity.harness, "callosum-self");
     }
     peer.cleanup();
+}
+
+#[tokio::test]
+async fn phone_vault_secret_home_dispatches_for_phone_only() {
+    let mut phone = VaultPeer::new(Some(DeviceClass::Phone), true).await;
+    assert_eq!(phone.call(1, "secret.home").await.body, b"vault reply");
+    phone.cleanup();
+    for class in [Some(DeviceClass::Sim), Some(DeviceClass::Computer), None] {
+        let mut peer = VaultPeer::new(class, true).await;
+        assert_refused(&peer.call(1, "secret.home").await);
+        assert_eq!(peer.dispatch.dispatched_calls(), 0);
+        peer.cleanup();
+    }
 }
 
 #[tokio::test]
