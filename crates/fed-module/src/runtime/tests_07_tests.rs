@@ -648,6 +648,7 @@
             },
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
+            own_record_generation: 0,
         };
 
         let (entered_tx, entered_rx) = oneshot::channel();

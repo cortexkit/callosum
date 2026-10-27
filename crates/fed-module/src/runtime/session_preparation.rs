@@ -246,6 +246,10 @@ impl SessionPreparation {
                 None
             }
         };
+        // Read before the record itself: a change that lands after this read
+        // then shows as a newer generation when the session is installed, and
+        // the session is rotated instead of keeping a stale record.
+        let own_record_generation = self.shared.health.own_record_sessions().generation();
         let announce = self.local_announcement().await;
 
         #[cfg(test)]
@@ -379,6 +383,7 @@ impl SessionPreparation {
             candidate,
             source: raw.source,
             carrier: raw.carrier,
+            own_record_generation,
         })
     }
 }

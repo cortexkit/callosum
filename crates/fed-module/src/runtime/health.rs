@@ -21,6 +21,7 @@ impl Default for HealthState {
             serving_drain: crate::forwarder::ServingDrain::new(),
             serving_subscriptions: crate::subscription::SubscriptionLimits::new(),
             release_builds: std::sync::Mutex::new(HashMap::new()),
+            own_record_sessions: Arc::default(),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
             #[cfg(test)]
@@ -674,6 +675,11 @@ impl HealthState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .current()
+    }
+
+    /// The sessions to rotate when this machine's own key record changes.
+    pub(crate) fn own_record_sessions(&self) -> &Arc<OwnRecordSessions> {
+        &self.own_record_sessions
     }
 
     fn identity_alerts(&self) -> std::sync::MutexGuard<'_, IdentityAlerts> {

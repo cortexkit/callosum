@@ -16,21 +16,24 @@ impl OwnKeyRecordSource for VaultOwnKeyRecord {
 }
 
 impl VaultOwnKeyRecord {
+    /// A source whose record changes rotate the sessions in `sessions`.
+    pub(crate) fn rotating(sessions: Arc<OwnRecordSessions>) -> Self {
+        Self {
+            sessions,
+            ..Self::default()
+        }
+    }
+
     /// Read the vault once and replace the held record with the result. The
     /// vault is optional: any failure means `msgsig_ed25519` is not announced
     /// until a later read succeeds, logged once at WARN with its reason.
+    ///
+    /// When the result differs from the held record in any way (a kind added
+    /// or removed, or a kind's version or public key changed), the new set is
+    /// logged and every live session with a computer peer is rotated so the
+    /// peer hears it. A re-read that returns the same record does neither.
     pub async fn refresh(&self, vault: &dyn crate::subc::LocalManagementCall) {
-        let transfer =
-            crate::subc::read_own_public_key(vault, crate::subc::VAULT_TRANSFER_CREDENTIAL_ID)
-                .await
-                .ok()
-                .and_then(|(public, version)| {
-                    let entry = (
-                        VAULT_TRANSFER_KIND.to_string(),
-                        fed_core::frame::VersionedKey::new(public, version),
-                    );
-                    KeyRecord::new([entry.clone()]).ok().map(|_| entry)
-                });
+        let transfer = self.read_transfer_key(vault).await;
         let read = crate::subc::read_own_msgsig_key(vault)
             .await
             .and_then(|(public, version)| {
@@ -44,10 +47,10 @@ impl VaultOwnKeyRecord {
                 .map_err(|error| format!("the vault's {MSGSIG_KIND} key is out of bounds: {error}"))
             });
         let mut last_failure = self.last_failure.lock().unwrap_or_else(|p| p.into_inner());
-        match read {
+        let (previous, now) = match read {
             Ok(record) => {
                 let version = record.keys().get(MSGSIG_KIND).map(|key| key.version);
-                let previous = crate::lock_poison::write(&self.current).replace(record);
+                let previous = crate::lock_poison::write(&self.current).replace(record.clone());
                 // Log when the record starts being announced (the first read
                 // after startup, or the first after a failure), never on the
                 // periodic re-read. Without it a successful vault read leaves
@@ -64,10 +67,12 @@ impl VaultOwnKeyRecord {
                          (version {version:?})"
                     );
                 }
+                (previous, Some(record))
             }
             Err(reason) => {
-                *self.current.write().unwrap_or_else(|p| p.into_inner()) =
-                    KeyRecord::new(transfer).ok();
+                let now = KeyRecord::new(transfer).ok();
+                let previous =
+                    std::mem::replace(&mut *crate::lock_poison::write(&self.current), now.clone());
                 if last_failure.as_deref() != Some(reason.as_str()) {
                     tracing::warn!(target: "runtime",
                         "not announcing this machine's {MSGSIG_KIND} key: {reason}; federation \
@@ -75,8 +80,149 @@ impl VaultOwnKeyRecord {
                     );
                     *last_failure = Some(reason);
                 }
+                (previous, now)
+            }
+        };
+        drop(last_failure);
+        if previous != now {
+            tracing::info!(target: "runtime",
+                "announcing key records: {}",
+                announced_kinds(now.as_ref())
+            );
+            self.sessions.record_changed();
+        }
+    }
+
+    /// This machine's `vault_transfer_x25519` key as a record entry, or
+    /// `None` when it can't be announced. A key the vault does not hold is
+    /// the normal state of a machine that has not set up vault transfer, so
+    /// it is silent; any other failure is logged at WARN once per reason.
+    async fn read_transfer_key(
+        &self,
+        vault: &dyn crate::subc::LocalManagementCall,
+    ) -> Option<(String, fed_core::frame::VersionedKey)> {
+        use crate::subc::OwnKeyReadError;
+        let read =
+            crate::subc::read_own_public_key(vault, crate::subc::VAULT_TRANSFER_CREDENTIAL_ID)
+                .await;
+        let failure = match read {
+            Ok((public, version)) => {
+                let entry = (
+                    VAULT_TRANSFER_KIND.to_string(),
+                    fed_core::frame::VersionedKey::new(public, version),
+                );
+                match KeyRecord::new([entry.clone()]) {
+                    Ok(_) => Ok(entry),
+                    Err(error) => Err(Some(format!("the vault's key is out of bounds: {error}"))),
+                }
+            }
+            Err(OwnKeyReadError::NotFound(_)) => Err(None),
+            Err(OwnKeyReadError::Failed(reason)) => Err(Some(reason)),
+        };
+        let mut last = self
+            .last_transfer_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match failure {
+            Ok(entry) => {
+                *last = None;
+                Some(entry)
+            }
+            Err(None) => {
+                *last = None;
+                None
+            }
+            Err(Some(reason)) => {
+                if last.as_deref() != Some(reason.as_str()) {
+                    tracing::warn!(target: "runtime",
+                        "not announcing this machine's {VAULT_TRANSFER_KIND} key: {reason}"
+                    );
+                    *last = Some(reason);
+                }
+                None
             }
         }
+    }
+}
+
+/// The announced kinds and their versions, for the log: never key bytes.
+fn announced_kinds(record: Option<&KeyRecord>) -> String {
+    let kinds: Vec<String> = record
+        .map(|record| {
+            record
+                .keys()
+                .iter()
+                .map(|(kind, key)| format!("{kind} v{}", key.version))
+                .collect()
+        })
+        .unwrap_or_default();
+    if kinds.is_empty() {
+        "none".to_string()
+    } else {
+        kinds.join(", ")
+    }
+}
+
+impl OwnRecordSessions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, OwnRecordSessionsState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The current generation of the announced record; see
+    /// [`OwnRecordSessions::track`].
+    pub(crate) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Make `rotate` the peer's current session, replacing an earlier one.
+    /// `announced_generation` is [`generation`](Self::generation) as read
+    /// before that session's hello was built: when the record has changed
+    /// since, the hello may have carried the old record, so the session is
+    /// rotated at once.
+    pub(crate) fn track(
+        &self,
+        peer: PublicKey,
+        admission: &Arc<PeerAdmission>,
+        rotate: fed_core::session::RekeyTrigger,
+        announced_generation: u64,
+    ) {
+        let mut state = self.lock();
+        // Drop sessions that have ended, so peers that come and go do not
+        // grow the map.
+        state.sessions.retain(|_, session| session.rotate.is_live());
+        let session = OwnRecordSession {
+            rotate,
+            admission: Arc::downgrade(admission),
+        };
+        if announced_generation != state.generation {
+            session.rotate_if_computer();
+        }
+        state.sessions.insert(peer, session);
+    }
+
+    /// The announced record changed: rotate every live session whose peer is
+    /// a computer. Returns how many were asked to rotate.
+    pub(crate) fn record_changed(&self) -> usize {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.sessions.retain(|_, session| session.rotate.is_live());
+        state
+            .sessions
+            .values()
+            .filter(|session| session.rotate_if_computer())
+            .count()
+    }
+}
+
+impl OwnRecordSession {
+    fn rotate_if_computer(&self) -> bool {
+        let computer = self
+            .admission
+            .upgrade()
+            .and_then(|admission| admission.roster_entry())
+            .and_then(|entry| entry.device_class)
+            == Some(DeviceClass::Computer);
+        computer && self.rotate.request()
     }
 }
 
@@ -84,7 +230,9 @@ impl VaultOwnKeyRecord {
 /// and watch for replacements until shutdown. Older or unavailable vaults keep
 /// the periodic read, so the announced record follows rotation without a restart.
 pub fn spawn_own_key_record_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
-    let source = Arc::new(VaultOwnKeyRecord::default());
+    let source = Arc::new(VaultOwnKeyRecord::rotating(Arc::clone(
+        shared.health.own_record_sessions(),
+    )));
     shared
         .health
         .set_own_key_record_source(Arc::clone(&source) as Arc<dyn OwnKeyRecordSource>);

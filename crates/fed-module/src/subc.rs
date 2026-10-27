@@ -1383,13 +1383,39 @@ pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 /// announced under the other key's version. A disagreement is retried once;
 /// a second one fails the read, and the next refresh tries again.
 pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(String, u64), String> {
-    read_own_public_key(vault, MSGSIG_CREDENTIAL_ID).await
+    read_own_public_key(vault, MSGSIG_CREDENTIAL_ID)
+        .await
+        .map_err(OwnKeyReadError::into_reason)
+}
+
+/// Why reading one of this machine's own public keys failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnKeyReadError {
+    /// The vault answered that it holds no such credential.
+    NotFound(String),
+    /// Any other failure: the vault is unreachable, refused for another
+    /// reason, or answered something that can't be announced.
+    Failed(String),
+}
+
+impl OwnKeyReadError {
+    pub(crate) fn into_reason(self) -> String {
+        match self {
+            Self::NotFound(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}
+
+impl From<String> for OwnKeyReadError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
 }
 
 pub(crate) async fn read_own_public_key(
     vault: &dyn LocalManagementCall,
     credential_id: &str,
-) -> Result<(String, u64), String> {
+) -> Result<(String, u64), OwnKeyReadError> {
     for _ in 0..2 {
         let before = vault_record_version(vault, credential_id).await?;
         let public = vault_public_key(vault, credential_id).await?;
@@ -1398,19 +1424,20 @@ pub(crate) async fn read_own_public_key(
             return Ok((public, after));
         }
     }
-    Err(format!(
+    Err(OwnKeyReadError::Failed(format!(
         "{credential_id} was rotated while it was being read, twice"
-    ))
+    )))
 }
 
 /// One vault management operation, returning its `result` object. The vault
 /// answers every route reply as `{"result": ...}`, and reports an operation
-/// refusal inside it as `{"error": {"code": ..., "class": ...}}`.
+/// refusal inside it as `{"error": {"code": ..., "class": ...}}`. A refusal
+/// with code `not_found` is [`OwnKeyReadError::NotFound`].
 async fn vault_operation(
     vault: &dyn LocalManagementCall,
     method: &str,
     credential_id: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+) -> Result<serde_json::Map<String, serde_json::Value>, OwnKeyReadError> {
     let body = serde_json::to_vec(&serde_json::json!({
         "method": method,
         "params": { "credential_id": credential_id },
@@ -1431,7 +1458,12 @@ async fn vault_operation(
             .get("code")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("<no code>");
-        return Err(format!("{method} refused {credential_id}: {code}"));
+        let reason = format!("{method} refused {credential_id}: {code}");
+        return Err(if code == "not_found" {
+            OwnKeyReadError::NotFound(reason)
+        } else {
+            OwnKeyReadError::Failed(reason)
+        });
     }
     Ok(result.clone())
 }
@@ -1443,31 +1475,52 @@ async fn vault_operation(
 async fn vault_record_version(
     vault: &dyn LocalManagementCall,
     credential_id: &str,
-) -> Result<u64, String> {
+) -> Result<u64, OwnKeyReadError> {
     let status = vault_operation(vault, "credential.status", credential_id).await?;
-    let version = status.get("record_version").ok_or_else(|| {
-        format!(
+    let Some(version) = status.get("record_version") else {
+        let reason = format!(
             "credential.status names no record_version for {credential_id}: the \
              credential is missing or this module holds no read grant on it"
-        )
-    })?;
+        );
+        // The vault answers a credential it does not hold with a status whose
+        // `last_error_code` is `not_found`, not with a refusal. It answers a
+        // credential this module may not read the same way, so the two can't
+        // be told apart here.
+        return Err(
+            if status
+                .get("last_error_code")
+                .and_then(serde_json::Value::as_str)
+                == Some("not_found")
+            {
+                OwnKeyReadError::NotFound(reason)
+            } else {
+                OwnKeyReadError::Failed(reason)
+            },
+        );
+    };
     version
         .as_u64()
         .filter(|version| i64::try_from(*version).is_ok())
         .ok_or_else(|| {
-            format!("credential.status record_version {version} is not an unsigned integer within 2^63-1")
+            OwnKeyReadError::Failed(format!(
+                "credential.status record_version {version} is not an unsigned integer within 2^63-1"
+            ))
         })
 }
 
 async fn vault_public_key(
     vault: &dyn LocalManagementCall,
     credential_id: &str,
-) -> Result<String, String> {
+) -> Result<String, OwnKeyReadError> {
     let key = vault_operation(vault, "credential.public_key", credential_id).await?;
     key.get("public_key_hex")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| "credential.public_key answered without public_key_hex".to_string())
+        .ok_or_else(|| {
+            OwnKeyReadError::Failed(
+                "credential.public_key answered without public_key_hex".to_string(),
+            )
+        })
 }
 
 /// Map an SDK call failure onto the fed-wire §8.5 dispatch taxonomy.
