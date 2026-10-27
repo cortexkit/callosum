@@ -1169,6 +1169,27 @@ impl FedStore {
     /// runs on the daemon's shared connection, so it takes the write lock
     /// only when a window is due to be retired or a lost account binding
     /// leaves account rows to clear.
+    /// `callosum.pairing_cancel` for a QR window: an active window (open,
+    /// claimed or pending) expires, its PSK is cleared, and a quarantined
+    /// session sees it on its next poll and sends `fed_pairing_expired`.
+    /// `None` when no QR window has that id; otherwise whether one ended.
+    pub fn qr_cancel(&self, id: i64, now: u64) -> Result<Option<bool>, StoreError> {
+        with_write_transaction(self, |tx| {
+            let Some(row) = window(tx, Some(id))?.filter(|row| row.id == id) else {
+                return Ok(None);
+            };
+            if !matches!(row.state.as_str(), "open" | "claimed" | "pending") {
+                return Ok(Some(false));
+            }
+            tx.execute(
+                "UPDATE qr_pairing_windows SET state = 'expired', psk = zeroblob(32) WHERE id = ?1",
+                [id],
+            )?;
+            audit(tx, &row, "cancelled", &typed_words_audit_hash(""), now)?;
+            Ok(Some(true))
+        })
+    }
+
     pub fn qr_session_window(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
         self.store
             .with_conn(|conn| Ok(settled_window(conn, id, now, |_| Ok(()))?.0))

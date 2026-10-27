@@ -2158,7 +2158,7 @@ mod compaction;
 use compaction::*;
 
 mod cpair_dial;
-pub(crate) use cpair_dial::{cpair_direct_candidates, CpairDirectCandidate};
+pub(crate) use cpair_dial::cpair_direct_candidates;
 
 mod dial;
 #[cfg(test)]

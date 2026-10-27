@@ -736,7 +736,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     }
 
     async fn blocking<T: Send + 'static>(
-        &self,
+        &mut self,
         work: impl FnOnce(&FedStore) -> Result<T, cortexkit_store::StoreError> + Send + 'static,
     ) -> Option<T> {
         let store = Arc::clone(&self.hub.store);
@@ -1174,7 +1174,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     /// commits, then only that entry's marker is removed (or the entry, when
     /// the grant was refused), under the profile writer lock.
     async fn commit_grant(
-        &self,
+        &mut self,
         peer_mid: MachineId,
         own_mid: MachineId,
         confirmed_with: &'static str,

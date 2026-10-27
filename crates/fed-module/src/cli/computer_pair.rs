@@ -16,6 +16,21 @@ use std::time::Duration;
 /// grant is in flight, so a refused grant removes exactly that entry.
 const PENDING: &str = "computer_pairing";
 
+/// Whether the profile already names `key`: a computer it names can't be
+/// offered for pairing.
+pub(crate) fn profile_names_peer(
+    profile: &Path,
+    store: &Path,
+    key: PublicKey,
+) -> Result<bool, CliError> {
+    let loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
+    Ok(loaded
+        .profile
+        .peers
+        .iter()
+        .any(|peer| peer.public_key == key))
+}
+
 /// Add a pending profile entry for `key` named after `name`, with no
 /// `expose_profile`: a newly paired computer is granted nothing. Refuses a
 /// key the profile already names. The caller holds the profile writer lock.
