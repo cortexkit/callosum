@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "about": "Computer pairing state-machine cases (fed-wire §3.8) for the session runtime to replay. Each case is a setup, an ordered list of steps, and the outcome. A step may carry an `expect` that must hold right after it. See README.md for the vocabulary.",
+  "cases": [
+    {
+      "name": "replayed_message_1_never_consumes_window",
+      "rule": "The claim waits for pair_commit: a replayed message 1 gets message 2 and a provisional hold, never the window.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        },
+        "recorded": "M holds a message 1 that A sent to B under the pairing prologue in an earlier attempt; M does not hold that attempt's ephemeral private key."
+      },
+      "steps": [
+        {"actor": "M", "event": "send_message_1", "to": "B", "message_1": "replay of A's recorded message 1",
+         "expect": {"B": {"sends": ["message_2"], "hold": "taken", "window": "open", "owner": null, "consumed": false}}},
+        {"actor": "M", "event": "send_garbage", "to": "B", "bytes": "one outer record that is not a valid transport message",
+         "expect": {"B": {"sends": [], "window": "open", "owner": null, "consumed": false}}},
+        {"actor": "clock", "event": "advance", "ms": 10000, "from": "M's accept",
+         "expect": {"B": {"hold": "lapsed", "connection_to_M": "closed", "window": "open", "owner": null, "consumed": false, "generation": 1}}},
+        {"actor": "A", "event": "dial", "attempt": "a1",
+         "expect": {"B": {"sends": ["message_2"], "hold": "taken"}}},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_commit",
+         "expect": {"A": {"owner": "a1"}, "B": {"owner": "a1", "consumed": true, "sends": ["pair_nonce"]}}}
+      ],
+      "outcome": {"B": {"window_owned_by": "a1", "replay_consumed_window": false}}
+    },
+    {
+      "name": "replay_hold_delays_but_never_takes_window",
+      "rule": "At most one provisional hold per window, bounded by the 10 s handshake deadline; a hold that sees no pair_commit lapses and the window stays open.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        },
+        "recorded": "M holds a message 1 that A sent to B under the pairing prologue in an earlier attempt."
+      },
+      "steps": [
+        {"actor": "M", "event": "send_message_1", "to": "B", "message_1": "replay of A's recorded message 1",
+         "expect": {"B": {"sends": ["message_2"], "hold": "taken by M's connection"}}},
+        {"actor": "A", "event": "dial", "attempt": "a1",
+         "expect": {"B": {"sends": [], "connection_to_a1": "closed with zero bytes"}, "A": {"keeps_dialing": true, "owner": null}}},
+        {"actor": "clock", "event": "advance", "ms": 10000, "from": "M's accept",
+         "expect": {"B": {"hold": "lapsed", "window": "open", "owner": null, "consumed": false}}},
+        {"actor": "A", "event": "dial", "attempt": "a2",
+         "expect": {"B": {"sends": ["message_2"], "hold": "taken by a2"}}},
+        {"actor": "A", "event": "send", "attempt": "a2", "frame": "pair_commit",
+         "expect": {"B": {"owner": "a2", "consumed": true, "sends": ["pair_nonce"]}}}
+      ],
+      "outcome": {"B": {"window_owned_by": "a2"}, "A": {"window_owned_by": "a2"}}
+    },
+    {
+      "name": "acceptor_refuses_reflected_nonce",
+      "rule": "A peer nonce equal to the receiver's own nonce for the attempt is refused.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        },
+        "nonces": {"B": "N_R"}
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "a1"},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_commit", "commit": "c over (h, N_R, mid_A)",
+         "expect": {"B": {"owner": "a1", "consumed": true, "sends": ["pair_nonce"]}}},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_reveal", "nonce": "N_R", "machine_id": "mid_A",
+         "expect": {"B": {"sends": [{"bye": "fed_pairing_failed"}], "code_shown": false, "connection": "closed"}}}
+      ],
+      "outcome": {
+        "B": {"window": "failed", "roster_write": false, "watch": "failed"},
+        "A": {"window": "failed", "roster_write": false, "watch": "failed"}
+      }
+    },
+    {
+      "name": "dialer_refuses_reflected_nonce",
+      "rule": "A peer nonce equal to the receiver's own nonce for the attempt is refused, before the dialer reveals.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        },
+        "nonces": {"A": "N_I"}
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "a1"},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_commit"},
+        {"actor": "B", "event": "send", "attempt": "a1", "frame": "pair_nonce", "nonce": "N_I", "machine_id": "mid_B",
+         "expect": {"A": {"sends": [{"bye": "fed_pairing_failed"}], "sent_pair_reveal": false, "code_shown": false}}}
+      ],
+      "outcome": {
+        "A": {"window": "failed", "roster_write": false, "watch": "failed"},
+        "B": {"window": "failed", "roster_write": false, "watch": "failed"}
+      }
+    },
+    {
+      "name": "second_nonce_frame_refused",
+      "rule": "Each frame is accepted once: a second pair_nonce or pair_reveal on the attempt is refused rather than read as a new nonce.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        }
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "a1"},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_commit"},
+        {"actor": "B", "event": "send", "attempt": "a1", "frame": "pair_nonce"},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_reveal", "nonce": "N_I",
+         "expect": {"B": {"commit_check": "passed", "code_shown": true}}},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_reveal", "nonce": "N_I2",
+         "expect": {"B": {"sends": [{"bye": "fed_pairing_failed"}], "watch": "failed"}}}
+      ],
+      "outcome": {
+        "B": {"window": "failed", "roster_write": false, "watch": "failed"},
+        "A": {"window": "failed", "roster_write": false, "watch": "failed"}
+      }
+    },
+    {
+      "name": "crash_after_pair_nonce_leaves_window_consumed",
+      "rule": "Consume before release, and no recovery: the acceptor marks the window consumed before sending pair_nonce, and a restart fails an owned or consumed window for good.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        }
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "a1"},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_commit",
+         "expect": {"B": {"owner": "a1", "consumed_durably_before": "pair_nonce"}}},
+        {"actor": "B", "event": "send", "attempt": "a1", "frame": "pair_nonce"},
+        {"actor": "B", "event": "crash", "after": "pair_nonce sent"},
+        {"actor": "B", "event": "restart",
+         "expect": {"B": {"window": "failed", "consumed": true, "reopened": false, "watch": "failed", "message": "Pairing failed, start again"}}},
+        {"actor": "A", "event": "connection_lost", "attempt": "a1",
+         "expect": {"A": {"window": "failed", "keeps_dialing": false}}},
+        {"actor": "A", "event": "dial", "attempt": "a2", "note": "a test-only redial; the runtime never dials again on its own",
+         "expect": {"B": {"sends": [], "connection_to_a2": "closed with zero bytes"}}}
+      ],
+      "outcome": {
+        "B": {"window": "failed", "roster_write": false, "code_shown": false},
+        "A": {"window": "failed", "roster_write": false}
+      }
+    },
+    {
+      "name": "crash_after_consume_before_pair_nonce",
+      "rule": "The consumed mark is durable before pair_nonce is sent, so a crash between the two still restarts into a failed window and never into a reusable one.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        }
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "a1"},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_commit"},
+        {"actor": "B", "event": "crash", "after": "window marked consumed, pair_nonce not sent"},
+        {"actor": "B", "event": "restart",
+         "expect": {"B": {"window": "failed", "consumed": true, "reopened": false, "watch": "failed"}}}
+      ],
+      "outcome": {
+        "B": {"window": "failed", "roster_write": false},
+        "A": {"window": "failed", "roster_write": false}
+      }
+    },
+    {
+      "name": "dialer_crash_after_pair_reveal",
+      "rule": "The dialer marks its window consumed before sending pair_reveal; a restart fails it for good, and the acceptor grants nothing without the dialer's confirmation.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        }
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "a1"},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_commit"},
+        {"actor": "B", "event": "send", "attempt": "a1", "frame": "pair_nonce",
+         "expect": {"A": {"consumed_durably_before": "pair_reveal"}}},
+        {"actor": "A", "event": "send", "attempt": "a1", "frame": "pair_reveal"},
+        {"actor": "A", "event": "crash", "after": "pair_reveal sent"},
+        {"actor": "A", "event": "restart",
+         "expect": {"A": {"window": "failed", "reopened": false, "watch": "failed"}}},
+        {"actor": "B", "event": "connection_lost", "attempt": "a1",
+         "expect": {"B": {"roster_write": false, "window": "failed", "watch": "failed"}}}
+      ],
+      "outcome": {
+        "A": {"window": "failed", "roster_write": false},
+        "B": {"window": "failed", "roster_write": false, "watch": "failed"}
+      }
+    },
+    {
+      "name": "one_owner_per_window",
+      "rule": "The first attempt to send a valid pair_commit takes ownership with a compare-and-set on (window id, generation); every other connection for that window fails and the dialer stops dialing.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B", "order": "K_A < K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        },
+        "candidates": ["lan", "relay"]
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "lan"},
+        {"actor": "A", "event": "dial", "attempt": "relay"},
+        {"actor": "A", "event": "message_2_received", "attempt": "lan"},
+        {"actor": "A", "event": "send", "attempt": "lan", "frame": "pair_commit",
+         "expect": {"A": {"owner": "lan", "keeps_dialing": false}}},
+        {"actor": "A", "event": "message_2_received", "attempt": "relay",
+         "expect": {"A": {"sends_on_relay": [], "connection_relay": "closed"}}}
+      ],
+      "outcome": {"A": {"window_owned_by": "lan"}, "B": {"window_owned_by": "lan"}}
+    },
+    {
+      "name": "both_dialers_end_with_no_pairing",
+      "rule": "A registry that lies to both computers can make both of them dialers; a dialer refuses inbound pairing sessions, so the attempt ends with no pairing.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "dialer", "generation": 1},
+          "B": {"target": "K_A", "role": "dialer", "generation": 1}
+        },
+        "registry": "each computer was shown a peer key higher than its own, so each froze the dialer role"
+      },
+      "steps": [
+        {"actor": "A", "event": "dial", "attempt": "a1",
+         "expect": {"B": {"sends": [], "connection_to_a1": "closed with zero bytes"}}},
+        {"actor": "B", "event": "dial", "attempt": "b1",
+         "expect": {"A": {"sends": [], "connection_to_b1": "closed with zero bytes"}}},
+        {"actor": "clock", "event": "advance", "ms": 300000, "from": "window open",
+         "expect": {"A": {"window": "expired"}, "B": {"window": "expired"}}}
+      ],
+      "outcome": {
+        "A": {"roster_write": false, "watch": "expired", "message_2_sent": false},
+        "B": {"roster_write": false, "watch": "expired", "message_2_sent": false}
+      }
+    },
+    {
+      "name": "both_acceptors_end_with_no_pairing",
+      "rule": "A registry that lies to both computers can make both of them acceptors; an acceptor never dials, so the attempt ends with no pairing.",
+      "setup": {
+        "keys": {"A": "K_A", "B": "K_B"},
+        "windows": {
+          "A": {"target": "K_B", "role": "acceptor", "generation": 1},
+          "B": {"target": "K_A", "role": "acceptor", "generation": 1}
+        },
+        "registry": "each computer was shown a peer key lower than its own, so each froze the acceptor role"
+      },
+      "steps": [
+        {"actor": "clock", "event": "advance", "ms": 300000, "from": "window open",
+         "expect": {"A": {"dials": 0, "window": "expired"}, "B": {"dials": 0, "window": "expired"}}}
+      ],
+      "outcome": {
+        "A": {"roster_write": false, "watch": "expired"},
+        "B": {"roster_write": false, "watch": "expired"}
+      }
+    }
+  ]
+}
