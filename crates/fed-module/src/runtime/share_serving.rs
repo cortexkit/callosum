@@ -313,15 +313,10 @@ async fn call(
         }
     };
     let method = canonical.name;
-    // A share session never stamps a release claim: fed-wire §3.6.1 gives
-    // `build_class` only to an ordinary session's first-frame assertion, and
-    // an assertion on a share session is ignored. Its own flag stays false.
-    let identity = peer_bind_identity(
-        &peer,
-        Arc::clone(&admission),
-        shared.store.data_dir(),
-        Arc::new(AtomicBool::new(false)),
-    );
+    // A share call runs on its own route, apart from the app session's: the
+    // suffix keeps their SDK managed-route keys distinct, and the share bind
+    // never stamps a release claim (see `share_bind_identity`).
+    let identity = share_bind_identity(&peer, Arc::clone(&admission), shared.store.data_dir());
     if !crate::subc::peer_route_permits_module(&module, &identity()) {
         return Ok(ShareReply::error("fed_not_exposed", true));
     }

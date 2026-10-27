@@ -484,6 +484,31 @@ pub(super) fn peer_bind_identity(
     })
 }
 
+/// The bind identity of a share session's route: the same harness stamp as
+/// the app session's calls with a distinct session value, so a share call
+/// never travels on the app session's cached route. Without the suffix the
+/// two would share one SDK managed-route key, and the build-class rebind
+/// would close the app's verified route on every share call (and the app's
+/// next call would close the share's right back). A share session never
+/// stamps a release claim: fed-wire §3.6.1 gives `build_class` only to an
+/// ordinary session's first-frame assertion, and an assertion on a share
+/// session is ignored — so the flag below stays false and the bind is
+/// class-free on every class of peer.
+pub(super) fn share_bind_identity(
+    peer: &Peer,
+    admission: Arc<PeerAdmission>,
+    data_dir: &Path,
+) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
+    let calls = peer_bind_identity(peer, admission, data_dir, Arc::new(AtomicBool::new(false)));
+    Arc::new(move || {
+        let mut identity = calls();
+        identity
+            .session
+            .push_str(crate::subscription::SHARE_ROUTE_SESSION_SUFFIX);
+        identity
+    })
+}
+
 /// The bind identity of a peer's watch route: the same harness stamp as its
 /// forwarded calls (see [`peer_bind_identity`]) with a distinct session value,
 /// so held subscriptions get their own route and never take the call route's

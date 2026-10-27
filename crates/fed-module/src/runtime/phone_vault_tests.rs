@@ -518,3 +518,212 @@ async fn verified_phone_call_rebinds_its_route_on_the_wire() {
     drop(session);
     harness.cleanup();
 }
+
+/// A share call alongside a verified app session opens its own route: the
+/// share bind carries the share suffix and no class, the app's route is
+/// never closed under its in-flight call, and the app's next call reuses
+/// its route with no reopen. Without the suffix the two share one managed-
+/// route key, so the share's bind (no class) closes the app's verified
+/// route and the app's next call closes the share's back.
+#[tokio::test]
+async fn share_call_leaves_the_verified_app_route_alone() {
+    use crate::forwarder::{CallSurfaceKind, DispatchOutcome, LocalDispatch};
+    use crate::subc::scripted_daemon::{self, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+
+    async fn next_app_or_share_open(
+        daemon: &mut scripted_daemon::ScriptedDaemon,
+    ) -> (subc_protocol::BindIdentity, u64) {
+        // The share must open its own route: the next frame is its
+        // route.open, not a GOODBYE closing the app's route.
+        let frame = daemon
+            .next_of_any(&[
+                subc_protocol::FrameType::Goodbye,
+                subc_protocol::FrameType::Request,
+            ])
+            .await;
+        assert_eq!(
+            frame.header.ty,
+            subc_protocol::FrameType::Request,
+            "the share call opens its own route instead of closing the app's"
+        );
+        assert_eq!(frame.header.channel, 0);
+        let control: subc_control::ClientControlRequest =
+            serde_json::from_slice(&frame.body).expect("route.open decodes");
+        let subc_control::ClientControlRequest::RouteOpen { identity, .. } = control else {
+            panic!("expected route.open, got {control:?}");
+        };
+        (identity, frame.header.corr)
+    }
+
+    fn accept_route(daemon: &scripted_daemon::ScriptedDaemon, corr: u64, channel: u16) {
+        daemon.send(scripted_daemon::reply(
+            subc_protocol::FrameType::Response,
+            0,
+            0,
+            corr,
+            serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
+                route_channel: channel,
+                route_epoch: ROUTE_EPOCH,
+            })
+            .expect("route.open acceptance serializes"),
+        ));
+    }
+
+    let (consumer, mut daemon) =
+        scripted_daemon::start_with_manual_route_opens("share-app-coexist").await;
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    harness.admission.lock_state().roster_entry = Some(entry);
+    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+    let app = Arc::new(PeerDispatch::with_identity_provider(
+        Arc::clone(&consumer),
+        peer_bind_identity(
+            &session.peer,
+            Arc::clone(&harness.admission),
+            harness.store.data_dir(),
+            Arc::new(AtomicBool::new(true)),
+        ),
+    ));
+    let share = Arc::new(PeerDispatch::with_identity_provider(
+        Arc::clone(&consumer),
+        share_bind_identity(
+            &session.peer,
+            Arc::clone(&harness.admission),
+            harness.store.data_dir(),
+        ),
+    ));
+    let app_session = peer_bind_identity(
+        &session.peer,
+        Arc::clone(&harness.admission),
+        harness.store.data_dir(),
+        Arc::new(AtomicBool::new(true)),
+    )()
+    .session;
+    let effect = |tag: &str, seq| fed_core::frame::EffectRef {
+        incarnation: tag.to_string(),
+        seq,
+    };
+    let body = || br#"{"method":"q","params":{}}"#.to_vec();
+    // The verified app call opens its route first; its reply is held so the
+    // call is still in flight when the share call arrives.
+    let app_call = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            LocalDispatch::call(
+                &*app,
+                &effect("app", 1),
+                "quota",
+                CallSurfaceKind::Management,
+                body(),
+                false,
+            )
+            .await
+        })
+    };
+    let open = daemon.next_of(subc_protocol::FrameType::Request).await;
+    assert_eq!(open.header.channel, 0);
+    let control: subc_control::ClientControlRequest =
+        serde_json::from_slice(&open.body).expect("route.open decodes");
+    let subc_control::ClientControlRequest::RouteOpen { identity, .. } = control else {
+        panic!("expected route.open, got {control:?}");
+    };
+    assert_eq!(identity.session, app_session);
+    assert_eq!(identity.build_class, Some("production".to_string()));
+    accept_route(&daemon, open.header.corr, FIRST_ROUTE_CHANNEL);
+    let app_request = daemon.next_of(subc_protocol::FrameType::Request).await;
+    assert_eq!(app_request.header.channel, FIRST_ROUTE_CHANNEL);
+
+    // The share call rides its own route, class-free.
+    let share_call = {
+        let share = Arc::clone(&share);
+        tokio::spawn(async move {
+            LocalDispatch::call(
+                &*share,
+                &effect("share", 1),
+                "quota",
+                CallSurfaceKind::Management,
+                body(),
+                false,
+            )
+            .await
+        })
+    };
+    let (identity, corr) = next_app_or_share_open(&mut daemon).await;
+    assert_eq!(identity.build_class, None);
+    assert_eq!(
+        identity.session,
+        format!("{app_session}{}", crate::subscription::SHARE_ROUTE_SESSION_SUFFIX)
+    );
+    let share_channel = FIRST_ROUTE_CHANNEL + 1;
+    accept_route(&daemon, corr, share_channel);
+    let share_request = daemon.next_of(subc_protocol::FrameType::Request).await;
+    assert_eq!(share_request.header.channel, share_channel);
+    daemon.send(scripted_daemon::reply(
+        subc_protocol::FrameType::Response,
+        share_request.header.channel,
+        share_request.header.epoch,
+        share_request.header.corr,
+        b"{}".to_vec(),
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), share_call)
+            .await
+            .expect("the share call completes")
+            .expect("the call task runs"),
+        DispatchOutcome::Response { .. }
+    ));
+    // The app call held through the share still completes on its own route.
+    daemon.send(scripted_daemon::reply(
+        subc_protocol::FrameType::Response,
+        app_request.header.channel,
+        app_request.header.epoch,
+        app_request.header.corr,
+        b"{}".to_vec(),
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), app_call)
+            .await
+            .expect("the in-flight app call completes")
+            .expect("the call task runs"),
+        DispatchOutcome::Response { .. }
+    ));
+
+    // And the app's route survived: the next app call reuses it with no
+    // reopen — a route.open would arrive on channel 0 instead.
+    let app_call = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            LocalDispatch::call(
+                &*app,
+                &effect("app", 2),
+                "quota",
+                CallSurfaceKind::Management,
+                body(),
+                false,
+            )
+            .await
+        })
+    };
+    let reuse = daemon.next_of(subc_protocol::FrameType::Request).await;
+    assert_eq!(
+        reuse.header.channel, FIRST_ROUTE_CHANNEL,
+        "the app's next call reuses its route with no reopen"
+    );
+    daemon.send(scripted_daemon::reply(
+        subc_protocol::FrameType::Response,
+        reuse.header.channel,
+        reuse.header.epoch,
+        reuse.header.corr,
+        b"{}".to_vec(),
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), app_call)
+            .await
+            .expect("the next app call completes")
+            .expect("the call task runs"),
+        DispatchOutcome::Response { .. }
+    ));
+    drop(session);
+    harness.cleanup();
+}
