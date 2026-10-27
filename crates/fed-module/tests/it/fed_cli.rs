@@ -3844,6 +3844,8 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
         &profile_path,
         serde_json::to_vec_pretty(&serde_json::json!({
             "device_key_path": local_key.to_str().unwrap(),
+            "listen_addr": "127.0.0.1:0",
+            "mdns_advertise": false,
             "peers": [{
                 "name": "configured",
                 "public_key_hex": configured_hex,
@@ -3985,6 +3987,8 @@ fn cli_defaults_expose_show_uses_default_profile() {
             path,
             serde_json::to_vec_pretty(&serde_json::json!({
                 "device_key_path": local_key.to_str().unwrap(),
+                "listen_addr": "127.0.0.1:0",
+                "mdns_advertise": false,
                 "peers": [{
                     "name": name,
                     "public_key_hex": hex,
@@ -4077,6 +4081,8 @@ fn cli_defaults_roster_retire_uses_daemon_paths() {
         &profile_path,
         serde_json::to_vec_pretty(&serde_json::json!({
             "device_key_path": local_key.to_str().unwrap(),
+            "listen_addr": "127.0.0.1:0",
+            "mdns_advertise": false,
             "peers": [{
                 "name": "keep",
                 "public_key_hex": keep_hex,
@@ -4175,6 +4181,8 @@ fn cli_defaults_set_class_resolves_name_via_default_profile() {
         &profile_path,
         serde_json::to_vec_pretty(&serde_json::json!({
             "device_key_path": local_key.to_str().unwrap(),
+            "listen_addr": "127.0.0.1:0",
+            "mdns_advertise": false,
             "peers": [{
                 "name": "peer",
                 "public_key_hex": peer_hex,
