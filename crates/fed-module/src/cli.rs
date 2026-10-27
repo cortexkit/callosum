@@ -321,7 +321,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum expose show [<file>] | ck callosum expose <add|remove> <file> --profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>] (show file defaults to FED_PROFILE, then ~/.config/cortexkit/fed-profile.json)";
+    const USAGE: &str = "usage: ck callosum expose show [<file>] | ck callosum expose <add|remove> <file> --profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>] (show file defaults to FED_PROFILE, then the default profile)";
     let Some(action) = args.first() else {
         return Err(CliError::usage(USAGE));
     };
@@ -329,7 +329,7 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
         "show" => {
             if args.len() > 2 {
                 return Err(CliError::usage(
-                    "usage: ck callosum expose show [<file>] (file defaults to FED_PROFILE, then ~/.config/cortexkit/fed-profile.json)",
+                    "usage: ck callosum expose show [<file>] (file defaults to FED_PROFILE, then the default profile)",
                 ));
             }
             let profile_path = match args.get(1) {
@@ -1370,7 +1370,7 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
     let Some(subcommand) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then ~/.config/cortexkit/fed-profile.json)",
+            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)",
         ));
     };
     match string_arg(subcommand, "roster subcommand")?.as_str() {
@@ -1465,7 +1465,7 @@ fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<Str
 }
 
 fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; names resolve via FED_PROFILE, then ~/.config/cortexkit/fed-profile.json; --yes is not allowed)";
+    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; names resolve via FED_PROFILE, then the default profile; --yes is not allowed)";
     if args.len() < 2 {
         return Err(CliError::usage(usage));
     }
@@ -1501,7 +1501,7 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
         .collect();
     if peers.len() != 1 {
         return Err(CliError::usage(format!(
-            "peer {target:?} must identify exactly one roster row by fingerprint or profile name (names resolve via FED_PROFILE, then ~/.config/cortexkit/fed-profile.json)"
+            "peer {target:?} must identify exactly one roster row by fingerprint or profile name (names resolve via FED_PROFILE, then the default profile)"
         )));
     }
     let peer = peers[0];
@@ -1545,7 +1545,7 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster list [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then ~/.config/cortexkit/fed-profile.json)";
+    let usage = "usage: ck callosum roster list [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)";
     let mut store_path = None;
     let mut i = 0;
     while i < args.len() {
@@ -1584,7 +1584,7 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then ~/.config/cortexkit/fed-profile.json)";
+    let usage = "usage: ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)";
     let mut pubkey = None;
     let mut expect_version = None;
     let mut store_path = None;
@@ -1622,7 +1622,7 @@ fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
         CliError::new(
             EXIT_FAILURE,
             format!(
-                "roster retire requires {FED_PROFILE_ENV} or a default profile at ~/.config/cortexkit/fed-profile.json so it can refuse a key that is still configured"
+                "roster retire requires {FED_PROFILE_ENV} or the default profile so it can refuse a key that is still configured"
             ),
         )
     })?;
