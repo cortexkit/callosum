@@ -1174,6 +1174,8 @@ Example reply (timestamps and addresses are illustrative):
     "release_build": true
   }],
   "self": {
+    "fingerprint": "fedcba9876543210fedcba9876543210",
+    "account_name": "Studio Mac",
     "listen_addr": "0.0.0.0:7841",
     "lan_addrs": ["192.168.1.2:7841"],
     "rendezvous": "disabled",
@@ -1221,6 +1223,15 @@ recorded key, a class other than `phone`, no assertion or one that was not the
 first frame, a failed check or replayed counter, and before the first session.
 A new session starts `false`, and the mark ends with the session that earned
 it; it is never persisted and never changes `device_class`.
+
+`self.fingerprint` is this computer's own static-key fingerprint (32 lowercase
+hex), from the same key the WAN listener serves with. `self.account_name` is
+this computer's name in the account's signed device list (the registry row for
+its own key), passed through `fed_core::pairing::display_safe`; it is `null`
+when this computer holds no signed device list for its selected credential
+(not enrolled, or not yet synced) or the list does not name it. Reading it is
+a store read, so an unreadable store fails the reply with
+`fed_target_unavailable` like the tombstone reads.
 
 `self.listen_addr` is the actual bound socket (null without a listener), and
 `self.lan_addrs` comes from the existing candidate-advertisement watch. The
@@ -1720,7 +1731,9 @@ after review and dependency confirmation; generation does not create the tag.
 ## Changelog
 
 - **`computer-pairing-ops-v1.1`:** adds `callosum.devices_watch`, a
-  direct-caller watch of the device inventory. `callosum.unpair` for a
+  direct-caller watch of the device inventory, and `self.fingerprint` and
+  `self.account_name` to the `callosum.devices_read` reply (and so to every
+  watch notice). `callosum.unpair` for a
   well-formed fingerprint that names no paired device now returns
   `fed_not_paired` instead of `fed_bad_request`; malformed input is still
   `fed_bad_request`.

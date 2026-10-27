@@ -114,6 +114,27 @@ impl FedStore {
         })
     }
 
+    /// This computer's name in the account's signed device list, exactly as
+    /// stored (callers make it display-safe). `None` when this computer holds
+    /// no signed list for its selected credential, or the list does not name
+    /// `own`. Both reads share one snapshot.
+    pub fn rdv_own_registry_name(&self, own: PublicKey) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            if !super::pairing::bound(&snapshot)? {
+                return Ok(None);
+            }
+            snapshot
+                .query_row(
+                    "SELECT registry_name FROM rdv_registry_platform
+                     WHERE peer_pubkey_hex = ?1 AND registry_name IS NOT NULL",
+                    rusqlite::params![own.to_hex()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })
+    }
+
     /// Withdraw a peer that a registry delta reports as removed.
     ///
     /// This follows the same rule as a snapshot that no longer lists the peer

@@ -135,6 +135,42 @@ async fn a_tunnel_change_sends_exactly_one_notice() {
     assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
 }
 
+#[tokio::test]
+async fn a_new_account_name_for_this_computer_sends_a_notice() {
+    use crate::runtime::qr_pairing_tests::Fixture;
+    let f = Fixture::new();
+    let fixture = InventoryFixture::with_store(
+        "devices-watch-account-name",
+        f.phone,
+        Arc::clone(&f.store),
+        Arc::clone(&f.local),
+    );
+    let (mut received, ended, task) = start(&fixture, Principal::Direct, request());
+    assert_eq!(
+        next_notice(&mut received).await["self"]["account_name"],
+        Value::Null
+    );
+    let own = f.local.public();
+    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+        .unwrap()
+        .unwrap();
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[(own, &[][..], None, None, false)],
+            2,
+            &[(own, "macos")],
+            &[(own, "Studio Mac")],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    let named = next_notice(&mut received).await;
+    assert_eq!(named["self"]["account_name"], "Studio Mac");
+    assert_eq!(named["self"]["fingerprint"], own.fingerprint());
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
 /// An in-memory inventory the watch loop re-reads, with each notice's send
 /// time recorded on the paused test clock.
 #[derive(Clone, Default)]

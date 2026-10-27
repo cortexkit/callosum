@@ -144,6 +144,7 @@
             }
           ],
           "self": {
+            "account_name": "This Mac",
             "expose_profiles": [
               {
                 "name": "mobile",
@@ -156,6 +157,7 @@
                 "peers_using": 0
               }
             ],
+            "fingerprint": "a0289810032eb417274eebc4a38e6899",
             "lan_addrs": [
               "192.168.1.2:7841"
             ],

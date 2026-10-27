@@ -196,6 +196,7 @@ mod tests {
                 "devices": [{"name":"phone", "fingerprint":peer.fingerprint(), "device_class":"phone", "trust":"verified",
                     "tunnel":"dialing", "since_unix_ms":source["peers"]["phone"]["since_unix_ms"], "last_seen_unix_ms":null, "subscriptions_live":0, "release_build":false}],
                 "self": {"listen_addr":"127.0.0.1:7841", "lan_addrs":["192.168.1.2:7841"], "rendezvous":"connected",
+                    "fingerprint":fixture.shared.keypair.public().fingerprint(), "account_name":null,
                     "wan_reachability":source["wan_reachability"], "wan_port_mapping":source["wan_port_mapping"], "watch_ops_offered":1,
                     "expose_profiles":[
                         {"name":"mobile","operation_count":2,"peers_using":1},
@@ -205,10 +206,53 @@ mod tests {
         );
         assert!(reply["devices"][0]["since_unix_ms"].as_u64().unwrap() > 0);
     }
+
+    #[test]
+    fn self_names_this_computer_from_its_listener_key_and_signed_device_list() {
+        use crate::runtime::qr_pairing_tests::Fixture;
+        let f = Fixture::new();
+        let fixture = super::fixture::InventoryFixture::with_store(
+            "devices-read-self",
+            f.phone,
+            Arc::clone(&f.store),
+            Arc::clone(&f.local),
+        );
+        let own = f.local.public();
+        let read = || fixture.runtime.devices_read().unwrap()["self"].clone();
+        assert_eq!(read()["fingerprint"], own.fingerprint());
+
+        // The signed list names only the phone, so this computer has no name.
+        assert_eq!(read()["account_name"], Value::Null);
+
+        let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+            .unwrap()
+            .unwrap();
+        f.store
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &[(own, &[][..], None, None, false)],
+                2,
+                &[(own, "macos")],
+                &[(own, "This\u{200b} Mac")],
+                Some(&binding),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            read()["account_name"],
+            "This Mac",
+            "the registry name passes through display_safe"
+        );
+
+        // Without a selected credential the list is not this account's.
+        f.store
+            .qr_select_credential(None, crate::qr_pairing::now_ms())
+            .unwrap();
+        assert_eq!(read()["account_name"], Value::Null);
+    }
 }
 
-/// A rendezvous runtime over a fresh store, shared by the inventory tests and
-/// by `callosum.devices_watch`. The profile names `peer` as "phone" using
+/// A rendezvous runtime for the inventory tests and `callosum.devices_watch`.
+/// The profile names `peer` as "phone" using
 /// the "mobile" expose profile (two operations) beside an empty "zeta"
 /// profile; the local catalog offers exactly one watch operation. Nothing is
 /// on the roster and no health is recorded yet.
@@ -233,14 +277,17 @@ pub(crate) mod fixture {
     use std::sync::Arc;
 
     pub(crate) struct InventoryFixture {
+        /// Holds only the catalog's (missing) connection file.
         pub(crate) root: std::path::PathBuf,
+        /// The store's directory, when the fixture opened the store itself.
+        store_root: Option<std::path::PathBuf>,
         pub(crate) shared: Arc<Shared>,
         pub(crate) runtime: Arc<RendezvousRuntime>,
     }
 
     impl InventoryFixture {
         pub(crate) fn new(tag: &str, peer: PublicKey) -> Self {
-            let root = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4()));
+            let root = std::env::temp_dir().join(format!("{tag}-store-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let store = Arc::new(
                 FedStore::open(&StorageDescriptor {
@@ -253,7 +300,26 @@ pub(crate) mod fixture {
                 })
                 .unwrap(),
             );
-            let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+            let mut fixture = Self::with_store(
+                tag,
+                peer,
+                store,
+                Arc::new(DeviceKeypair::generate().unwrap()),
+            );
+            fixture.store_root = Some(root);
+            fixture
+        }
+
+        /// The same runtime over a store and identity the caller owns, for
+        /// tests that need a fixed key or a signed account device list.
+        pub(crate) fn with_store(
+            tag: &str,
+            peer: PublicKey,
+            store: Arc<FedStore>,
+            keypair: Arc<DeviceKeypair>,
+        ) -> Self {
+            let root = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
             let profile_raw = serde_json::json!({
                 "device_key_path": "/tmp/key",
                 "expose_profiles": {
@@ -332,6 +398,7 @@ pub(crate) mod fixture {
             let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
             Self {
                 root,
+                store_root: None,
                 shared,
                 runtime,
             }
@@ -342,6 +409,9 @@ pub(crate) mod fixture {
         fn drop(&mut self) {
             self.shared.shutdown.cancel();
             let _ = std::fs::remove_dir_all(&self.root);
+            if let Some(store_root) = &self.store_root {
+                let _ = std::fs::remove_dir_all(store_root);
+            }
         }
     }
 }

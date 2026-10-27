@@ -1513,7 +1513,18 @@ impl RendezvousRuntime {
             }
             devices.push(device);
         }
+        let own_key = self.shared.keypair.public();
+        // The registry name is a store read like the tombstone checks above,
+        // and fails the whole read the same way.
+        let account_name = self
+            .shared
+            .store
+            .rdv_own_registry_name(own_key)?
+            .map(|name| fed_core::pairing::display_safe(&name));
         let mut own = serde_json::json!({
+            // The same keypair the WAN listener serves with.
+            "fingerprint": own_key.fingerprint(),
+            "account_name": account_name,
             "rendezvous": health["rendezvous"],
             "wan_reachability": health["wan_reachability"],
             "wan_port_mapping": health["wan_port_mapping"],

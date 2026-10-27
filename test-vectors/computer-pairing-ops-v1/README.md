@@ -69,7 +69,10 @@ people; branch on `code`.
   runs for it: its name falls back to its fingerprint, `tunnel` is
   `closed:not_running` and `since_unix_ms` is `0`. The profile's one peer
   has no roster row, so it is not listed; it only counts in
-  `self.expose_profiles`. The
+  `self.expose_profiles`. `self.fingerprint` is this computer's key, the
+  responder key from `test-vectors/fed-pairing-v1`, and `self.account_name`
+  is its name in the signed account device list, stored as `This` U+200B
+  ` Mac` and shown through `display_safe` as `This Mac`. The
   case records only the first notice; later notices are fresh snapshots of the
   same shape.
 - `devices_watch_not_direct`: a module caller is refused with
@@ -104,4 +107,7 @@ manifest names every other file here. After regenerating, update the pin for
 - `computer-pairing-ops-v1.1`: adds `unpair_partly_done` and the three
   `devices_watch_*` cases. `unpair_unknown_fingerprint` now returns
   `fed_not_paired` (it was `fed_bad_request` in `computer-pairing-ops-v1.0`);
-  its request is unchanged. The other five v1.0 cases are byte-identical.
+  its request is unchanged. The `callosum.devices_read` reply, and so every
+  `devices_watch` notice, gains `self.fingerprint` and `self.account_name`,
+  so devices_read reply bytes differ from v1.0-era replies. The other five
+  v1.0 cases are byte-identical.

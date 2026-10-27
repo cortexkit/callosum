@@ -353,7 +353,29 @@ async fn generated_cases() -> String {
     assert!(profile_keys(&f.dir.join("profile.json")).is_empty());
     assert!(f.store.roster_entry(partly_unpaired()).unwrap().is_some());
 
-    let fixture = InventoryFixture::new("devices-watch-vector", profile_only_peer());
+    // This computer's identity and signed device list come from the QR
+    // fixture, so its fingerprint and account name are fixed.
+    let f = Fixture::new();
+    let own = f.local.public();
+    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+        .unwrap()
+        .unwrap();
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[(own, &[][..], None, None, false)],
+            2,
+            &[(own, "macos")],
+            &[(own, "This\u{200b} Mac")],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    let fixture = InventoryFixture::with_store(
+        "devices-watch-vector",
+        profile_only_peer(),
+        Arc::clone(&f.store),
+        Arc::clone(&f.local),
+    );
     let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
     entry.device_class = Some(DeviceClass::Phone);
     fixture
