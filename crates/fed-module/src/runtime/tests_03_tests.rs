@@ -312,6 +312,7 @@
             peer,
             Arc::clone(&session.link.admission),
             session.shared.store.data_dir(),
+            Arc::clone(&session.release_build),
         );
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&session.shared.store),

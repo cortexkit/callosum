@@ -313,7 +313,15 @@ async fn call(
         }
     };
     let method = canonical.name;
-    let identity = peer_bind_identity(&peer, Arc::clone(&admission), shared.store.data_dir());
+    // A share session never stamps a release claim: fed-wire §3.6.1 gives
+    // `build_class` only to an ordinary session's first-frame assertion, and
+    // an assertion on a share session is ignored. Its own flag stays false.
+    let identity = peer_bind_identity(
+        &peer,
+        Arc::clone(&admission),
+        shared.store.data_dir(),
+        Arc::new(AtomicBool::new(false)),
+    );
     if !crate::subc::peer_route_permits_module(&module, &identity()) {
         return Ok(ShareReply::error("fed_not_exposed", true));
     }

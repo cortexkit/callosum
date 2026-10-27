@@ -521,6 +521,18 @@ impl PeerWatchRoutes {
             opened: StdMutex::new(HashMap::new()),
         }
     }
+
+    /// The binds one module's watch route opened with, oldest first, so a
+    /// test can check that a rebind retains every bind until the idle close.
+    #[cfg(test)]
+    pub(crate) fn opened_identities(&self, module: &str) -> Vec<BindIdentity> {
+        self.opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(module)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 #[async_trait::async_trait]

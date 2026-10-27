@@ -7,10 +7,19 @@ struct VaultPeer {
     dispatch: Arc<ConsumerDispatchShared>,
     forwarder: Forwarder<PeerDispatch>,
     output: mpsc::Receiver<crate::forwarder::OutboundCallFrame>,
+    release_build: Arc<AtomicBool>,
 }
 
 impl VaultPeer {
     async fn new(class: Option<DeviceClass>, exposed: bool) -> Self {
+        Self::new_with_release_build(class, exposed, Arc::new(AtomicBool::new(false))).await
+    }
+
+    async fn new_with_release_build(
+        class: Option<DeviceClass>,
+        exposed: bool,
+        release_build: Arc<AtomicBool>,
+    ) -> Self {
         let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
         let exposure = if exposed {
             fed_core::profile::PHONE_VAULT_OPERATIONS
@@ -39,6 +48,7 @@ impl VaultPeer {
                 &session.peer,
                 Arc::clone(&harness.admission),
                 harness.store.data_dir(),
+                Arc::clone(&release_build),
             ),
         ));
         let (out, output) = mpsc::channel(8);
@@ -59,6 +69,7 @@ impl VaultPeer {
             dispatch,
             forwarder,
             output,
+            release_build,
         }
     }
 
@@ -211,4 +222,299 @@ async fn phone_vault_reclassification_refuses_next_call_on_same_session() {
     assert_refused(&peer.call(2, "secret.deposit").await);
     assert_eq!(peer.dispatch.dispatched_calls(), 1);
     peer.cleanup();
+}
+
+fn build_classes(peer: &VaultPeer) -> Vec<Option<String>> {
+    peer.dispatch
+        .dispatched_identities()
+        .iter()
+        .map(|identity| identity.build_class.clone())
+        .collect()
+}
+
+/// A verified release-build phone stamps `build_class: production` on the
+/// bind its calls open with (fed-wire §3.6.1); the same phone unverified
+/// stamps nothing. The class check below is load-bearing: without it a
+/// verified sim or computer would stamp a production claim too.
+///
+/// MUTATION: drop the `fed-phone:` harness gate in `peer_bind_identity` and
+/// the verified sim and computer cases below fail.
+#[tokio::test]
+async fn release_build_stamp_needs_a_verified_phone() {
+    for (class, verified, expected) in [
+        (Some(DeviceClass::Phone), true, Some("production".to_string())),
+        (Some(DeviceClass::Phone), false, None),
+        (Some(DeviceClass::Sim), true, None),
+        (Some(DeviceClass::Sim), false, None),
+        (Some(DeviceClass::Computer), true, None),
+        (Some(DeviceClass::Computer), false, None),
+        (None, true, None),
+        (None, false, None),
+    ] {
+        let flag = Arc::new(AtomicBool::new(verified));
+        let mut peer = VaultPeer::new_with_release_build(class, true, Arc::clone(&flag)).await;
+        // A phone whose assertion failed never sets the flag: it binds here
+        // exactly like a phone that never sent one.
+        let operation = if class == Some(DeviceClass::Phone) {
+            "secret.deposit"
+        } else {
+            // Non-phone classes are refused before dispatch; drive the bind
+            // through the identity directly instead.
+            let identity = peer_bind_identity(
+                &peer.session.peer,
+                Arc::clone(&peer.harness.admission),
+                peer.harness.store.data_dir(),
+                Arc::clone(&flag),
+            )();
+            assert_eq!(identity.build_class, expected, "{class:?} verified={verified}");
+            peer.cleanup();
+            continue;
+        };
+        assert_eq!(peer.call(1, operation).await.body, b"vault reply");
+        assert_eq!(build_classes(&peer), [expected], "{class:?} verified={verified}");
+        peer.cleanup();
+    }
+}
+
+/// Flipping the session's mark mid-session changes the bind the next call
+/// opens with, in both directions; the harness stamp itself never changes.
+#[tokio::test]
+async fn flipping_release_build_changes_the_next_bind() {
+    let mut peer =
+        VaultPeer::new_with_release_build(Some(DeviceClass::Phone), true, Arc::new(AtomicBool::new(false))).await;
+    assert_eq!(peer.call(1, "secret.deposit").await.body, b"vault reply");
+    peer.release_build.store(true, Ordering::SeqCst);
+    assert_eq!(peer.call(2, "secret.deposit").await.body, b"vault reply");
+    peer.release_build.store(false, Ordering::SeqCst);
+    assert_eq!(peer.call(3, "secret.deposit").await.body, b"vault reply");
+    assert_eq!(
+        build_classes(&peer),
+        [None, Some("production".to_string()), None],
+        "each call binds the session's current mark"
+    );
+    for identity in peer.dispatch.dispatched_identities() {
+        assert_eq!(
+            identity.harness,
+            format!("fed-phone:{}", peer.harness.peer_public.fingerprint())
+        );
+    }
+    peer.cleanup();
+}
+
+/// Watch binds stamp the same claim as call binds: verified phone watches
+/// carry it, everything else carries nothing.
+#[tokio::test]
+async fn release_build_stamp_applies_to_watch_binds() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    harness.admission.lock_state().roster_entry = Some(entry);
+    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+    for verified in [false, true] {
+        let flag = Arc::new(AtomicBool::new(verified));
+        let watch = watch_bind_identity(
+            &session.peer,
+            Arc::clone(&harness.admission),
+            harness.store.data_dir(),
+            flag,
+        )();
+        assert_eq!(
+            watch.build_class,
+            verified.then(|| "production".to_string()),
+            "verified={verified}"
+        );
+        assert!(watch.harness.starts_with("fed-phone:"));
+        assert!(watch.session.ends_with(crate::subscription::WATCH_ROUTE_SESSION_SUFFIX));
+    }
+    drop(session);
+    harness.cleanup();
+}
+
+/// The idle-route close releases every bind a watch route opened with: the
+/// SDK keys its managed routes without `build_class`, so a route verified
+/// after opening keeps the old bind until callosum closes it, and both binds
+/// must be released.
+#[tokio::test]
+async fn watch_route_close_releases_both_build_class_binds() {
+    use crate::subscription::{PeerWatchRoutes, WatchRoutes};
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    harness.admission.lock_state().roster_entry = Some(entry);
+    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+    let flag = Arc::new(AtomicBool::new(false));
+    let routes = PeerWatchRoutes::new(
+        ConsumerDispatchShared::disconnected(),
+        watch_bind_identity(
+            &session.peer,
+            Arc::clone(&harness.admission),
+            harness.store.data_dir(),
+            Arc::clone(&flag),
+        ),
+    );
+    const MODULE: &str = "quota";
+    // A failed open still records the route to release. Repeated subscribes
+    // with one bind count as one route, not one per attempt.
+    assert!(routes.subscribe(MODULE, vec![], None).await.is_err());
+    assert!(routes.subscribe(MODULE, vec![], None).await.is_err());
+    flag.store(true, Ordering::SeqCst);
+    assert!(routes.subscribe(MODULE, vec![], None).await.is_err());
+    let identities = routes.opened_identities(MODULE);
+    assert_eq!(
+        identities
+            .iter()
+            .map(|identity| identity.build_class.clone())
+            .collect::<Vec<_>>(),
+        [None, Some("production".to_string())],
+        "both binds are retained for release"
+    );
+    routes.close_route(MODULE).await;
+    assert!(routes.opened_identities(MODULE).is_empty());
+    drop(session);
+    harness.cleanup();
+}
+
+/// Through a real SDK consumer against the scripted daemon: the first call
+/// opens a route with no class, and flipping the session's mark closes that
+/// route and reopens with `build_class: production` — the second call
+/// travels on the new route, not the old one. The SDK keys its managed
+/// routes without the class, so without the close the second route.open
+/// would never happen.
+#[tokio::test]
+async fn verified_phone_call_rebinds_its_route_on_the_wire() {
+    use crate::forwarder::{CallSurfaceKind, DispatchOutcome, LocalDispatch};
+    use crate::subc::scripted_daemon::{self, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+
+    async fn next_route_open(
+        daemon: &mut scripted_daemon::ScriptedDaemon,
+    ) -> (subc_protocol::BindIdentity, u64) {
+        let open = daemon.next_of(subc_protocol::FrameType::Request).await;
+        assert_eq!(open.header.channel, 0, "a route opens on the control channel");
+        let control: subc_control::ClientControlRequest =
+            serde_json::from_slice(&open.body).expect("route.open decodes");
+        let subc_control::ClientControlRequest::RouteOpen { identity, .. } = control else {
+            panic!("expected route.open, got {control:?}");
+        };
+        (identity, open.header.corr)
+    }
+
+    fn accept_route(daemon: &scripted_daemon::ScriptedDaemon, corr: u64, channel: u16) {
+        daemon.send(scripted_daemon::reply(
+            subc_protocol::FrameType::Response,
+            0,
+            0,
+            corr,
+            serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
+                route_channel: channel,
+                route_epoch: ROUTE_EPOCH,
+            })
+            .expect("route.open acceptance serializes"),
+        ));
+    }
+
+    let (consumer, mut daemon) =
+        scripted_daemon::start_with_manual_route_opens("build-class-rebind").await;
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    harness.admission.lock_state().roster_entry = Some(entry);
+    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+    let release_build = Arc::new(AtomicBool::new(false));
+    let dispatch = Arc::new(PeerDispatch::with_identity_provider(
+        Arc::clone(&consumer),
+        peer_bind_identity(
+            &session.peer,
+            Arc::clone(&harness.admission),
+            harness.store.data_dir(),
+            Arc::clone(&release_build),
+        ),
+    ));
+    let effect = |seq| fed_core::frame::EffectRef {
+        incarnation: "build-class".to_string(),
+        seq,
+    };
+    let body = || br#"{"method":"q","params":{}}"#.to_vec();
+
+    // The unverified call binds no class.
+    let pending = {
+        let dispatch = Arc::clone(&dispatch);
+        tokio::spawn(async move {
+            LocalDispatch::call(
+                &*dispatch,
+                &effect(1),
+                "quota",
+                CallSurfaceKind::Management,
+                body(),
+                false,
+            )
+            .await
+        })
+    };
+    let (identity, corr) = next_route_open(&mut daemon).await;
+    assert!(identity.harness.starts_with("fed-phone:"));
+    assert_eq!(identity.build_class, None);
+    accept_route(&daemon, corr, FIRST_ROUTE_CHANNEL);
+    let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+    assert_eq!(request.header.channel, FIRST_ROUTE_CHANNEL);
+    daemon.send(scripted_daemon::reply(
+        subc_protocol::FrameType::Response,
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        b"{}".to_vec(),
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), pending)
+            .await
+            .expect("the first call completes")
+            .expect("the call task runs"),
+        DispatchOutcome::Response { .. }
+    ));
+
+    // Verifying closes that route and reopens with the production claim.
+    release_build.store(true, Ordering::SeqCst);
+    let pending = {
+        let dispatch = Arc::clone(&dispatch);
+        tokio::spawn(async move {
+            LocalDispatch::call(
+                &*dispatch,
+                &effect(2),
+                "quota",
+                CallSurfaceKind::Management,
+                body(),
+                false,
+            )
+            .await
+        })
+    };
+    let goodbye = daemon.next_of(subc_protocol::FrameType::Goodbye).await;
+    assert_eq!(
+        goodbye.header.channel, FIRST_ROUTE_CHANNEL,
+        "the stale route is closed before the rebind"
+    );
+    let (identity, corr) = next_route_open(&mut daemon).await;
+    assert_eq!(identity.build_class, Some("production".to_string()));
+    let rebound = FIRST_ROUTE_CHANNEL + 1;
+    accept_route(&daemon, corr, rebound);
+    let request = daemon.next_of(subc_protocol::FrameType::Request).await;
+    assert_eq!(
+        request.header.channel, rebound,
+        "the verified call travels on the rebound route"
+    );
+    daemon.send(scripted_daemon::reply(
+        subc_protocol::FrameType::Response,
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        b"{}".to_vec(),
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), pending)
+            .await
+            .expect("the rebound call completes")
+            .expect("the call task runs"),
+        DispatchOutcome::Response { .. }
+    ));
+    drop(session);
+    harness.cleanup();
 }

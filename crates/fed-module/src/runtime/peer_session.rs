@@ -459,17 +459,28 @@ pub(super) fn peer_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
     data_dir: &Path,
+    release_build: Arc<AtomicBool>,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
     let peer = peer.clone();
     let data_dir = data_dir.to_path_buf();
     Arc::new(move || {
         // The roster poller publishes ceremony and backfill changes into this
         // admission cache. Calls never open SQLite to choose their identity.
-        subc_protocol::BindIdentity::new(
+        let mut identity = subc_protocol::BindIdentity::new(
             data_dir.clone(),
             super::stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
             peer.bind_identity.session.clone(),
-        )
+        );
+        // The opener's release claim (fed-wire §3.6.1, subc-protocol
+        // `BindIdentity::build_class`): only a phone peer's stamped harness
+        // on a session whose own App Attest assertion verified stamps it.
+        // The flag belongs to this session alone — a new session starts
+        // unverified — and the class comes from the live roster entry, so a
+        // reclassification away from phone stops stamping at once.
+        if identity.harness.starts_with("fed-phone:") && release_build.load(Ordering::Acquire) {
+            identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.to_string());
+        }
+        identity
     })
 }
 
@@ -481,8 +492,9 @@ pub(super) fn watch_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
     data_dir: &Path,
+    release_build: Arc<AtomicBool>,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
-    let calls = peer_bind_identity(peer, admission, data_dir);
+    let calls = peer_bind_identity(peer, admission, data_dir, release_build);
     Arc::new(move || {
         let mut identity = calls();
         identity
@@ -563,6 +575,7 @@ impl PeerSession {
                 peer,
                 Arc::clone(&self.link.admission),
                 self.shared.store.data_dir(),
+                Arc::clone(&self.release_build),
             ),
         ));
         let reachability = Arc::new(LedgerReachability::new(

@@ -9,13 +9,15 @@
 //!   admitted, canonicalized call onto the local tool provider through
 //!   `SubcConsumer` with the profile-authored BindIdentity (§8.4).
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use fed_core::catalog::{
     LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency, WireExecutionMode,
     WireOpKind,
 };
-use subc_client_rs::{CallError, CallOptions, ConsumerOptions, RouteHandle, SubcConsumer};
+use subc_client_rs::{
+    CallError, CallOptions, CloseRouteOptions, ConsumerOptions, RouteHandle, SubcConsumer,
+};
 use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse, NotReadyReason};
 use subc_protocol::{
     manifest::{Concurrency, ExecutionMode, ManagementOperationKind, ProviderRole},
@@ -672,6 +674,13 @@ pub struct ConsumerDispatchShared {
     /// and are counted as dropped route frames; this count is how the
     /// dropped-frame report tells those apart from drops nothing explains.
     route_endings: Arc<std::sync::atomic::AtomicU64>,
+    /// The `build_class` each managed route was last opened with, keyed by
+    /// the route's bind identity minus that field plus its target: the SDK
+    /// keys its managed-route cache without `build_class`, so callosum
+    /// closes and reopens the route itself when the class changes. A route
+    /// whose class never changes is never touched, so caching is otherwise
+    /// exactly as before.
+    route_build_classes: std::sync::Mutex<HashMap<RouteBuildClassKey, Option<String>>>,
 }
 
 /// Frames the SDK received and could not deliver.
@@ -866,7 +875,90 @@ fn is_route_ending_notice(op: &str) -> bool {
     matches!(op, "route.closing" | "route.closed")
 }
 
+/// One SDK managed route, as callosum keys the class it was opened with:
+/// the fields of the route's bind identity that vary per peer route
+/// (harness, session) plus its target. This mirrors the SDK's own
+/// managed-route key over the same route, which carries the same fields
+/// (plus the process-constant project root) but not the class.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RouteBuildClassKey {
+    harness: String,
+    session: String,
+    target: String,
+}
+
+/// The managed-route label of one call target, so calls and watches to the
+/// same module share nothing and different modules never share a record.
+fn route_target_label(target: &RouteTarget) -> String {
+    match target {
+        RouteTarget::ToolProvider { module_id } => format!("tool_provider:{module_id}"),
+        RouteTarget::ManagementSurface { module_id } => {
+            format!("management_surface:{module_id}")
+        }
+        RouteTarget::InternalService {
+            module_id,
+            service_id,
+        } => format!("internal_service:{module_id}:{service_id}"),
+    }
+}
+
 impl ConsumerDispatchShared {
+    /// Drop the SDK's cached route for (target, identity) when the bind's
+    /// `build_class` changed since that route was opened, so the next call
+    /// rebinds with the current one.
+    ///
+    /// The SDK keys its managed routes without `build_class`, so a route
+    /// opened while the fed session was unverified would otherwise keep
+    /// serving after that same session verifies, and a verified route would
+    /// keep serving the peer's next fed session when that one never proves
+    /// itself (both share one bind identity, hence one SDK key). The close is by the same key the SDK caches
+    /// under, so either identity closes that one cached route; recording the
+    /// current class makes the next change close again. Calls already in
+    /// flight on the old route end with the SDK's own route-loss errors, the
+    /// same as any other route close under them.
+    pub(crate) async fn rebind_route_for_build_class(
+        &self,
+        target: &RouteTarget,
+        identity: &BindIdentity,
+    ) {
+        let key = RouteBuildClassKey {
+            harness: identity.harness.clone(),
+            session: identity.session.clone(),
+            target: route_target_label(target),
+        };
+        let rebind = {
+            let mut classes = self
+                .route_build_classes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match classes.insert(key, identity.build_class.clone()) {
+                // The first bind for this key: nothing cached from us yet.
+                None => false,
+                // The cached route already binds this class: keep serving it.
+                Some(last) if last == identity.build_class => false,
+                // The cached route binds the other class: close it so the
+                // next call reopens with the current one.
+                Some(_) => true,
+            }
+        };
+        if rebind {
+            // Counted before the close, so any frame the SDK drops because
+            // this route is gone is counted no earlier than the ending that
+            // explains it.
+            self.route_endings
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(consumer) = self.consumer() {
+                consumer
+                    .close_route(
+                        target.clone(),
+                        identity.clone(),
+                        CloseRouteOptions::default(),
+                    )
+                    .await;
+            }
+        }
+    }
+
     /// Register a receiver for daemon-originated channel-0 control pushes and
     /// log each one.
     ///
@@ -971,6 +1063,7 @@ impl ConsumerDispatchShared {
             #[cfg(test)]
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            route_build_classes: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -1034,6 +1127,7 @@ impl ConsumerDispatchShared {
             consumer: None,
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            route_build_classes: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1213,14 +1307,18 @@ impl ConsumerDispatchShared {
         identity: BindIdentity,
         request: Vec<u8>,
     ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
+        let target = RouteTarget::ManagementSurface {
+            module_id: module_id.to_string(),
+        };
+        // Like a forwarded call, a new watch must not travel on a route
+        // bound under the other class.
+        self.rebind_route_for_build_class(&target, &identity).await;
         let Some(consumer) = self.consumer() else {
             return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
         let subscription = consumer
             .subscribe(
-                RouteTarget::ManagementSurface {
-                    module_id: module_id.to_string(),
-                },
+                target,
                 identity,
                 request,
                 subc_client_rs::SubscribeOptions {
@@ -1737,6 +1835,13 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
+        // A verified session must not travel on a route bound without its
+        // class, nor an unverified one on a verified route: close the cached
+        // route when the class changed so the SDK reopens with this bind.
+        // Refused calls never reach a route, so this runs only past the gate.
+        self.inner
+            .rebind_route_for_build_class(&target, &identity)
+            .await;
         // The forwarder owns the call's lifetime (the fed deadline for a pure
         // call, the dispatch bound for a ledgered one) and drops this future
         // when it ends it; this local timeout is only the backstop for a

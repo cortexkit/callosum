@@ -369,11 +369,13 @@
             peer,
             Arc::clone(&session.link.admission),
             session.shared.store.data_dir(),
+            Arc::clone(&session.release_build),
         )();
         let watches = watch_bind_identity(
             peer,
             Arc::clone(&session.link.admission),
             session.shared.store.data_dir(),
+            Arc::clone(&session.release_build),
         )();
         assert_eq!(watches.project_root, calls.project_root);
         assert_eq!(watches.harness, calls.harness);

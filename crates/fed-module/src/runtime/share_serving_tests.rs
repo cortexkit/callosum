@@ -206,14 +206,16 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
     assert_eq!(harness.peer_public, harness.phone_keypair.public());
     assert_ne!(harness.peer_public, impostor);
     let (context, session, _events, dispatch) = context(&mut harness);
-    let identity = peer_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir());
+    let release_build = Arc::new(AtomicBool::new(false));
+    let identity = peer_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir(), Arc::clone(&release_build));
     for (class, label) in [(Some(DeviceClass::Computer), "computer"), (Some(DeviceClass::Phone), "phone"), (Some(DeviceClass::Sim), "sim"), (None, "unknown")] {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);
         let expected = format!("fed-{label}:{}", harness.peer_public.fingerprint());
         assert_eq!(identity().harness, expected);
-        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir())().harness, expected);
+        assert_eq!(identity().build_class, None, "a share bind never stamps a release claim");
+        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir(), Arc::clone(&release_build))().harness, expected);
         let mut phone = Phone::open_with_claims(&context, &harness.phone_keypair, false, Some("share"), &claims).await;
         phone.ready().await;
         let frame = phone.call(&share_id(dispatch.dispatched_calls() as u64 + 1), "messages.send").await;
