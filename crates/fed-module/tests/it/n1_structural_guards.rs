@@ -36,6 +36,17 @@ const ALLOWED: &[(&str, &str)] = &[
     ("pairing_cli.rs", "roster_cli_set_class"),
     ("pairing_cli.rs", "refuse_machine_id_clone_tx"),
     ("pairing_cli.rs", "roster_cli_compare_and_grant_tx"),
+    // The computer pairing ceremony (fed-wire 3.8): the window row carries the
+    // machine id from this session's transcript, and its grant writes the
+    // binding. The scanner names the row struct, its column list and the
+    // grant's signature by the tokens before their bodies (`str`, `impl`),
+    // all inside the window store's own file.
+    ("cpair.rs", "str"),
+    ("cpair.rs", "impl"),
+    ("cpair.rs", "cpair_row"),
+    ("cpair.rs", "cpair_grant"),
+    // The ceremony tests read the roster row the grant wrote, with raw SQL.
+    ("cpair_runtime_tests.rs", "roster"),
     // Removal: both delete the row's facts with the row.
     ("pairing_cli.rs", "rdv_cli_retire_roster_entry"),
     ("roster.rs", "roster_delete"),

@@ -66,6 +66,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_qr_confirm", "direct caller"),
         ("callosum.pairing_candidates_read", "direct caller"),
         ("callosum.unpair", "direct caller"),
+        ("callosum.pairing_computer_open", "direct caller"),
+        ("callosum.pairing_computer_watch", "direct caller"),
+        ("callosum.pairing_computer_confirm", "direct caller"),
+        ("callosum.pairing_cancel", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal-core"),
         ("callosum.push_targets_read", "reserved:prefrontal-core"),
         ("callosum.push_submit", "reserved:prefrontal-core"),
@@ -122,6 +126,13 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("devices_read::handle_value(")
                 || body.contains("devices_watch::handle_value(")
                 || body.contains("computer_pairing::handle_value(")
+                // The ceremony operations each authorize the caller first
+                // (computer_pairing::open, watch, confirm and cancel).
+                || body.contains("computer_pairing::authorize(")
+                || body.contains("computer_pairing::open(")
+                || body.contains("computer_pairing::watch(")
+                || body.contains("computer_pairing::confirm(")
+                || body.contains("computer_pairing::cancel(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("paired_devices_read::handle_value(")
@@ -148,6 +159,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_QR_CONFIRM_OPERATION" => "callosum.pairing_qr_confirm",
                 "PAIRING_CANDIDATES_READ_OPERATION" => "callosum.pairing_candidates_read",
                 "UNPAIR_OPERATION" => "callosum.unpair",
+                "PAIRING_COMPUTER_OPEN_OPERATION" => "callosum.pairing_computer_open",
+                "PAIRING_COMPUTER_WATCH_OPERATION" => "callosum.pairing_computer_watch",
+                "PAIRING_COMPUTER_CONFIRM_OPERATION" => "callosum.pairing_computer_confirm",
+                "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
                 "PUSH_DEVICE_READ_OPERATION" => "callosum.push_device_read",
                 "PUSH_TARGETS_READ_OPERATION" => "callosum.push_targets_read",
                 "PUSH_SUBMIT_OPERATION" => "callosum.push_submit",
