@@ -295,6 +295,18 @@ pub struct QrWindow {
     pub claimed_at_ms: Option<u64>,
     pub words_hash: Option<Vec<u8>>,
     pub failed_trials: i64,
+    /// Verified Production phone proof, staged until the operator grants trust.
+    pub attest_public_key: Option<[u8; 65]>,
+}
+
+impl QrWindow {
+    pub(crate) fn release_build_suffix(&self) -> &'static str {
+        if self.class == "phone" && self.attest_public_key.is_some() {
+            " (release build verified)"
+        } else {
+            ""
+        }
+    }
 }
 
 pub struct QrClaimOutcome {
@@ -357,7 +369,7 @@ fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Opti
 macro_rules! window_columns {
     () => {
         "id, psk, device_class, expose_group, expires_at_ms, state,
-         peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials"
+         peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials, attest_public_key"
     };
 }
 
@@ -380,6 +392,10 @@ fn window_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QrWindow> {
         claimed_at_ms: row.get(9)?,
         words_hash: row.get(10)?,
         failed_trials: row.get(11)?,
+        attest_public_key: row
+            .get::<_, Option<Vec<u8>>>(12)?
+            .map(|key| key.try_into().map_err(|_| rusqlite::Error::InvalidQuery))
+            .transpose()?,
     })
 }
 
@@ -716,6 +732,15 @@ pub fn qr_cli_confirm(
                 "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex(), row.class],
             )?;
+            let key = row
+                .attest_public_key
+                .filter(|_| row.class == "phone")
+                .map(|public_key| fed_core::app_attest::AttestedKey {
+                    public_key,
+                    counter: 0,
+                    environment: fed_core::app_attest::Environment::Production,
+                });
+            super::roster::roster_set_attestation_conn(&tx, peer, key.as_ref())?;
             tx.execute(
                 "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
                 [id],
@@ -740,6 +765,32 @@ pub fn qr_cli_confirm(
 }
 
 impl FedStore {
+    /// Stage only a verified release-phone key for the current pending window.
+    /// The CLI reads the same row, so its prompt and atomic grant see this proof.
+    pub(crate) fn qr_record_attestation(
+        &self,
+        id: i64,
+        key: Option<&fed_core::app_attest::AttestedKey>,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let key =
+                key.filter(|key| key.environment == fed_core::app_attest::Environment::Production);
+            conn.execute(
+                "UPDATE qr_pairing_windows SET attest_public_key = ?2
+                 WHERE id = ?1 AND state = 'pending' AND device_class = 'phone'
+                 AND claimed_at_ms + ?3 > ?4 AND attest_public_key IS NULL",
+                rusqlite::params![
+                    id,
+                    key.map(|key| key.public_key.as_slice()),
+                    QR_PENDING_MS,
+                    now
+                ],
+            )
+            .map(|changed| changed == 1)
+        })
+    }
+
     pub fn qr_expire_session(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
         with_write_transaction(self, |tx| {
             if let Some(row) = window(tx, Some(id))? {

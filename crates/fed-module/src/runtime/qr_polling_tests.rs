@@ -248,8 +248,8 @@ async fn deadline_answers_with_a_grant_the_store_reports_late() {
         })
         .unwrap();
     let pending = crate::qr_pairing::Pending {
-        id: accepted.pending.unwrap().id,
         deadline: Instant::now(),
+        ..accepted.pending.unwrap()
     };
     let task = tokio::spawn(crate::qr_pairing::quarantine(
         responder,

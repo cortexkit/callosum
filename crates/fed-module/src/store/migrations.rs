@@ -981,4 +981,12 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 CHECK (build_class IS NULL OR build_class IN ('production'));
         ",
     },
+    Migration {
+        version: 54,
+        statements: "
+            ALTER TABLE qr_pairing_windows ADD COLUMN attest_public_key BLOB
+                CHECK (attest_public_key IS NULL OR
+                    (typeof(attest_public_key) = 'blob' AND length(attest_public_key) = 65));
+        ",
+    },
 ];

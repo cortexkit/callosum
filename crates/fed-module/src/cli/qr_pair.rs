@@ -175,13 +175,7 @@ fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Resul
             "open" => foreign_notices(polled.foreign_sources, &mut seen, output)?,
             "pending" => {
                 if input.is_none() {
-                    writeln!(
-                        output,
-                        "{} at {}",
-                        safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
-                        safe_label(row.source.as_deref().unwrap_or("unknown address"))
-                    )
-                    .map_err(failure)?;
+                    writeln!(output, "{}", confirmation_line(&row)).map_err(failure)?;
                     write!(
                         output,
                         "Type the four words shown on your phone (blank to decline): "
@@ -228,6 +222,15 @@ fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Resul
 // show them through the same filter the QR codec uses.
 fn safe_label(label: &str) -> String {
     fed_core::pairing::display_safe(label)
+}
+
+fn confirmation_line(row: &QrWindow) -> String {
+    format!(
+        "{} at {}{}",
+        safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
+        safe_label(row.source.as_deref().unwrap_or("unknown address")),
+        row.release_build_suffix()
+    )
 }
 
 fn computer_name() -> String {
@@ -340,6 +343,33 @@ fn confirm_window_with_output(
 mod tests {
     use super::*;
     use crate::runtime::qr_pairing_tests::Fixture;
+
+    #[test]
+    fn qr_attestation_cli_confirmation_only_marks_release_phones() {
+        let f = Fixture::new();
+        let id = f.open();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", unix_now_ms())
+            .unwrap());
+        f.store.qr_pending(id, &[0; 32]).unwrap();
+        let mut row = f.row(id);
+        assert_eq!(confirmation_line(&row), "Test phone at 192.0.2.1:80");
+        f.store
+            .qr_record_attestation(
+                id,
+                Some(&crate::qr_pairing::attestation_tests::production_key()),
+                unix_now_ms(),
+            )
+            .unwrap();
+        row = f.row(id);
+        assert_eq!(
+            confirmation_line(&row),
+            "Test phone at 192.0.2.1:80 (release build verified)"
+        );
+        row.class = "computer".into();
+        assert_eq!(confirmation_line(&row), "Test phone at 192.0.2.1:80");
+    }
 
     #[test]
     fn qr_cli_refuses_without_a_bound_signed_device_list() {

@@ -8,14 +8,18 @@ use std::{
 };
 
 use fed_core::{
+    app_attest::{
+        pairing_client_data_hash, verify_attestation, AttestError, AttestedKey, Environment, RootCa,
+    },
     identity::{DeviceKeypair, PublicKey},
     pairing::{
-        confirmation_words, pairing_trial, plain_ik_trial, typed_words_audit_hash, PlainIkTrial,
+        confirmation_words, pairing_trial, plain_ik_trial, typed_words_audit_hash,
+        PairingAttestation, PendingFrames, PlainIkTrial,
     },
-    transport::{read_handshake_record, NoiseSession},
+    transport::{read_handshake_record, NoiseSession, RecordReader},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    io::{AsyncRead, AsyncWrite},
     time::Instant,
 };
 
@@ -129,6 +133,37 @@ pub(crate) struct Accepted {
 pub(crate) struct Pending {
     pub id: i64,
     pub deadline: Instant,
+    pub handshake_hash: [u8; 32],
+}
+
+const ALFONSO_APP_ID: &str = "5R5846NBPW.io.cortexkit.alfonso";
+
+pub(crate) fn verify_pairing_attestation_with(
+    h: &[u8; 32],
+    frame: &PairingAttestation,
+    class: &str,
+    verify: impl FnOnce(&[u8], &[u8; 32], &[u8; 32], &str) -> Result<AttestedKey, AttestError>,
+) -> Result<Option<AttestedKey>, AttestError> {
+    let key = verify(
+        &frame.attestation,
+        &frame.key_id,
+        &pairing_client_data_hash(h),
+        ALFONSO_APP_ID,
+    )?;
+    if key.environment != Environment::Production {
+        return Err(AttestError::Aaguid);
+    }
+    Ok((class == "phone").then_some(key))
+}
+
+fn verify_pairing_attestation(
+    h: &[u8; 32],
+    frame: &PairingAttestation,
+    class: &str,
+) -> Result<Option<AttestedKey>, AttestError> {
+    verify_pairing_attestation_with(h, frame, class, |attestation, key_id, hash, app_id| {
+        verify_attestation(attestation, key_id, hash, app_id, &RootCa::apple()?)
+    })
 }
 
 #[derive(Debug)]
@@ -241,6 +276,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
                 &peer.fingerprint()[..8],
             );
             let completed = handshake.finish().map_err(|e| e.to_string())?;
+            let handshake_hash = completed.handshake_hash;
             let digest =
                 typed_words_audit_hash(&confirmation_words(&completed.handshake_hash).join(" "));
             let pending_store = store.clone();
@@ -253,7 +289,11 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
                 .map_err(|e| e.to_string())?;
             Ok(Accepted {
                 noise,
-                pending: Some(Pending { id, deadline }),
+                pending: Some(Pending {
+                    id,
+                    deadline,
+                    handshake_hash,
+                }),
             })
         }
         None => {
@@ -284,7 +324,12 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     use fed_core::session::{send_pairing_result_bounded, PairingResult};
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut discard = [0; 4096];
+    let mut reader = RecordReader::new();
+    let mut frames = PendingFrames::default();
+    let mut plaintext = Vec::new();
+    let mut verification: Option<tokio::task::JoinHandle<Result<bool, AttestError>>> = None;
+    let mut verification_error = None;
+    let mut verified = false;
     let mut eof = false;
     let result = loop {
         tokio::select! {
@@ -300,8 +345,14 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                 // `RESULT_SETTLE`).
                 let settled = pending.deadline + RESULT_SETTLE;
                 break match tokio::time::timeout_at(settled, blocking(move || expiry.qr_expire_session(pending.id, now_ms()))).await {
-                    Ok(Ok(Some(row))) if row.state == "granted" => PairingResult::Granted,
-                    Ok(Ok(Some(row))) if row.state == "declined" => PairingResult::Declined,
+                    Ok(Ok(Some(row))) => {
+                        verified |= row.attest_public_key.is_some() && row.class == "phone";
+                        match row.state.as_str() {
+                            "granted" => PairingResult::Granted,
+                            "declined" => PairingResult::Declined,
+                            _ => PairingResult::Expired,
+                        }
+                    },
                     _ => PairingResult::Expired,
                 };
             }
@@ -310,20 +361,57 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                 // A store lock must not suspend the deadline arm. The blocking
                 // work may finish later, but cannot keep the socket pending.
                 match tokio::time::timeout_at(pending.deadline, blocking(move || lookup.qr_session_window(pending.id, now_ms()))).await {
-                    Ok(Ok(Some(row))) if row.state == "granted" => break PairingResult::Granted,
-                    Ok(Ok(Some(row))) if row.state == "declined" => break PairingResult::Declined,
-                    Ok(Ok(Some(row))) if row.state == "expired" => break PairingResult::Expired,
+                    Ok(Ok(Some(row))) => {
+                        verified |= row.attest_public_key.is_some() && row.class == "phone";
+                        match row.state.as_str() {
+                            "granted" => break PairingResult::Granted,
+                            "declined" => break PairingResult::Declined,
+                            "expired" => break PairingResult::Expired,
+                            _ => {},
+                        }
+                    },
                     Ok(Ok(None)) => break PairingResult::Expired,
-                    Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => {},
+                    Ok(Err(_)) | Err(_) => {},
                 }
             }
-            read = stream.read(&mut discard), if !eof => {
-                // A fixed-size raw drain deliberately has no parser or dispatch
-                // handle. Even a valid phone frame cannot reach an operation.
-                match read { Ok(0) | Err(_) => eof = true, Ok(_) => {} }
+            checked = async { verification.as_mut().unwrap().await }, if verification.is_some() => {
+                match checked {
+                    Ok(Ok(recorded)) => verified |= recorded,
+                    Ok(Err(error)) => verification_error = Some(error),
+                    Err(_) => {},
+                }
+                verification = None;
+            }
+            read = reader.recv_chunk(&mut noise, &mut stream, &mut plaintext), if !eof => {
+                match read {
+                    Err(_) => eof = true,
+                    Ok(_) => {
+                        if let Some(frame) = frames.feed(&plaintext) {
+                            let lookup = store.clone();
+                            // Certificate verification and SQLite must not occupy
+                            // an async worker or suspend the pending deadline.
+                            verification = Some(tokio::task::spawn_blocking(move || {
+                                let class = lookup.qr_session_window(pending.id, now_ms())
+                                    .ok().flatten().map(|row| row.class).unwrap_or_default();
+                                let proof = verify_pairing_attestation(&pending.handshake_hash, &frame, &class)?;
+                                let recorded = lookup.qr_record_attestation(pending.id, proof.as_ref(), now_ms()).unwrap_or(false);
+                                Ok::<_, AttestError>(proof.is_some() && recorded)
+                            }));
+                        }
+                        plaintext.clear();
+                    }
+                }
             }
         }
     };
+    if verified {
+        tracing::info!(target: "runtime", "QR pairing window {}: release build verified", pending.id);
+    } else {
+        let reason = verification_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "absent".into());
+        tracing::info!(target: "runtime", "QR pairing window {}: no release-build proof: {reason}", pending.id);
+    }
     let outcome = match &result {
         PairingResult::Granted => "granted",
         PairingResult::Declined => "declined",
@@ -344,3 +432,7 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 #[path = "qr_trial_limits_tests.rs"]
 mod trial_limits_tests;
+
+#[cfg(test)]
+#[path = "qr_attestation_tests.rs"]
+pub(crate) mod attestation_tests;

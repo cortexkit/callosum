@@ -22,7 +22,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
     let source = temp_dir("attest-legacy");
     let peer = DeviceKeypair::generate().unwrap().public();
     // Preserve the identity and open-time markers of a served store while
-    // rewinding just the attestation migration for the legacy export.
+    // rewinding the attestation migrations for the legacy export.
     drop(FedStore::open(&descriptor(&source)).unwrap());
     let legacy = open_sqlite(&descriptor(&source)).unwrap();
     legacy.with_conn(|conn| {
@@ -30,6 +30,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
             "ALTER TABLE roster DROP COLUMN attest_public_key;
              ALTER TABLE roster DROP COLUMN attest_counter;
              ALTER TABLE roster DROP COLUMN build_class;
+             ALTER TABLE qr_pairing_windows DROP COLUMN attest_public_key;
              DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 52;"
         )?;
         insert_roster(conn, peer)

@@ -702,7 +702,8 @@ pub fn roster_cli_compare_and_grant(
 /// upserts keep columns they do not list and a keys-only re-pair must not keep
 /// an old binding), deletes facts learned from the peer's earlier sessions,
 /// and stamps `ceremony_counter` with the next value of the store-wide
-/// ceremony sequence, so a session begun before this ceremony can tell.
+/// ceremony sequence, so a session begun before this ceremony can tell. Old
+/// build proof is cleared here; only a QR grant can replace it in this transaction.
 pub(super) fn roster_cli_compare_and_grant_tx(
     transaction: &rusqlite::Transaction<'_>,
     peer_pubkey_hex: &str,
@@ -820,6 +821,14 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         0
     };
     if changed == 1 {
+        // Older daemon stores have no proof columns to clear. Where they exist,
+        // erase the previous enrollment's proof in the roster grant transaction.
+        if table_has_column(transaction, "roster", "attest_public_key")? {
+            transaction.execute(
+                "UPDATE roster SET attest_public_key = NULL, attest_counter = NULL, build_class = NULL WHERE peer_pubkey_hex = ?1",
+                [peer_pubkey_hex],
+            ).map_err(|error| StoreError::Backend(format!("clear re-paired build proof: {error}")))?;
+        }
         // A re-pair starts from a clean slate: facts learned from earlier
         // sessions (a key record, a withheld name) are not carried into the
         // new trust. The row is updated, not deleted, so no cascade applies;

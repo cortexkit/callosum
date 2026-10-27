@@ -1,9 +1,11 @@
 //! Pure QR codec, secret proof and transcript confirmation for federation pairing.
 //! No wire I/O, account lookup, window claim or enrollment is performed here.
 
+mod attestation;
 mod handshake;
 mod qr;
 
+pub use attestation::{PairingAttestation, PendingFrames};
 pub use handshake::{
     pairing_trial, plain_ik_trial, responder_trial, responder_trial_diagnosed, CompletedHandshake,
     PlainIkTrial, ResponderHandshake, TrialOutcome,

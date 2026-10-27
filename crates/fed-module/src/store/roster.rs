@@ -40,23 +40,15 @@ impl FedStore {
         })
     }
 
-    /// Replace or clear proof at enrollment. Generic roster commits deliberately
-    /// do not write these fields. The QR grant path will own this write.
+    /// Replace or clear proof at enrollment. QR grants share the transactional
+    /// implementation below so trust and its proof become visible together.
     pub fn roster_set_attestation(
         &self,
         peer: PublicKey,
         key: Option<&fed_core::app_attest::AttestedKey>,
     ) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| {
-            let public_key = key.map(|key| key.public_key.as_slice());
-            let counter = key.map(|key| key.counter);
-            let build_class = key.filter(|key| key.environment == fed_core::app_attest::Environment::Production)
-                .map(|_| "production");
-            conn.execute(
-                "UPDATE roster SET attest_public_key = ?2, attest_counter = ?3, build_class = ?4 WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer.to_hex(), public_key, counter, build_class],
-            ).map(|changed| changed == 1)
-        })
+        self.store
+            .with_conn(|conn| roster_set_attestation_conn(conn, peer, key))
     }
 
     /// Persist a verified assertion only if both its key and prior counter still
@@ -1068,6 +1060,22 @@ impl FedStore {
             Ok(true)
         })
     }
+}
+
+pub(super) fn roster_set_attestation_conn(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+    key: Option<&fed_core::app_attest::AttestedKey>,
+) -> rusqlite::Result<bool> {
+    let public_key = key.map(|key| key.public_key.as_slice());
+    let counter = key.map(|key| key.counter);
+    let build_class = key
+        .filter(|key| key.environment == fed_core::app_attest::Environment::Production)
+        .map(|_| "production");
+    conn.execute(
+        "UPDATE roster SET attest_public_key = ?2, attest_counter = ?3, build_class = ?4 WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![peer.to_hex(), public_key, counter, build_class],
+    ).map(|changed| changed == 1)
 }
 
 pub(super) fn roster_entries_conn(

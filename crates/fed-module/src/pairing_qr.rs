@@ -284,12 +284,13 @@ impl PairingQr {
         };
         let fingerprint = key.fingerprint();
         let summary = format!(
-            "Pair \"{}\" (key {} {}) as a {} with \"{}\" access?",
+            "Pair \"{}\" (key {} {}) as a {} with \"{}\" access{}?",
             display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
             &fingerprint[..4],
             &fingerprint[4..8],
             row.class,
-            display_safe(&row.group)
+            display_safe(&row.group),
+            row.release_build_suffix()
         );
         tokio::pin!(cancelled);
         let approval = tokio::select! {
@@ -502,6 +503,54 @@ mod tests {
             .qr_pending(id, &typed_words_audit_hash(WORDS))
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn qr_attestation_touch_id_prompt_only_marks_release_phones() {
+        for (class, proof, suffix) in [
+            ("phone", false, ""),
+            ("phone", true, " (release build verified)"),
+            ("sim", true, ""),
+        ] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = pending(&f);
+            if proof {
+                f.store
+                    .qr_record_attestation(
+                        id,
+                        Some(&crate::qr_pairing::attestation_tests::production_key()),
+                        now_ms(),
+                    )
+                    .unwrap();
+            }
+            if class != "phone" {
+                rusqlite::Connection::open(&f.path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE qr_pairing_windows SET device_class = ?1 WHERE id = ?2",
+                        rusqlite::params![class, id],
+                    )
+                    .unwrap();
+            }
+            let fingerprint = f.phone.fingerprint();
+            let expected = format!(
+                "Pair \"Test phone\" (key {} {}) as a {class} with \"mobile\" access{suffix}?",
+                &fingerprint[..4],
+                &fingerprint[4..8]
+            );
+            let result = service
+                .confirm_with(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"window_id":id, "words":WORDS}}),
+                    |summary| async move {
+                        assert_eq!(summary, expected);
+                        Err(OperatorConfirmError::PresenceUnavailable)
+                    },
+                )
+                .await;
+            assert_eq!(code(result), "fed_operator_confirmation_refused");
+        }
     }
 
     #[tokio::test]
