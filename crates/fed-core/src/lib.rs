@@ -14,6 +14,7 @@ pub mod app_attest;
 pub mod atomic_file;
 pub mod authority_digest;
 pub mod catalog;
+pub mod cpair;
 pub mod frame;
 pub mod identity;
 pub mod pairing;
