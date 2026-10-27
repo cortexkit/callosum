@@ -38,10 +38,10 @@ use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
     cli, computer_pairing, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
-    DEVICES_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
-    PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION,
-    PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
-    UNPAIR_OPERATION,
+    DEVICES_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION,
+    PAIRING_CANDIDATES_READ_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
+    PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
+    PUSH_TARGETS_READ_OPERATION, UNPAIR_OPERATION,
 };
 mod push_submit;
 mod push_targets;
@@ -440,9 +440,10 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     ])
     .build();
     for watch in [PAIRING_QR_WATCH_OPERATION, DEVICES_WATCH_OPERATION] {
-        manifest
-            .operation_delivery
-            .insert(watch.into(), subc_protocol::manifest::OperationDelivery::Watch);
+        manifest.operation_delivery.insert(
+            watch.into(),
+            subc_protocol::manifest::OperationDelivery::Watch,
+        );
     }
     manifest
 }

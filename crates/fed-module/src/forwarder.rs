@@ -8694,7 +8694,10 @@ mod tests {
 
     #[tokio::test]
     async fn federated_devices_read_and_watch_are_refused_even_when_exposed() {
-        for op in [crate::DEVICES_READ_OPERATION, crate::DEVICES_WATCH_OPERATION] {
+        for op in [
+            crate::DEVICES_READ_OPERATION,
+            crate::DEVICES_WATCH_OPERATION,
+        ] {
             let profile = profile_with_expose(&format!(
                 r#"{{ "module": "callosum", "operation": "{op}" }}"#
             ));

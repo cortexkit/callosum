@@ -234,7 +234,11 @@ async fn changes_inside_one_interval_send_one_coalesced_notice() {
     let started = tokio::time::Instant::now();
 
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(inventory.sent().len(), 1, "the first notice is sent at once");
+    assert_eq!(
+        inventory.sent().len(),
+        1,
+        "the first notice is sent at once"
+    );
     inventory.set(&["devices", "0", "tunnel"], json!("dialing"));
     inventory.set(&["devices", "0", "since_unix_ms"], json!(2));
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -398,7 +402,11 @@ async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
         let terminal = tokio::time::timeout(Duration::from_secs(5), module.read_reply(route, corr))
             .await
             .unwrap_or_else(|_| panic!("the watch did not end promptly after {end:?}"));
-        assert_eq!(terminal.header.ty, FrameType::StreamEnd, "{end:?}: {terminal:?}");
+        assert_eq!(
+            terminal.header.ty,
+            FrameType::StreamEnd,
+            "{end:?}: {terminal:?}"
+        );
         module.shutdown().await;
     }
 }
