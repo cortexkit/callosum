@@ -1,0 +1,407 @@
+//! Computer pairing from the terminal (`ck callosum pair --computer`), and
+//! the profile entry a computer pairing grant writes.
+//!
+//! The ceremony itself runs inside the daemon (fed-wire §3.8): this command
+//! drives it through callosum's local management operations as the daemon's
+//! direct caller, exactly as the desktop app does. It opens a window for the
+//! named computer, prints the code, takes a typed `y` or `n`, and prints how
+//! the pairing ended.
+
+use super::*;
+use std::future::Future;
+use std::io;
+use std::time::Duration;
+
+/// Marks the profile entry a computer pairing grant owns while its store
+/// grant is in flight, so a refused grant removes exactly that entry.
+const PENDING: &str = "computer_pairing";
+
+/// Add a pending profile entry for `key` named after `name`, with no
+/// `expose_profile`: a newly paired computer is granted nothing. Refuses a
+/// key the profile already names. The caller holds the profile writer lock.
+pub(crate) fn add_pending_peer(
+    profile: &Path,
+    store: &Path,
+    key: PublicKey,
+    name: &str,
+) -> Result<(), CliError> {
+    let mut loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
+    if loaded
+        .profile
+        .peers
+        .iter()
+        .any(|peer| peer.public_key == key)
+    {
+        return Err(CliError::usage("that computer is already in the profile"));
+    }
+    let base = if name.trim().is_empty() {
+        format!("computer-{}", &key.fingerprint()[..8])
+    } else {
+        name.to_string()
+    };
+    let mut unique = base.clone();
+    let mut suffix = 2;
+    while loaded.profile.peers.iter().any(|peer| peer.name == unique) {
+        unique = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    let mut peer = new_peer_value(&unique, key, None)?;
+    peer[PENDING] = serde_json::json!({"class": "computer"});
+    peers_array_mut(&mut loaded.document)?.push(peer);
+    write_loaded_profile(profile, &loaded)
+}
+
+/// After the store grant: keep the entry and drop only its marker when the
+/// grant committed, or remove the entry this pairing added when it didn't.
+pub(crate) fn settle_pending_peer(
+    profile: &Path,
+    store: &Path,
+    key: PublicKey,
+    granted: bool,
+) -> Result<(), CliError> {
+    let mut loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
+    let peers = peers_array_mut(&mut loaded.document)?;
+    let ours = |peer: &Value| {
+        peer["public_key_hex"].as_str() == Some(&key.to_hex()) && peer.get(PENDING).is_some()
+    };
+    if granted {
+        for peer in peers.iter_mut().filter(|peer| ours(peer)) {
+            peer.as_object_mut()
+                .expect("validated peer")
+                .remove(PENDING);
+        }
+    } else {
+        peers.retain(|peer| !ours(peer));
+    }
+    write_loaded_profile(profile, &loaded)
+}
+
+/// The management operations this command drives. Production sends them to
+/// the daemon as its direct caller; tests answer them in memory.
+pub(crate) trait PairOps {
+    /// One call: the reply, or the refusal's `(code, message)`.
+    fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, (String, String)>> + Send;
+    /// Open `callosum.pairing_computer_watch` and return its events.
+    fn watch(
+        &self,
+        window_id: i64,
+    ) -> impl Future<Output = Result<tokio::sync::mpsc::Receiver<Value>, (String, String)>> + Send;
+}
+
+fn ops_error((code, message): (String, String)) -> CliError {
+    CliError::new(EXIT_FAILURE, format!("{message} ({code})"))
+}
+
+/// Pick the computer the operator named: an exact fingerprint, or a
+/// registry name naming exactly one available computer.
+fn choose(devices: &Value, wanted: &str) -> Result<String, CliError> {
+    let devices = devices["devices"].as_array().cloned().unwrap_or_default();
+    let matches: Vec<&Value> = devices
+        .iter()
+        .filter(|device| {
+            device["fingerprint"].as_str() == Some(wanted)
+                || device["name"].as_str() == Some(wanted)
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Err(CliError::usage(format!(
+            "no computer named {wanted:?} is in the account's device list"
+        ))),
+        [device] if device["state"] == "available" => Ok(device["fingerprint"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()),
+        [device] => Err(CliError::usage(format!(
+            "{} is {}; only an available computer can be paired",
+            device["name"].as_str().unwrap_or(wanted),
+            device["state"].as_str().unwrap_or("unavailable")
+        ))),
+        several => Err(CliError::usage(format!(
+            "{} computers are named {wanted:?}; name one by fingerprint: {}",
+            several.len(),
+            several
+                .iter()
+                .map(|device| format!(
+                    "{} ({})",
+                    device["fingerprint"].as_str().unwrap_or_default(),
+                    device["platform"].as_str().unwrap_or_default()
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Run the ceremony for the computer named `wanted`. `answers` yields the
+/// operator's typed lines. Returns whether the computers were paired.
+pub(crate) async fn pair_computer(
+    ops: &impl PairOps,
+    wanted: &str,
+    answers: &mut tokio::sync::mpsc::Receiver<String>,
+    output: &mut impl Write,
+) -> Result<bool, CliError> {
+    let io = |error: io::Error| CliError::new(EXIT_FAILURE, format!("output failed: {error}"));
+    let candidates = ops
+        .call("callosum.pairing_candidates_read", serde_json::json!({}))
+        .await
+        .map_err(ops_error)?;
+    if candidates["registry"] == "waiting" {
+        return Err(CliError::usage(
+            "waiting for your account's device list; enroll and let the daemon sync first",
+        ));
+    }
+    let fingerprint = choose(&candidates, wanted)?;
+    let opened = ops
+        .call(
+            "callosum.pairing_computer_open",
+            serde_json::json!({"fingerprint": fingerprint}),
+        )
+        .await
+        .map_err(ops_error)?;
+    let window_id = opened["window_id"]
+        .as_i64()
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no window id"))?;
+    let mut events = ops.watch(window_id).await.map_err(ops_error)?;
+    let mut asked = false;
+    let mut last = String::new();
+    let mut answer = None;
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            typed = answers.recv(), if asked && answer.is_none() => {
+                let typed = typed.unwrap_or_default();
+                let matched = match typed.trim() {
+                    "y" | "Y" | "yes" => true,
+                    "n" | "N" | "no" => false,
+                    _ => {
+                        write!(output, "Type y or n: ").map_err(io)?;
+                        output.flush().map_err(io)?;
+                        continue;
+                    }
+                };
+                answer = Some(matched);
+                if let Err(refusal) = ops
+                    .call(
+                        "callosum.pairing_computer_confirm",
+                        serde_json::json!({"window_id": window_id, "match": matched}),
+                    )
+                    .await
+                {
+                    writeln!(output, "Your answer wasn't taken: {}", refusal.1).map_err(io)?;
+                }
+                continue;
+            }
+        };
+        let Some(event) = event else {
+            writeln!(output, "The daemon stopped reporting this pairing.").map_err(io)?;
+            return Ok(false);
+        };
+        let state = event["state"].as_str().unwrap_or_default().to_string();
+        if state == last {
+            continue;
+        }
+        last = state.clone();
+        match state.as_str() {
+            "waiting_for_device" => {
+                writeln!(output, "Waiting for the other computer…").map_err(io)?
+            }
+            "connecting" => writeln!(output, "Connecting…").map_err(io)?,
+            "code" if !asked => {
+                asked = true;
+                writeln!(
+                    output,
+                    "Code: {}\nCheck that the other computer shows the same code.",
+                    event["code"].as_str().unwrap_or_default()
+                )
+                .map_err(io)?;
+                write!(output, "Do they match? [y/n]: ").map_err(io)?;
+                output.flush().map_err(io)?;
+            }
+            "peer_confirmed" => {
+                writeln!(output, "\nThe other computer says they match.").map_err(io)?;
+                if !asked {
+                    asked = true;
+                    write!(
+                        output,
+                        "Code: {}\nDo they match? [y/n]: ",
+                        event["code"].as_str().unwrap_or_default()
+                    )
+                    .map_err(io)?;
+                    output.flush().map_err(io)?;
+                }
+            }
+            "paired" => {
+                writeln!(
+                    output,
+                    "Paired with {}. It can't use anything here until you turn sharing on.",
+                    event["name"].as_str().unwrap_or("the other computer")
+                )
+                .map_err(io)?;
+                return Ok(true);
+            }
+            "declined" => {
+                let by = if event["by"] == "peer" {
+                    "the other computer"
+                } else {
+                    "you"
+                };
+                writeln!(output, "Not paired: {by} said the codes don't match.").map_err(io)?;
+                return Ok(false);
+            }
+            "expired" => {
+                writeln!(
+                    output,
+                    "Not paired: the pairing expired. Start again on both computers."
+                )
+                .map_err(io)?;
+                return Ok(false);
+            }
+            "failed" => {
+                writeln!(
+                    output,
+                    "Pairing failed ({}). Start again on both computers.",
+                    event["reason"].as_str().unwrap_or("unknown")
+                )
+                .map_err(io)?;
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The daemon's management surface, reached as its direct caller.
+struct DaemonOps {
+    consumer: subc_client_rs::SubcConsumer,
+}
+
+impl DaemonOps {
+    fn target() -> subc_protocol::RouteTarget {
+        subc_protocol::RouteTarget::ManagementSurface {
+            module_id: "callosum".into(),
+        }
+    }
+
+    fn identity() -> subc_protocol::BindIdentity {
+        subc_protocol::BindIdentity::new(
+            std::env::current_dir().unwrap_or_default(),
+            "ck-callosum",
+            format!("pair-computer-{}", std::process::id()),
+        )
+    }
+}
+
+fn call_error(error: subc_client_rs::CallError) -> (String, String) {
+    match error {
+        subc_client_rs::CallError::Module(body) => (body.code, body.message),
+        other => ("fed_target_unavailable".into(), other.to_string()),
+    }
+}
+
+impl PairOps for DaemonOps {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+        let body = serde_json::to_vec(&serde_json::json!({"method": method, "params": params}))
+            .expect("request body");
+        let options = subc_client_rs::CallOptions {
+            // A confirmation may wait on the operator prompt.
+            timeout: Duration::from_secs(300),
+            ..subc_client_rs::CallOptions::default()
+        };
+        let reply = self
+            .consumer
+            .call(Self::target(), Self::identity(), body, options)
+            .await
+            .map_err(call_error)?;
+        serde_json::from_slice(&reply).map_err(|error| {
+            (
+                "fed_target_unavailable".into(),
+                format!("unreadable reply: {error}"),
+            )
+        })
+    }
+
+    async fn watch(
+        &self,
+        window_id: i64,
+    ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "method": "callosum.pairing_computer_watch",
+            "params": {"window_id": window_id},
+        }))
+        .expect("request body");
+        let mut subscription = self
+            .consumer
+            .subscribe(
+                Self::target(),
+                Self::identity(),
+                body,
+                subc_client_rs::SubscribeOptions::default(),
+            )
+            .await
+            .map_err(call_error)?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Some(event) = subscription.events().recv().await {
+                let Ok(value) = serde_json::from_slice::<Value>(&event) else {
+                    continue;
+                };
+                if sender.send(value).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(receiver)
+    }
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum pair --computer <name or fingerprint>";
+    let [flag, wanted] = args else {
+        return Err(CliError::usage(usage));
+    };
+    if flag != "--computer" {
+        return Err(CliError::usage(usage));
+    }
+    let wanted = string_arg(wanted, "--computer")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not start: {error}")))?;
+    runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not reach the subc daemon: {error}"),
+            )
+        })?;
+        let ops = DaemonOps { consumer };
+        let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+        std::thread::spawn(move || loop {
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if sender.blocking_send(line).is_err() {
+                return;
+            }
+        });
+        let paired = pair_computer(&ops, &wanted, &mut answers, &mut io::stdout().lock()).await?;
+        if paired {
+            Ok(())
+        } else {
+            Err(CliError::new(EXIT_UNVERIFIED, ""))
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "computer_pair_tests.rs"]
+mod tests;

@@ -35,6 +35,7 @@ mod backoff;
 pub mod blocking;
 pub mod cli;
 pub mod computer_pairing;
+pub mod cpair_runtime;
 pub mod devices_read;
 pub mod effect_status_list;
 pub mod forwarder;

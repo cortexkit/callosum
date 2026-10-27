@@ -1,0 +1,673 @@
+//! Durable computer pairing windows (fed-wire §3.8).
+//!
+//! A window names one other computer by its static key. It is single use and
+//! lives five minutes, and opening a new one ends the old one. The store owns
+//! every transition that the one-exchange rules depend on, each as one
+//! compare-and-set transaction on the window's id and generation:
+//!
+//! - `open` → `held`: the acceptor's provisional hold after a valid message 1.
+//!   A hold is released back to `open` and never consumes the window.
+//! - `open`/`held` → `owned`: the first attempt to send (dialer) or receive
+//!   (acceptor) a valid `pair_commit`.
+//! - `owned` → `consumed`: written before `pair_nonce` or `pair_reveal` is
+//!   sent, so a crash after either restarts into a failed window.
+//! - `consumed` → `granted`: the pinned grant, one transaction with the roster
+//!   write.
+//!
+//! Every other end is terminal too (`failed`, `declined`, `expired`). On
+//! restart an `owned` or `consumed` window becomes `failed` for good.
+
+use super::*;
+use fed_core::cpair::{Role, CONFIRM_DEADLINE_MS, WINDOW_LIFETIME_MS};
+
+/// How long past the confirmation deadline an owned or consumed window waits
+/// before a store sweep fails it. The session ends it at the deadline itself;
+/// the sweep only catches a session that died without saying so.
+const SWEEP_SLACK_MS: u64 = 5_000;
+
+/// The states a window can be in. Only the first four are active; at most one
+/// active window exists at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpairState {
+    Open,
+    Held,
+    Owned,
+    Consumed,
+    Granted,
+    Failed,
+    Declined,
+    Expired,
+}
+
+impl CpairState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Held => "held",
+            Self::Owned => "owned",
+            Self::Consumed => "consumed",
+            Self::Granted => "granted",
+            Self::Failed => "failed",
+            Self::Declined => "declined",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn parse(text: &str) -> rusqlite::Result<Self> {
+        Ok(match text {
+            "open" => Self::Open,
+            "held" => Self::Held,
+            "owned" => Self::Owned,
+            "consumed" => Self::Consumed,
+            "granted" => Self::Granted,
+            "failed" => Self::Failed,
+            "declined" => Self::Declined,
+            "expired" => Self::Expired,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        })
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Open | Self::Held | Self::Owned | Self::Consumed)
+    }
+}
+
+/// One computer pairing window as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpairWindow {
+    pub id: i64,
+    pub generation: i64,
+    pub target: PublicKey,
+    /// The target's registry name as of opening, exactly as stored.
+    pub target_name: Option<String>,
+    pub role: Role,
+    pub pinned_roster_version: u64,
+    pub pinned_enrollment_id: Option<String>,
+    pub pinned_supersession_generation: Option<String>,
+    pub opened_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub state: CpairState,
+    pub hold_token: Option<String>,
+    pub owner: Option<String>,
+    pub claimed_at_ms: Option<u64>,
+    pub own_machine_id: Option<String>,
+    pub peer_machine_id: Option<String>,
+    /// How an ended window ended, in the watch's words: the `failed` reason
+    /// (`commit_mismatch`, `protocol`, `device_changed`, `confirm_failed`,
+    /// `peer_failed`, `interrupted`), who declined or let it expire (`here`,
+    /// `peer`), or for a granted window how the local operator confirmed
+    /// (`prompt`, `typed`).
+    pub end_detail: Option<String>,
+}
+
+/// Why a window could not be opened. Nothing changed in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpairOpenRefusal {
+    /// This computer has no signed account device list.
+    NotEnrolled,
+    /// The key is this computer's own.
+    OwnKey,
+    /// The key isn't an `available` computer in the account's device list:
+    /// unknown, not a computer, tombstoned, revoked, or already paired.
+    NotAvailable,
+}
+
+/// How a grant ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpairGrantOutcome {
+    /// The peer is on the roster as a verified computer and the window is
+    /// granted.
+    Granted,
+    /// As `Granted`, but the retirement journal repair failed afterwards.
+    GrantedJournalRepairFailed(String),
+    /// Nothing was written to the roster; the window is failed.
+    Refused(&'static str),
+}
+
+macro_rules! cpair_columns {
+    () => {
+        "id, generation, target_pubkey_hex, target_name, role, pinned_roster_version,
+         pinned_enrollment_id, pinned_supersession_generation, opened_at_ms, expires_at_ms,
+         state, hold_token, owner, claimed_at_ms, own_machine_id, peer_machine_id, end_detail"
+    };
+}
+
+fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
+    let target: String = row.get(2)?;
+    let role: String = row.get(4)?;
+    let state: String = row.get(10)?;
+    Ok(CpairWindow {
+        id: row.get(0)?,
+        generation: row.get(1)?,
+        target: PublicKey::from_hex(&target).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        target_name: row.get(3)?,
+        role: match role.as_str() {
+            "dialer" => Role::Dialer,
+            "acceptor" => Role::Acceptor,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        pinned_roster_version: row.get(5)?,
+        pinned_enrollment_id: row.get(6)?,
+        pinned_supersession_generation: row.get(7)?,
+        opened_at_ms: row.get(8)?,
+        expires_at_ms: row.get(9)?,
+        state: CpairState::parse(&state)?,
+        hold_token: row.get(11)?,
+        owner: row.get(12)?,
+        claimed_at_ms: row.get(13)?,
+        own_machine_id: row.get(14)?,
+        peer_machine_id: row.get(15)?,
+        end_detail: row.get(16)?,
+    })
+}
+
+fn cpair_window_conn(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> rusqlite::Result<Option<CpairWindow>> {
+    conn.query_row(
+        concat!(
+            "SELECT ",
+            cpair_columns!(),
+            " FROM cpair_windows WHERE id = ?1"
+        ),
+        [id],
+        cpair_row,
+    )
+    .optional()
+}
+
+fn cpair_active_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Option<CpairWindow>> {
+    conn.query_row(
+        concat!(
+            "SELECT ",
+            cpair_columns!(),
+            " FROM cpair_windows WHERE state IN ('open', 'held', 'owned', 'consumed')"
+        ),
+        [],
+        cpair_row,
+    )
+    .optional()
+}
+
+fn cpair_audit(
+    tx: &rusqlite::Transaction<'_>,
+    row: &CpairWindow,
+    outcome: &str,
+    reason: Option<&str>,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let event = AuditEvent {
+        ts_unix_ms: now,
+        peer_fingerprint: row.target.fingerprint(),
+        incarnation: String::new(),
+        seq: 0,
+        module: "callosum".into(),
+        tool: "pair_computer".into(),
+        decision: outcome.into(),
+        outcome: Some(outcome.into()),
+        duration_ms: None,
+        detail: Some(
+            serde_json::json!({"window_id": row.id, "generation": row.generation, "detail": reason})
+                .to_string(),
+        ),
+    };
+    append_audit_rows_tx(tx, std::slice::from_ref(&event))?;
+    Ok(())
+}
+
+/// End one active window. A held window loses its hold token with its state.
+fn end_window(
+    tx: &rusqlite::Transaction<'_>,
+    row: &CpairWindow,
+    state: CpairState,
+    reason: &str,
+    now: u64,
+) -> rusqlite::Result<bool> {
+    debug_assert!(!state.is_active());
+    let changed = tx.execute(
+        "UPDATE cpair_windows SET state = ?2, hold_token = NULL, end_detail = ?3,
+             ended_at_ms = ?4
+         WHERE id = ?1 AND state IN ('open', 'held', 'owned', 'consumed')",
+        rusqlite::params![row.id, state.as_str(), reason, now],
+    )? == 1;
+    if changed {
+        cpair_audit(tx, row, state.as_str(), Some(reason), now)?;
+    }
+    Ok(changed)
+}
+
+/// Retire windows whose time is up: an open or held window past its five
+/// minutes, and an owned or consumed one well past its confirmation deadline
+/// (see [`SWEEP_SLACK_MS`]).
+fn sweep(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
+    let Some(row) = cpair_active_conn(tx)? else {
+        return Ok(());
+    };
+    let due = match row.state {
+        CpairState::Open | CpairState::Held => row.expires_at_ms <= now,
+        CpairState::Owned | CpairState::Consumed => row
+            .claimed_at_ms
+            .is_none_or(|claimed| claimed + CONFIRM_DEADLINE_MS + SWEEP_SLACK_MS <= now),
+        _ => false,
+    };
+    if due {
+        end_window(tx, &row, CpairState::Expired, "here", now)?;
+    }
+    Ok(())
+}
+
+/// Whether `target` is a computer this one may open a window for: a
+/// registry computer, a live device of the signed account list, and without
+/// trust on the roster yet (no row, or a pending one). This is the same
+/// classification as `available` in `callosum.pairing_candidates_read`.
+fn available_target(
+    tx: &rusqlite::Transaction<'_>,
+    target: PublicKey,
+) -> rusqlite::Result<Option<Option<String>>> {
+    let hex = target.to_hex();
+    let platform: Option<(String, String)> = tx
+        .query_row(
+            "SELECT registry_name, platform FROM rdv_registry_platform
+             WHERE peer_pubkey_hex = ?1 AND registry_name IS NOT NULL",
+            [&hex],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((name, platform)) = platform else {
+        return Ok(None);
+    };
+    if !COMPUTER_PLATFORMS.contains(&platform.as_str()) {
+        return Ok(None);
+    }
+    if !target_is_live(tx, target)? {
+        return Ok(None);
+    }
+    match super::roster::roster_entry_conn(tx, &hex)?.map(|entry| entry.provenance) {
+        None | Some(Provenance::Local(LocalTrust::Pending)) => Ok(Some(Some(name))),
+        Some(_) => Ok(None),
+    }
+}
+
+/// The target is still a live, non-tombstoned device in the signed account
+/// device list (the same check QR pairing makes at its claim).
+fn target_is_live(conn: &rusqlite::Connection, target: PublicKey) -> rusqlite::Result<bool> {
+    Ok(pairing::live_device(conn, target)?.is_some())
+}
+
+/// The registry coordinates the grant compares against: the roster row's
+/// version (0 without a row), and the target's re-enrollment id and
+/// supersession generation (absent until the registry supersedes a key).
+fn coordinates(
+    conn: &rusqlite::Connection,
+    target: PublicKey,
+) -> rusqlite::Result<(u64, Option<String>, Option<String>)> {
+    let hex = target.to_hex();
+    let version: u64 = conn
+        .query_row(
+            "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+            [&hex],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let lineage: Option<(String, String)> = conn
+        .query_row(
+            "SELECT reenrollment_enrollment_id, superseded_through_generation
+             FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+            [&hex],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match lineage {
+        Some((enrollment, generation)) => (version, Some(enrollment), Some(generation)),
+        None => (version, None, None),
+    })
+}
+
+impl FedStore {
+    /// Open a window naming `target`, ending any older one. The role is frozen
+    /// here from the two keys, and the target's registry coordinates are
+    /// pinned for the grant.
+    pub fn cpair_open(
+        &self,
+        own: PublicKey,
+        target: PublicKey,
+        now: u64,
+    ) -> Result<Result<CpairWindow, CpairOpenRefusal>, StoreError> {
+        let Ok(role) = fed_core::cpair::role(own.as_bytes(), target.as_bytes()) else {
+            return Ok(Err(CpairOpenRefusal::OwnKey));
+        };
+        with_write_transaction(self, |tx| {
+            sweep(tx, now)?;
+            if !pairing::bound(tx)? {
+                return Ok(Err(CpairOpenRefusal::NotEnrolled));
+            }
+            let Some(name) = available_target(tx, target)? else {
+                return Ok(Err(CpairOpenRefusal::NotAvailable));
+            };
+            if let Some(older) = cpair_active_conn(tx)? {
+                end_window(tx, &older, CpairState::Expired, "here", now)?;
+            }
+            let (version, enrollment, supersession) = coordinates(tx, target)?;
+            let generation: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(generation), 0) + 1 FROM cpair_windows",
+                [],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO cpair_windows (generation, target_pubkey_hex, target_name, role,
+                     pinned_roster_version, pinned_enrollment_id, pinned_supersession_generation,
+                     opened_at_ms, expires_at_ms, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open')",
+                rusqlite::params![
+                    generation,
+                    target.to_hex(),
+                    name,
+                    role.as_str(),
+                    version,
+                    enrollment,
+                    supersession,
+                    now,
+                    now + WINDOW_LIFETIME_MS,
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let row = cpair_window_conn(tx, id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+            cpair_audit(tx, &row, "open", None, now)?;
+            Ok(Ok(row))
+        })
+    }
+
+    /// One window, after retiring windows whose time is up.
+    pub fn cpair_window(&self, id: i64, now: u64) -> Result<Option<CpairWindow>, StoreError> {
+        with_write_transaction(self, |tx| {
+            sweep(tx, now)?;
+            cpair_window_conn(tx, id)
+        })
+    }
+
+    /// The active window, if any, after retiring windows whose time is up.
+    pub fn cpair_active(&self, now: u64) -> Result<Option<CpairWindow>, StoreError> {
+        with_write_transaction(self, |tx| {
+            sweep(tx, now)?;
+            cpair_active_conn(tx)
+        })
+    }
+
+    /// Responder order steps 2 and 3 (fed-wire §3.8), in one transaction:
+    /// the active window must be open, in the acceptor role, name exactly
+    /// `initiator`, not be this computer's own key, and the key must still be
+    /// a live device of the signed account list. Then the window is held under
+    /// `token`. `None` means message 2 must not be sent.
+    pub fn cpair_hold(
+        &self,
+        own: PublicKey,
+        initiator: PublicKey,
+        token: &str,
+        now: u64,
+    ) -> Result<Option<CpairWindow>, StoreError> {
+        with_write_transaction(self, |tx| {
+            sweep(tx, now)?;
+            let window = cpair_active_conn(tx)?;
+            let Some(row) = window.filter(|row| {
+                row.state == CpairState::Open
+                    && row.role == Role::Acceptor
+                    && row.target == initiator
+                    && initiator != own
+                    && row.expires_at_ms > now
+            }) else {
+                return Ok(None);
+            };
+            if !pairing::bound(tx)? || !target_is_live(tx, initiator)? {
+                return Ok(None);
+            }
+            let held = tx.execute(
+                "UPDATE cpair_windows SET state = 'held', hold_token = ?3
+                 WHERE id = ?1 AND generation = ?2 AND state = 'open'",
+                rusqlite::params![row.id, row.generation, token],
+            )? == 1;
+            if !held {
+                return Ok(None);
+            }
+            cpair_window_conn(tx, row.id)
+        })
+    }
+
+    /// Release a hold: the window is open again, with the same id,
+    /// generation and no owner. Returns whether this hold was still current.
+    pub fn cpair_release_hold(&self, id: i64, token: &str) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            Ok(tx.execute(
+                "UPDATE cpair_windows SET state = 'open', hold_token = NULL
+                 WHERE id = ?1 AND state = 'held' AND hold_token = ?2",
+                rusqlite::params![id, token],
+            )? == 1)
+        })
+    }
+
+    /// Rule 2: take ownership with a compare-and-set on (window id,
+    /// generation). A dialer passes no hold token and needs an open dialer
+    /// window; an acceptor passes the token of the hold its message 2 came
+    /// from. At most one attempt ever succeeds for a window.
+    pub fn cpair_take_ownership(
+        &self,
+        id: i64,
+        generation: i64,
+        attempt: &str,
+        hold_token: Option<&str>,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            sweep(tx, now)?;
+            let owned = tx.execute(
+                "UPDATE cpair_windows SET state = 'owned', hold_token = NULL, owner = ?3,
+                     claimed_at_ms = ?5
+                 WHERE id = ?1 AND generation = ?2 AND expires_at_ms > ?5
+                   AND ((?4 IS NULL AND state = 'open' AND role = 'dialer')
+                     OR (state = 'held' AND hold_token = ?4 AND role = 'acceptor'))",
+                rusqlite::params![id, generation, attempt, hold_token, now],
+            )? == 1;
+            if owned {
+                if let Some(row) = cpair_window_conn(tx, id)? {
+                    cpair_audit(tx, &row, "owned", None, now)?;
+                }
+            }
+            Ok(owned)
+        })
+    }
+
+    /// Rule 3: durably mark the owned window consumed. The caller sends
+    /// `pair_nonce` or `pair_reveal` only after this returns true.
+    pub fn cpair_consume(
+        &self,
+        id: i64,
+        generation: i64,
+        attempt: &str,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            Ok(tx.execute(
+                "UPDATE cpair_windows SET state = 'consumed'
+                 WHERE id = ?1 AND generation = ?2 AND state = 'owned' AND owner = ?3",
+                rusqlite::params![id, generation, attempt],
+            )? == 1)
+        })
+    }
+
+    /// End the window an attempt owns, or the window outright when `attempt`
+    /// is `None`. An attempt that doesn't own the window ends nothing.
+    pub fn cpair_end(
+        &self,
+        id: i64,
+        attempt: Option<&str>,
+        state: CpairState,
+        reason: &str,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            let Some(row) = cpair_window_conn(tx, id)?.filter(|row| row.state.is_active()) else {
+                return Ok(false);
+            };
+            if attempt.is_some() && row.owner.as_deref() != attempt {
+                return Ok(false);
+            }
+            end_window(tx, &row, state, reason, now)
+        })
+    }
+
+    /// `callosum.pairing_cancel` for a computer window. `None` when no window
+    /// has that id; otherwise whether an active window was ended.
+    pub fn cpair_cancel(&self, id: i64, now: u64) -> Result<Option<bool>, StoreError> {
+        with_write_transaction(self, |tx| {
+            let Some(row) = cpair_window_conn(tx, id)? else {
+                return Ok(None);
+            };
+            if !row.state.is_active() {
+                return Ok(Some(false));
+            }
+            end_window(tx, &row, CpairState::Expired, "here", now).map(Some)
+        })
+    }
+
+    /// Rule 4, run once at startup before the listener binds: a window that
+    /// was owned or consumed is failed for good, and a hold, whose connection
+    /// is gone with the old process, is released.
+    pub fn cpair_recover_after_restart(&self, now: u64) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            if let Some(row) = cpair_active_conn(tx)? {
+                match row.state {
+                    CpairState::Owned | CpairState::Consumed => {
+                        end_window(tx, &row, CpairState::Failed, "interrupted", now)?;
+                    }
+                    CpairState::Held => {
+                        tx.execute(
+                            "UPDATE cpair_windows SET state = 'open', hold_token = NULL
+                             WHERE id = ?1 AND state = 'held'",
+                            [row.id],
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+            sweep(tx, now)
+        })
+    }
+
+    /// The pinned grant (fed-wire §3.8 Confirmation), one transaction. The
+    /// window must still be consumed by this attempt, at its generation,
+    /// naming `peer`, inside the confirmation deadline; the target's registry
+    /// coordinates must equal those pinned at opening, and it must still be a
+    /// live account device. Then the peer is rostered verified, class
+    /// `computer`, with the machine id from this session's transcript, and
+    /// the window is granted, recording `confirmed_with` (`prompt` or
+    /// `typed`). Any refusal ends the window and writes nothing to the roster:
+    /// `expired` past the deadline, `failed {device_changed}` otherwise. The
+    /// refusal's text is for logs; read the window for how it ended.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cpair_grant(
+        &self,
+        id: i64,
+        generation: i64,
+        attempt: &str,
+        peer: PublicKey,
+        own_machine_id: &MachineId,
+        peer_machine_id: &MachineId,
+        confirmed_with: &str,
+        now: u64,
+    ) -> Result<CpairGrantOutcome, StoreError> {
+        let mut journal = lock_roster_retirement_journal(self.data_dir())?;
+        let granted = with_write_transaction(self, |tx| {
+            let Some(row) = cpair_window_conn(tx, id)? else {
+                return Ok(Err("the window is gone"));
+            };
+            if row.state != CpairState::Consumed
+                || row.generation != generation
+                || row.owner.as_deref() != Some(attempt)
+            {
+                // Already cancelled, replaced or ended: nothing to end here.
+                return Ok(Err("the window was cancelled, replaced or ended"));
+            }
+            if row
+                .claimed_at_ms
+                .is_none_or(|claimed| claimed + CONFIRM_DEADLINE_MS <= now)
+            {
+                end_window(tx, &row, CpairState::Expired, "here", now)?;
+                return Ok(Err("the confirmation deadline passed"));
+            }
+            let refusal = if row.target != peer {
+                Some("the session's key isn't the window's target")
+            } else if coordinates(tx, peer)?
+                != (
+                    row.pinned_roster_version,
+                    row.pinned_enrollment_id.clone(),
+                    row.pinned_supersession_generation.clone(),
+                )
+            {
+                Some("the device was re-enrolled, superseded or re-paired")
+            } else if !pairing::bound(tx)? || !target_is_live(tx, peer)? {
+                Some("the device is no longer a live account device")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
+                return Ok(Err(reason));
+            }
+            let hex = peer.to_hex();
+            refuse_machine_id_clone_tx(tx, &hex, peer_machine_id)
+                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+            let granted = roster_cli_compare_and_grant_tx(
+                tx,
+                &hex,
+                row.pinned_enrollment_id.as_deref(),
+                row.pinned_roster_version,
+                Some(peer_machine_id),
+            )
+            .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+            if !granted {
+                end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
+                return Ok(Err("the roster row changed since the window opened"));
+            }
+            tx.execute(
+                "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
+                [&hex],
+            )?;
+            tx.execute(
+                "UPDATE cpair_windows SET state = 'granted', own_machine_id = ?2,
+                     peer_machine_id = ?3, end_detail = ?4, ended_at_ms = ?5
+                 WHERE id = ?1",
+                rusqlite::params![
+                    id,
+                    own_machine_id.as_str(),
+                    peer_machine_id.as_str(),
+                    confirmed_with,
+                    now
+                ],
+            )?;
+            cpair_audit(tx, &row, "granted", Some(confirmed_with), now)?;
+            Ok(Ok(()))
+        });
+        let granted = match granted {
+            Ok(granted) => granted,
+            Err(error) => {
+                // The transaction rolled back, so the roster is unchanged.
+                // A grant that can't be written is refused like one whose
+                // device changed: fail the window in its own transaction.
+                let _ =
+                    self.cpair_end(id, Some(attempt), CpairState::Failed, "device_changed", now);
+                return Err(error);
+            }
+        };
+        match granted {
+            Err(reason) => Ok(CpairGrantOutcome::Refused(reason)),
+            Ok(()) => {
+                match pairing_roster_repair(&mut journal, self.data_dir(), &peer.to_hex(), now) {
+                    Ok(()) => Ok(CpairGrantOutcome::Granted),
+                    Err(error) => Ok(CpairGrantOutcome::GrantedJournalRepairFailed(
+                        error.to_string(),
+                    )),
+                }
+            }
+        }
+    }
+}

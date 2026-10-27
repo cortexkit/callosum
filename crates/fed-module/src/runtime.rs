@@ -799,6 +799,10 @@ struct InboundAcceptDropLogState {
 const ACCEPT_DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 struct AcceptRouterInner {
+    /// This computer's computer pairing windows (fed-wire §3.8). The
+    /// listener tries its responder order, relay grants for its window's key
+    /// are admitted through it, and the management operations drive it.
+    cpair: Arc<crate::cpair_runtime::CpairHub>,
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
@@ -2152,6 +2156,9 @@ use catalog::*;
 
 mod compaction;
 use compaction::*;
+
+mod cpair_dial;
+pub(crate) use cpair_dial::{cpair_direct_candidates, CpairDirectCandidate};
 
 mod dial;
 #[cfg(test)]

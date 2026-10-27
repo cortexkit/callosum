@@ -7,8 +7,8 @@ mod qr;
 
 pub use attestation::{PairingAttestation, PendingFrames};
 pub use handshake::{
-    pairing_trial, plain_ik_trial, responder_trial, responder_trial_diagnosed, CompletedHandshake,
-    PlainIkTrial, ResponderHandshake, TrialOutcome,
+    computer_pairing_trial, pairing_trial, plain_ik_trial, responder_trial,
+    responder_trial_diagnosed, CompletedHandshake, PlainIkTrial, ResponderHandshake, TrialOutcome,
 };
 pub use qr::{display_safe, QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
 

@@ -430,7 +430,7 @@ fn query_window(
 
 // The outer option is account membership; the inner option is the registry name.
 // A device without a name is still eligible to pair.
-fn live_device(
+pub(super) fn live_device(
     conn: &rusqlite::Connection,
     peer: PublicKey,
 ) -> rusqlite::Result<Option<Option<String>>> {

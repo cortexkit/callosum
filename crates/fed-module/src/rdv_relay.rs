@@ -431,6 +431,33 @@ fn same_relay_origin(
         == right.port_u16().or_else(|| default_port(&right_scheme))
 }
 
+/// Open a granted relay pipe up to `relay_ready`, without a Noise handshake,
+/// for a computer pairing session (fed-wire §3.8). The caller runs that
+/// session's own handshake over the carrier: the dialer initiates under the
+/// computer pairing prologue, and the acceptor follows the §3.8 responder
+/// order. The grant must name `peer_key`, as for an ordinary relay dial.
+pub(crate) async fn connect_relay_carrier_for_pairing(
+    keypair: &DeviceKeypair,
+    peer_key: PublicKey,
+    ticket: &RelayGrantTicket,
+    store: Option<&Arc<FedStore>>,
+) -> Result<RelayCarrier, RelayDialError> {
+    let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
+        .map_err(|e| RelayDialError::BadGrant(format!("grant peer is not a public key: {e}")))?;
+    if grant_peer != peer_key {
+        return Err(RelayDialError::BadGrant(
+            "grant peer does not match the requested peer".to_string(),
+        ));
+    }
+    let ready_deadline = relay_setup_deadline(ticket)?;
+    let mut stamps = RelayStageStamps::new(store, ticket);
+    let result =
+        connect_relay_carrier_with_ready_deadline(keypair, ticket, ready_deadline, &mut stamps)
+            .await;
+    stamps.settle().await;
+    result
+}
+
 #[cfg(test)]
 async fn connect_relay_carrier(
     keypair: &DeviceKeypair,

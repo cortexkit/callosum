@@ -566,3 +566,79 @@ fn every_canonical_frame_round_trips() {
         assert!(frame.header().len() <= CPAIR_HEADER_MAX / 2);
     }
 }
+
+/// The prologue separates the two handshakes in both directions: a computer
+/// pairing message 1 never passes an ordinary responder, an ordinary message 1
+/// never passes the computer pairing trial, and the pairing initiator and
+/// responder agree on `h`.
+#[tokio::test]
+async fn computer_pairing_prologue_separates_handshakes() {
+    use crate::identity::DeviceKeypair;
+    use crate::pairing::{computer_pairing_trial, plain_ik_trial, PlainIkTrial};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dialer = DeviceKeypair::generate().unwrap();
+    let acceptor = DeviceKeypair::generate().unwrap();
+
+    async fn capture_message_1(
+        acceptor: crate::identity::PublicKey,
+        dialer: &DeviceKeypair,
+        pairing: bool,
+    ) -> Vec<u8> {
+        let (mut ours, mut theirs) = tokio::io::duplex(4096);
+        let dial = async {
+            let _ = if pairing {
+                crate::transport::initiate_computer_pairing(&mut ours, dialer, acceptor).await
+            } else {
+                crate::transport::initiate(&mut ours, dialer, acceptor).await
+            };
+        };
+        let read = async {
+            let len = theirs.read_u32_le().await.unwrap() as usize;
+            let mut message = vec![0; len];
+            theirs.read_exact(&mut message).await.unwrap();
+            drop(theirs);
+            message
+        };
+        let ((), message) = tokio::join!(dial, read);
+        message
+    }
+
+    let pairing = capture_message_1(acceptor.public(), &dialer, true).await;
+    let ordinary = capture_message_1(acceptor.public(), &dialer, false).await;
+    assert_eq!(pairing.len(), MESSAGE_1_LEN);
+    assert!(matches!(
+        plain_ik_trial(&pairing, &acceptor, &[dialer.public()]).unwrap(),
+        PlainIkTrial::Failed
+    ));
+    assert!(computer_pairing_trial(&ordinary, &acceptor)
+        .unwrap()
+        .is_none());
+    let accepted = computer_pairing_trial(&pairing, &acceptor)
+        .unwrap()
+        .expect("a pairing message 1 passes the pairing trial");
+    assert_eq!(accepted.initiator_static, dialer.public());
+
+    // A full exchange agrees on h.
+    let (mut ours, mut theirs) = tokio::io::duplex(4096);
+    let responder = async {
+        let len = theirs.read_u32_le().await.unwrap() as usize;
+        let mut message = vec![0; len];
+        theirs.read_exact(&mut message).await.unwrap();
+        let completed = computer_pairing_trial(&message, &acceptor)
+            .unwrap()
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hash = completed.handshake_hash;
+        let mut record = (completed.message2.len() as u32).to_le_bytes().to_vec();
+        record.extend_from_slice(&completed.message2);
+        theirs.write_all(&record).await.unwrap();
+        hash
+    };
+    let (session, hash) = tokio::join!(
+        crate::transport::initiate_computer_pairing(&mut ours, &dialer, acceptor.public()),
+        responder
+    );
+    assert_eq!(session.unwrap().handshake_hash(), hash);
+}

@@ -128,6 +128,8 @@ impl TrialLimits {
 pub(crate) struct Accepted {
     pub noise: NoiseSession,
     pub pending: Option<Pending>,
+    /// A computer pairing session (fed-wire §3.8) holding its window.
+    pub cpair: Option<crate::cpair_runtime::CpairAccepted>,
 }
 
 pub(crate) struct Pending {
@@ -194,6 +196,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &DeviceKeypair,
@@ -201,6 +204,23 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     store: Arc<FedStore>,
     source: std::net::SocketAddr,
     limits: &TrialLimits,
+) -> Result<Accepted, AcceptError> {
+    accept_with_computer_pairing(stream, local, pins, store, source, limits, None).await
+}
+
+/// [`accept`], with the computer pairing trial (fed-wire §3.8) after both
+/// §3.6 trials refuse: a message 1 neither of them takes is tried once more
+/// under the computer pairing prologue, whether or not a window is open.
+/// `cpair` carries the hub and the instant the connection was accepted,
+/// which starts the hold's 10 s deadline.
+pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: &DeviceKeypair,
+    pins: &[PublicKey],
+    store: Arc<FedStore>,
+    source: std::net::SocketAddr,
+    limits: &TrialLimits,
+    cpair: Option<(&crate::cpair_runtime::CpairHub, Instant)>,
 ) -> Result<Accepted, AcceptError> {
     let message1 = read_handshake_record::<96>(stream)
         .await
@@ -216,6 +236,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(Accepted {
                 noise,
                 pending: None,
+                cpair: None,
             });
         }
         PlainIkTrial::Unknown(key) => return Err(AcceptError::Unknown(key)),
@@ -296,9 +317,22 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
                     deadline,
                     handshake_hash,
                 }),
+                cpair: None,
             })
         }
         None => {
+            if let Some((hub, accepted_at)) = cpair {
+                if let Some((noise, accepted)) =
+                    crate::cpair_runtime::try_accept(stream, &message1, local, hub, accepted_at)
+                        .await
+                {
+                    return Ok(Accepted {
+                        noise,
+                        pending: None,
+                        cpair: Some(accepted),
+                    });
+                }
+            }
             limits.allowed(source.ip(), true);
             // Persist only reserved trials: once the window budget is exhausted,
             // further dummy trials must not queue unbounded background writes.
