@@ -486,6 +486,9 @@ async fn state_machine_replay_hold_delays_but_never_takes_window() {
     assert_eq!(row.owner, None);
     assert_eq!(read_to_close(&mut m, WAIT).await, Some(Vec::new()));
 
+    // Only the replay needs a short hold; the real dial must not race that
+    // artificial deadline while its handshake and store writes are scheduled.
+    *b.hub.test_hooks.hold_deadline.lock().unwrap() = None;
     let dial = a.spawn_dial(&window_a, b.addr);
     let row = b
         .wait_window(window_b.id, |row| row.state == CpairState::Consumed)
