@@ -274,7 +274,7 @@ async fn serial_management_watch_reload_keeps_reading_at_normal_keepalive_cadenc
         .as_array()
         .unwrap()
         .iter()
-        .any(|op| op["name"] == "usage.steps.subscribe" && op["delivery"] == "watch"));
+        .all(|op| op["name"] != "usage.steps.subscribe"));
     let header = serde_json::to_vec(&serde_json::json!({
         "type": "subscribe", "id": 2, "module": "astrocyte", "op": "usage.steps.subscribe"
     }))

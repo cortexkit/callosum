@@ -277,7 +277,9 @@ pub fn build_snapshot_with_exposure(
                     .operations
                     .iter()
                     .filter(|op| {
-                        (peer_subscribe_v1 || !module.is_watch_operation(&op.name))
+                        (!module.is_watch_operation(&op.name)
+                            || (peer_subscribe_v1
+                                && module.management_concurrency != WireConcurrency::Serial))
                             && peer.exposes_operation(
                                 &module.module_id,
                                 &op.name,
@@ -988,6 +990,7 @@ mod tests {
     fn watch_catalog_requires_subscribe_and_management_features() {
         let peer = peer_with_expose(&[r#"{ "module": "quota", "operation": "usage.get" }"#]);
         let mut local = local_catalog();
+        local[2].management_concurrency = WireConcurrency::ModuleManaged;
         local[2]
             .operation_delivery
             .insert("usage.get".into(), "watch".into());
@@ -1005,6 +1008,45 @@ mod tests {
             json!([
                 {"name": "usage.get", "kind": "query", "delivery": "watch"}
             ])
+        );
+    }
+
+    #[test]
+    fn serial_management_catalog_omits_watch_but_keeps_unary_operations() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            r#"{ "module": "stub", "operation": "usage.reset" }"#,
+        ]);
+        let mut local = local_catalog();
+        local[0]
+            .operation_delivery
+            .insert("usage.get".into(), "watch".into());
+        assert_eq!(local[0].management_concurrency, WireConcurrency::Serial);
+        assert_eq!(
+            local[0].concurrency,
+            Some(WireConcurrency::StatelessParallel)
+        );
+
+        let snapshot = build_snapshot(&local, &peer, true, true, true);
+        assert_eq!(
+            snapshot["modules"][0]["management"]["operations"],
+            json!([{"name": "usage.reset", "kind": "mutate"}])
+        );
+    }
+
+    #[test]
+    fn module_managed_management_catalog_keeps_watch_operations() {
+        let peer = peer_with_expose(&[r#"{ "module": "quota", "operation": "usage.get" }"#]);
+        let mut local = local_catalog();
+        local[2].management_concurrency = WireConcurrency::ModuleManaged;
+        local[2]
+            .operation_delivery
+            .insert("usage.get".into(), "watch".into());
+
+        let snapshot = build_snapshot(&local, &peer, true, true, true);
+        assert_eq!(
+            snapshot["modules"][0]["management"]["operations"],
+            json!([{"name": "usage.get", "kind": "query", "delivery": "watch"}])
         );
     }
 

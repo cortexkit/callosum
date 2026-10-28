@@ -296,6 +296,7 @@
             }];
             let mut module =
                 sender_local_module("quota".into(), vec![], vec!["usage.watch".into()]);
+            module.management_concurrency = fed_core::catalog::WireConcurrency::ModuleManaged;
             module
                 .operation_delivery
                 .insert("usage.watch".into(), "watch".into());
