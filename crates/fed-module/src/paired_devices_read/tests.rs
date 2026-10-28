@@ -117,6 +117,7 @@ impl Fixture {
             catalog: CatalogClient::new(&self.root.join("missing.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
+            sharing: Default::default(),
             catalog_hub_wake: Default::default(),
             dispatch: ConsumerDispatchShared::disconnected(),
             relay_control: None,

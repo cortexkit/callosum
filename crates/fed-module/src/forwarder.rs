@@ -66,6 +66,7 @@ pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
 /// reports this machine's origin-side effect state. The peer expose list is not
 /// trusted for any of them, so accidental entries cannot widen access.
 pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
+    crate::SHARING_SET_OPERATION,
     "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,
     crate::ACCOUNT_READ_OPERATION,
@@ -5073,6 +5074,7 @@ mod tests {
 
     fn tool_catalog(generation: u64, execution_mode: WireExecutionMode) -> LocalCatalog {
         LocalCatalog {
+            sharing: Default::default(),
             generation,
             modules: vec![LocalModule {
                 module_id: "stub".to_string(),
@@ -5094,6 +5096,7 @@ mod tests {
 
     fn management_catalog(generation: u64, kind: WireOpKind) -> LocalCatalog {
         LocalCatalog {
+            sharing: Default::default(),
             generation,
             modules: vec![LocalModule {
                 module_id: "quota".to_string(),
@@ -8762,6 +8765,7 @@ mod tests {
     #[tokio::test]
     async fn federated_computer_pairing_operations_are_refused_even_when_exposed() {
         for op in [
+            crate::SHARING_SET_OPERATION,
             crate::PAIRING_CANDIDATES_READ_OPERATION,
             crate::UNPAIR_OPERATION,
             crate::PAIRING_COMPUTER_OPEN_OPERATION,

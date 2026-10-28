@@ -403,6 +403,9 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
     }
     for spec in TRUST_TABLES {
         let Some(rows) = document.tables.get(spec.name) else {
+            if spec.name == "peer_sharing" && document.schema_version < 58 {
+                continue;
+            }
             return Err(trust_error(format!(
                 "document is missing trust table '{}'",
                 spec.name
@@ -610,8 +613,8 @@ fn prepared_trust_rows(
         let rows = document
             .tables
             .get(spec.name)
-            .expect("validated trust table is present")
-            .iter()
+            .into_iter()
+            .flatten()
             .map(|row| {
                 // Validation allows older roster documents to omit bindings;
                 // each absent binding reads as NULL.
@@ -1115,9 +1118,15 @@ fn verify_trust_import(
         })?;
         let expected = if spec.name == "fed_migration_markers" {
             imported_marker_count(document)
-        } else if matches!(spec.name, "roster" | "rdv_supersession" | "fed_exposure") {
-            document.tables[spec.name]
-                .iter()
+        } else if matches!(
+            spec.name,
+            "roster" | "rdv_supersession" | "fed_exposure" | "peer_sharing"
+        ) {
+            document
+                .tables
+                .get(spec.name)
+                .into_iter()
+                .flatten()
                 .filter(|row| match row.get("peer_pubkey_hex") {
                     Some(TrustSqlValue::Text(peer)) => !retired_keys.contains(peer),
                     _ => true,

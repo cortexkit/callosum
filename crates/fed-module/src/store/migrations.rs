@@ -1048,4 +1048,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE cpair_windows ADD COLUMN hold_expires_at_ms INTEGER NULL;
         ",
     },
+    Migration {
+        version: 58,
+        statements: "
+            CREATE TABLE peer_sharing (
+                peer_pubkey_hex TEXT NOT NULL,
+                module TEXT NOT NULL,
+                share TEXT NOT NULL,
+                approved_operations TEXT NOT NULL,
+                approved_digest TEXT NOT NULL,
+                PRIMARY KEY (peer_pubkey_hex, module, share)
+            );
+        ",
+    },
 ];

@@ -211,6 +211,7 @@ impl PeerAdmission {
                 session_generation: 0,
                 org_grant_exposure: None,
                 static_expose: Arc::from([]),
+                named_shares: Vec::new(),
                 share_operations: Arc::from([]),
                 share_generation: 0,
                 exposure_indeterminate: false,
@@ -527,14 +528,15 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let state = self.lock_state();
+        let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             device_class: state
                 .roster_entry
                 .as_ref()
                 .and_then(|entry| entry.device_class),
-            org_grant_exposure: state.org_grant_exposure.clone(),
-            static_expose: Arc::clone(&state.static_expose),
+            org_grant_exposure,
+            static_expose,
             exposure_indeterminate: state.exposure_indeterminate,
             session_generation: state
                 .session
@@ -1597,15 +1599,24 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();
-        // Phone-only vault operations keep their operation-level identity check
-        // at the route boundary; other consumed operations require a computer here.
-        if (fed_core::profile::CONSUMED_SERVICES.contains(&module)
-            && !fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
-            && state
-                .roster_entry
-                .as_ref()
-                .and_then(|entry| entry.device_class)
-                != Some(DeviceClass::Computer))
+        // Recheck absolute management ceilings here as well as at the route
+        // boundary; a named switch cannot override class or local-only rules.
+        if (matches!(surface, CallSurfaceKind::Management)
+            && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
+            || (matches!(surface, CallSurfaceKind::Management)
+                && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
+                && state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class)
+                    != Some(DeviceClass::Phone))
+            || (fed_core::profile::CONSUMED_SERVICES.contains(&module)
+                && !fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
+                && state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class)
+                    != Some(DeviceClass::Computer))
             || !Self::session_admission_open_locked(&state, &local, snapshot)
             || snapshot.exposure_indeterminate
             || state.capability_generation != snapshot.capability_generation
@@ -1613,20 +1624,21 @@ impl PeerAdmission {
         {
             return None;
         }
+        let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
         let exposed = match surface {
             CallSurfaceKind::Tool => peer.exposes_tool(
                 module,
                 name,
                 true,
-                &state.static_expose,
-                state.org_grant_exposure.as_deref(),
+                &static_expose,
+                org_grant_exposure.as_deref(),
             ),
             CallSurfaceKind::Management => peer.exposes_operation(
                 module,
                 name,
                 true,
-                &state.static_expose,
-                state.org_grant_exposure.as_deref(),
+                &static_expose,
+                org_grant_exposure.as_deref(),
             ),
         };
         if !exposed {
@@ -2519,14 +2531,15 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let state = self.lock_state();
+        let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
         let snapshot = DispatchAuthoritySnapshot {
             device_class: state
                 .roster_entry
                 .as_ref()
                 .and_then(|entry| entry.device_class),
             effective_verified: Self::effective_verified_locked(&state),
-            org_grant_exposure: state.org_grant_exposure.clone(),
-            static_expose: Arc::clone(&state.static_expose),
+            org_grant_exposure,
+            static_expose,
             exposure_indeterminate: state.exposure_indeterminate,
             session_generation: generation,
             authority_generation,

@@ -268,6 +268,7 @@
         modules: Vec<fed_core::catalog::LocalModule>,
     ) -> LocalCatalog {
         LocalCatalog {
+            sharing: Default::default(),
             generation,
             modules,
         }

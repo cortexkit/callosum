@@ -1112,6 +1112,7 @@ pub(super) fn delete_peer_projections_conn(
 ) -> rusqlite::Result<()> {
     for table in [
         "fed_exposure",
+        "peer_sharing",
         "rdv_registry_platform",
         "rdv_registry_approval_keys",
     ] {

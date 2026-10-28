@@ -417,6 +417,70 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     })
 }
 
+pub(crate) async fn set_share(
+    ops: &impl PairOps,
+    wanted: &str,
+    share: &str,
+    enabled: bool,
+) -> Result<(), CliError> {
+    let (module, share) = share
+        .split_once('/')
+        .filter(|(module, share)| !module.is_empty() && !share.is_empty() && !share.contains('/'))
+        .ok_or_else(|| CliError::usage("share must be <module>/<share>"))?;
+    let inventory = ops
+        .call("callosum.devices_read", serde_json::json!({}))
+        .await
+        .map_err(ops_error)?;
+    let devices = inventory["devices"].as_array().cloned().unwrap_or_default();
+    let matches: Vec<_> = devices
+        .iter()
+        .filter(|device| {
+            device["fingerprint"].as_str() == Some(wanted)
+                || device["name"].as_str() == Some(wanted)
+        })
+        .collect();
+    let [device] = matches.as_slice() else {
+        return Err(CliError::usage(
+            "name must identify exactly one paired device; use its fingerprint",
+        ));
+    };
+    ops.call("callosum.sharing_set", serde_json::json!({
+        "fingerprint": device["fingerprint"], "module": module, "share": share, "enabled": enabled
+    })).await.map_err(ops_error)?;
+    Ok(())
+}
+
+pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum share <name-or-fingerprint> <module>/<share> on|off";
+    let [wanted, share, enabled] = args else {
+        return Err(CliError::usage(usage));
+    };
+    let wanted = string_arg(wanted, "device")?;
+    let share = string_arg(share, "share")?;
+    let enabled = match string_arg(enabled, "on|off")?.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => return Err(CliError::usage(usage)),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not start: {error}")))?;
+    runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not reach the subc daemon: {error}"),
+            )
+        })?;
+        set_share(&DaemonOps { consumer }, &wanted, &share, enabled).await
+    })
+}
+
 #[cfg(test)]
 #[path = "computer_pair_tests.rs"]
 mod tests;

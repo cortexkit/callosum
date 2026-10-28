@@ -48,6 +48,8 @@ pub mod cli;
 pub mod computer_pairing;
 pub mod cpair_runtime;
 pub mod devices_read;
+pub mod sharing;
+pub const SHARING_SET_OPERATION: &str = sharing::OPERATION;
 pub mod devices_watch;
 pub mod effect_status_list;
 pub mod forwarder;

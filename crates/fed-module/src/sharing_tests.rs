@@ -1,0 +1,503 @@
+use super::*;
+use crate::{
+    devices_read::fixture::InventoryFixture,
+    roster::{DeviceClass, LocalTrust, RosterEntry},
+};
+use fed_core::identity::PublicKey;
+use serde_json::{json, Value};
+use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+use subc_protocol::{
+    manifest::{Concurrency, ManagementOperation, ManagementOperationKind, ProviderRole},
+    Principal,
+};
+
+pub(crate) fn entry(
+    module: &str,
+    operations: &[&str],
+    declaration: Option<Value>,
+    verified: bool,
+) -> CatalogEntry {
+    let entry = CatalogEntry::new(
+        module,
+        vec![ProviderRole::ManagementSurface {
+            operations: operations
+                .iter()
+                .map(|op| ManagementOperation {
+                    name: (*op).into(),
+                    description: None,
+                    kind: ManagementOperationKind::Mutate,
+                })
+                .collect(),
+            config_schema: json!({}),
+            observability: vec![],
+            identity_scope: vec![],
+            concurrency: Concurrency::Serial,
+        }],
+        vec![],
+    )
+    .with_nonce_verified(verified);
+    if let Some(declaration) = declaration {
+        entry.with_role_declarations(BTreeMap::from([(
+            ROLE.into(),
+            declaration.as_object().unwrap().clone(),
+        )]))
+    } else {
+        entry
+    }
+}
+
+pub(crate) fn declaration(operations: &[&str]) -> Value {
+    json!({"shares":[{"id":"vault", "label":"Use this computer's vault", "operations":operations, "peer_classes":["computer"]}]})
+}
+
+pub(crate) fn setup(peer: PublicKey) -> InventoryFixture {
+    let fixture = InventoryFixture::new("sharing-switch", peer);
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Computer);
+    let roster = fixture.shared.store.roster_upsert(peer, roster).unwrap();
+    crate::store::roster_cli_set_class(
+        &fixture.store_root.as_ref().unwrap().join("store.db"),
+        peer,
+        roster.roster_version,
+        None,
+        "computer",
+    )
+    .unwrap();
+    let roster = fixture.shared.store.roster_entry(peer).unwrap().unwrap();
+    fixture.runtime.publish_roster_entry_startup(peer, roster);
+    install(
+        &fixture,
+        &[entry("claustrum", VAULT_OPERATIONS, None, true)],
+    );
+    fixture
+}
+
+pub(crate) fn install(f: &InventoryFixture, entries: &[CatalogEntry]) {
+    f.shared
+        .sharing
+        .catalog(&f.shared.store, &Declarations::from_catalog(entries))
+        .unwrap();
+}
+
+pub(crate) fn request(peer: PublicKey, enabled: bool) -> Value {
+    json!({"method": OPERATION, "params": {"fingerprint":peer.fingerprint(), "module":"claustrum", "share":"vault", "enabled":enabled}})
+}
+
+fn code(outcome: HandlerOutcome) -> String {
+    match outcome {
+        HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => code,
+        other => panic!("expected refusal: {other:?}"),
+    }
+}
+
+pub(crate) fn share(f: &InventoryFixture) -> Value {
+    f.runtime.devices_read().unwrap()["devices"][0]["shares"][0].clone()
+}
+
+fn offline(mut fixture: InventoryFixture) -> std::path::PathBuf {
+    // Trust export intentionally refuses a daemon-held lease. Close the runtime
+    // and keep only its database directory for the offline export/import checks.
+    let root = fixture.store_root.take().unwrap();
+    drop(fixture);
+    root
+}
+
+fn open_store(root: &std::path::Path) -> crate::store::FedStore {
+    crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: root.join("store.db").to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() {
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let f = setup(peer);
+    assert_eq!(share(&f)["enabled"], false);
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        |summary| async move {
+            assert_eq!(
+                summary,
+                "Let \"phone\" use \"Use this computer's vault\" on this computer (6 operations)?"
+            );
+            Err(OperatorConfirmError::OperationInvalid)
+        },
+    )
+    .await;
+    assert_eq!(code(outcome), "fed_operator_confirmation_refused");
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+    for _ in 0..2 {
+        assert!(
+            matches!(set_with(Some(f.runtime.clone()), Some(&Principal::Direct), &request(peer, true), |_| async { Ok(()) }).await, HandlerOutcome::Response(bytes) if bytes == b"{}")
+        );
+    }
+    assert_eq!(share(&f)["enabled"], true);
+    assert!(matches!(
+        set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &request(peer, false),
+            |_| async { panic!("off must not prompt") }
+        )
+        .await,
+        HandlerOutcome::Response(_)
+    ));
+    assert_eq!(share(&f)["enabled"], false);
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sharing_set_authorizes_before_access_and_has_typed_refusals() {
+    let peer = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    let f = setup(peer);
+    for caller in [
+        None,
+        Some(Principal::Reserved {
+            module_id: "claustrum".into(),
+        }),
+    ] {
+        assert_eq!(
+            code(
+                set_with(None, caller.as_ref(), &request(peer, true), |_| async {
+                    panic!("unauthorized")
+                })
+                .await
+            ),
+            "fed_not_authorized"
+        );
+    }
+    let unknown = PublicKey::from_hex(&"44".repeat(32)).unwrap();
+    assert_eq!(
+        code(
+            set_with(
+                Some(f.runtime.clone()),
+                Some(&Principal::Direct),
+                &request(unknown, true),
+                |_| async { panic!("unknown peer") }
+            )
+            .await
+        ),
+        "fed_not_paired"
+    );
+    let mut bad = request(peer, true);
+    bad["params"]["share"] = json!("missing");
+    assert_eq!(
+        code(
+            set_with(
+                Some(f.runtime.clone()),
+                Some(&Principal::Direct),
+                &bad,
+                |_| async { panic!("unknown share") }
+            )
+            .await
+        ),
+        "fed_bad_request"
+    );
+    let mut phone = RosterEntry::local(LocalTrust::Verified, 2);
+    phone.device_class = Some(DeviceClass::Phone);
+    f.runtime.publish_roster_entry_startup(peer, phone);
+    assert_eq!(
+        code(
+            set_with(
+                Some(f.runtime.clone()),
+                Some(&Principal::Direct),
+                &request(peer, true),
+                |_| async { panic!("wrong class") }
+            )
+            .await
+        ),
+        "fed_bad_request"
+    );
+}
+
+#[tokio::test]
+async fn sharing_backoff_and_declaration_races_leave_approval_unchanged() {
+    let peer = PublicKey::from_hex(&"45".repeat(32)).unwrap();
+    let f = setup(peer);
+    let result = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        |_| async {
+            Err(OperatorConfirmError::Backoff {
+                retry_after_ms: Some(123),
+            })
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, HandlerOutcome::ErrorWithDetail { code, detail, .. } if code == "fed_operator_confirmation_backoff" && detail == json!({"retry_after_ms":123}))
+    );
+    let target = f
+        .runtime
+        .sharing_target(&peer.fingerprint(), "claustrum", "vault")
+        .unwrap();
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            &[VAULT_OPERATIONS[0]],
+            Some(declaration(&[VAULT_OPERATIONS[0]])),
+            true,
+        )],
+    );
+    assert_eq!(
+        code(f.runtime.sharing_commit(target, true).unwrap_err()),
+        "fed_bad_request"
+    );
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+}
+
+#[test]
+fn sharing_declarations_require_verified_own_management_operations_and_well_formed_shapes() {
+    let own = entry(
+        "claustrum",
+        &["federation.remote_token"],
+        Some(declaration(&[
+            "federation.remote_token",
+            "other.module.operation",
+        ])),
+        true,
+    );
+    let declarations = Declarations::from_catalog(&[own.clone()]);
+    assert_eq!(
+        declarations.shares[&("claustrum".into(), "vault".into())].operations,
+        BTreeSet::from(["federation.remote_token".into()])
+    );
+    let mut unverified = own.clone();
+    unverified.nonce_verified = false;
+    assert!(Declarations::from_catalog(&[unverified]).shares.is_empty());
+    let other = entry(
+        "another",
+        &["own"],
+        Some(declaration(&["federation.remote_token"])),
+        true,
+    );
+    assert!(
+        Declarations::from_catalog(&[other]).shares[&("another".into(), "vault".into())]
+            .operations
+            .is_empty()
+    );
+    for malformed in [
+        json!({"shares":false}),
+        json!({"shares":[{"id":"vault"}]}),
+        json!({"shares":[{"id":"vault","label":"Vault","operations":[42],"peer_classes":["computer"]}]}),
+    ] {
+        assert!(Declarations::from_catalog(&[entry(
+            "claustrum",
+            VAULT_OPERATIONS,
+            Some(malformed),
+            true
+        )])
+        .shares
+        .is_empty());
+    }
+    assert!(Declarations::from_catalog(&[own.clone(), own])
+        .shares
+        .is_empty());
+}
+
+#[test]
+fn sharing_builtin_retires_durably_even_for_malformed_declarations() {
+    let peer = PublicKey::from_hex(&"46".repeat(32)).unwrap();
+    let f = setup(peer);
+    assert_eq!(share(&f)["share"], "vault");
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            VAULT_OPERATIONS,
+            Some(json!({"shares":false})),
+            true,
+        )],
+    );
+    assert!(f.shared.store.sharing_builtin_retired().unwrap());
+    install(&f, &[entry("claustrum", VAULT_OPERATIONS, None, true)]);
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["shares"],
+        json!([])
+    );
+    let reopened = crate::runtime::SharingRegistry::default();
+    reopened
+        .catalog(
+            &f.shared.store,
+            &Declarations::from_catalog(&[entry("claustrum", VAULT_OPERATIONS, None, true)]),
+        )
+        .unwrap();
+    let root = offline(f);
+    let artifact = crate::store::export_trust_document(&root.join("store.db")).unwrap();
+    let document: Value = serde_json::from_slice(&artifact.bytes).unwrap();
+    assert!(document["tables"]["fed_migration_markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"]["value"] == "peer_sharing_claustrum_declared_v1"));
+    let store = open_store(&root);
+    assert!(store.sharing_builtin_retired().unwrap());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn sharing_unpair_and_retirement_journal_remove_approvals_from_old_backups() {
+    let peer = PublicKey::from_hex(&"47".repeat(32)).unwrap();
+    let f = setup(peer);
+    assert!(matches!(
+        set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &request(peer, true),
+            |_| async { Ok(()) }
+        )
+        .await,
+        HandlerOutcome::Response(_)
+    ));
+    let version = f
+        .shared
+        .store
+        .roster_entry(peer)
+        .unwrap()
+        .unwrap()
+        .roster_version;
+    let root = offline(f);
+    let path = root.join("store.db");
+    let artifact = crate::store::export_trust_document(&path).unwrap();
+    let copied = root.join("copied");
+    crate::store::import_trust_document(&artifact.bytes, &copied, None).unwrap();
+    let copy = open_store(&copied);
+    assert_eq!(
+        copy.sharing_approvals(peer).unwrap()[&("claustrum".into(), "vault".into())].len(),
+        6,
+        "restore retains the approved set, not a new approval"
+    );
+    drop(copy);
+    assert_eq!(
+        crate::store::rdv_cli_retire_roster_entry(&path, &peer.to_hex(), version, false).unwrap(),
+        crate::store::RosterRetirementOutcome::Retired
+    );
+    let store = open_store(&root);
+    assert!(store.sharing_approvals(peer).unwrap().is_empty());
+    drop(store);
+    let restored = root.join("restored");
+    std::fs::create_dir_all(&restored).unwrap();
+    std::fs::copy(
+        path.parent().unwrap().join("roster-retirements.jsonl"),
+        restored.join("roster-retirements.jsonl"),
+    )
+    .unwrap();
+    let receipt = crate::store::import_trust_document(&artifact.bytes, &restored, None).unwrap();
+    assert_eq!(receipt.retirements_reapplied, 1);
+    let store = open_store(&restored);
+    assert!(store.roster_entry(peer).unwrap().is_none());
+    assert!(store.sharing_approvals(peer).unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn sharing_sends_default_kind_operator_confirm_over_the_daemon_route() {
+    use subc_client_rs::test_support::{
+        BindIdentity, FrameType, ModuleHarness, OperatorAnswer, RouteTarget,
+    };
+    use subc_client_rs::{
+        async_trait, ModuleHandle, ModuleHandler, RequestCtx, RouteBindRequest, RouteHandle,
+    };
+    struct Handler {
+        runtime: std::sync::Arc<crate::runtime::RendezvousRuntime>,
+        handle: ModuleHandle,
+    }
+    #[async_trait]
+    impl ModuleHandler for Handler {
+        async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+            super::handle(
+                Some(self.runtime.clone()),
+                Some(&Principal::Direct),
+                &serde_json::from_slice(&body).unwrap(),
+                &self.handle,
+                &ctx,
+            )
+            .await
+        }
+    }
+    let peer = PublicKey::from_hex(&"48".repeat(32)).unwrap();
+    let f = setup(peer);
+    let mut module = ModuleHarness::start(
+        |handle| Handler {
+            runtime: f.runtime.clone(),
+            handle,
+        },
+        [OperatorAnswer::Confirmed],
+    )
+    .await;
+    let route = module
+        .bind_route(RouteBindRequest::new(
+            RouteHandle::detached(7, 3),
+            RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            BindIdentity::new("/fixture", "test", "test"),
+        ))
+        .await;
+    let corr = module
+        .send_request(route, serde_json::to_vec(&request(peer, true)).unwrap())
+        .await;
+    assert_eq!(
+        module.read_reply(route, corr).await.header.ty,
+        FrameType::Response
+    );
+    let requests: Vec<_> = module.confirm_requests().map(|(_, r)| r).collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, None);
+    assert_eq!(requests[0].operation, None);
+    assert_eq!((requests[0].route_channel, requests[0].route_epoch), (7, 3));
+    module.shutdown().await;
+}
+
+#[tokio::test]
+async fn sharing_changes_emit_a_fresh_devices_watch_notice() {
+    let peer = PublicKey::from_hex(&"49".repeat(32)).unwrap();
+    let f = setup(peer);
+    let mut notices = Vec::new();
+    let watch = json!({"method":crate::DEVICES_WATCH_OPERATION,"params":{}});
+    crate::devices_watch::serve(
+        Some(&f.runtime),
+        Some(&Principal::Direct),
+        &watch,
+        None,
+        || Some(vec![]),
+        |bytes| {
+            notices.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+            let first = notices.len() == 1;
+            let runtime = f.runtime.clone();
+            async move {
+                if first {
+                    assert!(matches!(
+                        set_with(
+                            Some(runtime),
+                            Some(&Principal::Direct),
+                            &request(peer, true),
+                            |_| async { Ok(()) }
+                        )
+                        .await,
+                        HandlerOutcome::Response(_)
+                    ));
+                }
+                first
+            }
+        },
+        std::future::pending(),
+        std::time::Duration::from_millis(1),
+    )
+    .await;
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0]["devices"][0]["shares"][0]["enabled"], false);
+    assert_eq!(notices[1]["devices"][0]["shares"][0]["enabled"], true);
+}

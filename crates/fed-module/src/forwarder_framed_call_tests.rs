@@ -50,6 +50,7 @@ fn framed_body(head: &[u8], payload: &[u8]) -> Vec<u8> {
 /// bytes and `plain` declares none.
 fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
     LocalCatalog {
+            sharing: Default::default(),
         generation: 1,
         modules: vec![LocalModule {
             module_id: "upload".to_string(),

@@ -194,7 +194,7 @@ mod tests {
             reply,
             serde_json::json!({
                 "devices": [{"name":"phone", "fingerprint":peer.fingerprint(), "device_class":"phone", "trust":"verified",
-                    "tunnel":"dialing", "since_unix_ms":source["peers"]["phone"]["since_unix_ms"], "last_seen_unix_ms":null, "subscriptions_live":0, "release_build":false}],
+                    "tunnel":"dialing", "since_unix_ms":source["peers"]["phone"]["since_unix_ms"], "last_seen_unix_ms":null, "subscriptions_live":0, "release_build":false, "shares":[]}],
                 "self": {"listen_addr":"127.0.0.1:7841", "lan_addrs":["192.168.1.2:7841"], "rendezvous":"connected",
                     "fingerprint":fixture.shared.keypair.public().fingerprint(), "account_name":null,
                     "wan_reachability":source["wan_reachability"], "wan_port_mapping":source["wan_port_mapping"], "watch_ops_offered":1,
@@ -280,7 +280,7 @@ pub(crate) mod fixture {
         /// Holds only the catalog's (missing) connection file.
         pub(crate) root: std::path::PathBuf,
         /// The store's directory, when the fixture opened the store itself.
-        store_root: Option<std::path::PathBuf>,
+        pub(crate) store_root: Option<std::path::PathBuf>,
         pub(crate) shared: Arc<Shared>,
         pub(crate) runtime: Arc<RendezvousRuntime>,
     }
@@ -340,6 +340,7 @@ pub(crate) mod fixture {
             let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
             let catalog_tx = new_catalog_watch();
             catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
+                sharing: Default::default(),
                 generation: 1,
                 modules: vec![LocalModule {
                     module_id: "inventory".into(),
@@ -383,6 +384,7 @@ pub(crate) mod fixture {
                 catalog: CatalogClient::new(&root.join("missing.json")),
                 catalog_tx,
                 active_peers: Default::default(),
+                sharing: Default::default(),
                 catalog_hub_wake: Default::default(),
                 dispatch: ConsumerDispatchShared::disconnected(),
                 relay_control: None,

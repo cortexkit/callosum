@@ -568,6 +568,232 @@
         "code": "fed_pairing_not_found",
         "message": "no pairing window has that id"
       }
+    },
+    {
+      "id": "sharing_not_direct",
+      "caller": "reserved:ck",
+      "request": {
+        "method": "callosum.sharing_set",
+        "params": {
+          "enabled": true,
+          "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+          "module": "claustrum",
+          "share": "vault"
+        }
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "sharing switches require a direct caller"
+      }
+    },
+    {
+      "id": "sharing_not_paired",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.sharing_set",
+        "params": {
+          "enabled": true,
+          "fingerprint": "5bcd7f17c6d1d2636206ea55dfb2204a",
+          "module": "claustrum",
+          "share": "vault"
+        }
+      },
+      "error": {
+        "code": "fed_not_paired",
+        "message": "device is not paired"
+      }
+    },
+    {
+      "id": "sharing_unknown_share",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.sharing_set",
+        "params": {
+          "enabled": true,
+          "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+          "module": "claustrum",
+          "share": "missing"
+        }
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "share is not available for this device"
+      }
+    },
+    {
+      "id": "sharing_refused",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.sharing_set",
+        "params": {
+          "enabled": true,
+          "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+          "module": "claustrum",
+          "share": "vault"
+        }
+      },
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "message": "operator confirmation declined or unavailable; sharing unchanged"
+      }
+    },
+    {
+      "id": "sharing_on",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.sharing_set",
+        "params": {
+          "enabled": true,
+          "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+          "module": "claustrum",
+          "share": "vault"
+        }
+      },
+      "reply": {}
+    },
+    {
+      "id": "devices_shares_on",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.devices_watch",
+        "params": {}
+      },
+      "notices": [
+        {
+          "devices": [
+            {
+              "device_class": "computer",
+              "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+              "last_seen_unix_ms": null,
+              "name": "af834b2357bae6ad7eccd35c0a050538",
+              "release_build": false,
+              "shares": [
+                {
+                  "enabled": true,
+                  "label": "Use this computer's vault",
+                  "module": "claustrum",
+                  "needs_review": false,
+                  "share": "vault"
+                }
+              ],
+              "since_unix_ms": 0,
+              "subscriptions_live": 0,
+              "trust": "verified",
+              "tunnel": "closed:not_running"
+            }
+          ],
+          "self": {
+            "account_name": null,
+            "expose_profiles": [
+              {
+                "name": "mobile",
+                "operation_count": 2,
+                "peers_using": 1
+              },
+              {
+                "name": "zeta",
+                "operation_count": 0,
+                "peers_using": 0
+              }
+            ],
+            "fingerprint": "a0289810032eb417274eebc4a38e6899",
+            "lan_addrs": [
+              "192.168.1.2:7841"
+            ],
+            "listen_addr": "192.168.1.2:7841",
+            "rendezvous": "disabled",
+            "wan_port_mapping": "unsupported",
+            "wan_reachability": null,
+            "watch_ops_offered": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "devices_shares_needs_review",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.devices_watch",
+        "params": {}
+      },
+      "notices": [
+        {
+          "devices": [
+            {
+              "device_class": "computer",
+              "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+              "last_seen_unix_ms": null,
+              "name": "af834b2357bae6ad7eccd35c0a050538",
+              "release_build": false,
+              "shares": [
+                {
+                  "enabled": true,
+                  "label": "Use this computer's vault",
+                  "module": "claustrum",
+                  "needs_review": true,
+                  "share": "vault"
+                }
+              ],
+              "since_unix_ms": 0,
+              "subscriptions_live": 0,
+              "trust": "verified",
+              "tunnel": "closed:not_running"
+            }
+          ],
+          "self": {
+            "account_name": null,
+            "expose_profiles": [
+              {
+                "name": "mobile",
+                "operation_count": 2,
+                "peers_using": 1
+              },
+              {
+                "name": "zeta",
+                "operation_count": 0,
+                "peers_using": 0
+              }
+            ],
+            "fingerprint": "a0289810032eb417274eebc4a38e6899",
+            "lan_addrs": [
+              "192.168.1.2:7841"
+            ],
+            "listen_addr": "192.168.1.2:7841",
+            "rendezvous": "disabled",
+            "wan_port_mapping": "unsupported",
+            "wan_reachability": null,
+            "watch_ops_offered": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "sharing_reapprove",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.sharing_set",
+        "params": {
+          "enabled": true,
+          "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+          "module": "claustrum",
+          "share": "vault"
+        }
+      },
+      "reply": {}
+    },
+    {
+      "id": "sharing_off",
+      "caller": "direct",
+      "request": {
+        "method": "callosum.sharing_set",
+        "params": {
+          "enabled": false,
+          "fingerprint": "af834b2357bae6ad7eccd35c0a050538",
+          "module": "claustrum",
+          "share": "vault"
+        }
+      },
+      "reply": {}
     }
   ]
 }

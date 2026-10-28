@@ -1,0 +1,381 @@
+use super::*;
+use crate::sharing::{
+    self,
+    tests::{declaration, entry, install, request, setup, share},
+    VAULT_OPERATIONS,
+};
+use subc_protocol::Principal;
+
+async fn toggle(
+    f: &crate::devices_read::fixture::InventoryFixture,
+    peer: PublicKey,
+    enabled: bool,
+) {
+    let outcome = sharing::set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, enabled),
+        |_| async { Ok(()) },
+    )
+    .await;
+    assert!(
+        matches!(outcome, subc_client_rs::HandlerOutcome::Response(_)),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the_session() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _events, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let before = harness.admission.authority_snapshot();
+    let local = sender_local_catalog(
+        1,
+        vec![sender_local_module(
+            "claustrum".into(),
+            vec![],
+            VAULT_OPERATIONS.iter().map(|op| (*op).into()).collect(),
+        )],
+    );
+    let mut last_sent = None;
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        serde_json::json!([])
+    );
+    toggle(&f, peer, true).await;
+    let approved = harness.admission.authority_snapshot();
+    assert_eq!(
+        approved.authority_generation, before.authority_generation,
+        "a switch is not a trust change"
+    );
+    assert_eq!(approved.session_generation, before.session_generation);
+    assert!(approved.capability_generation > before.capability_generation);
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            VAULT_OPERATIONS[0],
+            &approved
+        )
+        .is_some());
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"][0]["management"]
+            ["operations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+
+    let mut new_ops = VAULT_OPERATIONS.to_vec();
+    new_ops.push("federation.new_operation");
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            &new_ops,
+            Some(declaration(&new_ops)),
+            true,
+        )],
+    );
+    assert_eq!(share(&f)["needs_review"], true);
+    let held = harness.admission.authority_snapshot();
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            "federation.new_operation",
+            &held
+        )
+        .is_none());
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            VAULT_OPERATIONS[0],
+            &held
+        )
+        .is_some());
+    let local = sender_local_catalog(
+        2,
+        vec![sender_local_module(
+            "claustrum".into(),
+            vec![],
+            new_ops.iter().map(|op| (*op).into()).collect(),
+        )],
+    );
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"][0]["management"]
+            ["operations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6,
+        "catalog must hold the added operation too"
+    );
+    toggle(&f, peer, true).await;
+    assert_eq!(share(&f)["needs_review"], false);
+    let reapproved = harness.admission.authority_snapshot();
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            "federation.new_operation",
+            &reapproved
+        )
+        .is_some());
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"][0]["management"]
+            ["operations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            &["federation.new_operation"],
+            Some(declaration(&["federation.new_operation"])),
+            true,
+        )],
+    );
+    let removed = harness.admission.authority_snapshot();
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            VAULT_OPERATIONS[0],
+            &removed
+        )
+        .is_none());
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            "federation.new_operation",
+            &removed
+        )
+        .is_some());
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"][0]["management"]
+            ["operations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    toggle(&f, peer, false).await;
+    let disabled = harness.admission.authority_snapshot();
+    assert!(
+        harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "claustrum",
+                "federation.new_operation",
+                &removed
+            )
+            .is_none(),
+        "stale permit must not cross withdrawal"
+    );
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            "federation.new_operation",
+            &disabled
+        )
+        .is_none());
+    assert_eq!(disabled.authority_generation, before.authority_generation);
+    assert_eq!(disabled.session_generation, before.session_generation);
+    assert!(
+        harness
+            .admission
+            .catalog_session_current(before.session_generation),
+        "switches must not fence transport"
+    );
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        serde_json::json!([])
+    );
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn named_sharing_class_consumed_and_never_federate_ceilings_apply_at_final_dispatch() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let catalog_client = CatalogClient::new(&harness.root.join("missing.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let phone_op = fed_core::profile::PHONE_VAULT_OPERATIONS[0];
+    let ops = [VAULT_OPERATIONS[0], phone_op, crate::SHARING_SET_OPERATION];
+    install(
+        &f,
+        &[entry("claustrum", &ops, Some(declaration(&ops)), true)],
+    );
+    toggle(&f, peer, true).await;
+    let snapshot = harness.admission.authority_snapshot();
+    for op in [phone_op, crate::SHARING_SET_OPERATION] {
+        assert!(harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "claustrum",
+                op,
+                &snapshot
+            )
+            .is_none());
+    }
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Phone);
+    let phone = harness.admission.authority_snapshot();
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "claustrum",
+            VAULT_OPERATIONS[0],
+            &phone
+        )
+        .is_none());
+    assert!(
+        phone.static_expose.is_empty(),
+        "live roster class must gate share projection"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn named_sharing_overlaps_and_existing_exposure_remain_additive() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let catalog_client = CatalogClient::new(&harness.root.join("missing.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let op = VAULT_OPERATIONS[0];
+    let mut declared = declaration(&[op]);
+    let mut second = declared["shares"][0].clone();
+    second["id"] = serde_json::json!("second");
+    declared["shares"].as_array_mut().unwrap().push(second);
+    install(&f, &[entry("claustrum", &[op], Some(declared), true)]);
+    toggle(&f, peer, true).await;
+    let mut req = request(peer, true);
+    req["params"]["share"] = serde_json::json!("second");
+    assert!(matches!(
+        sharing::set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &req,
+            |_| async { Ok(()) }
+        )
+        .await,
+        subc_client_rs::HandlerOutcome::Response(_)
+    ));
+    toggle(&f, peer, false).await;
+    let snapshot = harness.admission.authority_snapshot();
+    assert!(
+        harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "claustrum",
+                op,
+                &snapshot
+            )
+            .is_some(),
+        "another enabled switch retains overlapping authority"
+    );
+    let static_entry = ExposeEntry::Operation {
+        module: "other".into(),
+        operation: "read".into(),
+    };
+    harness.admission.lock_state().static_expose = vec![static_entry.clone()].into();
+    let snapshot = harness.admission.authority_snapshot();
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "other",
+            "read",
+            &snapshot
+        )
+        .is_some());
+    assert!(harness
+        .admission
+        .set_org_grant_exposure(Some(vec![static_entry]), ExposureProvenance::OrgGrant));
+    let snapshot = harness.admission.authority_snapshot();
+    assert!(snapshot.org_grant_exposure.as_ref().unwrap().iter().any(|entry| matches!(entry,ExposeEntry::Operation { module,operation } if module=="claustrum" && operation==op)),"switch grants survive the existing org exposure path");
+    harness.cleanup();
+}

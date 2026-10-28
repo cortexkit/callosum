@@ -23,7 +23,7 @@ impl PairOps for FakeOps {
             .unwrap()
             .push((method.to_string(), params.clone()));
         Ok(match method {
-            "callosum.pairing_candidates_read" => serde_json::json!({
+            "callosum.pairing_candidates_read" | "callosum.devices_read" => serde_json::json!({
                 "registry": "synced",
                 "devices": [
                     {"fingerprint": "02d449a31fbb267c8f352e9968a79e3e", "name": "Build box",
@@ -103,4 +103,38 @@ async fn pair_computer_refuses_a_paired_computer_before_opening_a_window() {
         .unwrap_err();
     assert!(error.message.contains("only an available computer"));
     assert_eq!(ops.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn share_resolves_inventory_and_calls_the_daemon_for_on_and_off() {
+    for enabled in [true, false] {
+        let ops = FakeOps::new(vec![]);
+        set_share(&ops, "Office Mac", "claustrum/vault", enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            *ops.calls.lock().unwrap(),
+            vec![
+                ("callosum.devices_read".into(), serde_json::json!({})),
+                (
+                    "callosum.sharing_set".into(),
+                    serde_json::json!({"fingerprint":"9f72ea0cf49536e3c66c787f705186df","module":"claustrum","share":"vault","enabled":enabled})
+                ),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn share_rejects_unknown_device_and_invalid_switch_paths() {
+    let ops = FakeOps::new(vec![]);
+    assert!(set_share(&ops, "unknown", "claustrum/vault", true)
+        .await
+        .is_err());
+    assert_eq!(ops.calls.lock().unwrap().len(), 1);
+    for path in ["vault", "/vault", "claustrum/", "claustrum/vault/other"] {
+        assert!(set_share(&ops, "Office Mac", path, true).await.is_err());
+    }
+    assert_eq!(ops.calls.lock().unwrap().len(), 1);
+    assert!(run_share(&["Office Mac".into(), "claustrum/vault".into(), "yes".into()]).is_err());
 }

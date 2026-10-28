@@ -252,12 +252,20 @@ async fn run_devices_watch(
         notices
             .iter()
             .map(|body| {
-                let notice: Value = serde_json::from_slice(body).unwrap();
+                let mut notice: Value = serde_json::from_slice(body).unwrap();
                 assert_eq!(
                     &serde_json::to_vec(&notice).unwrap(),
                     body,
                     "{id}: a notice body is the compact serialization of its JSON"
                 );
+                // The published pre-switch sample remains frozen. It had no
+                // sharing field; current inventory samples below retain it.
+                if id == "devices_watch_first_notice" {
+                    for device in notice["devices"].as_array_mut().unwrap() {
+                        assert_eq!(device["shares"], json!([]));
+                        device.as_object_mut().unwrap().remove("shares");
+                    }
+                }
                 notice
             })
             .collect()
@@ -590,6 +598,113 @@ async fn ceremony_cases() -> Vec<Case> {
     cases
 }
 
+async fn sharing_cases() -> Vec<Case> {
+    use crate::sharing::{
+        self,
+        tests::{declaration, entry, install, request},
+    };
+    let peer = key(0x99);
+    let source = Fixture::new();
+    let f = InventoryFixture::with_store(
+        "sharing-vectors",
+        profile_only_peer(),
+        source.store.clone(),
+        source.local.clone(),
+    );
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Computer);
+    let roster = f.shared.store.roster_upsert(peer, roster).unwrap();
+    crate::store::roster_cli_set_class(&source.path, peer, roster.roster_version, None, "computer")
+        .unwrap();
+    let roster = f.shared.store.roster_entry(peer).unwrap().unwrap();
+    f.runtime.publish_roster_entry_startup(peer, roster);
+    install(
+        &f,
+        &[entry("claustrum", sharing::VAULT_OPERATIONS, None, true)],
+    );
+    let mut cases = Vec::new();
+    for (id, caller, request, approve) in [
+        (
+            "sharing_not_direct",
+            module_caller(),
+            request(peer, true),
+            true,
+        ),
+        (
+            "sharing_not_paired",
+            direct(),
+            request(key(0x98), true),
+            true,
+        ),
+        (
+            "sharing_unknown_share",
+            direct(),
+            json!({"method":sharing::OPERATION,"params":{"fingerprint":peer.fingerprint(),"module":"claustrum","share":"missing","enabled":true}}),
+            true,
+        ),
+        ("sharing_refused", direct(), request(peer, true), false),
+        ("sharing_on", direct(), request(peer, true), true),
+    ] {
+        let outcome = sharing::set_with(
+            Some(f.runtime.clone()),
+            Some(&caller),
+            &request,
+            |_| async move {
+                if approve {
+                    Ok(())
+                } else {
+                    Err(subc_client_rs::OperatorConfirmError::OperationInvalid)
+                }
+            },
+        )
+        .await;
+        cases.push(outcome_case(id, &caller, request, outcome));
+    }
+    // This roster-only peer has no manager whose health row could introduce a
+    // wall-clock timestamp into the published inventory samples.
+    cases.push(
+        run_devices_watch(
+            "devices_shares_on",
+            &f.runtime,
+            &direct(),
+            json!({"method":DEVICES_WATCH_OPERATION,"params":{}}),
+        )
+        .await,
+    );
+    let mut operations = sharing::VAULT_OPERATIONS.to_vec();
+    operations.push("federation.new_operation");
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            &operations,
+            Some(declaration(&operations)),
+            true,
+        )],
+    );
+    cases.push(
+        run_devices_watch(
+            "devices_shares_needs_review",
+            &f.runtime,
+            &direct(),
+            json!({"method":DEVICES_WATCH_OPERATION,"params":{}}),
+        )
+        .await,
+    );
+    for (id, enabled) in [("sharing_reapprove", true), ("sharing_off", false)] {
+        let request = request(peer, enabled);
+        let outcome = sharing::set_with(
+            Some(f.runtime.clone()),
+            Some(&direct()),
+            &request,
+            |_| async { Ok(()) },
+        )
+        .await;
+        cases.push(outcome_case(id, &direct(), request, outcome));
+    }
+    cases
+}
+
 async fn generated_cases() -> String {
     let mut cases = Vec::new();
 
@@ -733,6 +848,7 @@ async fn generated_cases() -> String {
     );
 
     cases.extend(ceremony_cases().await);
+    cases.extend(sharing_cases().await);
 
     #[derive(Serialize)]
     struct Document {
@@ -778,7 +894,14 @@ async fn vectors_match_production() {
     );
     let document: Value = serde_json::from_str(&committed).unwrap();
     let cases = document["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4);
+    // Pin every published case independently of the new slice's generator.
+    // Hash the compact JSON values so adding a separator after case 34 does
+    // not make an append look like a change to that case's bytes.
+    assert_eq!(
+        hex::encode(Sha256::digest(serde_json::to_vec(&cases[..34]).unwrap())),
+        "98a4f20c00b6f47283f8e3482b7229b0b408f5cffdaa1131d7068d4f19150035"
+    );
+    assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9);
     // Published cases never change: the ten published through
     // computer-pairing-ops-v1.1 come first, in their published order.
     let first: Vec<&str> = cases[..10]

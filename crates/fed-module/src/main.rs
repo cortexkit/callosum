@@ -43,7 +43,7 @@ use fed_module::{
     PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
     PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
     PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
-    PUSH_TARGETS_READ_OPERATION, UNPAIR_OPERATION,
+    PUSH_TARGETS_READ_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 mod push_submit;
 mod push_targets;
@@ -347,6 +347,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
     .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
+                ManagementOperation {
+                    name: SHARING_SET_OPERATION.to_string(),
+                    description: Some("Sets a named sharing switch for one paired device after operator approval; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
                 ManagementOperation {
                     name: "fed.effect_status".to_string(),
                     description: Some("Returns whether a specific mutating call was executed, so a caller can decide whether retrying is safe.".to_string()),
@@ -739,6 +744,7 @@ async fn run_module() -> Result<Stop, String> {
         catalog: CatalogClient::new(&connection_file),
         catalog_tx: new_catalog_watch(),
         active_peers: Default::default(),
+        sharing: Default::default(),
         catalog_hub_wake: Default::default(),
         dispatch: ConsumerDispatchShared::connect(&connection_file, store.data_dir())
             .await
@@ -1251,6 +1257,25 @@ impl ModuleHandler for FedModuleHandler {
         };
         let operation = request.method.clone();
         let outcome = match request.method.as_str() {
+            SHARING_SET_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let Some(handle) = self.state.module_handle.get() else {
+                    finish!(
+                        operation.clone(),
+                        HandlerOutcome::Error {
+                            code: "fed_not_ready".into(),
+                            message: "operator confirmation is not ready".into()
+                        }
+                    );
+                };
+                fed_module::sharing::handle(runtime, caller.as_ref(), &request.value, handle, &ctx)
+                    .await
+            }
             "fed.effect_status" => local_effect_status(store, request.value).await,
             IDENTITY_READ_OPERATION => {
                 let keypair = self
@@ -2553,6 +2578,19 @@ mod tests {
             .find(|op| op["name"] == PUSH_SUBMIT_OPERATION)
             .unwrap();
         assert_eq!(operation["kind"], "mutate");
+    }
+
+    #[test]
+    fn sharing_set_manifest_is_mutate() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        assert_eq!(
+            operations
+                .iter()
+                .find(|op| op["name"] == SHARING_SET_OPERATION)
+                .unwrap()["kind"],
+            "mutate"
+        );
     }
 
     #[test]

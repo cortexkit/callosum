@@ -298,6 +298,7 @@ pub struct Shared {
     /// manager's `Arc<Peer>` keeps that address stable through teardown, so a late
     /// teardown from an old manager cannot remove a new manager's entry.
     pub active_peers: StdMutex<HashMap<String, (usize, u64)>>,
+    pub sharing: SharingRegistry,
     /// Wakes the hub whenever the active-set cadence may have changed.
     pub catalog_hub_wake: Notify,
     pub dispatch: Arc<ConsumerDispatchShared>,
@@ -1255,6 +1256,7 @@ struct PeerAdmissionState {
     /// still authoritative; `Some([])` is an explicit deny-all grant.
     org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     static_expose: Arc<[ExposeEntry]>,
+    named_shares: Vec<crate::sharing::Grant>,
     share_operations: Arc<[ExposeEntry]>,
     share_generation: u64,
     /// A durable exposure read failed, so `None` must not be interpreted as the
@@ -2054,6 +2056,9 @@ mod tests {
     mod catalog_device_class_tests {
         include!("runtime/catalog_device_class_tests.rs");
     }
+    mod named_sharing_tests {
+        include!("runtime/sharing_tests.rs");
+    }
 
     mod phone_vault_tests {
         include!("runtime/phone_vault_tests.rs");
@@ -2146,6 +2151,7 @@ use audit_retention::*;
 mod authority;
 
 mod catalog;
+mod sharing;
 pub use catalog::new_catalog_credit_pool;
 pub use catalog::new_catalog_parse_permits;
 pub use catalog::new_catalog_watch;
@@ -2153,6 +2159,7 @@ pub use catalog::new_startup_buffer_budget;
 pub use catalog::seed_catalog_hub;
 pub use catalog::spawn_catalog_hub;
 use catalog::*;
+pub use sharing::SharingRegistry;
 
 mod compaction;
 use compaction::*;
@@ -2229,6 +2236,7 @@ source_files!(
         "runtime/audit_retention.rs",
         "runtime/authority.rs",
         "runtime/catalog.rs",
+        "runtime/sharing.rs",
         "runtime/compaction.rs",
         "runtime/cpair_dial.rs",
         "runtime/dial.rs",
@@ -2304,6 +2312,7 @@ source_files!(
         "runtime/tests_12_tests.rs",
         "runtime/tests_13_tests.rs",
         "runtime/tests_14_tests.rs",
+        "runtime/sharing_tests.rs",
         "runtime/tombstone_durability_tests.rs",
         "runtime/transmit_token_busy_tests.rs",
     ],

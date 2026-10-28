@@ -494,6 +494,7 @@
     #[cfg(test)]
     fn local_catalog(generation: u64) -> LocalCatalog {
         LocalCatalog {
+            sharing: Default::default(),
             generation,
             modules: Vec::new(),
         }
@@ -521,6 +522,7 @@
                 catalog: CatalogClient::new(&root.join("missing-connection.json")),
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
+        sharing: Default::default(),
                 catalog_hub_wake: Default::default(),
                 dispatch: ConsumerDispatchShared::disconnected(),
                 relay_control: None,

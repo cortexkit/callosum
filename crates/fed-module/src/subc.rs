@@ -66,6 +66,7 @@ struct ScriptedCatalog {
 pub struct LocalCatalog {
     pub generation: u64,
     pub modules: Vec<LocalModule>,
+    pub sharing: crate::sharing::Declarations,
 }
 
 impl CatalogClient {
@@ -205,6 +206,7 @@ impl CatalogClient {
             ));
         };
 
+        let sharing = crate::sharing::Declarations::from_catalog(&modules);
         let mut local = Vec::new();
         for entry in modules {
             if let Some(module) = local_module_from_catalog_entry(entry) {
@@ -214,6 +216,7 @@ impl CatalogClient {
         Ok(LocalCatalog {
             generation,
             modules: local,
+            sharing,
         })
     }
 

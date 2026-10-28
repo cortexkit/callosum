@@ -55,6 +55,9 @@ pub use pairing::*;
 mod cpair;
 pub use cpair::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow};
 
+#[path = "store/sharing.rs"]
+mod sharing;
+
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
@@ -158,6 +161,19 @@ struct TrustTableSpec {
 }
 
 const TRUST_TABLES: &[TrustTableSpec] = &[
+    // Switch approvals are local trust, not session state. Restoring them must
+    // preserve the approved set rather than approve a module's newer operations.
+    TrustTableSpec {
+        name: "peer_sharing",
+        columns: &[
+            "peer_pubkey_hex",
+            "module",
+            "share",
+            "approved_operations",
+            "approved_digest",
+        ],
+        order_by: "peer_pubkey_hex, module, share",
+    },
     TrustTableSpec {
         name: "roster",
         columns: &[
@@ -1856,6 +1872,7 @@ source_files!(
         "store/roster.rs",
         "store/send_log.rs",
         "store/share.rs",
+        "store/sharing.rs",
         "store/trust.rs",
     ],
     tests: [

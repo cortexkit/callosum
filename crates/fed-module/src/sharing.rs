@@ -1,0 +1,271 @@
+//! Module-owned named sharing switches. Declarations never confer authority
+//! until a direct operator approves their exact operation set for one peer.
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use subc_control::CatalogEntry;
+
+pub const OPERATION: &str = "callosum.sharing_set";
+pub const ROLE: &str = "peer-sharing/v1";
+pub const VAULT_OPERATIONS: &[&str] = &[
+    "federation.remote_token",
+    "federation.report_auth_failure",
+    "federation.transfer_deliver",
+    "federation.secret_use",
+    "federation.secret_request_flow_approval",
+    "federation.secret_revoke_flow_grants",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Share {
+    pub id: String,
+    pub label: String,
+    pub operations: BTreeSet<String>,
+    pub peer_classes: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    shares: Vec<Share>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Declarations {
+    pub shares: BTreeMap<(String, String), Share>,
+    pub claustrum_declared: bool,
+    pub builtin: Option<Share>,
+}
+
+impl Declarations {
+    pub fn from_catalog(entries: &[CatalogEntry]) -> Self {
+        let mut result = Self::default();
+        for entry in entries {
+            if !entry.nonce_verified || !fed_core::profile::valid_identifier(&entry.module_id) {
+                continue;
+            }
+            // A module id appearing more than once is not an unambiguous owner.
+            if entries
+                .iter()
+                .filter(|other| other.module_id == entry.module_id)
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let management: BTreeSet<_> = entry
+                .roles
+                .iter()
+                .filter_map(|role| match role {
+                    subc_protocol::manifest::ProviderRole::ManagementSurface {
+                        operations, ..
+                    } => Some(operations),
+                    _ => None,
+                })
+                .flatten()
+                .map(|op| op.name.clone())
+                .collect();
+            let Some(raw) = entry.role_declarations.get(ROLE) else {
+                if entry.module_id == "claustrum" {
+                    result.builtin = Some(Share {
+                        id: "vault".into(),
+                        label: "Use this computer's vault".into(),
+                        operations: VAULT_OPERATIONS
+                            .iter()
+                            .filter(|op| management.contains(**op))
+                            .map(|op| (*op).into())
+                            .collect(),
+                        peer_classes: BTreeSet::from(["computer".into()]),
+                    });
+                }
+                continue;
+            };
+            if entry.module_id == "claustrum" {
+                result.claustrum_declared = true;
+            }
+            let Ok(mut declaration) =
+                serde_json::from_value::<Declaration>(serde_json::Value::Object(raw.clone()))
+            else {
+                continue;
+            };
+            let mut ids = BTreeSet::new();
+            if declaration.shares.iter().any(|share| {
+                !fed_core::profile::valid_identifier(&share.id)
+                    || share.label.trim().is_empty()
+                    || share.peer_classes.is_empty()
+                    || !ids.insert(share.id.clone())
+                    || share
+                        .peer_classes
+                        .iter()
+                        .any(|class| !matches!(class.as_str(), "computer" | "phone" | "sim"))
+            }) {
+                continue;
+            }
+            for share in &mut declaration.shares {
+                share.operations.retain(|op| management.contains(op));
+                result
+                    .shares
+                    .insert((entry.module_id.clone(), share.id.clone()), share.clone());
+            }
+        }
+        result
+    }
+
+    pub fn live(&self, retired: bool) -> BTreeMap<(String, String), Share> {
+        let mut shares = self.shares.clone();
+        if !retired && !self.claustrum_declared {
+            if let Some(builtin) = &self.builtin {
+                shares.insert(("claustrum".into(), "vault".into()), builtin.clone());
+            }
+        }
+        shares
+    }
+}
+
+pub fn operation_digest(operations: &BTreeSet<String>) -> String {
+    blake3::hash(&serde_json::to_vec(operations).expect("operation set"))
+        .to_hex()
+        .to_string()
+}
+
+/// Apply the same absolute ceilings to declarations, catalogs and dispatch.
+pub fn operation_allowed(module: &str, op: &str, class: &str) -> bool {
+    if crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op) {
+        return false;
+    }
+    if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&op) {
+        return class == "phone";
+    }
+    !fed_core::profile::CONSUMED_SERVICES.contains(&module) || class == "computer"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Grant {
+    pub module: String,
+    pub operations: BTreeSet<String>,
+    pub peer_classes: BTreeSet<String>,
+}
+
+pub(crate) fn exposure(
+    grants: &[Grant],
+    class: Option<crate::roster::DeviceClass>,
+) -> Vec<fed_core::profile::ExposeEntry> {
+    let Some(class) = class.map(|class| class.as_str()) else {
+        return Vec::new();
+    };
+    grants
+        .iter()
+        .filter(|grant| grant.peer_classes.contains(class))
+        .flat_map(|grant| {
+            grant
+                .operations
+                .iter()
+                .filter(|op| operation_allowed(&grant.module, op, class))
+                .map(|op| fed_core::profile::ExposeEntry::Operation {
+                    module: grant.module.clone(),
+                    operation: op.clone(),
+                })
+        })
+        .collect()
+}
+
+pub(crate) fn error(code: &str, message: &str) -> subc_client_rs::HandlerOutcome {
+    subc_client_rs::HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    fingerprint: String,
+    module: String,
+    share: String,
+    enabled: bool,
+}
+
+pub async fn handle(
+    runtime: Option<std::sync::Arc<crate::runtime::RendezvousRuntime>>,
+    caller: Option<&subc_protocol::Principal>,
+    value: &serde_json::Value,
+    handle: &subc_client_rs::ModuleHandle,
+    ctx: &subc_client_rs::RequestCtx,
+) -> subc_client_rs::HandlerOutcome {
+    let route = ctx.route_handle();
+    set_with(runtime, caller, value, |summary| async move {
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(subc_client_rs::OperatorConfirmError::OperationInvalid),
+            answer = handle.confirm_operator(&summary, &route) => answer,
+        }
+    })
+    .await
+}
+
+pub(crate) async fn set_with<F, Fut>(
+    runtime: Option<std::sync::Arc<crate::runtime::RendezvousRuntime>>,
+    caller: Option<&subc_protocol::Principal>,
+    value: &serde_json::Value,
+    confirm: F,
+) -> subc_client_rs::HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), subc_client_rs::OperatorConfirmError>>,
+{
+    if !matches!(caller, Some(subc_protocol::Principal::Direct)) {
+        return error(
+            "fed_not_authorized",
+            "sharing switches require a direct caller",
+        );
+    }
+    let Ok(params) = serde_json::from_value::<Params>(value["params"].clone()) else {
+        return error("fed_bad_request", "invalid sharing switch params");
+    };
+    let Some(runtime) = runtime else {
+        return error("fed_not_ready", "sharing switches are not ready");
+    };
+    let target = match runtime.sharing_target(&params.fingerprint, &params.module, &params.share) {
+        Ok(target) => target,
+        Err(refusal) => return refusal,
+    };
+    if params.enabled {
+        let summary = format!(
+            "Let \"{}\" use \"{}\" on this computer ({} operations)?",
+            fed_core::pairing::display_safe(&target.name),
+            fed_core::pairing::display_safe(&target.share.label),
+            target.share.operations.len()
+        );
+        if let Err(refusal) = confirm(summary).await {
+            return match refusal {
+                subc_client_rs::OperatorConfirmError::Backoff {
+                    retry_after_ms: Some(ms),
+                } => subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                    code: "fed_operator_confirmation_backoff".into(),
+                    message: "operator confirmation is backed off; sharing unchanged".into(),
+                    detail: serde_json::json!({"retry_after_ms": ms}),
+                },
+                subc_client_rs::OperatorConfirmError::Backoff {
+                    retry_after_ms: None,
+                } => error(
+                    "fed_operator_confirmation_backoff",
+                    "operator confirmation is backed off; sharing unchanged",
+                ),
+                _ => error(
+                    "fed_operator_confirmation_refused",
+                    "operator confirmation declined or unavailable; sharing unchanged",
+                ),
+            };
+        }
+    }
+    match tokio::task::spawn_blocking(move || runtime.sharing_commit(target, params.enabled)).await
+    {
+        Ok(Ok(())) => subc_client_rs::HandlerOutcome::Response(b"{}".to_vec()),
+        Ok(Err(refusal)) => refusal,
+        Err(_) => error("fed_target_unavailable", "could not save sharing switch"),
+    }
+}
+
+#[cfg(test)]
+#[path = "sharing_tests.rs"]
+pub(crate) mod tests;

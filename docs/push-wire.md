@@ -1257,6 +1257,82 @@ profile or an edit that has not yet been applied. `operation_count` is the numbe
 of entries in that profile's `expose` list; `peers_using` counts configured peers
 whose `expose_profile` names it.
 
+### Named sharing switches: `callosum.sharing_set` and `peer-sharing/v1`
+
+Pairing a computer grants nothing. A direct operator can enable a module-owned
+switch without editing `fed-profile.json`:
+
+```json
+{"method":"callosum.sharing_set","params":{"fingerprint":"<peer fingerprint>","module":"claustrum","share":"vault","enabled":true}}
+```
+
+This local-only mutate operation replies `{}`. Enabling, including re-approval,
+uses the daemon's default-kind `operator.confirm` with the summary
+`Let "<peer name>" use "<label>" on this computer (<n> operations)?`. The name
+and label pass through `display_safe`. Refusal changes nothing and returns
+`fed_operator_confirmation_refused`; backoff returns
+`fed_operator_confirmation_backoff`, with `retry_after_ms` detail when supplied
+by the daemon. Disabling needs no prompt. An unknown peer returns
+`fed_not_paired`; an unknown switch or incompatible current roster class returns
+`fed_bad_request`. A declaration or pairing that changes during the prompt must
+be selected and approved again. Non-Direct callers receive `fed_not_authorized`.
+Federation always refuses the operation, even if a profile or switch names it.
+
+`ck callosum share <name-or-fingerprint> <module>/<share> on|off` resolves the
+device using `devices_read` and calls this operation through the daemon. A name
+must identify exactly one paired device; use a fingerprint to disambiguate.
+The CLI never opens the store or edits the profile for this command.
+
+Module owners declare switches in their manifest's opaque `role_declarations`
+under `peer-sharing/v1` (relayed by `catalog.list` since subc-protocol 0.33):
+
+```json
+{"peer-sharing/v1":{"shares":[{"id":"vault","label":"Use this computer's vault","operations":["federation.remote_token"],"peer_classes":["computer"]}]}}
+```
+
+`id` is a module-local identifier; ids must be unique within the declaration.
+`label` is nonempty operator-facing text. `operations` is a set of management
+operation names owned by that same catalog entry, not module-qualified paths,
+tools or another module's operations. Unknown operations are ignored.
+`peer_classes` is a nonempty set drawn from `computer`, `phone` and `sim`. Unknown fields,
+wrong types, invalid ids, duplicate share ids or invalid classes invalidate the
+whole declaration, granting nothing. Only a nonce-verified entry for the owning
+module is accepted; re-export entries and ambiguous duplicate module entries
+cannot define switches.
+
+Until claustrum declares, its nonce-verified management entry supplies a built-in
+`claustrum/vault`, label `Use this computer's vault`, for `computer` peers only.
+It contains the live intersection of these six operations:
+`federation.remote_token`, `federation.report_auth_failure`,
+`federation.transfer_deliver`, `federation.secret_use`,
+`federation.secret_request_flow_approval`, `federation.secret_revoke_flow_grants`.
+The first verified claustrum declaration, even malformed, durably retires this
+built-in. Missing declarations and downgrades never restore it, and the built-in
+and module declaration are never combined.
+
+Each enabled switch persists the canonical approved operation set and its BLAKE3
+digest. Its effective grant is the intersection of that approved set with the
+live declaration. Removed operations stop immediately; new operations stay held
+until the operator enables the switch again. Grants add to the peer's existing
+exposure without changing the org-grant/static fallback rule. Overlapping grants
+survive disabling another switch. Catalog construction and final dispatch apply
+the current roster class, never-federate list and consumed-service rules: ordinary
+claustrum operations reach only computers, and the eight phone-vault operations
+never reach a computer. Permission changes advance the capability epoch, not the
+trust epoch, so established transport sessions are not fenced.
+
+Every `devices_read.devices[]` row includes `shares`, ordered by module and id:
+`[{module, share, label, enabled, needs_review}]`. It lists the live switches
+available to that row's current class, including disabled ones. `needs_review`
+is true only for an enabled switch whose live set includes operations absent
+from its approval. An unavailable/malformed declaration contributes no switches
+and no grant. `devices_watch` emits when these fields change.
+
+Approvals are Trust state (`peer_sharing` in `TRUST_TABLES`), and the one-way
+built-in retirement is a trust-exported migration marker. Unpair removes approval
+rows with the other peer projections; journal replay also removes them, so an
+older backup cannot restore a retired peer's sharing authority.
+
 ### Watching the inventory: `callosum.devices_watch`
 
 The desktop app and the `ck` terminal can follow device status instead of
@@ -1275,7 +1351,7 @@ Each notice is a complete inventory snapshot, byte for byte the reply body
 `devices_read` would send at that moment. The first notice is sent at once.
 After that callosum re-reads the inventory once a second and sends a fresh
 snapshot when a device appears or leaves, or when any device's `trust`,
-`tunnel`, `carrier`, `release_build`, `name` or `device_class`, or anything
+`tunnel`, `carrier`, `release_build`, `name`, `device_class` or `shares`, or anything
 in `self`, has changed since the last notice. Changes to only
 `since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
 their own, but every notice carries their current values. Notices are at
@@ -1669,6 +1745,7 @@ peer exposure list names it.
 | `callosum.peer_keys_read` | Any local caller; params ignored; peer key records with `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
+| `callosum.sharing_set` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (SUBC terminal app) | Never federated |

@@ -1044,6 +1044,7 @@
     #[cfg(test)]
     fn install_mutating_test_catalog(session: &PeerSession) {
         let catalog = LocalCatalog {
+            sharing: Default::default(),
             generation: 1,
             modules: vec![fed_core::catalog::LocalModule {
                 module_id: "remote".to_string(),

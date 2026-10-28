@@ -92,6 +92,9 @@ fn publish_catalog_if_changed(shared: &Shared, local: LocalCatalog) {
         Some(Ok(current)) if current.generation == local.generation
     );
     if changed {
+        if let Err(error) = shared.sharing.catalog(&shared.store, &local.sharing) {
+            tracing::error!(target: "runtime", "sharing declarations could not be installed: {error}");
+        }
         shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));
     }
 }

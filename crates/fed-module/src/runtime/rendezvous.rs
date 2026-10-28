@@ -1202,6 +1202,13 @@ impl RendezvousRuntime {
         if self.router.transiently_tombstoned(peer.public_key) {
             admission.publish_tombstone();
         }
+        if let Err(error) =
+            self.shared
+                .sharing
+                .register(&self.shared.store, peer.public_key, &admission)
+        {
+            tracing::error!(target: "runtime", "sharing approvals could not be loaded: {error}");
+        }
         self.router.register(peer.public_key, accepted_tx);
         #[cfg(test)]
         self.run_before_peer_insert_hook();
@@ -1513,6 +1520,7 @@ impl RendezvousRuntime {
                 // True only while this device's current session proved a
                 // release build with an App Attest assertion (fed-wire §3.6.1).
                 "release_build": self.shared.health.release_build_verified(key),
+                "shares": self.shared.sharing.available(&self.shared.store, key, entry.device_class)?,
             });
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);

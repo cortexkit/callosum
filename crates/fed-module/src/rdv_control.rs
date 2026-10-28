@@ -6427,6 +6427,7 @@ mod tests {
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: crate::runtime::new_catalog_watch(),
             active_peers: Default::default(),
+            sharing: Default::default(),
             catalog_hub_wake: Default::default(),
             dispatch: ConsumerDispatchShared::disconnected(),
             relay_control: None,

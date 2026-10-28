@@ -2487,6 +2487,7 @@ mod tests {
 
     fn catalog(modules: Vec<LocalModule>) -> CatalogWatchValue {
         Some(Ok(Arc::new(LocalCatalog {
+            sharing: Default::default(),
             generation: 1,
             modules,
         })))
