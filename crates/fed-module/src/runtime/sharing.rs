@@ -7,12 +7,16 @@ type Approvals = BTreeMap<(String, String), BTreeSet<String>>;
 struct RegistryState {
     declarations: BTreeMap<(String, String), Share>,
     peers: HashMap<PublicKey, (Weak<PeerAdmission>, Approvals)>,
+    builtin_retired: Option<bool>,
+    builtin_retirement_seen: bool,
+    #[cfg(test)]
+    work_hooks: BTreeMap<&'static str, Box<dyn FnOnce() + Send>>,
 }
 
 /// Serializes declaration publication and switch writes. Admission locks never
 /// perform store I/O; only their in-memory grant projections are replaced here.
-#[derive(Default)]
-pub struct SharingRegistry(StdMutex<RegistryState>);
+#[derive(Clone, Default)]
+pub struct SharingRegistry(Arc<StdMutex<RegistryState>>);
 
 fn grants(declarations: &BTreeMap<(String, String), Share>, approvals: &Approvals) -> Vec<Grant> {
     declarations
@@ -34,13 +38,51 @@ impl SharingRegistry {
         store: &FedStore,
         declarations: &Declarations,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.run_work_hook("catalog");
+        self.catalog_blocking_unit(
+            declarations,
+            || store.sharing_builtin_retired(),
+            || store.sharing_retire_builtin(),
+        )
+    }
+
+    pub(super) fn catalog_blocking_unit(
+        &self,
+        declarations: &Declarations,
+        read_marker: impl FnOnce() -> Result<bool, StoreError>,
+        retire_marker: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.builtin_retirement_seen |= declarations.claustrum_declared;
         let update = (|| {
-            if declarations.claustrum_declared {
-                store.sharing_retire_builtin()?;
+            // Startup installs the first catalog before peers are created.
+            // Callosum is the marker's only writer while the daemon is running.
+            // Restoring a trust backup requires stopping the daemon to release
+            // its exclusive store lease. No restore can change this cached
+            // value during the registry's lifetime; retirement below updates it.
+            let retired = match state.builtin_retired {
+                Some(retired) => retired,
+                None => {
+                    let retired = read_marker()?;
+                    state.builtin_retired = Some(retired);
+                    retired
+                }
+            };
+            if state.builtin_retirement_seen && !retired {
+                retire_marker()?;
+                state.builtin_retired = Some(true);
             }
-            Ok::<_, StoreError>(declarations.live(store.sharing_builtin_retired()?))
+            Ok::<_, StoreError>(
+                declarations
+                    .live(state.builtin_retired.unwrap_or(true) || state.builtin_retirement_seen),
+            )
         })();
+        if update.is_err() {
+            // Retry unknown marker state on the next install, never cache a
+            // failed read/write as permission to use the built-in declaration.
+            state.builtin_retired = None;
+        }
         // A failed retirement write must not keep the built-in granting access.
         let next = update.as_ref().cloned().unwrap_or_default();
         state.declarations = next;
@@ -59,6 +101,8 @@ impl SharingRegistry {
         peer: PublicKey,
         admission: &Arc<PeerAdmission>,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.run_work_hook("register");
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let approvals = store.sharing_approvals(peer)?;
         admission.set_named_shares(grants(&state.declarations, &approvals));
@@ -66,6 +110,23 @@ impl SharingRegistry {
             .peers
             .insert(peer, (Arc::downgrade(admission), approvals));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_work_hook(&self, label: &'static str, hook: impl FnOnce() + Send + 'static) {
+        self.0
+            .lock()
+            .unwrap()
+            .work_hooks
+            .insert(label, Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_work_hook(&self, label: &'static str) {
+        let hook = self.0.lock().unwrap().work_hooks.remove(label);
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(super) fn available(
@@ -149,6 +210,8 @@ impl RendezvousRuntime {
         module: &str,
         id: &str,
     ) -> Result<SharingTarget, subc_client_rs::HandlerOutcome> {
+        #[cfg(test)]
+        self.shared.sharing.run_work_hook("target");
         let (peer, roster) = self
             .shared
             .roster

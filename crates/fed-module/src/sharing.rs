@@ -225,11 +225,20 @@ where
     let Some(runtime) = runtime else {
         return error("fed_not_ready", "sharing switches are not ready");
     };
-    let target = match runtime.sharing_target(&params.fingerprint, &params.module, &params.share) {
-        Ok(target) => target,
-        Err(refusal) => return refusal,
+    let enabled = params.enabled;
+    // The lookup is in-memory, but its registry mutex is also held by store
+    // work. Waiting for that mutex must not stall the async request worker.
+    let lookup = std::sync::Arc::clone(&runtime);
+    let target = match crate::blocking::run_blocking("sharing target lookup", move || {
+        lookup.sharing_target(&params.fingerprint, &params.module, &params.share)
+    })
+    .await
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(refusal)) => return refusal,
+        Err(_) => return error("fed_target_unavailable", "could not read sharing switch"),
     };
-    if params.enabled {
+    if enabled {
         let summary = format!(
             "Let \"{}\" use \"{}\" on this computer ({} operations)?",
             fed_core::pairing::display_safe(&target.name),
@@ -258,8 +267,7 @@ where
             };
         }
     }
-    match tokio::task::spawn_blocking(move || runtime.sharing_commit(target, params.enabled)).await
-    {
+    match tokio::task::spawn_blocking(move || runtime.sharing_commit(target, enabled)).await {
         Ok(Ok(())) => subc_client_rs::HandlerOutcome::Response(b"{}".to_vec()),
         Ok(Err(refusal)) => refusal,
         Err(_) => error("fed_target_unavailable", "could not save sharing switch"),

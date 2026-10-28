@@ -2059,6 +2059,9 @@ mod tests {
     mod named_sharing_tests {
         include!("runtime/sharing_tests.rs");
     }
+    mod named_sharing_offload_tests {
+        include!("runtime/sharing_offload_tests.rs");
+    }
 
     mod phone_vault_tests {
         include!("runtime/phone_vault_tests.rs");
@@ -2313,6 +2316,7 @@ source_files!(
         "runtime/tests_13_tests.rs",
         "runtime/tests_14_tests.rs",
         "runtime/sharing_tests.rs",
+        "runtime/sharing_offload_tests.rs",
         "runtime/tombstone_durability_tests.rs",
         "runtime/transmit_token_busy_tests.rs",
     ],

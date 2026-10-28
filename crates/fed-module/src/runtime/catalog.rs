@@ -86,17 +86,30 @@ impl Shared {
     }
 }
 
-fn publish_catalog_if_changed(shared: &Shared, local: LocalCatalog) {
+pub(super) async fn publish_catalog_if_changed(
+    shared: &Shared,
+    local: LocalCatalog,
+) -> Result<(), String> {
     let changed = !matches!(
         &*shared.catalog_tx.borrow(),
         Some(Ok(current)) if current.generation == local.generation
     );
     if changed {
-        if let Err(error) = shared.sharing.catalog(&shared.store, &local.sharing) {
-            tracing::error!(target: "runtime", "sharing declarations could not be installed: {error}");
-        }
-        shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+        let sharing = shared.sharing.clone();
+        let store = Arc::clone(&shared.store);
+        let catalog_tx = shared.catalog_tx.clone();
+        crate::blocking::run_blocking("sharing catalog publication", move || {
+            if let Err(error) = sharing.catalog(&store, &local.sharing) {
+                tracing::error!(target: "runtime", "sharing declarations could not be installed: {error}");
+            }
+            // The sharing projection, including a fail-closed empty projection
+            // on store error, must be installed before any peer sees this catalog.
+            catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     }
+    Ok(())
 }
 
 fn record_successful_catalog_poll(shared: &Shared) {
@@ -132,7 +145,7 @@ pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
         match shared.catalog.list().await {
             Ok(local) => {
                 record_successful_catalog_poll(shared);
-                publish_catalog_if_changed(shared, local);
+                publish_catalog_if_changed(shared, local).await?;
                 return Ok(());
             }
             Err(CatalogClientError::IncompatibleDaemon(message)) => {
@@ -194,7 +207,11 @@ pub(super) async fn run_catalog_hub_loop(
                 match shared.catalog.list().await {
                     Ok(local) => {
                         record_successful_catalog_poll(&shared);
-                        publish_catalog_if_changed(&shared, local);
+                        if let Err(error) = publish_catalog_if_changed(&shared, local).await {
+                            tracing::error!(target: "runtime", "catalog publication task failed; stopping: {error}");
+                            shared.shutdown.cancel();
+                            return;
+                        }
                     }
                     Err(CatalogClientError::IncompatibleDaemon(message)) => {
                         tracing::error!(target: "runtime", "catalog daemon wire-version incompatibility; refusing to retry: {message}");
