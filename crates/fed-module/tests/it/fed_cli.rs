@@ -431,6 +431,15 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
         .unwrap();
     transaction
         .execute(
+            "INSERT INTO peer_sharing
+             (peer_pubkey_hex, module, share, approved_operations, approved_digest)
+             VALUES (?1, 'claustrum', 'vault', '[\"federation.remote_token\"]',
+                     'sharing-digest')",
+            [&third_peer],
+        )
+        .unwrap();
+    transaction
+        .execute(
             "INSERT INTO peer_epoch_poison
              (peer_fp, peer_ledger_epoch, poisoned_ms, reason)
              VALUES ('peer-poison', 'epoch-poison', 13_039, 'regressed-ledger-epoch')",
@@ -634,7 +643,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
     let document_path = temp.path.join("trust.json");
     let source_document = export_trust(&source_path, &document_path);
 
-    assert_eq!(source_document["tables"].as_object().unwrap().len(), 14);
+    assert_eq!(source_document["tables"].as_object().unwrap().len(), 15);
     for table in [
         "account_standing",
         "device_binding",
@@ -644,6 +653,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "exposure_set",
         "legacy_unattributed_fence",
         "fed_exposure",
+        "peer_sharing",
         "peer_epoch_poison",
         "ledger_incarnation_generation",
     ] {
@@ -936,6 +946,7 @@ fn trust_import_refuses_a_target_that_already_holds_trust() {
             "org_authority_floor",
             "org_authority_regression",
             "fed_exposure",
+            "peer_sharing",
             "peer_epoch_poison",
             "ledger_incarnation_generation",
         ] {

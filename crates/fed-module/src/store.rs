@@ -161,19 +161,6 @@ struct TrustTableSpec {
 }
 
 const TRUST_TABLES: &[TrustTableSpec] = &[
-    // Switch approvals are local trust, not session state. Restoring them must
-    // preserve the approved set rather than approve a module's newer operations.
-    TrustTableSpec {
-        name: "peer_sharing",
-        columns: &[
-            "peer_pubkey_hex",
-            "module",
-            "share",
-            "approved_operations",
-            "approved_digest",
-        ],
-        order_by: "peer_pubkey_hex, module, share",
-    },
     TrustTableSpec {
         name: "roster",
         columns: &[
@@ -198,6 +185,20 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "build_class",
         ],
         order_by: "peer_pubkey_hex",
+    },
+    // Switch approvals are local trust, not session state. Restoring them must
+    // preserve the approved set rather than approve a module's newer operations.
+    // Listed after the roster they belong to.
+    TrustTableSpec {
+        name: "peer_sharing",
+        columns: &[
+            "peer_pubkey_hex",
+            "module",
+            "share",
+            "approved_operations",
+            "approved_digest",
+        ],
+        order_by: "peer_pubkey_hex, module, share",
     },
     TrustTableSpec {
         name: "rdv_supersession",

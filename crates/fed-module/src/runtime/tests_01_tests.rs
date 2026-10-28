@@ -1562,18 +1562,35 @@
             } else {
                 shared.unregister_active_peer(&churn);
             }
-            for _ in 0..3 {
+            // Each publish runs its store work on the blocking pool, which a
+            // paused clock doesn't drive, so yield until the expected poll
+            // has happened, bounded by real time against a hang. Paused time
+            // doesn't advance while waiting, so no extra poll can fire.
+            let expected = 1 + step / 2;
+            let started = std::time::Instant::now();
+            while shared.catalog.poll_count() < expected {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "session churn postponed the scheduled catalog poll"
+                );
                 tokio::task::yield_now().await;
             }
             assert_eq!(
                 shared.catalog.poll_count(),
-                1 + step / 2,
+                expected,
                 "session churn postponed the scheduled catalog poll"
             );
         }
-        assert!(
-            matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 3)
-        );
+        // The last poll's publication finishes on the blocking pool after the
+        // poll count moves, so wait for it the same bounded way.
+        let started = std::time::Instant::now();
+        while !matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 3) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the third catalog was never published"
+            );
+            tokio::task::yield_now().await;
+        }
         shared.shutdown.cancel();
         hub.await.unwrap();
         drop(shared);

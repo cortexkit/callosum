@@ -262,6 +262,11 @@ fn export_table_rows(
     if !table_exists(conn, spec.name)
         .map_err(|error| trust_error(format!("inspect source table '{}': {error}", spec.name)))?
     {
+        // A backup taken before migration 58 has no sharing switches, so it
+        // exports none rather than refusing.
+        if spec.name == "peer_sharing" {
+            return Ok(Vec::new());
+        }
         return Err(trust_error(format!(
             "source store is missing trust table '{}'",
             spec.name

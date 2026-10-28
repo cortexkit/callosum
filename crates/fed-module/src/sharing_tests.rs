@@ -267,7 +267,7 @@ fn sharing_declarations_require_verified_own_management_operations_and_well_form
         ])),
         true,
     );
-    let declarations = Declarations::from_catalog(&[own.clone()]);
+    let declarations = Declarations::from_catalog(std::slice::from_ref(&own));
     assert_eq!(
         declarations.shares[&("claustrum".into(), "vault".into())].operations,
         BTreeSet::from(["federation.remote_token".into()])
