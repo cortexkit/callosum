@@ -135,7 +135,10 @@ async fn join_cards_omit_code_while_removals_keep_it() {
     let approvals = reply["approvals"].as_array().unwrap();
     assert_eq!(approvals.len(), 2);
     let join = approvals.iter().find(|c| c["kind"] == "join").unwrap();
-    assert!(join.get("code").is_none(), "join card must not carry code: {join}");
+    assert!(
+        join.get("code").is_none(),
+        "join card must not carry code: {join}"
+    );
     let removal = approvals.iter().find(|c| c["kind"] == "removal").unwrap();
     assert_eq!(removal["code"], "877037854794");
     // The direct card view agrees: joins omit, removals keep.

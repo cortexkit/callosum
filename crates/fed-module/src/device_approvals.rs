@@ -211,10 +211,7 @@ where
     // only refuses entry, so it is a safe default-deny. A code given on a
     // join cancel is still checked, so a mistyped code does not silently pass.
     let is_join_cancel = p.kind == "join" && matches!(p.decision, Decision::Cancel);
-    let code: Option<String> = match p.code.take() {
-        Some(c) => Some(c.trim().replace('-', "")),
-        None => None,
-    };
+    let code: Option<String> = p.code.take().map(|c| c.trim().replace('-', ""));
     if !matches!(p.kind.as_str(), "join" | "removal")
         || p.id
             .parse::<fed_core::rdv::device_approval::Ulid>()

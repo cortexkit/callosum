@@ -110,19 +110,19 @@ async fn execute(
     if kind == "join" {
         // The joining device shows the code on its own screen; this computer
         // must never display it, or the retype would prove nothing.
-        write!(output, "Type the 12-digit code shown on the joining device: ")
-            .and_then(|_| output.flush())
-            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        write!(
+            output,
+            "Type the 12-digit code shown on the joining device: "
+        )
+        .and_then(|_| output.flush())
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     } else {
         // A lost device has no screen, so the card keeps its code and the
         // retype confirms the deliberate choice of that device.
         let name = card["device_name"].as_str().unwrap_or("");
-        write!(
-            output,
-            "Retype the 12-digit code to remove \"{name}\": "
-        )
-        .and_then(|_| output.flush())
-        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        write!(output, "Retype the 12-digit code to remove \"{name}\": ")
+            .and_then(|_| output.flush())
+            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     }
     let mut typed = String::new();
     input
@@ -196,7 +196,9 @@ mod tests {
     impl PairOps for Ops {
         async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
             self.calls.lock().unwrap().push((method.into(), params));
-            Ok(json!({"approvals":[{"id":ID,"kind":"removal","code":"123456789012","device_name":"Old computer","platform":"linux"}]}))
+            Ok(
+                json!({"approvals":[{"id":ID,"kind":"removal","code":"123456789012","device_name":"Old computer","platform":"linux"}]}),
+            )
         }
         async fn watch(
             &self,
@@ -253,13 +255,11 @@ mod tests {
             calls: Mutex<Vec<(String, Value)>>,
         }
         impl PairOps for JoinOps {
-            async fn call(
-                &self,
-                method: &str,
-                params: Value,
-            ) -> Result<Value, (String, String)> {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
                 self.calls.lock().unwrap().push((method.into(), params));
-                Ok(json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}))
+                Ok(
+                    json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}),
+                )
             }
             async fn watch(
                 &self,
@@ -307,13 +307,11 @@ mod tests {
             calls: Mutex<Vec<(String, Value)>>,
         }
         impl PairOps for JoinOps {
-            async fn call(
-                &self,
-                method: &str,
-                params: Value,
-            ) -> Result<Value, (String, String)> {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
                 self.calls.lock().unwrap().push((method.into(), params));
-                Ok(json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}))
+                Ok(
+                    json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}),
+                )
             }
             async fn watch(
                 &self,
