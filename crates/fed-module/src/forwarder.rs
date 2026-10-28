@@ -72,6 +72,8 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::ACCOUNT_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
     crate::PUSH_TARGETS_READ_OPERATION,
+    crate::device_approvals::READ,
+    crate::device_approvals::ANSWER,
     crate::DEVICES_READ_OPERATION,
     crate::DEVICES_WATCH_OPERATION,
     crate::PAIRING_QR_OPEN_OPERATION,
@@ -8702,6 +8704,8 @@ mod tests {
     #[tokio::test]
     async fn federated_devices_read_and_watch_are_refused_even_when_exposed() {
         for op in [
+            crate::device_approvals::READ,
+            crate::device_approvals::ANSWER,
             crate::DEVICES_READ_OPERATION,
             crate::DEVICES_WATCH_OPERATION,
         ] {

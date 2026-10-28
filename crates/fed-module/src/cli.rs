@@ -25,7 +25,8 @@ use serde_json::{Map, Value};
 use subc_protocol::MachineId;
 
 pub(crate) mod computer_pair;
-mod device_approval;
+pub(crate) mod device_approval;
+mod device_approval_ops;
 pub(crate) mod qr_pair;
 mod registry_pair;
 pub(crate) mod unpair;

@@ -1,0 +1,194 @@
+//! Device-approval CLI: the daemon owns credentials, signatures and operator consent.
+use super::computer_pair::{DaemonOps, PairOps};
+use super::*;
+use serde_json::json;
+use std::io::{BufRead, Write};
+
+fn ops_error((code, message): (String, String)) -> CliError {
+    CliError::new(EXIT_FAILURE, format!("{code}: {message}"))
+}
+const USAGE: &str = "usage: ck callosum devices list | approve [join|removal] <id> | cancel [join|removal] <id> (through the local daemon; no key or credential flags)";
+
+async fn execute(
+    ops: &impl PairOps,
+    args: &[OsString],
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<(), CliError> {
+    let words = args
+        .iter()
+        .map(|v| string_arg(v, "device approval argument"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (decision, kind, id) = match words.as_slice() {
+        [action] if action == "list" => (None, None, None),
+        [action, id] if matches!(action.as_str(), "approve" | "cancel") => {
+            (Some(action), None, Some(id))
+        }
+        [action, kind, id]
+            if matches!(action.as_str(), "approve" | "cancel")
+                && matches!(kind.as_str(), "join" | "removal") =>
+        {
+            (Some(action), Some(kind), Some(id))
+        }
+        _ => return Err(CliError::usage(USAGE)),
+    };
+    if let Some(id) = id {
+        id.parse::<fed_core::rdv::device_approval::Ulid>()
+            .map_err(|_| CliError::usage(USAGE))?;
+    }
+    let reply = ops
+        .call(crate::device_approvals::READ, json!({}))
+        .await
+        .map_err(ops_error)?;
+    let approvals = reply["approvals"]
+        .as_array()
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "unreadable device approvals reply"))?;
+    let Some(decision) = decision else {
+        writeln!(
+            output,
+            "{}",
+            serde_json::to_string_pretty(&reply).expect("approval JSON")
+        )
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        return Ok(());
+    };
+    let matching = approvals
+        .iter()
+        .filter(|v| {
+            v["id"].as_str() == id.map(String::as_str)
+                && kind.is_none_or(|kind| v["kind"].as_str() == Some(kind))
+        })
+        .collect::<Vec<_>>();
+    let [card] = matching.as_slice() else {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "pending approval not found or ambiguous; refresh devices list and specify its kind",
+        ));
+    };
+    writeln!(
+        output,
+        "{}",
+        serde_json::to_string_pretty(card).expect("approval card")
+    )
+    .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    write!(output, "Retype the 12-digit code to {decision}: ")
+        .and_then(|_| output.flush())
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    let mut typed = String::new();
+    input
+        .read_line(&mut typed)
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    let typed = typed.trim().replace('-', "");
+    if typed.len() != 12
+        || !typed.bytes().all(|b| b.is_ascii_digit())
+        || card["code"].as_str() != Some(typed.as_str())
+    {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "device approval code does not match; nothing sent",
+        ));
+    }
+    let reply = ops
+        .call(
+            crate::device_approvals::ANSWER,
+            json!({"kind":card["kind"], "id":card["id"], "decision":decision, "code":typed}),
+        )
+        .await
+        .map_err(ops_error)?;
+    writeln!(
+        output,
+        "{}",
+        serde_json::to_string_pretty(&reply).expect("approval result")
+    )
+    .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not reach the subc daemon: {e}"),
+            )
+        })?;
+        execute(
+            &DaemonOps { consumer },
+            args,
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        )
+        .await
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    struct Ops {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    impl PairOps for Ops {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+            self.calls.lock().unwrap().push((method.into(), params));
+            Ok(json!({"approvals":[{"id":ID,"kind":"removal","code":"123456789012"}]}))
+        }
+        async fn watch(
+            &self,
+            _: i64,
+        ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+            panic!("no watch")
+        }
+    }
+    #[tokio::test]
+    async fn list_approve_cancel_use_daemon_operations() {
+        for action in ["list", "approve", "cancel"] {
+            let ops = Ops {
+                calls: Mutex::new(vec![]),
+            };
+            let mut args = vec![OsString::from(action)];
+            if action != "list" {
+                args.push(ID.into());
+            }
+            execute(&ops, &args, &b"123456789012\n"[..], Vec::new())
+                .await
+                .unwrap();
+            let calls = ops.calls.lock().unwrap();
+            assert_eq!(calls[0], (crate::device_approvals::READ.into(), json!({})));
+            if action != "list" {
+                assert_eq!(
+                    calls[1],
+                    (
+                        crate::device_approvals::ANSWER.into(),
+                        json!({"kind":"removal","id":ID,"decision":action,"code":"123456789012"})
+                    )
+                );
+            }
+            assert_eq!(calls.len(), if action == "list" { 1 } else { 2 });
+        }
+    }
+    #[tokio::test]
+    async fn bad_code_does_not_call_answer() {
+        let ops = Ops {
+            calls: Mutex::new(vec![]),
+        };
+        assert!(execute(
+            &ops,
+            &["approve".into(), ID.into()],
+            &b"000000000000\n"[..],
+            Vec::new()
+        )
+        .await
+        .is_err());
+        assert_eq!(ops.calls.lock().unwrap().len(), 1);
+    }
+}

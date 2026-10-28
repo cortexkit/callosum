@@ -59,6 +59,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.identity_read", "any local caller"),
         ("callosum.account_read", "any local caller"),
         ("callosum.peer_keys_read", "any local caller"),
+        ("callosum.device_approvals_read", "direct caller"),
+        ("callosum.device_approval_answer", "direct caller"),
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
@@ -123,7 +125,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         } else {
             let names_shared_caller =
                 body.contains("caller.as_ref()") || body.contains("caller.clone()");
-            let delegates_to_policy = body.contains("pairing_qr::authorize(")
+            let delegates_to_policy = body.contains("device_approvals::read(")
+                || body.contains("device_approvals::authorize(")
+                || body.contains("pairing_qr::authorize(")
                 || body.contains("devices_read::handle_value(")
                 || body.contains("devices_watch::handle_value(")
                 || body.contains("sharing::handle(")
@@ -154,6 +158,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "IDENTITY_READ_OPERATION" => "callosum.identity_read",
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
                 "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
+                "device_approvals::READ" => "callosum.device_approvals_read",
+                "device_approvals::ANSWER" => "callosum.device_approval_answer",
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",
                 "SHARING_SET_OPERATION" => "callosum.sharing_set",

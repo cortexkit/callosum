@@ -1145,6 +1145,67 @@ empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. The query is local-only and
 is refused to federation peers even if an expose list names it.
 
+## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approval_answer`
+
+Both operations require the daemon-stamped **direct caller** and are **never
+federated**, including when a profile exposes callosum management. Desktop and
+terminal clients hold no device key or cloud credential and make no cloud calls.
+
+`callosum.device_approvals_read` is a query with `{}`. It fetches the account's
+pending enrollment and removal views with this computer's credential, checking
+account ownership and reconstructing the fingerprint and code from full device
+keys. It replies `{"approvals":[...]}`. Each card has `kind` (`join` for an
+enrollment, including replacement, or `removal`), `id`, `device_name`, `platform`,
+`fingerprint`, `code` (12 ASCII digits), `created_at_ms`, `automatic_hold`, and
+either `activate_after_ms` or `execute_after_ms`. Cloud times remain decimal
+strings; callosum does not judge expiry with its wall clock. Enrollment cards
+also carry `predecessor` (null or the cloud's replaced-device identity). Names
+and platforms pass through `display_safe`. Approval of this computer's own token
+rotation is refused before prompting or signing; another active device or the
+protected wait is required. Cancellation is still available.
+
+Account merges are not answerable through these operations: the existing merge
+view and notices carry account identities, not device keys or an action
+challenge. Merge receipts remain receipts, not approval or cancellation. Merges
+are answered elsewhere; callosum invents no merge code or route.
+
+`callosum.device_approval_answer` is a mutation taking
+`{"kind":"join"|"removal","id":"<ULID>","decision":"approve"|"cancel","code":"<12 digits>"}`.
+It fetches the current pending views without renewing/signing, finds the card,
+and compares the typed code before any signature or network write. Code input
+may include CLI-style hyphens and surrounding whitespace. A mismatch is
+`fed_bad_request`; nothing is sent. Both approval and cancellation require the
+code. Approval then calls the daemon's `operator.confirm` with kind `enrollment`
+on the original route: a platform-neutral prompt names the sanitized device and
+platform. Refusal, error, backoff or cancellation before submission sends nothing.
+Cancellation never prompts. After consent, callosum renews possession if needed
+and submits the signed cloud action (`authorize` for removal approval). It
+reconstructs and checks challenge bytes locally and retries once with a fresh
+challenge on cloud expiry/spend, exactly as the CLI did. Success replies
+`{"approval":<card>}`; callers refresh the pending list afterward. Once submission
+starts, route loss cannot guarantee that the cloud did not apply the action.
+
+Missing configuration is `fed_not_ready`. Network, invalid cloud data and local
+credential failures are `fed_target_unavailable`, never a successful empty list.
+Cloud refusals use `fed_device_approval_refused` with detail `cloud_code`,
+`http_status`, and `retry_after_s`. Operator failures use
+`fed_operator_confirmation_refused` or `fed_operator_confirmation_backoff`
+(with `retry_after_ms` detail). Invalid kinds, unknown/non-pending ids, malformed
+or extra params and bad codes use `fed_bad_request`. Non-direct callers get
+`fed_not_authorized` before accessing a credential or the network.
+
+`ck callosum devices list`, `approve [join|removal] <id>` and
+`cancel [join|removal] <id>` call these operations through the daemon; the kind
+may be omitted when the id is unambiguous. They no longer accept key, credential
+or control URL flags. Initiating another device's removal still uses the
+existing fresh human sign-in token file flow, and removing this computer is
+unchanged. Published samples are in `test-vectors/device-approval-ops-v1/`.
+
+The regular `devices_read` and `devices_watch` remain local-only snapshots with
+no network I/O. `self.pending_approvals` is omitted: approval notices currently
+store receipt identities, not a locally queryable pending-card list, so no
+reliable pending count exists.
+
 ## Local device inventory: `callosum.devices_read`
 
 The `ck` terminal's Devices and Home screens request
@@ -1748,6 +1809,8 @@ peer exposure list names it.
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; peer key records with `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
+| `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |

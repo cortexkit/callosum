@@ -1623,3 +1623,79 @@ fn removal_without_account_file_or_synced_full_keys_refuses_before_network() {
     assert!(error.to_string().contains("let the daemon sync first"));
     assert_eq!(server.finish(), 0);
 }
+
+#[tokio::test]
+async fn daemon_bad_code_cannot_renew_sign_or_post_for_either_kind_or_decision() {
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let dir = Dir::new();
+    let token = format!(
+        "{}.seal",
+        URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "account_id":ACCOUNT, "x25519_pubkey_hex":device.public().to_hex(),
+                "token_id":ID, "token_version":"1", "expires_at_ms":"1"
+            }))
+            .unwrap()
+        )
+    );
+    let bearer: &'static str = Box::leak(token.clone().into_boxed_str());
+    write_credential(
+        &dir.credential(),
+        &RendezvousCredential {
+            device_token: token,
+            account_signing_key: AccountSigningKeyPair::from_seed("account-key", [7; 32]).pin(),
+            device_joined: vec![],
+            acked_device_fingerprints: vec![],
+            tombstones: vec![],
+        },
+    )
+    .unwrap();
+    for kind in ["join", "removal"] {
+        for decision in ["approve", "cancel"] {
+            let enrollment = view(&device, "pending");
+            let removal = removal(&device, "pending");
+            let id = if kind == "join" {
+                &enrollment.enrollment_id
+            } else {
+                &removal.removal_id
+            };
+            let mut bad = enrollment.validate().unwrap().replace('-', "");
+            bad.replace_range(..1, if &bad[..1] == "0" { "1" } else { "0" });
+            let request = json!({"method":crate::device_approvals::ANSWER,"params":{"kind":kind,"id":id,"decision":decision,"code":bad}});
+            let server = Server::new(vec![
+                Step::get(
+                    "/v1/device/approvals",
+                    json!({"enrollments":[enrollment],"cursor":null}),
+                )
+                .bearer(Some(bearer)),
+                Step::get(
+                    "/v1/device/removals",
+                    json!({"removals":[removal],"cursor":null}),
+                )
+                .bearer(Some(bearer)),
+            ]);
+            let cloud = crate::device_approvals::Cloud::new(
+                dir.credential(),
+                server.url.clone(),
+                device.clone(),
+            );
+            let result = crate::device_approvals::answer(
+                Some(&cloud),
+                Some(&subc_protocol::Principal::Direct),
+                &request,
+                |_| async { panic!("bad code must not prompt") },
+                std::future::pending(),
+            )
+            .await;
+            assert!(
+                matches!(result, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"),
+                "{result:?}"
+            );
+            assert_eq!(
+                server.finish(),
+                2,
+                "only authenticated list GETs are allowed, even with an expired credential"
+            );
+        }
+    }
+}

@@ -14,7 +14,7 @@ use std::{
 };
 
 #[derive(Debug)]
-enum Failure {
+pub(crate) enum Failure {
     Transport,
     Terminal(String),
     Refusal {
@@ -86,17 +86,17 @@ pub(super) fn enroll(
     ))
 }
 
-struct Reply<T> {
-    value: T,
+pub(crate) struct Reply<T> {
+    pub(crate) value: T,
     retry: u64,
 }
-struct Http {
+pub(crate) struct Http {
     client: Client,
     base: Url,
 }
 
 impl Http {
-    fn new(base: &str) -> Result<Self, Failure> {
+    pub(crate) fn new(base: &str) -> Result<Self, Failure> {
         Ok(Self {
             base: parse_control_base(base).map_err(invalid)?,
             client: Client::builder()
@@ -107,7 +107,7 @@ impl Http {
         })
     }
 
-    fn request<T: DeserializeOwned>(
+    pub(crate) fn request<T: DeserializeOwned>(
         &self,
         path: &str,
         bearer: Option<&str>,
@@ -513,6 +513,7 @@ fn retype(expected: &str, mut input: impl std::io::BufRead) -> Result<(), Failur
     Ok(())
 }
 
+#[cfg(test)]
 fn enrollment_action(
     http: &Http,
     token: &str,
@@ -530,6 +531,16 @@ fn enrollment_action(
     if action == "approve" {
         retype(&view.validate().map_err(invalid)?, input)?;
     }
+    submit_enrollment_action(http, token, device, view, action)
+}
+
+pub(crate) fn submit_enrollment_action(
+    http: &Http,
+    token: &str,
+    device: &DeviceKeypair,
+    view: &EnrollmentView,
+    action: &str,
+) -> Result<EnrollmentView, Failure> {
     let path = format!("v1/device/approvals/{}", view.enrollment_id);
     for attempt in 0..2 {
         let c: ActionChallenge = http.request(&format!("{path}/challenge"), Some(token), Some(&json!({"action":action,"target_roster":view.roster,"target_approval_fingerprint":view.fingerprint,"enrollment_version":view.state_version})))?.value;
@@ -576,7 +587,7 @@ fn removal_action(
     submit_removal_action(http, token, device, view, action)
 }
 
-fn submit_removal_action(
+pub(crate) fn submit_removal_action(
     http: &Http,
     token: &str,
     device: &DeviceKeypair,
@@ -707,7 +718,7 @@ fn initiate_removal(
     submit_removal_action(http, token, device, &removal, "authorize").map(Some)
 }
 
-fn removal_list(http: &Http, token: &str) -> Result<Vec<RemovalView>, Failure> {
+pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<RemovalView>, Failure> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen = BTreeSet::new();
@@ -766,9 +777,15 @@ fn self_revoke(
     unreachable!()
 }
 
-const USAGE: &str = "usage: ck callosum devices <list|approve <enrollment-id>|cancel <enrollment-id>|remove <x25519-hex> [--rotate-token] [--account-file <owner-only-human-token-file>] [--store <daemon-store>]|remove --removal <removal-id>|removal-cancel <removal-id>> --credential <credential-path> --key <device-key-path> --control-url <https-base>. For other-device removal, sign in and save the human account JWT to an owner-only file, as for enroll --account-file; let the daemon sync the account device list first.";
+const USAGE: &str = "usage: ck callosum devices <remove <x25519-hex> [--rotate-token] [--account-file <owner-only-human-token-file>] [--store <daemon-store>]|remove --removal <removal-id>|removal-cancel <removal-id>> --credential <credential-path> --key <device-key-path> --control-url <https-base>. For other-device removal, sign in and save the human account JWT to an owner-only file, as for enroll --account-file; let the daemon sync the account device list first.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.to_str(), Some("list" | "approve" | "cancel")))
+    {
+        return super::device_approval_ops::run(args);
+    }
     let command = args
         .first()
         .map(|s| string_arg(s, "device action"))
@@ -824,16 +841,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     if command != "remove" && (rotate || human.is_some()) {
         return Err(CliError::usage(USAGE));
     }
-    if command == "list" && target.is_some() {
+    if !matches!(command.as_str(), "remove" | "removal-cancel") {
         return Err(CliError::usage(USAGE));
     }
-    if !matches!(
-        command.as_str(),
-        "list" | "approve" | "cancel" | "remove" | "removal-cancel"
-    ) {
-        return Err(CliError::usage(USAGE));
-    }
-    if matches!(command.as_str(), "approve" | "cancel" | "removal-cancel") {
+    if command == "removal-cancel" {
         target
             .as_deref()
             .ok_or_else(|| CliError::usage(USAGE))?
@@ -900,48 +911,6 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     let token = &current.device_token;
     let input = std::io::stdin();
     match command.as_str() {
-        "list" => {
-            let approvals: Approvals = http
-                .request("v1/device/approvals", Some(token), None)
-                .map_err(cli_error)?
-                .value;
-            if approvals.cursor.is_some() {
-                return Err(cli_error("approvals returned a non-null cursor"));
-            }
-            for view in &approvals.enrollments {
-                if view.account != identity.account_id {
-                    return Err(cli_error("approval belongs to another account"));
-                }
-                show_enrollment(view).map_err(cli_error)?;
-            }
-            for view in removal_list(&http, token).map_err(cli_error)? {
-                if view.account != identity.account_id {
-                    return Err(cli_error("removal belongs to another account"));
-                }
-                show_removal(&view).map_err(cli_error)?;
-            }
-        }
-        "approve" | "cancel" => {
-            let id = target.ok_or_else(|| CliError::usage(USAGE))?;
-            id.parse::<fed_core::rdv::device_approval::Ulid>()
-                .map_err(cli_error)?;
-            let approvals: Approvals = http
-                .request("v1/device/approvals", Some(token), None)
-                .map_err(cli_error)?
-                .value;
-            let view = approvals
-                .enrollments
-                .iter()
-                .find(|v| v.enrollment_id == id && v.account == identity.account_id)
-                .ok_or_else(|| {
-                    cli_error(
-                        "enrollment not found in the active-device view; refresh devices list",
-                    )
-                })?;
-            let result = enrollment_action(&http, token, &device, view, &command, input.lock())
-                .map_err(cli_error)?;
-            show_enrollment(&result).map_err(cli_error)?;
-        }
         "remove"
             if removal_id.is_none() && target.as_deref() == Some(&device.public().to_hex()) =>
         {

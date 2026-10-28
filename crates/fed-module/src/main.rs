@@ -21,7 +21,6 @@ use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
 use fed_module::blocking::run_blocking;
-use fed_module::devices_read;
 use fed_module::devices_watch;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::rdv_control::{
@@ -45,6 +44,7 @@ use fed_module::{
     PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
     PUSH_TARGETS_READ_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
+use fed_module::{device_approvals, devices_read};
 mod push_submit;
 mod push_targets;
 use reqwest::{Client, StatusCode, Url};
@@ -393,6 +393,16 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: device_approvals::READ.to_string(),
+                    description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: device_approvals::ANSWER.to_string(),
+                    description: Some("Answers a device approval with code verification and enrollment consent for approval; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: DEVICES_READ_OPERATION.to_string(),
                     description: Some("Returns paired devices and local connectivity to the direct operator; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
@@ -602,6 +612,7 @@ async fn run_module() -> Result<Stop, String> {
         peer_keys: std::sync::Mutex::new(None),
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
+        device_approvals: std::sync::OnceLock::new(),
         local_pairing: std::sync::OnceLock::new(),
         cpair: std::sync::OnceLock::new(),
         module_handle: std::sync::OnceLock::new(),
@@ -688,6 +699,15 @@ async fn run_module() -> Result<Stop, String> {
     } else {
         RendezvousHealth::Disabled
     });
+    if let Some(config) = profile.rendezvous.as_ref() {
+        let _ = handler_state
+            .device_approvals
+            .set(device_approvals::Cloud::new(
+                config.device_token_path.clone(),
+                config.control_url.clone(),
+                Arc::clone(&keypair),
+            ));
+    }
     let push_device_reader = profile
         .rendezvous
         .as_ref()
@@ -1137,6 +1157,7 @@ struct FedModuleHandlerState {
     peer_keys: std::sync::Mutex<Option<Arc<RendezvousRuntime>>>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
+    device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
     /// Computer pairing candidates and unpair, set once the profile and
     /// store paths are known.
     local_pairing: std::sync::OnceLock<Arc<computer_pairing::LocalPairing>>,
@@ -1498,6 +1519,33 @@ impl ModuleHandler for FedModuleHandler {
                     push_submit::handle_value(reader.as_ref(), caller.as_ref(), &request.value)
                         .await
                 }
+            }
+            device_approvals::READ => {
+                device_approvals::read(
+                    self.state.device_approvals.get(),
+                    caller.as_ref(),
+                    &request.value,
+                )
+                .await
+            }
+            device_approvals::ANSWER => {
+                if let Err(refusal) = device_approvals::authorize(caller.as_ref()) {
+                    finish!(operation.clone(), refusal);
+                }
+                let route = ctx.route_handle();
+                device_approvals::answer(
+                    self.state.device_approvals.get(),
+                    caller.as_ref(),
+                    &request.value,
+                    |summary| async move {
+                        match self.state.module_handle.get() {
+                            Some(handle) => handle.confirm_enrollment(&summary, &route).await,
+                            None => Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable),
+                        }
+                    },
+                    ctx.cancelled(),
+                )
+                .await
             }
             PUSH_DEVICE_READ_OPERATION => {
                 let reader = self
@@ -2607,6 +2655,21 @@ mod tests {
     }
 
     #[test]
+    fn device_approvals_manifest_declares_query_and_mutation() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        for (name, kind) in [
+            (device_approvals::READ, "query"),
+            (device_approvals::ANSWER, "mutate"),
+        ] {
+            assert_eq!(
+                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
+                kind
+            );
+        }
+    }
+
+    #[test]
     fn pairing_qr_manifest_declares_mutations_and_watch() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         let operations = wire["provides"][0]["operations"].as_array().unwrap();
@@ -2773,6 +2836,7 @@ mod tests {
             peer_keys: std::sync::Mutex::new(None),
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
+            device_approvals: std::sync::OnceLock::new(),
             local_pairing: std::sync::OnceLock::new(),
             cpair: std::sync::OnceLock::new(),
             module_handle: std::sync::OnceLock::new(),
@@ -2952,6 +3016,7 @@ mod tests {
                 peer_keys: std::sync::Mutex::new(None),
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
+                device_approvals: std::sync::OnceLock::new(),
                 local_pairing: std::sync::OnceLock::new(),
                 cpair: std::sync::OnceLock::new(),
                 module_handle: std::sync::OnceLock::new(),
