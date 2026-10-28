@@ -1156,8 +1156,16 @@ pending enrollment and removal views with this computer's credential, checking
 account ownership and reconstructing the fingerprint and code from full device
 keys. It replies `{"approvals":[...]}`. Each card has `kind` (`join` for an
 enrollment, including replacement, or `removal`), `id`, `device_name`, `platform`,
-`fingerprint`, `code` (12 ASCII digits), `created_at_ms`, `automatic_hold`, and
-either `activate_after_ms` or `execute_after_ms`. Cloud times remain decimal
+`fingerprint`, `created_at_ms`, `automatic_hold`, and
+either `activate_after_ms` or `execute_after_ms`. Removal cards also carry
+`code` (12 ASCII digits). Join cards carry no `code` field: the person
+approving a join must prove they compared against the code shown on the
+joining device itself, and displaying it here would let them copy it without
+comparing, so the retype would prove nothing. This is the same rule as QR
+pairing, where this computer never displays the pairing confirmation words. A client must ask for
+the code shown on the joining device and must never display a code for a join.
+A lost device has no screen to compare against, so a removal retype only
+confirms the deliberate choice of that device. Cloud times remain decimal
 strings; callosum does not judge expiry with its wall clock. Enrollment cards
 also carry `predecessor` (null or the cloud's replaced-device identity). Names
 and platforms pass through `display_safe`. Approval of this computer's own token
@@ -1171,11 +1179,17 @@ are answered elsewhere; callosum invents no merge code or route.
 
 `callosum.device_approval_answer` is a mutation taking
 `{"kind":"join"|"removal","id":"<ULID>","decision":"approve"|"cancel","code":"<12 digits>"}`.
-It fetches the current pending views without renewing/signing, finds the card,
-and compares the typed code before any signature or network write. Code input
-may include CLI-style hyphens and surrounding whitespace. A mismatch is
-`fed_bad_request`; nothing is sent. Both approval and cancellation require the
-code. Approval then calls the daemon's `operator.confirm` with kind `enrollment`
+`code` is required for a join approve and for both removal decisions, and
+optional for a join cancel: the joins worth cancelling are the ones the person
+did not start, whose screen they cannot see, and cancel only refuses entry, so
+it is a safe default-deny. If a code is given on a join cancel it is still
+checked, so a mistyped code does not silently pass. It fetches the current pending views without renewing/signing, finds the card,
+recomputes the expected code from the full device keys independently of the
+card fields, and compares the typed code before any prompt, signature or
+network write. Code input
+may include CLI-style hyphens and surrounding whitespace. A missing code where
+one is required, a mistyped code, and a code given on a join cancel that does
+not match are all `fed_bad_request`; nothing is sent. Approval then calls the daemon's `operator.confirm` with kind `enrollment`
 on the original route, with the summary `Let "<name>" (<platform>) join your
 account?` for a join and `Remove "<name>" (<platform>) from your account?` for a
 removal; name and platform pass through `display_safe`. On a platform where the
@@ -1202,7 +1216,12 @@ or extra params and bad codes use `fed_bad_request`. Non-direct callers get
 `ck callosum devices list`, `approve [join|removal] <id>` and
 `cancel [join|removal] <id>` call these operations through the daemon; the kind
 may be omitted when the id is unambiguous. They no longer accept key, credential
-or control URL flags. Initiating another device's removal still uses the
+or control URL flags. For a join approve the CLI prints the card without a code and
+prompts `Type the 12-digit code shown on the joining device: `; for a join
+cancel it asks `Cancel the join request from "<name>" (<platform>)? [y/N] `
+and sends no code. For a removal
+it prints the card including its code and prompts
+`Retype the 12-digit code to remove "<name>": `. Initiating another device's removal still uses the
 existing fresh human sign-in token file flow, and removing this computer is
 unchanged. Published samples are in `test-vectors/device-approval-ops-v1/`.
 

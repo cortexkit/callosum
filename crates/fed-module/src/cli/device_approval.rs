@@ -445,7 +445,10 @@ pub(super) fn install(
 }
 
 fn show_enrollment(v: &EnrollmentView) -> Result<(), String> {
-    let code = v.validate()?;
+    // The person approving must compare against the code shown on the
+    // joining device itself, so this card never displays a code. This
+    // computer's own joining code is shown by the waiting screen instead.
+    v.validate()?;
     println!(
         "Enrollment {} — {} {}",
         v.enrollment_id, v.state, v.device_id
@@ -457,7 +460,6 @@ fn show_enrollment(v: &EnrollmentView) -> Result<(), String> {
         v.signin_method,
         card_time_utc(&v.created_at_ms)
     );
-    println!("  Code: {code}");
     println!(
         "  Turns on by itself at {} unless cancelled",
         card_time_utc(&v.activate_after_ms)

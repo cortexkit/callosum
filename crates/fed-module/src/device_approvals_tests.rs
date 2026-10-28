@@ -71,6 +71,9 @@ impl Backend for Fixture {
 fn request(row: &Pending, approve: bool) -> Value {
     json!({"method":ANSWER,"params":{"kind":row.kind(),"id":row.id(),"decision":if approve {"approve"} else {"cancel"},"code":"877037854794"}})
 }
+fn request_without_code(row: &Pending, approve: bool) -> Value {
+    json!({"method":ANSWER,"params":{"kind":row.kind(),"id":row.id(),"decision":if approve {"approve"} else {"cancel"}}})
+}
 fn outcome(outcome: HandlerOutcome) -> Value {
     match outcome {
         HandlerOutcome::Response(bytes) => {
@@ -115,6 +118,155 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
     }
 }
 
+/// Join cards omit the code so no UI can display it; removal cards keep it
+/// because a lost device has no screen to compare against.
+#[tokio::test]
+async fn join_cards_omit_code_while_removals_keep_it() {
+    let cards = read_with(
+        Some(&Fixture::default()),
+        Some(&Principal::Direct),
+        &json!({"method": READ, "params": {}}),
+    )
+    .await;
+    let HandlerOutcome::Response(bytes) = cards else {
+        panic!("read must succeed");
+    };
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    let approvals = reply["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 2);
+    let join = approvals.iter().find(|c| c["kind"] == "join").unwrap();
+    assert!(join.get("code").is_none(), "join card must not carry code: {join}");
+    let removal = approvals.iter().find(|c| c["kind"] == "removal").unwrap();
+    assert_eq!(removal["code"], "877037854794");
+    // The direct card view agrees: joins omit, removals keep.
+    assert!(rows()[0].card().unwrap().get("code").is_none());
+    assert_eq!(rows()[1].card().unwrap()["code"], "877037854794");
+}
+
+/// The answer compares a separately computed code for both kinds: a correct
+/// code still succeeds, and a wrong code sends nothing before any prompt,
+/// signature or network write.
+#[tokio::test]
+async fn answer_checks_separately_computed_code_for_both_kinds() {
+    for (index, approve) in [(0, true), (0, false), (1, true), (1, false)] {
+        let row = &rows()[index];
+        let backend = Fixture::default();
+        let reply = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &request(row, approve),
+            |_| async { Ok(()) },
+            std::future::pending(),
+        )
+        .await;
+        assert!(
+            matches!(reply, HandlerOutcome::Response(_)),
+            "correct code must succeed for {} {}",
+            row.kind(),
+            if approve { "approve" } else { "cancel" }
+        );
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+        let backend = Fixture::default();
+        let prompts = AtomicUsize::new(0);
+        let mut wrong = request(row, approve);
+        wrong["params"]["code"] = json!("000000000000");
+        let reply = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &wrong,
+            |_| {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(
+            outcome(reply)["error"]["code"],
+            "fed_bad_request",
+            "wrong code must refuse for {}",
+            row.kind()
+        );
+        assert!(backend.writes.lock().unwrap().is_empty());
+        assert_eq!(backend.renewals.load(Ordering::SeqCst), 0);
+        assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Cancelling a join takes no code: the joins worth cancelling are the ones
+/// the person did not start, whose screen they cannot see. A code given on a
+/// join cancel is still checked, so a mistyped code does not silently pass.
+#[tokio::test]
+async fn join_cancel_takes_no_code_while_join_approve_requires_it() {
+    // Join cancel without a code succeeds and writes once, without prompting.
+    let backend = Fixture::default();
+    let prompts = AtomicUsize::new(0);
+    let reply = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &request_without_code(&rows()[0], false),
+        |_| {
+            prompts.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(reply, HandlerOutcome::Response(_)),
+        "join cancel without code must succeed"
+    );
+    assert_eq!(backend.writes.lock().unwrap().len(), 1);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    // Join approve without a code is refused with nothing sent.
+    let backend = Fixture::default();
+    let reply = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &request_without_code(&rows()[0], true),
+        |_| async { panic!("missing code must not prompt") },
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(outcome(reply)["error"]["code"], "fed_bad_request");
+    assert!(backend.writes.lock().unwrap().is_empty());
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.renewals.load(Ordering::SeqCst), 0);
+    // Removal still requires a code for both decisions.
+    for approve in [true, false] {
+        let backend = Fixture::default();
+        let reply = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &request_without_code(&rows()[1], approve),
+            |_| async { panic!("missing code must not prompt") },
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(
+            outcome(reply)["error"]["code"],
+            "fed_bad_request",
+            "removal {} without code must refuse",
+            if approve { "approve" } else { "cancel" }
+        );
+        assert!(backend.writes.lock().unwrap().is_empty());
+    }
+    // A mistyped code on a join cancel still refuses with nothing sent.
+    let backend = Fixture::default();
+    let mut wrong = request(&rows()[0], false);
+    wrong["params"]["code"] = json!("000000000000");
+    let reply = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &wrong,
+        |_| async { panic!("wrong code must not prompt") },
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(outcome(reply)["error"]["code"], "fed_bad_request");
+    assert!(backend.writes.lock().unwrap().is_empty());
+}
+
 async fn vectors() -> Value {
     let direct = Principal::Direct;
     let module = Principal::Reserved {
@@ -150,8 +302,30 @@ async fn vectors() -> Value {
             },
             false,
         ),
+        (
+            "removal_bad_code_nothing_sent",
+            &direct,
+            {
+                let mut r = request(&rows()[1], true);
+                r["params"]["code"] = json!("000000000000");
+                r
+            },
+            false,
+        ),
         ("approve_success", &direct, request(&rows()[0], true), false),
         ("cancel_success", &direct, request(&rows()[0], false), false),
+        (
+            "join_cancel_without_code",
+            &direct,
+            request_without_code(&rows()[0], false),
+            false,
+        ),
+        (
+            "join_approve_without_code",
+            &direct,
+            request_without_code(&rows()[0], true),
+            false,
+        ),
         (
             "removal_approve_success",
             &direct,
@@ -234,6 +408,8 @@ async fn vectors_match_production() {
         "read_not_direct",
         "answer_not_direct",
         "bad_code_nothing_sent",
+        "removal_bad_code_nothing_sent",
+        "join_approve_without_code",
         "operator_refusal",
     ] {
         let case = cases.iter().find(|c| c["id"] == name).unwrap();
@@ -243,7 +419,21 @@ async fn vectors_match_production() {
             assert_eq!(case["effects"]["operator_prompts"], 0);
         }
     }
-    assert_eq!(cases[0]["reply"]["approvals"][0]["code"], "877037854794");
+    assert!(cases[0]["reply"]["approvals"][0].get("code").is_none());
+    assert_eq!(cases[0]["reply"]["approvals"][1]["code"], "877037854794");
+    let cancel_no_code = cases
+        .iter()
+        .find(|c| c["id"] == "join_cancel_without_code")
+        .unwrap();
+    assert!(cancel_no_code.get("reply").is_some());
+    assert_eq!(cancel_no_code["effects"]["cloud_writes"], 1);
+    assert_eq!(cancel_no_code["effects"]["operator_prompts"], 0);
+    let approve_no_code = cases
+        .iter()
+        .find(|c| c["id"] == "join_approve_without_code")
+        .unwrap();
+    assert_eq!(approve_no_code["error"]["code"], "fed_bad_request");
+    assert_eq!(approve_no_code["effects"]["cloud_reads"], 0);
     assert_eq!(
         cases[0]["reply"]["approvals"][0]["device_name"],
         "Office computer"

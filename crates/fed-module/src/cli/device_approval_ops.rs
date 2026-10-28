@@ -71,17 +71,72 @@ async fn execute(
         serde_json::to_string_pretty(card).expect("approval card")
     )
     .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-    write!(output, "Retype the 12-digit code to {decision}: ")
+    let kind = card["kind"].as_str().unwrap_or("");
+    let is_join_cancel = kind == "join" && decision.as_str() == "cancel";
+    if is_join_cancel {
+        // The joins worth cancelling are the ones the person did not start,
+        // whose screen they cannot see. Cancel only refuses entry, so no
+        // code is asked for; a yes/no confirms the choice.
+        let name = card["device_name"].as_str().unwrap_or("");
+        let platform = card["platform"].as_str().unwrap_or("");
+        write!(
+            output,
+            "Cancel the join request from \"{name}\" ({platform})? [y/N] "
+        )
         .and_then(|_| output.flush())
         .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        let mut answer = String::new();
+        input
+            .read_line(&mut answer)
+            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(CliError::new(EXIT_FAILURE, "cancel declined; nothing sent"));
+        }
+        let reply = ops
+            .call(
+                crate::device_approvals::ANSWER,
+                json!({"kind":card["kind"], "id":card["id"], "decision":decision}),
+            )
+            .await
+            .map_err(ops_error)?;
+        writeln!(
+            output,
+            "{}",
+            serde_json::to_string_pretty(&reply).expect("approval result")
+        )
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        return Ok(());
+    }
+    if kind == "join" {
+        // The joining device shows the code on its own screen; this computer
+        // must never display it, or the retype would prove nothing.
+        write!(output, "Type the 12-digit code shown on the joining device: ")
+            .and_then(|_| output.flush())
+            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    } else {
+        // A lost device has no screen, so the card keeps its code and the
+        // retype confirms the deliberate choice of that device.
+        let name = card["device_name"].as_str().unwrap_or("");
+        write!(
+            output,
+            "Retype the 12-digit code to remove \"{name}\": "
+        )
+        .and_then(|_| output.flush())
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    }
     let mut typed = String::new();
     input
         .read_line(&mut typed)
         .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     let typed = typed.trim().replace('-', "");
+    let removal_code = if kind == "join" {
+        None
+    } else {
+        card["code"].as_str()
+    };
     if typed.len() != 12
         || !typed.bytes().all(|b| b.is_ascii_digit())
-        || card["code"].as_str() != Some(typed.as_str())
+        || removal_code.is_some_and(|code| code != typed.as_str())
     {
         return Err(CliError::new(
             EXIT_FAILURE,
@@ -137,10 +192,11 @@ mod tests {
         calls: Mutex<Vec<(String, Value)>>,
     }
     const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const JOIN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
     impl PairOps for Ops {
         async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
             self.calls.lock().unwrap().push((method.into(), params));
-            Ok(json!({"approvals":[{"id":ID,"kind":"removal","code":"123456789012"}]}))
+            Ok(json!({"approvals":[{"id":ID,"kind":"removal","code":"123456789012","device_name":"Old computer","platform":"linux"}]}))
         }
         async fn watch(
             &self,
@@ -190,5 +246,145 @@ mod tests {
         .await
         .is_err());
         assert_eq!(ops.calls.lock().unwrap().len(), 1);
+    }
+    #[tokio::test]
+    async fn join_prompt_hides_code_and_sends_typed_digits() {
+        struct JoinOps {
+            calls: Mutex<Vec<(String, Value)>>,
+        }
+        impl PairOps for JoinOps {
+            async fn call(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> Result<Value, (String, String)> {
+                self.calls.lock().unwrap().push((method.into(), params));
+                Ok(json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}))
+            }
+            async fn watch(
+                &self,
+                _: i64,
+            ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+                panic!("no watch")
+            }
+        }
+        // The joining device shows `123456789012` on its own screen; the card
+        // carries no code, so the prompt must not repeat it.
+        let ops = JoinOps {
+            calls: Mutex::new(vec![]),
+        };
+        let mut output = Vec::new();
+        execute(
+            &ops,
+            &["approve".into(), "join".into(), JOIN_ID.into()],
+            &b"123456789012\n"[..],
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let shown = String::from_utf8(output).unwrap();
+        assert!(
+            !shown.contains("123456789012"),
+            "join prompt must not print the code: {shown}"
+        );
+        assert!(
+            shown.contains("Type the 12-digit code shown on the joining device: "),
+            "join prompt text: {shown}"
+        );
+        let calls = ops.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1],
+            (
+                crate::device_approvals::ANSWER.into(),
+                json!({"kind":"join","id":JOIN_ID,"decision":"approve","code":"123456789012"})
+            )
+        );
+    }
+    #[tokio::test]
+    async fn join_cancel_asks_yes_no_and_sends_no_code() {
+        struct JoinOps {
+            calls: Mutex<Vec<(String, Value)>>,
+        }
+        impl PairOps for JoinOps {
+            async fn call(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> Result<Value, (String, String)> {
+                self.calls.lock().unwrap().push((method.into(), params));
+                Ok(json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}))
+            }
+            async fn watch(
+                &self,
+                _: i64,
+            ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+                panic!("no watch")
+            }
+        }
+        // A yes sends the cancel with no code field.
+        let ops = JoinOps {
+            calls: Mutex::new(vec![]),
+        };
+        let mut output = Vec::new();
+        execute(
+            &ops,
+            &["cancel".into(), "join".into(), JOIN_ID.into()],
+            &b"y\n"[..],
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let shown = String::from_utf8(output).unwrap();
+        assert!(
+            shown.contains("Cancel the join request from \"Office computer\" (macos)? [y/N] "),
+            "join cancel prompt text: {shown}"
+        );
+        let calls = ops.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1],
+            (
+                crate::device_approvals::ANSWER.into(),
+                json!({"kind":"join","id":JOIN_ID,"decision":"cancel"})
+            )
+        );
+        // Anything other than yes sends nothing.
+        let ops = JoinOps {
+            calls: Mutex::new(vec![]),
+        };
+        assert!(execute(
+            &ops,
+            &["cancel".into(), "join".into(), JOIN_ID.into()],
+            &b"n\n"[..],
+            Vec::new()
+        )
+        .await
+        .is_err());
+        assert_eq!(ops.calls.lock().unwrap().len(), 1);
+    }
+    #[tokio::test]
+    async fn removal_prompt_names_device_and_keeps_local_check() {
+        let ops = Ops {
+            calls: Mutex::new(vec![]),
+        };
+        let mut output = Vec::new();
+        execute(
+            &ops,
+            &["approve".into(), "removal".into(), ID.into()],
+            &b"123456789012\n"[..],
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let shown = String::from_utf8(output).unwrap();
+        assert!(
+            shown.contains("Retype the 12-digit code to remove \"Old computer\": "),
+            "removal prompt names the device: {shown}"
+        );
+        assert!(
+            shown.contains("123456789012"),
+            "removal card keeps its code: {shown}"
+        );
     }
 }

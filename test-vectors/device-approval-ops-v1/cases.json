@@ -14,7 +14,6 @@
           {
             "activate_after_ms": "4000172800000",
             "automatic_hold": "coverage_incomplete",
-            "code": "877037854794",
             "created_at_ms": "4000000000000",
             "device_name": "Office computer",
             "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
@@ -109,6 +108,29 @@
       "caller": "direct",
       "effects": {
         "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device approval code does not match"
+      },
+      "id": "removal_bad_code_nothing_sent",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "000000000000",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
         "cloud_writes": 1,
         "credential_renewals": 1,
         "operator_prompts": 1
@@ -118,7 +140,6 @@
         "approval": {
           "activate_after_ms": "4000172800000",
           "automatic_hold": "coverage_incomplete",
-          "code": "877037854794",
           "created_at_ms": "4000000000000",
           "device_name": "Office computer",
           "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
@@ -151,7 +172,6 @@
         "approval": {
           "activate_after_ms": "4000172800000",
           "automatic_hold": "coverage_incomplete",
-          "code": "877037854794",
           "created_at_ms": "4000000000000",
           "device_name": "Office computer",
           "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
@@ -166,6 +186,59 @@
         "params": {
           "code": "877037854794",
           "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 1,
+        "operator_prompts": 0
+      },
+      "id": "join_cancel_without_code",
+      "reply": {
+        "approval": {
+          "activate_after_ms": "4000172800000",
+          "automatic_hold": "coverage_incomplete",
+          "created_at_ms": "4000000000000",
+          "device_name": "Office computer",
+          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join",
+          "platform": "macos",
+          "predecessor": null
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 0,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "invalid approval kind, id or 12-digit code"
+      },
+      "id": "join_approve_without_code",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "decision": "approve",
           "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
           "kind": "join"
         }

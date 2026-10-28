@@ -48,13 +48,34 @@ impl Pending {
             Self::Removal(v) => &v.removal_id,
         }
     }
+    fn expected_code(&self) -> Result<String, HandlerOutcome> {
+        // The answer comparison uses this separately computed code, never a
+        // card field: join cards omit the code so no UI can display it.
+        let code = match self {
+            Self::Join(v) => v.validate(),
+            Self::Removal(v) => v.validate(),
+        }
+        .map_err(|_| {
+            error(
+                "fed_target_unavailable",
+                "invalid cloud approval keys or fingerprint",
+            )
+        })?;
+        Ok(code.replace('-', ""))
+    }
     fn card(&self) -> Result<Value, HandlerOutcome> {
-        let (name, platform, fingerprint, code, created, due, hold) = match self {
+        // Join cards omit the code: the approver must compare against the
+        // code shown on the joining device itself, and displaying it here
+        // would let the approver copy it without comparing. Removal cards
+        // keep the code: a lost device has no screen to compare against.
+        // Keys and fingerprint are still validated for both kinds, so a
+        // corrupt view refuses rather than rendering a card.
+        let expected = self.expected_code()?;
+        let (name, platform, fingerprint, created, due, hold) = match self {
             Self::Join(v) => (
                 &v.device_name,
                 &v.platform,
                 &v.fingerprint,
-                v.validate(),
                 &v.created_at_ms,
                 &v.activate_after_ms,
                 &v.automatic_hold,
@@ -63,20 +84,15 @@ impl Pending {
                 &v.device_name,
                 &v.platform,
                 &v.target_approval_fingerprint,
-                v.validate(),
                 &v.created_at_ms,
                 &v.execute_after_ms,
                 &v.automatic_hold,
             ),
         };
-        let code = code.map_err(|_| {
-            error(
-                "fed_target_unavailable",
-                "invalid cloud approval keys or fingerprint",
-            )
-        })?;
-        let code = code.replace('-', "");
-        let mut card = json!({"kind":self.kind(), "id":self.id(), "device_name":display_safe(name), "platform":display_safe(platform), "fingerprint":fingerprint, "code":code, "created_at_ms":created, "automatic_hold":hold});
+        let mut card = json!({"kind":self.kind(), "id":self.id(), "device_name":display_safe(name), "platform":display_safe(platform), "fingerprint":fingerprint, "created_at_ms":created, "automatic_hold":hold});
+        if matches!(self, Self::Removal(_)) {
+            card["code"] = json!(expected);
+        }
         let due_field = if matches!(self, Self::Join(_)) {
             "activate_after_ms"
         } else {
@@ -108,9 +124,10 @@ struct AnswerParams {
     kind: String,
     id: String,
     decision: Decision,
-    code: String,
+    #[serde(default)]
+    code: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 enum Decision {
     Approve,
@@ -189,18 +206,34 @@ where
         Ok(p) => p,
         Err(e) => return e,
     };
-    p.code = p.code.trim().replace('-', "");
+    // Cancelling a join takes no code: the joins worth cancelling are the
+    // ones the person did not start, whose screen they cannot see. Cancel
+    // only refuses entry, so it is a safe default-deny. A code given on a
+    // join cancel is still checked, so a mistyped code does not silently pass.
+    let is_join_cancel = p.kind == "join" && matches!(p.decision, Decision::Cancel);
+    let code: Option<String> = match p.code.take() {
+        Some(c) => Some(c.trim().replace('-', "")),
+        None => None,
+    };
     if !matches!(p.kind.as_str(), "join" | "removal")
         || p.id
             .parse::<fed_core::rdv::device_approval::Ulid>()
             .is_err()
-        || p.code.len() != 12
-        || !p.code.bytes().all(|b| b.is_ascii_digit())
     {
         return error(
             "fed_bad_request",
             "invalid approval kind, id or 12-digit code",
         );
+    }
+    match &code {
+        Some(c) if c.len() == 12 && c.bytes().all(|b| b.is_ascii_digit()) => {}
+        None if is_join_cancel => {}
+        _ => {
+            return error(
+                "fed_bad_request",
+                "invalid approval kind, id or 12-digit code",
+            );
+        }
     }
     let Some(backend) = backend else {
         return error(
@@ -221,13 +254,19 @@ where
             "pending approval not found; refresh device approvals",
         );
     };
+    let expected = match row.expected_code() {
+        Ok(code) => code,
+        Err(e) => return e,
+    };
+    if let Some(typed) = &code {
+        if expected != *typed {
+            return error("fed_bad_request", "device approval code does not match");
+        }
+    }
     let card = match row.card() {
         Ok(card) => card,
         Err(e) => return e,
     };
-    if card["code"].as_str() != Some(&p.code) {
-        return error("fed_bad_request", "device approval code does not match");
-    }
     let approve = matches!(p.decision, Decision::Approve);
     if let Err(e) = backend.validate_answer(&row, approve) {
         return e;
