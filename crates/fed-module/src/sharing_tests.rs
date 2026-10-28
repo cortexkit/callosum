@@ -154,6 +154,33 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
     assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
 }
 
+/// A platform the daemon says has no prompt lets the direct caller's own "on"
+/// stand, as for computer pairing; a daemon that is merely unavailable, or any
+/// other refusal, grants nothing.
+#[tokio::test]
+async fn sharing_set_counts_only_platform_absence_as_the_operator_act() {
+    let peer = PublicKey::from_hex(&"4a".repeat(32)).unwrap();
+    let f = setup(peer);
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        |_| async { Err(OperatorConfirmError::PresenceUnavailable) },
+    )
+    .await;
+    assert_eq!(code(outcome), "fed_operator_confirmation_refused");
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        |_| async { Err(OperatorConfirmError::PresenceUnsupportedPlatform) },
+    )
+    .await;
+    assert!(matches!(outcome, HandlerOutcome::Response(bytes) if bytes == b"{}"));
+    assert_eq!(share(&f)["enabled"], true);
+}
+
 #[tokio::test]
 async fn sharing_set_authorizes_before_access_and_has_typed_refusals() {
     let peer = PublicKey::from_hex(&"43".repeat(32)).unwrap();
@@ -403,7 +430,7 @@ async fn sharing_unpair_and_retirement_journal_remove_approvals_from_old_backups
 }
 
 #[tokio::test]
-async fn sharing_sends_default_kind_operator_confirm_over_the_daemon_route() {
+async fn sharing_sends_an_enrollment_kind_operator_confirm_over_the_daemon_route() {
     use subc_client_rs::test_support::{
         BindIdentity, FrameType, ModuleHarness, OperatorAnswer, RouteTarget,
     };
@@ -455,7 +482,10 @@ async fn sharing_sends_default_kind_operator_confirm_over_the_daemon_route() {
     );
     let requests: Vec<_> = module.confirm_requests().map(|(_, r)| r).collect();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].kind, None);
+    assert_eq!(
+        requests[0].kind,
+        Some(subc_protocol::session::OperatorConfirmKind::Enrollment)
+    );
     assert_eq!(requests[0].operation, None);
     assert_eq!((requests[0].route_channel, requests[0].route_epoch), (7, 3));
     module.shutdown().await;

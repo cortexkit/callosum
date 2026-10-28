@@ -197,7 +197,10 @@ pub async fn handle(
         tokio::select! {
             biased;
             _ = ctx.cancelled() => Err(subc_client_rs::OperatorConfirmError::OperationInvalid),
-            answer = handle.confirm_operator(&summary, &route) => answer,
+            // Turning a switch on grants a paired computer authority here, so
+            // it asks with kind enrollment: the prompt a daemon never skips,
+            // the same one pairing uses.
+            answer = handle.confirm_enrollment(&summary, &route) => answer,
         }
     })
     .await
@@ -245,7 +248,17 @@ where
             fed_core::pairing::display_safe(&target.share.label),
             target.share.operations.len()
         );
-        if let Err(refusal) = confirm(summary).await {
+        // On a platform the daemon says has no operator prompt (Linux today),
+        // the direct caller's own "on" counts as the operator act, as for
+        // computer pairing. Every other refusal fails closed.
+        let answer = match confirm(summary).await {
+            Err(error) if crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) => {
+                tracing::info!(target: "runtime", "sharing switch confirmed by the direct caller: this platform has no operator prompt");
+                Ok(())
+            }
+            other => other,
+        };
+        if let Err(refusal) = answer {
             return match refusal {
                 subc_client_rs::OperatorConfirmError::Backoff {
                     retry_after_ms: Some(ms),

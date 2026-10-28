@@ -1267,9 +1267,14 @@ switch without editing `fed-profile.json`:
 ```
 
 This local-only mutate operation replies `{}`. Enabling, including re-approval,
-uses the daemon's default-kind `operator.confirm` with the summary
+uses the daemon's `operator.confirm` with kind `enrollment`, the prompt a daemon
+never skips, with the summary
 `Let "<peer name>" use "<label>" on this computer (<n> operations)?`. The name
-and label pass through `display_safe`. Refusal changes nothing and returns
+and label pass through `display_safe`. On a platform where the daemon reports
+that it has no operator prompt (`operator_presence_unavailable` with reason
+`unsupported_platform`), the direct caller's own request counts as the operator
+act, as for computer pairing; any other unavailability refuses. Refusal changes
+nothing and returns
 `fed_operator_confirmation_refused`; backoff returns
 `fed_operator_confirmation_backoff`, with `retry_after_ms` detail when supplied
 by the daemon. Disabling needs no prompt. An unknown peer returns
