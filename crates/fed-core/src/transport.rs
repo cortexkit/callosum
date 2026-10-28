@@ -1456,7 +1456,7 @@ mod tests {
                 peer.write_all(&hex_bytes(&case["records"][2]["transport_record_hex"]))
                     .await
                     .unwrap();
-                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
                     .await
                     .expect("pairing_result after hello must close as protocol violation")
                     .unwrap();

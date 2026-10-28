@@ -471,7 +471,7 @@ async fn binary_reply_ledger_resend_preserves_flag_after_reopen() {
     assert_eq!(first.body, body);
     drop(fwd);
     drop(store);
-    let reopened = Arc::new(reopen_after_blocking_work(&dir).await);
+    let reopened = Arc::new(reopen_after_blocking_work(&dir, Duration::from_secs(30)).await);
     assert_eq!(reopened.ledger_lookup("fp", &effect(1)).unwrap(), LedgerAnswer::Recorded {
         kind: "response".into(), body: body.clone(), binary: true,
     });

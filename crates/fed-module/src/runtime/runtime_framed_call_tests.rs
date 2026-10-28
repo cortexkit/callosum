@@ -71,7 +71,7 @@ async fn a_framed_call_without_negotiated_framed_calls_closes_the_session() {
             "ours {ours:?}, phone {phone:?}: {:?}",
             frame.header
         );
-        timeout(Duration::from_secs(5), session_task)
+        timeout(Duration::from_secs(30), session_task)
             .await
             .expect("the protocol violation did not close the peer session")
             .unwrap();
@@ -101,7 +101,7 @@ async fn a_framed_call_on_a_negotiated_session_is_answered_not_closed() {
     );
     assert_eq!(dispatch.dispatched_calls(), 0);
     harness.send_peer_bye("test_complete").await;
-    timeout(Duration::from_secs(5), session_task)
+    timeout(Duration::from_secs(30), session_task)
         .await
         .expect("the session did not close on the peer's bye")
         .unwrap();

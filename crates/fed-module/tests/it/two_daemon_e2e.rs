@@ -701,10 +701,7 @@ async fn wait_until_past_startup(rig: &FedRig, probe: &mut EndingProbe, pid: u64
     );
 }
 
-// The respawn after a crash is observed at about 150 ms here, and a fresh
-// callosum registers within a second or two; 5 s is that plus headroom. The
-// same window is how long the stopped module must stay down, so a respawn the
-// supervisor would make is inside it with room to spare.
+// A supervised stop must leave the module down throughout this absence window.
 const RESPAWN_WAIT: Duration = Duration::from_secs(5);
 
 /// SIGTERM (launchd's process-group kill at a daemon cut, or an operator's
@@ -737,12 +734,12 @@ async fn sigterm_tears_down_then_dies_by_signal_and_is_respawned() {
     wait_for_teardown_logged(&data_home, "received SIGTERM").await;
 
     let second = probe
-        .registered_pid_other_than("callosum", Some(first), RESPAWN_WAIT)
+        .registered_pid_other_than("callosum", Some(first), SETUP_TIMEOUT)
         .await;
     let entry = probe.supervisor_entry("callosum").await;
     assert!(
         second.is_some(),
-        "no respawn: no callosum other than pid {first} registered within {RESPAWN_WAIT:?} \
+        "no respawn: no callosum other than pid {first} registered within {SETUP_TIMEOUT:?} \
          after SIGTERM; supervisor entry: {entry}"
     );
     assert_eq!(

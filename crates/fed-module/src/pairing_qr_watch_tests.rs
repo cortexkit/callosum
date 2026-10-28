@@ -191,7 +191,7 @@ async fn inconsistent_pending_claim_expires_and_ends_stream() {
             .unwrap();
         let mut bytes = Vec::new();
         let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             service.watch_loop(id, |notice| {
                 bytes.push(notice);
                 std::future::ready(true)

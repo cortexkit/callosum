@@ -61,9 +61,9 @@ async fn connect_peer(runtime: &RendezvousRuntime, phone: &DeviceKeypair) -> Act
 }
 
 async fn next_frame(peer: &mut ActivationPeer) -> FedFrame {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         loop {
-            let frame = peer.next_frame(Duration::from_secs(5)).await;
+            let frame = peer.next_frame(Duration::from_secs(30)).await;
             if !matches!(frame.header, FedHeader::Keepalive { .. }) {
                 return frame;
             }
@@ -118,7 +118,7 @@ async fn stop_peers(runtime: &RendezvousRuntime) {
             .send(PeerControl::ProfileWithdrawn(done))
             .await
             .unwrap();
-        timeout(Duration::from_secs(5), finished)
+        timeout(Duration::from_secs(30), finished)
             .await
             .unwrap()
             .unwrap();

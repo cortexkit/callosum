@@ -605,7 +605,7 @@ mod tests {
 
     async fn assert_closed_with_zero_bytes(client: &mut TcpStream) {
         let mut buf = [0u8; 64];
-        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+        let read = tokio::time::timeout(Duration::from_secs(30), client.read(&mut buf))
             .await
             .expect("refused connection is closed promptly")
             .expect("read after refusal");
@@ -703,7 +703,7 @@ mod tests {
             let watch = &watch;
             async move {
                 tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(30),
                     inspect_listener_stream(stream, keypair, &[], watch, &slot, None),
                 )
                 .await

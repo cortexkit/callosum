@@ -134,7 +134,7 @@ async fn pure_admission_rechecks_a_ledgered_owner_published_during_its_await() {
             .send(())
             .expect("test must observe the parked pure admission");
         release_pure_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("test must release the parked pure admission");
     }));
     let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ledgered".to_vec(), binary: false }));

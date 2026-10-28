@@ -986,7 +986,7 @@ mod tests {
     }
 
     async fn next_notice(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Value {
-        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();

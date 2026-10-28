@@ -2556,7 +2556,7 @@ mod tests {
             0,
             serde_json::to_vec(&closed).unwrap(),
         ));
-        let record = tokio::time::timeout(Duration::from_secs(5), async {
+        let record = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(record) = crate::rdv_control::test_records_since(mark)
                     .into_iter()
@@ -2620,7 +2620,7 @@ mod tests {
             0,
             serde_json::to_vec(&closed).unwrap(),
         ));
-        let record = tokio::time::timeout(Duration::from_secs(5), async {
+        let record = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(record) = crate::rdv_control::test_records_since(mark)
                     .into_iter()

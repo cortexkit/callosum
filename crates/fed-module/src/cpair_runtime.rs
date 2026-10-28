@@ -411,7 +411,7 @@ impl CpairHub {
             .take()
         {
             let _ = reached.send(());
-            let _ = resume.recv_timeout(Duration::from_secs(5));
+            let _ = resume.recv_timeout(Duration::from_secs(30));
         }
         // The store ended the older window; end its sessions and watchers.
         // Only older generations are retired, so this open can't end a

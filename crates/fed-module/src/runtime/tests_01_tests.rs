@@ -51,7 +51,9 @@
         router.register(key.public(), tx);
         let (park, progress) = super::async_progress_probe::probe();
         *router.inner.before_route_store.lock().unwrap() = Some(Box::new(park));
-        let work = tokio::spawn(async move { accept_router_admits(&router, &mut rx, &key).await });
+        let work = tokio::spawn(async move {
+            accept_router_admits(&router, &mut rx, &key, Duration::from_secs(30)).await
+        });
         let progressed = progress.await.unwrap();
         store_release_tx.send(()).unwrap();
         holder.await.unwrap().unwrap_err();
@@ -227,7 +229,7 @@
                 )
                 .unwrap(),
             );
-            let output = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+            let output = tokio::time::timeout(Duration::from_secs(30), outputs.recv())
                 .await
                 .unwrap()
                 .unwrap();

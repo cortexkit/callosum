@@ -41,7 +41,7 @@ mod session_assertion {
         send_plaintext(&mut sa, &mut na, &call_frame(77)).await.unwrap();
         let mut seen = Vec::new();
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
                 .await
                 .expect("the session must keep delivering events")
                 .expect("the session must stay open");

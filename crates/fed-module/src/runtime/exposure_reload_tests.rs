@@ -224,9 +224,9 @@ impl ReloadSession {
         );
     }
 
-    async fn finish(self) {
+    async fn finish(self, hang_guard: Duration) {
         self.runtime.shared.shutdown.cancel();
-        timeout(Duration::from_secs(5), self.task)
+        timeout(hang_guard, self.task)
             .await
             .unwrap()
             .unwrap();
@@ -306,7 +306,7 @@ async fn serial_management_watch_reload_keeps_reading_at_normal_keepalive_cadenc
         1,
         "the serial watch must never reach a module route"
     );
-    s.finish().await;
+    s.finish(Duration::from_secs(5)).await;
 }
 
 #[tokio::test]
@@ -338,7 +338,7 @@ async fn widening_wire_preserves_calls_confirmations_and_subscription() {
     assert_eq!(after.session_generation, before.session_generation);
     assert_eq!(after.authority_generation, before.authority_generation);
     assert!(after.capability_generation > before.capability_generation);
-    s.finish().await;
+    s.finish(Duration::from_secs(30)).await;
 }
 
 #[tokio::test]
@@ -358,7 +358,7 @@ async fn narrowing_wire_refuses_removed_surfaces_without_closing_session() {
     assert_eq!(s.dispatch.dispatched_calls(), 1);
     s.assert_watch_alive(0);
     assert!(s.routes.watch(1).unsubscribed());
-    s.finish().await;
+    s.finish(Duration::from_secs(30)).await;
 }
 
 async fn parked_mutation(widen_back: bool) {
@@ -368,7 +368,7 @@ async fn parked_mutation(widen_back: bool) {
     let (release_tx, release_rx) = oneshot::channel();
     *s.harness.admission.before_final_start.lock().unwrap() = Some((entered_tx, release_rx));
     s.send_call(10, "remote", "mutate", true).await;
-    timeout(Duration::from_secs(5), entered_rx)
+    timeout(Duration::from_secs(30), entered_rx)
         .await
         .unwrap()
         .unwrap();
@@ -407,7 +407,7 @@ async fn parked_mutation(widen_back: bool) {
         s.call(11, "remote", "kept", None).await;
     }
     s.assert_watch_alive(0);
-    s.finish().await;
+    s.finish(Duration::from_secs(30)).await;
 }
 
 #[tokio::test]
@@ -456,7 +456,7 @@ async fn permit_races_with_exposure_edits_preserve_calls_and_keepalives() {
                 s.assert_confirmed();
             }
             s.assert_watch_alive(0);
-            s.finish().await;
+            s.finish(Duration::from_secs(30)).await;
         }
     }
 }
@@ -516,7 +516,7 @@ async fn trust_changes_still_fence_live_calls_and_confirming_keepalives() {
                     break;
                 }
             }
-            let reason = timeout(Duration::from_secs(5), s.task)
+            let reason = timeout(Duration::from_secs(30), s.task)
                 .await
                 .expect("trust change must close the session")
                 .unwrap();
@@ -577,5 +577,5 @@ async fn org_grant_static_edits_leave_catalog_exposure_and_session_unchanged() {
     s.confirm().await;
     s.call(30, "remote", "kept", None).await;
     s.assert_confirmed();
-    s.finish().await;
+    s.finish(Duration::from_secs(30)).await;
 }

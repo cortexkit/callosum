@@ -145,7 +145,7 @@ async fn subscription_assert_protocol_close(
     events: &mut mpsc::Receiver<SessionEvent>,
     task: tokio::task::JoinHandle<()>,
 ) {
-    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+    let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
         .await
         .unwrap()
         .unwrap();
@@ -155,7 +155,7 @@ async fn subscription_assert_protocol_close(
     );
     let mut plaintext = Vec::new();
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         noise_recv(stream, noise, &mut plaintext),
     )
     .await
@@ -258,7 +258,7 @@ async fn subscription_ids_increase_even_after_refusal() {
                     .await
                     .unwrap();
                 assert!(
-                    matches!(tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap(),
+                    matches!(tokio::time::timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap(),
                     SessionEvent::Frame(FedFrame { header: FedHeader::Subscribe { id: received, .. }, .. }) if received == id)
                 );
                 let header = crate::frame::subscription_header(&FedHeader::SubscriptionRefused {

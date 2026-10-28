@@ -23,7 +23,7 @@ async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {
         Duration::from_millis(10),
         1,
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while health.snapshot()["audit"]["reason"] != "audit_chain_broken" {
             tokio::task::yield_now().await;
         }

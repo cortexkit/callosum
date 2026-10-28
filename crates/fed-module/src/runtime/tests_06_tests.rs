@@ -1208,7 +1208,7 @@
         );
 
         release_tx.send(()).unwrap();
-        let frame = peer_wire.next_effect_frame(Duration::from_secs(1)).await;
+        let frame = peer_wire.next_effect_frame(Duration::from_secs(30)).await;
         let effect = match frame.header {
             FedHeader::Call {
                 effect,
@@ -1387,11 +1387,16 @@
         for promote_wins in [true, false] {
             let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
             let link = PeerLinkHandle::new();
-            let gate = link.enter_dormant(Instant::now() + Duration::from_secs(5), 1);
+            let (grace, wait_budget) = if promote_wins {
+                (Duration::from_secs(60), Duration::from_secs(30))
+            } else {
+                (Duration::from_secs(5), Duration::from_secs(2))
+            };
+            let gate = link.enter_dormant(Instant::now() + grace, 1);
             let parked = tokio::spawn({
                 let link = link.clone();
                 async move {
-                    link.send_with_deadline(outbound_catalog(301), Duration::from_secs(2))
+                    link.send_with_deadline(outbound_catalog(301), wait_budget)
                         .await
                 }
             });

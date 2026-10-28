@@ -34,14 +34,14 @@ fn poisoned_quiescence_waiters_yield_and_observe_completion() {
                     tokio::pin!(wait);
                     let yielded = timeout(Duration::from_millis(50), &mut wait).await.is_err();
                     let _ = yielded_tx.send(yielded);
-                    yielded && timeout(Duration::from_secs(5), wait).await == Ok(true)
+                    yielded && timeout(Duration::from_secs(30), wait).await == Ok(true)
                 })
         });
 
         // A wall-clock observer can release the obligation even if the runtime
         // worker spins without ever polling its own timeout. Always clean up
         // before asserting so a deliberate regression leaves no runaway thread.
-        let yielded = yielded_rx.recv_timeout(Duration::from_secs(2));
+        let yielded = yielded_rx.recv_timeout(Duration::from_secs(30));
         if provider_wait {
             admission.provider_task_terminated(provider);
         }

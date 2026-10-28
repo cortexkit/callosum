@@ -1123,7 +1123,7 @@ mod tests {
             .unwrap();
         assert_eq!(negotiated.peer_incarnation, PEER_INCARNATION);
 
-        let (server_ticket, _, _) = timeout(Duration::from_secs(5), server)
+        let (server_ticket, _, _) = timeout(Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap();

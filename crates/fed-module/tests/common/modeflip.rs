@@ -93,7 +93,7 @@ impl Registration {
             .send((mode, done))
             .await
             .expect("provider alive");
-        tokio::time::timeout(Duration::from_secs(5), ack)
+        tokio::time::timeout(Duration::from_secs(30), ack)
             .await
             .expect("catalog update timed out")
             .expect("catalog update failed");

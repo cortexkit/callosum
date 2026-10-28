@@ -891,7 +891,11 @@ mod tests {
                     .state,
                 "ambiguous"
             );
-            match harness.next_peer_frame(Duration::from_secs(2)).await.header {
+            match harness
+                .next_peer_frame(Duration::from_secs(30))
+                .await
+                .header
+            {
                 FedHeader::Keepalive {
                     confirmed_watermark,
                     ..

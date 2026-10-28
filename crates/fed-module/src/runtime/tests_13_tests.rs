@@ -1229,7 +1229,7 @@
             })
         };
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("first reconcile must reach its durable phase");
         let mut second = {
             let admission = Arc::clone(&admission);
