@@ -125,7 +125,7 @@ async fn candidates(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Handl
     let Some(pairing) = pairing.cloned() else {
         return error("fed_not_ready", "computer pairing is not ready yet");
     };
-    match tokio::task::spawn_blocking(move || {
+    match crate::blocking::run_blocking("pairing candidates", move || {
         rdv_cli_pairing_candidates(&pairing.store, pairing.own)
     })
     .await
@@ -179,7 +179,7 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
     let guard = pairing.profile_writes.clone().lock_owned().await;
     // The blocking work keeps the profile lock until it really ends, even if
     // this request is dropped while it runs.
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::blocking::run_blocking("computer unpair", move || {
         let _guard = guard;
         unpair(&pairing.profile, &pairing.store, &params.fingerprint)
     })
@@ -269,23 +269,26 @@ pub async fn open(
     };
     let fingerprint = params.fingerprint.clone();
     let lookup = Arc::clone(&pairing);
-    let target = tokio::task::spawn_blocking(move || -> Result<Option<PublicKey>, String> {
-        let candidates = rdv_cli_pairing_candidates(&lookup.store, lookup.own)
+    let target = crate::blocking::run_blocking(
+        "pairing validation",
+        move || -> Result<Option<PublicKey>, String> {
+            let candidates = rdv_cli_pairing_candidates(&lookup.store, lookup.own)
+                .map_err(|error| error.to_string())?;
+            let Some(device) = candidates.devices.iter().find(|device| {
+                device.public_key.fingerprint() == fingerprint
+                    && device.state == PairingCandidateState::Available
+            }) else {
+                return Ok(None);
+            };
+            let in_profile = crate::cli::computer_pair::profile_names_peer(
+                &lookup.profile,
+                &lookup.store,
+                device.public_key,
+            )
             .map_err(|error| error.to_string())?;
-        let Some(device) = candidates.devices.iter().find(|device| {
-            device.public_key.fingerprint() == fingerprint
-                && device.state == PairingCandidateState::Available
-        }) else {
-            return Ok(None);
-        };
-        let in_profile = crate::cli::computer_pair::profile_names_peer(
-            &lookup.profile,
-            &lookup.store,
-            device.public_key,
-        )
-        .map_err(|error| error.to_string())?;
-        Ok((!in_profile).then_some(device.public_key))
-    })
+            Ok((!in_profile).then_some(device.public_key))
+        },
+    )
     .await;
     let target = match target {
         Ok(Ok(Some(target))) => target,
@@ -304,7 +307,7 @@ pub async fn open(
             )
         }
     };
-    match tokio::task::spawn_blocking(move || hub.open(target)).await {
+    match crate::blocking::run_blocking("pairing window open", move || hub.open(target)).await {
         Ok(Ok(window)) => response(json!({
             "window_id": window.id,
             "expires_at_ms": window.expires_at_ms,
@@ -367,7 +370,7 @@ where
     let id = params.window_id;
     let receiver = {
         let hub = Arc::clone(&hub);
-        tokio::task::spawn_blocking(move || hub.watch(id)).await
+        crate::blocking::run_blocking("pairing window watch", move || hub.watch(id)).await
     };
     let mut receiver = match receiver {
         Ok(Ok(Some(receiver))) => receiver,
@@ -396,7 +399,8 @@ where
             // channel (it never does in practice): report what the store
             // says once, and end.
             let hub = Arc::clone(&hub);
-            if let Ok(Ok(Some(receiver))) = tokio::task::spawn_blocking(move || hub.watch(id)).await
+            if let Ok(Ok(Some(receiver))) =
+                crate::blocking::run_blocking("pairing window rewatch", move || hub.watch(id)).await
             {
                 let state = receiver.borrow().clone();
                 if last.as_ref() != Some(&state) {
@@ -530,14 +534,17 @@ pub async fn cancel(
         return error("fed_not_ready", "pairing is not ready yet");
     };
     let id = params.window_id;
-    let outcome = tokio::task::spawn_blocking(move || -> Result<Option<bool>, String> {
-        if let Some(ended) = hub.cancel(id)? {
-            return Ok(Some(ended));
-        }
-        hub.store()
-            .qr_cancel(id, crate::qr_pairing::now_ms())
-            .map_err(|error| error.to_string())
-    })
+    let outcome = crate::blocking::run_blocking(
+        "pairing window cancel",
+        move || -> Result<Option<bool>, String> {
+            if let Some(ended) = hub.cancel(id)? {
+                return Ok(Some(ended));
+            }
+            hub.store()
+                .qr_cancel(id, crate::qr_pairing::now_ms())
+                .map_err(|error| error.to_string())
+        },
+    )
     .await;
     match outcome {
         Ok(Ok(Some(_))) => response(json!({})),

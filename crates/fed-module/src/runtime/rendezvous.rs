@@ -655,18 +655,20 @@ impl AcceptRouter {
     }
 
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
-        self.route_task(stream, session);
+        drop(self.route_task(stream, session));
     }
 
     pub(super) fn route_task(
         &self,
         stream: TcpStream,
         session: NoiseSession,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> crate::blocking::BlockingTask<()> {
         // Keep the fence, durable checks and queue publication together. Moving
         // only the reads would let membership closure overtake a checked accept.
         let router = self.clone();
-        tokio::task::spawn_blocking(move || router.route_checked(stream, session))
+        crate::blocking::start_blocking("accepted socket routing", move || {
+            router.route_checked(stream, session)
+        })
     }
 
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
@@ -918,6 +920,8 @@ impl RendezvousRuntime {
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            after_roster_commit: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             before_candidate_refresh: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             after_roster_downgrade: Arc::new(StdMutex::new(None)),
@@ -1028,9 +1032,11 @@ impl RendezvousRuntime {
                     .cloned();
                 if let Some(row) = row {
                     let registry = self.clone();
-                    tokio::task::spawn_blocking(move || registry.start_discovered_peer(key, &row))
-                        .await
-                        .expect("discovered fallback task panicked");
+                    let _ =
+                        run_supervised_blocking(&self.shared, "discovered fallback", move || {
+                            registry.start_discovered_peer(key, &row)
+                        })
+                        .await;
                 }
             }
         }
@@ -1045,11 +1051,10 @@ impl RendezvousRuntime {
             }
             let registry = self.clone();
             let peer = clone_profile_peer(peer);
-            tokio::task::spawn_blocking(move || {
+            let _ = run_supervised_blocking(&self.shared, "configured peer creation", move || {
                 registry.start_peer(peer, PeerOrigin::StaticProfile)
             })
-            .await
-            .expect("configured peer creation task panicked");
+            .await;
         }
         Ok(())
     }
@@ -1731,9 +1736,11 @@ impl RendezvousRuntime {
         enrollment_id: &str,
     ) -> bool {
         let store = Arc::clone(&self.shared.store);
-        let current = tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
-            .await
-            .expect("re-enrollment roster read task panicked");
+        let current = run_blocking("re-enrollment roster read", move || {
+            store.roster_entry(pubkey)
+        })
+        .await
+        .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
         let current = match current {
             Ok(entry) => entry,
             Err(error) => {
@@ -1841,9 +1848,24 @@ impl RendezvousRuntime {
         }
         #[cfg(test)]
         Self::reenrollment_preflight_passes(1);
-        tokio::task::spawn_blocking(move || evaluate(rows))
+        let failed_rows = rows
+            .iter()
+            .map(|(pubkey, _, enrollment_id, _)| (*pubkey, enrollment_id.clone()))
+            .collect::<Vec<_>>();
+        run_blocking("re-enrollment preflight", move || evaluate(rows))
             .await
-            .expect("re-enrollment preflight task panicked")
+            .unwrap_or_else(|error| {
+                failed_rows
+                    .into_iter()
+                    .map(|(pubkey, enrollment_id)| {
+                        (
+                            pubkey,
+                            enrollment_id,
+                            Err(StoreError::Backend(error.to_string())),
+                        )
+                    })
+                    .collect()
+            })
     }
 
     /// The store-reading half of the re-enrollment preflight for one row.
@@ -1966,7 +1988,7 @@ impl RendezvousRuntime {
         }
         let runtime = self.clone();
         let persisted_row = row.clone();
-        tokio::task::spawn_blocking(move || {
+        self.run_peer_publication(pubkey, "registry row publication", move || {
             let row = &persisted_row;
             let reconciliation = runtime
                 .shared
@@ -1991,7 +2013,7 @@ impl RendezvousRuntime {
             Ok::<_, StoreError>(())
         })
         .await
-        .expect("registry row publication task panicked")?;
+        .map_err(|error| StoreError::Backend(error.to_string()))??;
         self.notify_registry_row_with_pubkey(row, pubkey).await;
         Ok(())
     }
@@ -2079,12 +2101,11 @@ impl RendezvousRuntime {
         }
         let registry = self.clone();
         let row = row.clone();
-        tokio::task::spawn_blocking(move || {
+        let _ = run_supervised_blocking(&self.shared, "discovered peer creation", move || {
             let _lifecycle = _lifecycle;
             registry.start_discovered_peer(pubkey, &row);
         })
-        .await
-        .expect("peer creation publication task panicked");
+        .await;
     }
 
     pub(super) fn start_discovered_peer(&self, pubkey: PublicKey, row: &RegistryRow) {
@@ -2398,7 +2419,7 @@ impl RendezvousRuntime {
             .collect::<HashMap<_, _>>();
         let retained = retained.clone();
         let runtime = self.clone();
-        let (persisted, withdrawals, lifecycle) = tokio::task::spawn_blocking(move || {
+        let publication = run_supervised_blocking(&self.shared, "registry snapshot publication", move || {
         let _lifecycle = lifecycle;
         let persisted = match authoritative_rows {
             Some(authoritative_rows) => {
@@ -2462,7 +2483,10 @@ impl RendezvousRuntime {
                 .collect::<Vec<_>>()
         };
         (persisted, withdrawals, _lifecycle)
-        }).await.expect("registry snapshot publication task panicked");
+        }).await;
+        let Ok((persisted, withdrawals, lifecycle)) = publication else {
+            return false;
+        };
         // Deliver withdrawals after releasing the lifecycle lock: each send waits
         // for room in that peer's control queue, and holding the lock would stall
         // profile reloads and registry rows for every peer behind one slow peer.
@@ -2536,12 +2560,13 @@ impl RendezvousRuntime {
             .map(|entry| entry.control.clone());
         if let Some(control) = control {
             let store = Arc::clone(&self.shared.store);
-            ticket = tokio::task::spawn_blocking(move || {
+            let fallback = ticket.clone();
+            ticket = run_blocking("relay receipt", move || {
                 capture_relay_attempt_receipt(&store, &mut ticket);
                 ticket
             })
             .await
-            .expect("relay receipt task panicked");
+            .unwrap_or(fallback);
             control
                 .send(PeerControl::RelayGrant(Box::new(ticket)))
                 .await;
@@ -2557,6 +2582,26 @@ impl RendezvousRuntime {
             .await
     }
 
+    pub(crate) async fn run_peer_publication<T, F>(
+        &self,
+        pubkey: PublicKey,
+        label: &'static str,
+        work: F,
+    ) -> Result<T, crate::blocking::BlockingTaskFailed>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        if pubkey == self.shared.keypair.public() {
+            return run_supervised_blocking(&self.shared, label, work).await;
+        }
+        let runtime = self.clone();
+        crate::blocking::run_blocking_guarded(label, work, move || {
+            fence_peer_publication(&runtime.peers, &runtime.shared.shutdown, pubkey);
+        })
+        .await
+    }
+
     async fn apply_roster_change_with_freshness(
         &self,
         pubkey: PublicKey,
@@ -2564,27 +2609,29 @@ impl RendezvousRuntime {
         freshness_generation: Option<u64>,
     ) -> bool {
         let runtime = self.clone();
-        let committed = tokio::task::spawn_blocking(move || {
-            runtime.commit_roster_change_with_freshness(pubkey, new_entry, freshness_generation)
-        })
-        .await
-        .expect("roster publication task panicked");
+        let committed = self
+            .run_peer_publication(pubkey, "roster publication", move || {
+                runtime.commit_roster_change_with_freshness(pubkey, new_entry, freshness_generation)
+            })
+            .await
+            .ok()
+            .flatten();
         let Some(entry) = committed else {
             return false;
         };
         self.reconcile_exposure_for_roster(pubkey, &entry).await;
         let runtime = self.clone();
-        tokio::task::spawn_blocking(move || {
-            reconcile_tombstone_inner(
-                &runtime.shared.store,
-                &runtime.peers,
-                &runtime.router,
-                pubkey,
-            );
-        })
-        .await
-        .expect("roster tombstone reconciliation task panicked");
-        true
+        let reconciled = self
+            .run_peer_publication(pubkey, "roster tombstone reconciliation", move || {
+                reconcile_tombstone_inner(
+                    &runtime.shared.store,
+                    &runtime.peers,
+                    &runtime.router,
+                    pubkey,
+                );
+            })
+            .await;
+        reconciled.is_ok()
     }
 
     fn commit_roster_change_with_freshness(
@@ -2661,6 +2708,13 @@ impl RendezvousRuntime {
             .roster_commit_with_exposure(pubkey, new_entry.clone())
         {
             Ok((entry, _carried_exposure)) => {
+                #[cfg(test)]
+                {
+                    let hook = self.after_roster_commit.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 self.shared.roster.publish(pubkey, entry.clone());
                 if local {
                     let _ = self.shared.local_membership.publish_entry(entry.clone());
@@ -2805,27 +2859,31 @@ impl RendezvousRuntime {
                     }
                     let publisher = runtime.clone();
                     let pending = request.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let outcome = publisher.shared.store.roster_commit_retry_with_exposure(
-                            pubkey,
-                            pending.desired,
-                            pending.expected_predecessor.as_ref(),
-                        )?;
-                        let applied = match outcome {
-                            RosterRetryCommit::Applied { entry, .. } => {
-                                publisher
-                                    .publish_durable_roster_entry_blocking(pubkey, entry.clone());
-                                if let Some(generation) = pending.freshness_generation {
-                                    publisher.shared.roster.mark_fresh(pubkey, generation);
+                    let result = runtime
+                        .run_peer_publication(pubkey, "roster retry publication", move || {
+                            let outcome =
+                                publisher.shared.store.roster_commit_retry_with_exposure(
+                                    pubkey,
+                                    pending.desired,
+                                    pending.expected_predecessor.as_ref(),
+                                )?;
+                            let applied = match outcome {
+                                RosterRetryCommit::Applied { entry, .. } => {
+                                    publisher.publish_durable_roster_entry_blocking(
+                                        pubkey,
+                                        entry.clone(),
+                                    );
+                                    if let Some(generation) = pending.freshness_generation {
+                                        publisher.shared.roster.mark_fresh(pubkey, generation);
+                                    }
+                                    Some(entry)
                                 }
-                                Some(entry)
-                            }
-                            RosterRetryCommit::Superseded => None,
-                        };
-                        Ok::<_, StoreError>(applied)
-                    })
-                    .await
-                    .expect("roster retry publication task panicked");
+                                RosterRetryCommit::Superseded => None,
+                            };
+                            Ok::<_, StoreError>(applied)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
                     match result {
                         Ok(outcome) => break outcome,
                         Err(error) => {
@@ -2882,9 +2940,9 @@ impl RendezvousRuntime {
             return Ok(Some(entry));
         }
         let store = Arc::clone(&self.shared.store);
-        tokio::task::spawn_blocking(move || store.roster_entry(pubkey))
+        run_blocking("roster fallback read", move || store.roster_entry(pubkey))
             .await
-            .expect("roster fallback read task panicked")
+            .map_err(|error| StoreError::Backend(error.to_string()))?
     }
 
     async fn clear_resync_and_publish(
@@ -2895,7 +2953,7 @@ impl RendezvousRuntime {
         fallback: Option<RosterEntry>,
     ) -> bool {
         let runtime = self.clone();
-        let published = tokio::task::spawn_blocking(move || {
+        let published = self.run_peer_publication(pubkey, "roster resync publication", move || {
             let entry = match runtime.shared.store.roster_clear_resync_required(pubkey, epoch) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => fallback?,
@@ -2907,7 +2965,7 @@ impl RendezvousRuntime {
             let reconcile = runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
             runtime.shared.roster.mark_fresh(pubkey, freshness);
             Some((entry, reconcile))
-        }).await.expect("roster resync publication task panicked");
+        }).await.ok().flatten();
         let Some((entry, reconcile)) = published else {
             return false;
         };
@@ -3229,11 +3287,11 @@ impl RendezvousRuntime {
     /// production until org grants have an authenticated refresh path.
     pub async fn record_assertion_refresh(&self, pubkey: PublicKey, anchor_ms: u64) -> bool {
         let runtime = self.clone();
-        tokio::task::spawn_blocking(move || {
+        self.run_peer_publication(pubkey, "assertion refresh publication", move || {
             runtime.record_assertion_refresh_blocking(pubkey, anchor_ms)
         })
         .await
-        .expect("assertion refresh publication task panicked")
+        .unwrap_or(false)
     }
 
     fn record_assertion_refresh_blocking(&self, pubkey: PublicKey, anchor_ms: u64) -> bool {
@@ -3274,7 +3332,7 @@ impl RendezvousRuntime {
             ));
         }
         let runtime = self.clone();
-        let entries = tokio::task::spawn_blocking(move || {
+        let entries = run_supervised_blocking(&self.shared, "roster batch resync", move || {
             let entries = runtime.shared.store.roster_mark_resync_required()?;
             if runtime.shared.roster.reconnect_generation() != generation {
                 return Err(StoreError::Backend(
@@ -3290,7 +3348,7 @@ impl RendezvousRuntime {
             Ok(reconciles)
         })
         .await
-        .expect("roster resync task panicked")?;
+        .map_err(|error| StoreError::Backend(error.to_string()))??;
         if self.shared.roster.reconnect_generation() != generation {
             return Err(StoreError::Backend(
                 "org resync mark completed for a superseded reconnect".to_string(),
@@ -3309,24 +3367,25 @@ impl RendezvousRuntime {
 
     pub async fn confirm_bundle_freshness(&self, generation: u64) -> Result<(), StoreError> {
         let runtime = self.clone();
-        let entries = tokio::task::spawn_blocking(move || {
-            let entries = runtime.shared.store.roster_confirm_bundle_freshness()?;
-            if runtime.shared.roster.reconnect_generation() != generation {
-                return Err(StoreError::Backend(
-                    "bundle freshness belongs to a superseded reconnect".into(),
-                ));
-            }
-            let mut reconciles = Vec::new();
-            for (pubkey, entry) in entries {
-                if runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone()) {
-                    reconciles.push((pubkey, entry));
+        let entries =
+            run_supervised_blocking(&self.shared, "bundle freshness publication", move || {
+                let entries = runtime.shared.store.roster_confirm_bundle_freshness()?;
+                if runtime.shared.roster.reconnect_generation() != generation {
+                    return Err(StoreError::Backend(
+                        "bundle freshness belongs to a superseded reconnect".into(),
+                    ));
                 }
-                runtime.shared.roster.mark_fresh(pubkey, generation);
-            }
-            Ok(reconciles)
-        })
-        .await
-        .expect("bundle freshness task panicked")?;
+                let mut reconciles = Vec::new();
+                for (pubkey, entry) in entries {
+                    if runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone()) {
+                        reconciles.push((pubkey, entry));
+                    }
+                    runtime.shared.roster.mark_fresh(pubkey, generation);
+                }
+                Ok(reconciles)
+            })
+            .await
+            .map_err(|error| StoreError::Backend(error.to_string()))??;
         if self.shared.roster.reconnect_generation() != generation {
             return Err(StoreError::Backend(
                 "bundle freshness belongs to a superseded reconnect".to_string(),
@@ -3360,16 +3419,16 @@ impl RendezvousRuntime {
 
     async fn reconcile_tombstone_after_roster(&self, pubkey: PublicKey) {
         let runtime = self.clone();
-        tokio::task::spawn_blocking(move || {
-            reconcile_tombstone_inner(
-                &runtime.shared.store,
-                &runtime.peers,
-                &runtime.router,
-                pubkey,
-            )
-        })
-        .await
-        .expect("roster tombstone reconciliation task panicked");
+        let _ = self
+            .run_peer_publication(pubkey, "roster tombstone reconciliation", move || {
+                reconcile_tombstone_inner(
+                    &runtime.shared.store,
+                    &runtime.peers,
+                    &runtime.router,
+                    pubkey,
+                )
+            })
+            .await;
     }
 
     fn reconcile_grace_cas_outcome_blocking(
@@ -3430,21 +3489,22 @@ impl RendezvousRuntime {
                     }
                     let publisher = runtime.clone();
                     let pending = request.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let outcome = publisher
-                            .shared
-                            .store
-                            .roster_commit_if_current_with_exposure(
-                                pubkey,
-                                pending.suspended,
-                                Some(&pending.expected_predecessor),
-                            )?;
-                        Ok::<_, StoreError>(
-                            publisher.reconcile_grace_cas_outcome_blocking(pubkey, outcome),
-                        )
-                    })
-                    .await
-                    .expect("grace retry publication task panicked");
+                    let result = runtime
+                        .run_peer_publication(pubkey, "grace retry publication", move || {
+                            let outcome = publisher
+                                .shared
+                                .store
+                                .roster_commit_if_current_with_exposure(
+                                    pubkey,
+                                    pending.suspended,
+                                    Some(&pending.expected_predecessor),
+                                )?;
+                            Ok::<_, StoreError>(
+                                publisher.reconcile_grace_cas_outcome_blocking(pubkey, outcome),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
                     match result {
                         Ok(outcome) => break outcome,
                         Err(error) => {
@@ -3476,11 +3536,12 @@ impl RendezvousRuntime {
         predecessor: RosterEntry,
     ) -> bool {
         let runtime = self.clone();
-        let (applied, entry) = tokio::task::spawn_blocking(move || {
-            runtime.apply_grace_suspension_blocking(pubkey, predecessor)
-        })
-        .await
-        .expect("grace suspension publication task panicked");
+        let (applied, entry) = self
+            .run_peer_publication(pubkey, "grace suspension publication", move || {
+                runtime.apply_grace_suspension_blocking(pubkey, predecessor)
+            })
+            .await
+            .unwrap_or((false, None));
         if let Some((entry, reconcile)) = entry {
             if reconcile {
                 self.reconcile_exposure_for_roster(pubkey, &entry).await;
@@ -3533,9 +3594,11 @@ impl RendezvousRuntime {
     /// complete observed Member row is still the durable predecessor.
     pub async fn sweep_assertion_grace(&self, now_ms: u64) {
         let store = Arc::clone(&self.shared.store);
-        let expired = tokio::task::spawn_blocking(move || store.roster_grace_expired(now_ms))
-            .await
-            .expect("grace sweep read task panicked");
+        let expired = run_supervised_blocking(&self.shared, "grace sweep read", move || {
+            store.roster_grace_expired(now_ms)
+        })
+        .await
+        .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
         let Ok(expired) = expired else {
             tracing::error!(target: "runtime", "assertion grace sweep could not read roster");
             return;
@@ -3743,19 +3806,20 @@ impl RendezvousRuntime {
         Self::roster_refresh_passes(1);
         // Yields the published row when its exposure must be reconciled, and
         // the in-memory row when the durable one has gone and must be withdrawn.
-        let refreshed = tokio::task::spawn_blocking(move || {
-            let loaded = runtime.shared.roster.entry(pubkey);
-            Ok::<_, StoreError>(match runtime.shared.store.roster_entry(pubkey)? {
-                Some(entry) => {
-                    let reconcile =
-                        runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
-                    (reconcile.then_some(entry), None)
-                }
-                None => (None, loaded),
+        let refreshed = self
+            .run_peer_publication(pubkey, "roster point refresh", move || {
+                let loaded = runtime.shared.roster.entry(pubkey);
+                Ok::<_, StoreError>(match runtime.shared.store.roster_entry(pubkey)? {
+                    Some(entry) => {
+                        let reconcile = runtime
+                            .reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
+                        (reconcile.then_some(entry), None)
+                    }
+                    None => (None, loaded),
+                })
             })
-        })
-        .await
-        .expect("roster point refresh task panicked");
+            .await
+            .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
         match refreshed {
             Ok((changed, missing)) => {
                 if let Some(entry) = changed {
@@ -3785,7 +3849,7 @@ impl RendezvousRuntime {
         let runtime = self.clone();
         #[cfg(test)]
         Self::roster_refresh_passes(1);
-        let refreshed = tokio::task::spawn_blocking(move || {
+        let refreshed = run_supervised_blocking(&self.shared, "roster batch refresh", move || {
             let loaded = runtime.shared.roster.entries();
             let entries = runtime.shared.store.roster_entries()?;
             let durable_pubkeys = entries
@@ -3805,7 +3869,7 @@ impl RendezvousRuntime {
             Ok::<_, StoreError>((changed, missing))
         })
         .await
-        .expect("roster refresh task panicked");
+        .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
         let Ok((changed, missing)) = refreshed else {
             tracing::warn!(target: "runtime", "roster refresh failed; retaining current fail-closed authority");
             return;
@@ -3848,9 +3912,11 @@ impl RendezvousRuntime {
 
         let runtime = self.clone();
         let record = record.clone();
-        tokio::task::spawn_blocking(move || runtime.apply_local_tombstone(pubkey, &record))
-            .await
-            .expect("local tombstone publication task panicked")
+        run_supervised_blocking(&self.shared, "local tombstone publication", move || {
+            runtime.apply_local_tombstone(pubkey, &record)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn apply_local_tombstone(&self, pubkey: PublicKey, record: &LocalTombstoneRecord) -> bool {
@@ -4021,11 +4087,41 @@ pub(super) async fn apply_tombstone_inner(
     let router = router.clone();
     let shutdown = shutdown.clone();
     let record = record.clone();
-    tokio::task::spawn_blocking(move || {
-        apply_tombstone_blocking(&store, &peers, &router, &shutdown, &record)
-    })
+    let failed_peers = Arc::clone(&peers);
+    let failed_shutdown = shutdown.clone();
+    let pubkey = PublicKey::from_hex(&record.x25519_pubkey_hex).ok();
+    crate::blocking::run_blocking_guarded(
+        "peer tombstone publication",
+        move || apply_tombstone_blocking(&store, &peers, &router, &shutdown, &record),
+        move || {
+            if let Some(pubkey) = pubkey {
+                fence_peer_publication(&failed_peers, &failed_shutdown, pubkey);
+            } else {
+                failed_shutdown.cancel();
+            }
+        },
+    )
     .await
-    .expect("peer tombstone publication task panicked")
+    .unwrap_or(false)
+}
+
+fn fence_peer_publication(
+    peers: &StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>,
+    shutdown: &CancellationToken,
+    pubkey: PublicKey,
+) {
+    let admission = peers
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&pubkey)
+        .map(|entry| Arc::clone(&entry.admission));
+    if let Some(admission) = admission {
+        admission.fail_publication();
+    } else {
+        // No peer object exists to hold a persistent refusal. Stop the
+        // supervisor before a new runtime relies on outdated in-memory peer state.
+        shutdown.cancel();
+    }
 }
 
 fn apply_tombstone_blocking(
@@ -4162,7 +4258,9 @@ pub(super) fn spawn_tombstone_retry(
             let peers = Arc::clone(&peers);
             let publisher = router.clone();
             let pending = current.clone();
-            let result = tokio::task::spawn_blocking(move || {
+            let failed_peers = Arc::clone(&peers);
+            let failed_shutdown = shutdown.clone();
+            let result = crate::blocking::run_blocking_guarded("tombstone retry publication", move || {
                 match store.rdv_append_tombstone_classified(&pending)? {
                     crate::store::TombstoneAppend::Stored => {
                         let generation = tombstone_supersession_generation(pubkey, &pending);
@@ -4183,7 +4281,8 @@ pub(super) fn spawn_tombstone_retry(
                     }
                 }
                 Ok::<_, StoreError>(publisher.next_tombstone_retry(pubkey, &pending))
-            }).await.expect("tombstone retry publication task panicked");
+            }, move || fence_peer_publication(&failed_peers, &failed_shutdown, pubkey))
+            .await.unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
             #[cfg(test)]
             router.mark_retry_pass();
             match result {

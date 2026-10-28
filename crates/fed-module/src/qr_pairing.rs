@@ -197,7 +197,7 @@ impl From<&str> for AcceptError {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, cortexkit_store::StoreError> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    crate::blocking::run_blocking("QR session store", work)
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -378,7 +378,7 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     let mut reader = RecordReader::new();
     let mut frames = PendingFrames::default();
     let mut plaintext = Vec::new();
-    let mut verification: Option<tokio::task::JoinHandle<Result<bool, AttestError>>> = None;
+    let mut verification: Option<crate::blocking::BlockingTask<Result<bool, AttestError>>> = None;
     let mut verification_error = None;
     let mut verified = false;
     let mut eof = false;
@@ -441,7 +441,7 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                             let lookup = store.clone();
                             // Certificate verification and SQLite must not occupy
                             // an async worker or suspend the pending deadline.
-                            verification = Some(tokio::task::spawn_blocking(move || {
+                            verification = Some(crate::blocking::start_blocking("QR attestation staging", move || {
                                 let class = lookup.qr_session_window(pending.id, now_ms())
                                     .ok().flatten().map(|row| row.class).unwrap_or_default();
                                 let proof = verify_pairing_attestation(&pending.handshake_hash, &frame, &class)?;

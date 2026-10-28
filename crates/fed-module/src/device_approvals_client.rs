@@ -71,9 +71,11 @@ impl Backend for Cloud {
     async fn renew(&self) -> Result<(), HandlerOutcome> {
         // Validate ownership before possession renewal can sign anything.
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.session().map(|_| ()))
-            .await
-            .map_err(failure)??;
+        crate::blocking::run_blocking("device approval session", move || {
+            this.session().map(|_| ())
+        })
+        .await
+        .map_err(failure)??;
         let renewal = crate::rdv_renew::Renewal::production(
             self.credential.clone(),
             &self.control,
@@ -89,7 +91,7 @@ impl Backend for Cloud {
     }
     async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run_blocking("device approval read", move || {
             let (http, token, account) = this.session()?;
             let approvals: Approvals = http
                 .request("v1/device/approvals", Some(&token), None)
@@ -150,7 +152,7 @@ impl Backend for Cloud {
         // Answer validation and operator consent precede even renewal signatures.
         self.renew().await?;
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run_blocking("device approval action", move || {
             let (http, token, _) = this.session()?;
             match pending {
                 Pending::Join(v) => submit_enrollment_action(

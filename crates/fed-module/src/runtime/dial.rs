@@ -5,9 +5,11 @@ impl CandidateSet {
         let shared = Arc::clone(shared);
         let peer = peer.clone();
         let live_offers = live_offers.to_vec();
-        tokio::task::spawn_blocking(move || Self::refresh(&shared, &peer, &live_offers))
-            .await
-            .expect("candidate refresh task panicked")
+        run_blocking("candidate refresh", move || {
+            Self::refresh(&shared, &peer, &live_offers)
+        })
+        .await
+        .unwrap_or_default()
     }
     fn refresh(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
         Self::refresh_at(shared, peer, live_offers, unix_now_ms())
@@ -501,7 +503,7 @@ impl ConnectionManager {
         if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
             let store = Arc::clone(store);
             let class = reason.to_string();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = run_blocking("relay refusal stamp", move || {
                 store.rdv_finish_relay_attempt(
                     row_id,
                     RelayAttemptOutcome::Failure {

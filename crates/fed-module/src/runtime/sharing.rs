@@ -266,6 +266,20 @@ impl RendezvousRuntime {
         })
     }
 
+    pub(crate) async fn sharing_commit_async(
+        &self,
+        target: SharingTarget,
+        enabled: bool,
+    ) -> Result<Result<(), subc_client_rs::HandlerOutcome>, crate::blocking::BlockingTaskFailed>
+    {
+        let peer = target.peer;
+        let runtime = self.clone();
+        self.run_peer_publication(peer, "sharing approval publication", move || {
+            runtime.sharing_commit(target, enabled)
+        })
+        .await
+    }
+
     pub(crate) fn sharing_commit(
         &self,
         target: SharingTarget,

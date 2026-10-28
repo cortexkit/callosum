@@ -628,9 +628,16 @@ impl HealthState {
         // Health reads no longer wait for a profile apply, but the snapshot
         // still takes several std mutexes, so keep it off the async workers.
         let health = Arc::clone(self);
-        tokio::task::spawn_blocking(move || (health.status(), health.snapshot()))
-            .await
-            .expect("health snapshot task panicked")
+        run_blocking("health snapshot", move || {
+            (health.status(), health.snapshot())
+        })
+        .await
+        .unwrap_or_else(|error| {
+            (
+                (false, false),
+                serde_json::json!({"error": error.to_string()}),
+            )
+        })
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {

@@ -23,15 +23,16 @@ impl SessionPreparation {
     /// peer's kinds (read through the one accessor), and its own keys, less
     /// each kind this peer has echoed at a version above the one served (N1
     /// design §3.3).
-    async fn local_announcement(&self) -> HelloAnnouncement {
+    pub(super) async fn local_announcement(
+        &self,
+    ) -> Result<HelloAnnouncement, crate::blocking::BlockingTaskFailed> {
         let shared = Arc::clone(&self.shared);
         let peer = self.peer().clone();
         let admission = Arc::clone(&self.admission);
-        tokio::task::spawn_blocking(move || {
+        run_blocking("hello identity read", move || {
             Self::build_local_announcement(&shared, &peer, &admission)
         })
         .await
-        .expect("hello identity read task panicked")
     }
 
     fn build_local_announcement(
@@ -78,18 +79,19 @@ impl SessionPreparation {
     }
 
     /// Act on the peer's hello identity fields: its echo, then its machine id
-    /// and keys through the session writer. Nothing here can refuse the
-    /// session; a contradiction is reported on health and the session goes on.
+    /// and keys through the session writer. A contradiction is reported on
+    /// health without refusing the session; a worker panic refuses preparation
+    /// because a panic could leave stored facts and reported health out of sync.
     async fn record_peer_announcement(
         &self,
         captured_ceremony_counter: Option<i64>,
         announced: &HelloAnnouncement,
-    ) {
+    ) -> Result<(), crate::blocking::BlockingTaskFailed> {
         let shared = Arc::clone(&self.shared);
         let peer = self.peer().clone();
         let admission = Arc::clone(&self.admission);
         let announced = announced.clone();
-        tokio::task::spawn_blocking(move || {
+        run_blocking("peer hello facts publication", move || {
             Self::record_peer_announcement_blocking(
                 &shared,
                 &peer,
@@ -99,7 +101,6 @@ impl SessionPreparation {
             )
         })
         .await
-        .expect("peer hello facts publication task panicked");
     }
 
     pub(super) fn record_peer_announcement_blocking(
@@ -231,11 +232,11 @@ impl SessionPreparation {
         // here and the write moves the counter, and the write is skipped.
         let store = Arc::clone(&self.shared.store);
         let peer_key = peer.public_key;
-        let captured_ceremony_counter = match tokio::task::spawn_blocking(move || {
+        let captured_ceremony_counter = match run_blocking("ceremony counter read", move || {
             store.roster_ceremony_counter(peer_key)
         })
         .await
-        .expect("ceremony counter read task panicked")
+        .ok()?
         {
             Ok(counter) => counter,
             Err(error) => {
@@ -250,7 +251,7 @@ impl SessionPreparation {
         // then shows as a newer generation when the session is installed, and
         // the session is rotated instead of keeping a stale record.
         let own_record_generation = self.shared.health.own_record_sessions().generation();
-        let announce = self.local_announcement().await;
+        let announce = self.local_announcement().await.ok()?;
 
         #[cfg(test)]
         self.wait_before_hello().await;
@@ -330,10 +331,11 @@ impl SessionPreparation {
         }
         let peer_fp = peer.public_key.fingerprint();
         let store = Arc::clone(&self.shared.store);
-        let unsettled =
-            tokio::task::spawn_blocking(move || store.send_log_has_unsettled_for_peer(&peer_fp))
-                .await
-                .expect("send-log feature-stability read task panicked");
+        let unsettled = run_blocking("send-log feature-stability read", move || {
+            store.send_log_has_unsettled_for_peer(&peer_fp)
+        })
+        .await
+        .ok()?;
         match unsettled {
             Ok(true) if !negotiated.peer_supports_effects() => {
                 tracing::warn!(target: "runtime",
@@ -359,7 +361,8 @@ impl SessionPreparation {
             }
         }
         self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement)
-            .await;
+            .await
+            .ok()?;
 
         let local_is_initiator = raw.noise.is_initiator();
         let candidate = SessionCandidate {

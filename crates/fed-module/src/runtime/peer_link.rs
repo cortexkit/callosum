@@ -763,7 +763,7 @@ impl PeerLink {
         // blocking task, so a parse whose caller was dropped keeps counting
         // against the parse bound until it finishes.
         let body = body.to_vec();
-        tokio::task::spawn_blocking(move || {
+        run_blocking("catalog translation", move || {
             let _parse_permit = parse_permit;
             translate_and_validate_catalog(&body)
         })

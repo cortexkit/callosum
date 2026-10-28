@@ -282,7 +282,7 @@ where
             };
         }
     }
-    match tokio::task::spawn_blocking(move || runtime.sharing_commit(target, enabled)).await {
+    match runtime.sharing_commit_async(target, enabled).await {
         Ok(Ok(())) => subc_client_rs::HandlerOutcome::Response(b"{}".to_vec()),
         Ok(Err(refusal)) => refusal,
         Err(_) => error("fed_target_unavailable", "could not save sharing switch"),

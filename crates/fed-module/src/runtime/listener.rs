@@ -53,11 +53,14 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 // counter, so a slow write cannot reveal an open window.
                 drop(stream);
                 if let Some((id, failed_trials)) = counter {
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(error) = store.qr_failed_trial(id, failed_trials) {
-                            tracing::debug!(target: "runtime", "QR refusal counter write failed: {error}");
-                        }
-                    });
+                    drop(crate::blocking::start_blocking(
+                        "QR failed trial counter",
+                        move || {
+                            if let Err(error) = store.qr_failed_trial(id, failed_trials) {
+                                tracing::debug!(target: "runtime", "QR refusal counter write failed: {error}");
+                            }
+                        },
+                    ));
                 }
                 return Err(ListenerHandshakeError::Pairing(
                     "first message refused".into(),

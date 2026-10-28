@@ -62,7 +62,8 @@ pub async fn read_reply(
     };
     // A panicking lookup becomes the same typed refusal as a store error,
     // rather than taking the management handler down with it.
-    let lookup = tokio::task::spawn_blocking(move || runtime.devices_read()).await;
+    let lookup =
+        crate::blocking::run_blocking("devices read", move || runtime.devices_read()).await;
     match inventory_or_log(lookup) {
         Some(mut reply) => {
             reply["self"]["listen_addr"] =
@@ -81,7 +82,7 @@ pub async fn read_reply(
 /// caller gets one generic refusal for both failures, so the log is the only
 /// place an operator can tell a store error from a panicked lookup.
 fn inventory_or_log(
-    lookup: Result<Result<Value, cortexkit_store::StoreError>, tokio::task::JoinError>,
+    lookup: Result<Result<Value, cortexkit_store::StoreError>, crate::blocking::BlockingTaskFailed>,
 ) -> Option<Value> {
     match lookup {
         Ok(Ok(reply)) => Some(reply),

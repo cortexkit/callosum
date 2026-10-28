@@ -722,6 +722,8 @@ pub struct RendezvousRuntime {
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
+    after_roster_commit: Arc<StdMutex<Option<OneShotTestHook>>>,
+    #[cfg(test)]
     before_candidate_refresh: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
     after_roster_downgrade: Arc<StdMutex<Option<OneShotTestHook>>>,
@@ -1320,6 +1322,9 @@ struct PeerAdmissionState {
 pub(crate) struct PeerAdmission {
     state: StdMutex<PeerAdmissionState>,
     poison_published: std::sync::atomic::AtomicBool,
+    /// A blocking worker panicked during publication; its change may be durable.
+    /// Keep this admission object fenced until the peer runtime is rebuilt.
+    publication_failed: AtomicBool,
     /// Distinct from the synchronous authority lock: this async lock spans
     /// durable exposure I/O without blocking admission or authority readers.
     reconcile_lock: Arc<Mutex<()>>,
@@ -2145,6 +2150,19 @@ pub(crate) mod async_progress_probe {
 
 mod admission;
 use admission::*;
+
+async fn run_supervised_blocking<T, F>(
+    shared: &Shared,
+    label: &'static str,
+    work: F,
+) -> Result<T, crate::blocking::BlockingTaskFailed>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let shutdown = shared.shutdown.clone();
+    crate::blocking::run_blocking_guarded(label, work, move || shutdown.cancel()).await
+}
 
 mod audit_retention;
 pub use audit_retention::spawn_audit_retention_task;

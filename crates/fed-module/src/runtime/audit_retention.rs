@@ -92,7 +92,7 @@ pub(super) async fn run_audit_retention_wake_with_clock(
         }
         let batch_store = Arc::clone(store);
         let incoming_target = continuation_target;
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = run_blocking("audit retention prune", move || {
             batch_store.fed_audit_prune_batch(
                 cutoff_unix_ms,
                 max_rows,
@@ -182,7 +182,7 @@ async fn run_relay_attempt_retention_wake(
             return;
         }
         let batch_store = Arc::clone(store);
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = run_blocking("relay retention prune", move || {
             batch_store.rdv_relay_attempt_prune_batch(
                 cutoff_unix_ms,
                 max_rows,
@@ -277,7 +277,7 @@ pub(super) async fn run_audit_retention_task(
         continuation_target = outcome.continuation_target;
         let maintenance_store = Arc::clone(&store);
         let cutoff = audit_cutoff_unix_ms(unix_now_ms(), retention_ms);
-        let maintenance = tokio::task::spawn_blocking(move || {
+        let maintenance = run_blocking("pairing retention prune", move || {
             for _ in 0..max_batches_per_wake {
                 if maintenance_store
                     .prune_pairing_diagnostics_batch(cutoff, AUDIT_PRUNE_BATCH_ROWS)?

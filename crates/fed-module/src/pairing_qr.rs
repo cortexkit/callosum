@@ -140,7 +140,7 @@ impl PairingQr {
             return error("fed_bad_request", "class must be phone or sim");
         }
         let this = self.clone();
-        match tokio::task::spawn_blocking(move || {
+        match crate::blocking::run_blocking("QR window open", move || {
             qr_pair::open_window(
                 &this.profile,
                 &this.store,
@@ -160,7 +160,11 @@ impl PairingQr {
 
     async fn pending(&self, id: i64) -> Result<QrWindow, HandlerOutcome> {
         let store = self.store.clone();
-        match tokio::task::spawn_blocking(move || qr_cli_window(&store, id, now_ms())).await {
+        match crate::blocking::run_blocking("QR pending read", move || {
+            qr_cli_window(&store, id, now_ms())
+        })
+        .await
+        {
             Ok(Ok(Some(row))) if row.state == "pending" => Ok(row),
             Ok(Ok(_)) => Err(error(
                 "fed_pairing_not_pending",
@@ -207,7 +211,7 @@ impl PairingQr {
             poll.tick().await;
             let store = self.store.clone();
             let held = watch.take();
-            let snapshot = tokio::task::spawn_blocking(move || {
+            let snapshot = crate::blocking::run_blocking("QR window watch", move || {
                 let mut watch = match held {
                     Some(watch) => watch,
                     None => QrWindowWatch::open(&store, id)?,
@@ -302,7 +306,7 @@ impl PairingQr {
             // operator anything; a mismatch declines it as usual.
             let store = self.store.clone();
             let words = p.words.clone();
-            match tokio::task::spawn_blocking(move || {
+            match crate::blocking::run_blocking("QR confirmation words", move || {
                 qr_cli_check_words(&store, p.window_id, &words, now_ms())
             })
             .await
@@ -372,8 +376,8 @@ impl PairingQr {
 async fn commit_confirmation<T: Send + 'static>(
     guard: tokio::sync::OwnedMutexGuard<()>,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || {
+) -> Result<T, crate::blocking::BlockingTaskFailed> {
+    crate::blocking::run_blocking("QR confirmation commit", move || {
         let _guard = guard;
         work()
     })

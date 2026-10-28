@@ -608,7 +608,7 @@ async fn connect_relay_carrier_with_ready_timeout(
 struct RelayStageStamps {
     target: Option<(Arc<FedStore>, i64)>,
     pipe_id: String,
-    writes: Vec<tokio::task::JoinHandle<()>>,
+    writes: Vec<crate::blocking::BlockingTask<()>>,
 }
 
 impl RelayStageStamps {
@@ -639,7 +639,8 @@ impl RelayStageStamps {
                 );
             }
         };
-        self.writes.push(tokio::task::spawn_blocking(write));
+        self.writes
+            .push(crate::blocking::start_blocking("relay stage stamp", write));
     }
 
     async fn settle(self) {

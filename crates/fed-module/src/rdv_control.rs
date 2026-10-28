@@ -2032,7 +2032,7 @@ where
     // Await each operation before the continuing handler processes its next
     // message. Cancellation can detach a started worker, so any store write and
     // publication that must be atomic belong together inside the closure.
-    tokio::task::spawn_blocking(operation)
+    crate::blocking::run_blocking("rendezvous control store", operation)
         .await
         .map_err(|error| ControlError::Protocol(format!("blocking control work failed: {error}")))
 }
@@ -2462,8 +2462,14 @@ where
             }
             if removed {
                 let store = Arc::clone(&shared.store);
-                blocking_control_unit(move || store.rdv_withdraw_registry_peer(peer))
-                    .await?
+                runtime
+                    .run_peer_publication(peer, "registry withdrawal", move || {
+                        store.rdv_withdraw_registry_peer(peer)
+                    })
+                    .await
+                    .map_err(|error| {
+                        ControlError::Protocol(format!("registry withdrawal task failed: {error}"))
+                    })?
                     .map_err(|_| ControlError::RegistryDeltaNotDurable)?;
             }
             apply_registry_row(

@@ -678,7 +678,7 @@ impl Renewal {
         let mut state = self.state.lock().await;
         let path = self.path.clone();
         let keypair = Arc::clone(&self.keypair);
-        let credential = tokio::task::spawn_blocking(move || {
+        let credential = crate::blocking::run_blocking("rendezvous renewal read", move || {
             if crate::rdv_pending::waiting_for_approval(&path, &keypair)? {
                 return Ok(None);
             }
@@ -731,7 +731,7 @@ impl Renewal {
             Ok((new_token, expiry)) => {
                 let path = self.path.clone();
                 let replacement = new_token.clone();
-                let write = tokio::task::spawn_blocking(move || {
+                let write = crate::blocking::run_blocking("rendezvous renewal write", move || {
                     commit_renewal(&path, &snapshot, replacement)
                 })
                 .await;

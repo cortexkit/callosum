@@ -490,7 +490,7 @@ async fn store_unit<T: Send + 'static>(
 ) -> Option<T> {
     let store = Arc::clone(store);
     let held = Arc::clone(&permit.guard);
-    match tokio::task::spawn_blocking(move || {
+    match crate::blocking::run_blocking("recovery store work", move || {
         let _held = held;
         work(&store)
     })
