@@ -152,6 +152,9 @@ pub struct LocalModule {
     /// from the module's `operation_payload` declaration. Only an entry that
     /// [`LocalModule::payload_max_bytes`] accepts is ever used.
     pub operation_payload: BTreeMap<String, u64>,
+    /// Management operation names advertised with a caller-confirmation hint.
+    /// Only declared, exposed operations receive the wire mark.
+    pub confirm_operations: Vec<String>,
 }
 
 /// The largest `max_bytes` a module may declare for one operation (8 MiB),
@@ -291,6 +294,9 @@ pub fn build_snapshot_with_exposure(
                         if module.is_watch_operation(&op.name) {
                             operation["delivery"] = json!("watch");
                         }
+                        if module.confirm_operations.contains(&op.name) {
+                            operation["confirm"] = json!(true);
+                        }
                         if peer_framed_calls_v1 {
                             if let Some(max_bytes) = module.payload_max_bytes(&op.name) {
                                 operation["payload"] = json!({ "max_bytes": max_bytes });
@@ -350,7 +356,9 @@ pub fn build_snapshot_with_exposure(
 /// - unknown FIELDS anywhere → ignored (additive evolution),
 /// - unknown `execution_mode` / non-string name / bad identifier → drop TOOL,
 /// - unknown `kind` / non-string name / bad operation name / any `delivery`
-///   field → drop OPERATION (origin-side subscriptions are not supported),
+///   field → drop OPERATION (this receiver does not subscribe to peer watches),
+/// - `confirm` present with a value other than true → drop OPERATION (true is
+///   accepted but not retained),
 /// - unknown `concurrency` / bad module_id / invalid conditional tool shape /
 ///   non-object shape → drop MODULE,
 /// - duplicate module_ids (all copies) / duplicate tool or operation names /
@@ -482,6 +490,12 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                             continue 'module;
                         }
                         if operation_obj.contains_key("delivery") {
+                            continue;
+                        }
+                        if operation_obj
+                            .get("confirm")
+                            .is_some_and(|confirm| confirm != &Value::Bool(true))
+                        {
                             continue;
                         }
                         let Some(kind) = operation_obj
@@ -633,6 +647,7 @@ mod tests {
                 module_id: "stub".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
+                confirm_operations: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "1.0.0".into(),
                 concurrency: Some(WireConcurrency::StatelessParallel),
@@ -668,6 +683,7 @@ mod tests {
                 module_id: "aft".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
+                confirm_operations: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "0.39.2".into(),
                 concurrency: Some(WireConcurrency::ModuleManaged),
@@ -683,6 +699,7 @@ mod tests {
                 module_id: "quota".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
+                confirm_operations: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "2.0.0".into(),
                 concurrency: None,
@@ -1113,6 +1130,108 @@ mod tests {
             true,
         );
         assert_eq!(without_mgmt, json!({"modules": []}));
+    }
+
+    #[test]
+    fn confirm_marks_declared_operations_without_a_feature_gate() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            r#"{ "module": "stub", "operation": "usage.reset" }"#,
+        ]);
+        let mut local = local_catalog();
+        local[0].confirm_operations = vec!["usage.reset".into()];
+
+        for subscribe in [false, true] {
+            for framed_calls in [false, true] {
+                for computer in [false, true] {
+                    let snapshot = build_snapshot_with_exposure(
+                        &local,
+                        &peer,
+                        true,
+                        &peer.expose,
+                        None,
+                        true,
+                        subscribe,
+                        framed_calls,
+                        computer,
+                    );
+                    assert_eq!(
+                        snapshot["modules"][0]["management"]["operations"],
+                        json!([
+                            {"name": "usage.get", "kind": "query"},
+                            {"name": "usage.reset", "kind": "mutate", "confirm": true}
+                        ])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_never_exposes_operations_or_changes_unmarked_snapshot_bytes() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            r#"{ "module": "stub", "tool": "stub_echo" }"#,
+        ]);
+        let mut local = local_catalog();
+        let baseline =
+            serde_json::to_vec(&build_snapshot(&local, &peer, true, true, false)).unwrap();
+        local[0].confirm_operations = vec![
+            "usage.reset".into(),
+            "undeclared".into(),
+            "stub_echo".into(),
+        ];
+        local[2].confirm_operations = vec!["usage.get".into()];
+        assert_eq!(
+            serde_json::to_vec(&build_snapshot(&local, &peer, true, true, false)).unwrap(),
+            baseline,
+            "hidden operations, undeclared names, tools, and hidden modules have no wire effect"
+        );
+
+        local[0].confirm_operations.push("usage.get".into());
+        let snapshot = build_snapshot(&local, &peer, true, true, false);
+        assert_eq!(snapshot["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            snapshot["modules"][0]["management"]["operations"],
+            json!([{"name": "usage.get", "kind": "query", "confirm": true}])
+        );
+    }
+
+    #[test]
+    fn translate_accepts_true_confirm_and_drops_every_other_present_value() {
+        let body = json!({"modules": [{
+            "module_id": "quota", "management": {"operations": [
+                {"name": "usage.get", "kind": "query"},
+                {"name": "usage.reset", "kind": "mutate", "confirm": true},
+                {"name": "usage.false", "kind": "query", "confirm": false},
+                {"name": "usage.string", "kind": "query", "confirm": "true"},
+                {"name": "usage.number", "kind": "query", "confirm": 1},
+                {"name": "usage.null", "kind": "query", "confirm": null},
+                {"name": "usage.array", "kind": "query", "confirm": []},
+                {"name": "usage.object", "kind": "query", "confirm": {}},
+                {"name": "usage.watch", "kind": "query", "confirm": true, "delivery": "watch"}
+            ]}
+        }, {
+            "module_id": "invalid_only", "management": {"operations": [
+                {"name": "reset", "kind": "mutate", "confirm": false}
+            ]}
+        }]});
+        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(
+            modules[0].management.as_ref().unwrap().operations,
+            vec![
+                ManagementOp {
+                    name: "usage.get".into(),
+                    kind: WireOpKind::Query
+                },
+                ManagementOp {
+                    name: "usage.reset".into(),
+                    kind: WireOpKind::Mutate
+                },
+            ],
+            "accepted marks are not retained in the re-exported management surface"
+        );
     }
 
     #[test]

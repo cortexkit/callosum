@@ -624,6 +624,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         management_concurrency,
         operation_payload,
         operation_delivery,
+        confirm_operations: entry.confirm_operations.unwrap_or_default(),
     })
 }
 
@@ -3255,6 +3256,42 @@ mod tests {
         assert_eq!(module.tools.len(), 1);
         assert_eq!(module.tools[0].name, "read");
         assert!(module.management.is_some());
+    }
+
+    #[test]
+    fn catalog_entry_carries_confirm_operations_from_catalog_list() {
+        let mut entry = serde_json::to_value(CatalogEntry::new(
+            "quota",
+            vec![management_role(Concurrency::ModuleManaged)],
+            vec![],
+        ))
+        .unwrap();
+        entry["confirm_operations"] = json!(["usage.reset", "undeclared"]);
+        let body = serde_json::to_vec(
+            &json!({"op": "catalog.list", "generation": 1, "modules": [entry], "subc_ops": []}),
+        )
+        .unwrap();
+        let ClientControlResponse::CatalogList { mut modules, .. } =
+            decode_catalog_response(&body).unwrap()
+        else {
+            panic!("catalog.list response expected");
+        };
+        let module = local_module_from_catalog_entry(modules.remove(0)).unwrap();
+        assert_eq!(module.confirm_operations, ["usage.reset", "undeclared"]);
+
+        let mut older_entry = serde_json::to_value(CatalogEntry::new(
+            "quota",
+            vec![management_role(Concurrency::ModuleManaged)],
+            vec![],
+        ))
+        .unwrap();
+        older_entry
+            .as_object_mut()
+            .unwrap()
+            .remove("confirm_operations");
+        let plain =
+            local_module_from_catalog_entry(serde_json::from_value(older_entry).unwrap()).unwrap();
+        assert!(plain.confirm_operations.is_empty());
     }
 
     #[test]

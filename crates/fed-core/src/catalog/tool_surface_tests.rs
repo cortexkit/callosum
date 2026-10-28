@@ -46,6 +46,7 @@ fn module_without_concurrency(management: bool) -> LocalModule {
         }),
         management_concurrency: WireConcurrency::Serial,
         operation_payload: Default::default(),
+        confirm_operations: Default::default(),
         operation_delivery: Default::default(),
     }
 }

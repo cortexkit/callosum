@@ -366,6 +366,7 @@ pub(crate) mod fixture {
                     }),
                     management_concurrency: WireConcurrency::Serial,
                     operation_payload: Default::default(),
+                    confirm_operations: Default::default(),
                     operation_delivery: [
                         ("watch".into(), "watch".into()),
                         ("mutate".into(), "watch".into()),
