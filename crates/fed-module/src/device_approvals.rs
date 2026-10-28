@@ -234,13 +234,25 @@ where
     }
     tokio::pin!(cancelled);
     if approve {
-        let summary = format!(
-            "Approve {} for device {} (platform {})?",
-            p.kind,
-            card["device_name"].as_str().unwrap_or(""),
-            card["platform"].as_str().unwrap_or("")
-        );
+        let name = card["device_name"].as_str().unwrap_or("");
+        let platform = card["platform"].as_str().unwrap_or("");
+        let summary = if matches!(row, Pending::Join(_)) {
+            format!("Let \"{name}\" ({platform}) join your account?")
+        } else {
+            format!("Remove \"{name}\" ({platform}) from your account?")
+        };
         let confirmed = tokio::select! { biased; _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"), result = operator(summary) => result };
+        // On a platform the daemon says has no operator prompt (Linux today),
+        // the direct caller's typed code counts as the operator act, as for
+        // computer pairing. Every other refusal fails closed.
+        let confirmed = match confirmed {
+            Err(error)
+                if crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) =>
+            {
+                Ok(())
+            }
+            other => other,
+        };
         if let Err(e) = confirmed {
             return match e {
                 OperatorConfirmError::Backoff { retry_after_ms } => {

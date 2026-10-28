@@ -1176,8 +1176,13 @@ and compares the typed code before any signature or network write. Code input
 may include CLI-style hyphens and surrounding whitespace. A mismatch is
 `fed_bad_request`; nothing is sent. Both approval and cancellation require the
 code. Approval then calls the daemon's `operator.confirm` with kind `enrollment`
-on the original route: a platform-neutral prompt names the sanitized device and
-platform. Refusal, error, backoff or cancellation before submission sends nothing.
+on the original route, with the summary `Let "<name>" (<platform>) join your
+account?` for a join and `Remove "<name>" (<platform>) from your account?` for a
+removal; name and platform pass through `display_safe`. On a platform where the
+daemon reports that it has no operator prompt (`operator_presence_unavailable`
+with reason `unsupported_platform`), the direct caller's typed code counts as
+the operator act, as for computer pairing. Any other refusal, error, backoff or
+cancellation before submission sends nothing.
 Cancellation never prompts. After consent, callosum renews possession if needed
 and submits the signed cloud action (`authorize` for removal approval). It
 reconstructs and checks challenge bytes locally and retries once with a fresh

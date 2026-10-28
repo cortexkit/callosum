@@ -87,6 +87,34 @@ fn outcome(outcome: HandlerOutcome) -> Value {
         _ => panic!("not a request reply"),
     }
 }
+/// A daemon with no prompt on this platform lets the typed code stand; a
+/// daemon that is merely unavailable sends nothing.
+#[tokio::test]
+async fn approval_counts_only_platform_absence_as_the_operator_act() {
+    for (error, sent) in [
+        (OperatorConfirmError::PresenceUnavailable, false),
+        (OperatorConfirmError::PresenceUnsupportedPlatform, true),
+    ] {
+        let backend = Fixture::default();
+        let reply = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &request(&rows()[0], true),
+            |summary| {
+                assert_eq!(
+                    summary,
+                    "Let \"Office computer\" (macos) join your account?"
+                );
+                async move { Err(error) }
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(matches!(reply, HandlerOutcome::Response(_)), sent);
+        assert_eq!(backend.writes.lock().unwrap().len(), usize::from(sent));
+    }
+}
+
 async fn vectors() -> Value {
     let direct = Principal::Direct;
     let module = Principal::Reserved {
@@ -149,7 +177,11 @@ async fn vectors() -> Value {
                 &value,
                 |summary| {
                     prompts.fetch_add(1, Ordering::SeqCst);
-                    assert!(summary.contains("platform"));
+                    assert!(
+                        summary.ends_with("join your account?")
+                            || summary.ends_with("from your account?"),
+                        "{summary}"
+                    );
                     assert!(!summary.contains('\u{200b}'));
                     async move {
                         if refusal {
