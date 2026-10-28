@@ -252,7 +252,9 @@ where
         // the direct caller's own "on" counts as the operator act, as for
         // computer pairing. Every other refusal fails closed.
         let answer = match confirm(summary).await {
-            Err(error) if crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) => {
+            Err(error)
+                if crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) =>
+            {
                 tracing::info!(target: "runtime", "sharing switch confirmed by the direct caller: this platform has no operator prompt");
                 Ok(())
             }
