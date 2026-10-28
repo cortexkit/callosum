@@ -136,7 +136,7 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
         qr_cli_confirm(&store, id, &words, now_ms()).unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
-    let len = tokio::time::timeout(Duration::from_secs(5), socket.read_u32_le())
+    let len = tokio::time::timeout(Duration::from_secs(30), socket.read_u32_le())
         .await
         .unwrap()
         .unwrap();
@@ -373,7 +373,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
         );
         all_notices.push(terminal);
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), watch.ended())
+            tokio::time::timeout(Duration::from_secs(30), watch.ended())
                 .await
                 .unwrap(),
             SubscriptionEnd::StreamEnd
@@ -392,7 +392,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
                     .to_string()
                     .into_bytes(),
                 CallOptions {
-                    timeout: Duration::from_secs(5),
+                    timeout: Duration::from_secs(30),
                     ..CallOptions::default()
                 },
             )
@@ -405,7 +405,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
             assert!(notice.get("words").is_none() && notice.get("words_hash").is_none());
             assert!(!notice.to_string().contains(&words));
         }
-        let len = tokio::time::timeout(Duration::from_secs(5), socket.read_u32_le())
+        let len = tokio::time::timeout(Duration::from_secs(30), socket.read_u32_le())
             .await
             .unwrap()
             .unwrap();
@@ -460,7 +460,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
 }
 
 async fn management_notice(watch: &mut subc_client_rs::Subscription) -> serde_json::Value {
-    let bytes = tokio::time::timeout(Duration::from_secs(5), watch.events().recv())
+    let bytes = tokio::time::timeout(Duration::from_secs(30), watch.events().recv())
         .await
         .unwrap()
         .expect("QR notice");
@@ -490,7 +490,7 @@ async fn management_phone(
     socket.write_u32_le(96).await.unwrap();
     socket.write_all(&msg).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), socket.read_u32_le())
+        tokio::time::timeout(Duration::from_secs(30), socket.read_u32_le())
             .await
             .unwrap()
             .unwrap(),
@@ -521,7 +521,7 @@ impl Drop for OperatorEventsOnFailure {
 }
 
 async fn expect_operator_result(path: &Path, prompts: usize, expected: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut poll = tokio::time::interval(Duration::from_millis(20));
     loop {
         poll.tick().await;

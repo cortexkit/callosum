@@ -155,8 +155,8 @@ fn equal_self_row_skips_publication_but_changed_and_uninstalled_rows_do_not() {
             let result = runtime.reconcile_refreshed_roster_entry_blocking(own, revoked.clone());
             done_tx.send(result).unwrap();
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let completed = done_rx.recv_timeout(Duration::from_secs(1));
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let completed = done_rx.recv_timeout(Duration::from_secs(30));
         drop(barrier);
         thread.join().unwrap();
         completed

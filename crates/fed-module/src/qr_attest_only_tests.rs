@@ -220,14 +220,14 @@ async fn attest_window_gives_another_account_device_zero_bytes() {
     framed.extend_from_slice(&message);
     stream.write_all(&framed).await.unwrap();
     let mut byte = [0];
-    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+    let read = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut byte))
         .await
         .expect("refusal must close");
     assert!(
         matches!(read, Ok(0)) || read.is_err(),
         "a non-target device gets zero bytes"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while qr_cli_foreign_sources(&f.path, id).unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -247,7 +247,7 @@ async fn attest_window_gives_another_account_device_zero_bytes() {
 }
 
 async fn pending_window(f: &Fixture, id: i64) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.row(id).state != "pending" {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

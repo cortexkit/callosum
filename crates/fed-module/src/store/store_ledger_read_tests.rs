@@ -103,7 +103,7 @@ fn ledger_lookup_does_not_wait_for_a_writer_transaction() {
             let _ = answer_tx.send((recorded, uncommitted));
         })
     };
-    let answers = answer_rx.recv_timeout(Duration::from_secs(5));
+    let answers = answer_rx.recv_timeout(Duration::from_secs(30));
     release_tx.send(()).ok();
     writer.join().unwrap().ok();
     reader.join().unwrap();

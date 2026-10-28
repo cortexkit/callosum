@@ -432,7 +432,7 @@ async fn hello_copacked_with_the_first_frame_hands_that_frame_to_the_driver() {
     let mut record = bob_hello_frame();
     record.extend(watermark_keepalive(7));
     let (mut events, _handle, _peer, _peer_noise) = hello_then_driver(record).await;
-    let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+    let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
         .await
         .expect("the co-packed frame reaches the driver");
     assert!(

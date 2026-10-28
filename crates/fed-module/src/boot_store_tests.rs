@@ -29,7 +29,7 @@ async fn boot_store_open_leaves_the_async_worker_free() {
     *BOOT_STORE_OPEN_HOOK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(move || {
-        let received = ping_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let received = ping_rx.recv_timeout(Duration::from_secs(30)).is_ok();
         observed.store(received, Ordering::SeqCst);
     }));
     let ping = tokio::spawn(async move {

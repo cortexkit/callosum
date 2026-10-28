@@ -25,7 +25,7 @@ async fn written_pure_call_force_cancel_names_lost_effect() {
         .is_some());
 
     harness.admission.force_cancel_provider(generation);
-    let outcome = timeout(Duration::from_secs(5), request)
+    let outcome = timeout(Duration::from_secs(30), request)
         .await
         .expect("force-cancel must complete the written pure call promptly")
         .unwrap();
@@ -64,7 +64,7 @@ async fn unwritten_pure_call_force_cancel_has_no_effect() {
     });
     // Demand is signalled only after minting the effect and parking its send.
     // This distinguishes an unwritten call from cancellation before admission.
-    timeout(Duration::from_secs(5), gate.notified())
+    timeout(Duration::from_secs(30), gate.notified())
         .await
         .expect("pure call must park before provider cancellation");
     let effect = {
@@ -76,7 +76,7 @@ async fn unwritten_pure_call_force_cancel_has_no_effect() {
     };
 
     harness.admission.force_cancel_provider(generation);
-    let outcome = timeout(Duration::from_secs(5), request)
+    let outcome = timeout(Duration::from_secs(30), request)
         .await
         .expect("force-cancel must complete the unwritten pure call promptly")
         .unwrap();

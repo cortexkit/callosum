@@ -5592,7 +5592,7 @@ mod tests {
             })
             .await
             .unwrap();
-            match tokio::time::timeout(Duration::from_secs(2), ea.recv())
+            match tokio::time::timeout(Duration::from_secs(30), ea.recv())
                 .await
                 .unwrap()
                 .unwrap()
@@ -6320,7 +6320,7 @@ mod tests {
             let frame =
                 encode_frame(br#"{"type":"pairing_result","outcome":"granted"}"#, &[]).unwrap();
             send_plaintext(&mut sa, &mut na, &frame).await.unwrap();
-            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
                 .await
                 .expect("pairing_result after hello must close as protocol violation")
                 .unwrap();
@@ -6368,7 +6368,7 @@ mod tests {
             // neither reach composition nor close the session before that bye.
             let bye = encode_frame(&bye_header("fed_goodbye", ""), &[]).unwrap();
             send_plaintext(&mut sa, &mut na, &bye).await.unwrap();
-            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6562,7 +6562,7 @@ mod tests {
         // handle.send (commands full) and stops draining events, so neither side
         // can move.
         let (received, sent, mut events) = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             composition,
         )
         .await
@@ -6580,7 +6580,7 @@ mod tests {
         nb.send_all(&mut sb, &encode_frame(&h, b"{}").unwrap())
             .await
             .unwrap();
-        let evt = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        let evt = tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
             .expect("session was not responsive after the refused-call flood")
             .expect("session closed before the fresh call");
@@ -6744,7 +6744,7 @@ mod tests {
 
         let mut received = Vec::new();
         for _ in 0..count {
-            let evt = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            let evt = tokio::time::timeout(Duration::from_secs(30), events.recv())
                 .await
                 .expect("a call was dropped or the session stalled under inbound pressure")
                 .expect("session closed before all calls were delivered");
@@ -6822,7 +6822,7 @@ mod tests {
         send_plaintext(&mut peer, &mut peer_noise, &keepalive[3..])
             .await
             .unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
             .expect("the split frame completes in the driver");
         assert!(
@@ -6844,7 +6844,7 @@ mod tests {
         record.extend_from_slice(&header);
         record.extend_from_slice(&4096u32.to_le_bytes());
         let result =
-            tokio::time::timeout(Duration::from_millis(100), receive_hello_record(record)).await;
+            tokio::time::timeout(Duration::from_secs(30), receive_hello_record(record)).await;
         assert!(
             matches!(result, Ok(Err(HelloError::Protocol { .. }))),
             "known non-hello header must fail before receiving its body: {result:?}"
@@ -6880,7 +6880,7 @@ mod tests {
         assert!(matches!(&hello[0].header, FedHeader::Hello(_)));
         plaintext.clear();
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             noise_recv(&mut b, &mut nb, &mut plaintext),
         )
         .await

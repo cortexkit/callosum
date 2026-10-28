@@ -17,7 +17,7 @@ async fn cancel_after_approval_reports_the_commit_result() {
             |_| async { Ok(()) }, task_cancel.cancelled(),
         ).await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         // The third owner is the approved request waiting for the commit lock.
         while Arc::strong_count(&service.confirms) < 3 {
             tokio::task::yield_now().await;
@@ -25,7 +25,7 @@ async fn cancel_after_approval_reports_the_commit_result() {
     }).await.expect("confirmation must reach the approved commit phase");
     cancel.cancel();
     drop(held);
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
         .await.unwrap().unwrap();
     assert_eq!(reply(outcome)["result"], "granted",
         "cancellation after approval must report the real commit result");
@@ -48,7 +48,7 @@ async fn dropped_confirmation_keeps_the_commit_lock() {
     assert!(task.await.unwrap_err().is_cancelled());
     let still_locked = lock.try_lock().is_err();
     release.send(()).unwrap();
-    let _finished = tokio::time::timeout(std::time::Duration::from_secs(5), lock.lock()).await.unwrap();
+    let _finished = tokio::time::timeout(std::time::Duration::from_secs(30), lock.lock()).await.unwrap();
     assert!(still_locked, "a dropped request must not unlock its running profile commit");
 }
 

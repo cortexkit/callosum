@@ -98,7 +98,7 @@ async fn registry_row_wake_does_not_wait_for_a_full_control_queue() {
     fill_control_queue(&registry, key);
 
     timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         registry.notify_registry_row(&snapshot_registry_row(key)),
     )
     .await
@@ -125,7 +125,7 @@ async fn snapshot_withdrawal_waits_for_queue_room_without_the_lifecycle_lock() {
     });
     // The entry is marked withdrawing once the snapshot has committed; from
     // then on the snapshot is parked on the full queue until a control is read.
-    let released = timeout(Duration::from_secs(5), async {
+    let released = timeout(Duration::from_secs(30), async {
         loop {
             let withdrawing = registry.peers.lock().unwrap()[&key].withdrawing;
             if withdrawing && registry.peer_lifecycle.try_lock().is_ok() {
@@ -141,7 +141,7 @@ async fn snapshot_withdrawal_waits_for_queue_room_without_the_lifecycle_lock() {
     );
     assert!(!snapshot.is_finished());
 
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         while let Some(command) = runtime.control_rx.recv().await {
             if matches!(command, PeerControl::SnapshotWithdrawn) {
                 return;

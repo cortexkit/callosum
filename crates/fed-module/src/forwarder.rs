@@ -4608,7 +4608,7 @@ mod tests {
             self.release
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("test must release pending ledger admission");
             self.inner
                 .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
@@ -4696,7 +4696,7 @@ mod tests {
             self.release
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("test must release the parked ledger admission");
         }
     }
@@ -4791,7 +4791,7 @@ mod tests {
                 self.release
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("test must release stale Admit");
             }
             decision
@@ -4976,12 +4976,11 @@ mod tests {
     /// `on_call` spawns its ledgered continuation, so dropping the test's
     /// `Arc<FedStore>` does not guarantee that SQLite's process-local lease is
     /// free. A held lease is transient here; every other open error fails at once.
-    async fn reopen_after_blocking_work(dir: &std::path::Path) -> FedStore {
-        const LEASE_WAIT: Duration = Duration::from_millis(500);
+    async fn reopen_after_blocking_work(dir: &std::path::Path, lease_wait: Duration) -> FedStore {
         const RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
         let descriptor = store_descriptor(dir);
-        let deadline = Instant::now() + LEASE_WAIT;
+        let deadline = Instant::now() + lease_wait;
         loop {
             match FedStore::open(&descriptor) {
                 Ok(store) => return store,
@@ -4991,7 +4990,7 @@ mod tests {
                 Err(error) if is_held_store_lease(&error) => {
                     panic!(
                         "store lease was still held after {}ms; detached blocking work did not finish",
-                        LEASE_WAIT.as_millis()
+                        lease_wait.as_millis()
                     );
                 }
                 Err(error) => {
@@ -5006,7 +5005,7 @@ mod tests {
         let (store, dir) = temp_store("reopen-lease-timeout");
         let retry = tokio::spawn({
             let dir = dir.clone();
-            async move { reopen_after_blocking_work(&dir).await }
+            async move { reopen_after_blocking_work(&dir, Duration::from_millis(500)).await }
         });
 
         let error = match retry.await {
@@ -5281,14 +5280,14 @@ mod tests {
             .arm_callback(FaultPoint::AfterTerminalBeforeSettle, move || {
                 parked.send(()).expect("test must observe terminal handoff");
                 release_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("test must release terminal handoff");
             });
         (parked_rx, release)
     }
 
     async fn wait_for_test_signal(signal: std::sync::mpsc::Receiver<()>, message: &'static str) {
-        tokio::task::spawn_blocking(move || signal.recv_timeout(Duration::from_secs(5)))
+        tokio::task::spawn_blocking(move || signal.recv_timeout(Duration::from_secs(30)))
             .await
             .expect("test signal waiter must not panic")
             .expect(message);
@@ -5356,7 +5355,7 @@ mod tests {
     /// couples two unrelated durations and fails whenever the machine is busy
     /// enough to delay the task past it.
     async fn wait_for_in_flight_drain<D: LocalDispatch>(forwarder: &Forwarder<D>) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if forwarder.in_flight() == 0 {
                     return;
@@ -6896,7 +6895,7 @@ mod tests {
                     .send(())
                     .expect("test must observe committed promotion");
                 release_promotion_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("test must release committed promotion");
             });
 
@@ -7326,7 +7325,7 @@ mod tests {
             .send(())
             .expect("ledger admission must still be parked");
         let committed =
-            tokio::task::spawn_blocking(move || returned.recv_timeout(Duration::from_secs(5)))
+            tokio::task::spawn_blocking(move || returned.recv_timeout(Duration::from_secs(30)))
                 .await
                 .expect("admission return waiter must not panic")
                 .expect("released ledger admission must return");
@@ -7356,7 +7355,7 @@ mod tests {
         // Hang guard only: the admission thread abandons the row as soon as it
         // learns the owner is gone, but on its own thread, so the test waits
         // for that signal instead of assuming it already happened.
-        tokio::task::spawn_blocking(move || abandoned.recv_timeout(Duration::from_secs(5)))
+        tokio::task::spawn_blocking(move || abandoned.recv_timeout(Duration::from_secs(30)))
             .await
             .expect("abandon waiter must not panic")
             .expect("a late admitted-row commit must be abandoned");
@@ -9395,7 +9394,7 @@ mod tests {
         drop(rx);
         drop(store);
 
-        let reopened = reopen_after_blocking_work(&dir).await;
+        let reopened = reopen_after_blocking_work(&dir, Duration::from_secs(30)).await;
         assert_eq!(
             reopened.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {

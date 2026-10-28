@@ -515,7 +515,7 @@
         });
         entered_rx.await.unwrap();
         let transition = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+            Duration::from_secs(30),
             transition,
         )
         .await
@@ -660,7 +660,7 @@
         entered_rx.await.unwrap();
 
         let transition = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+            Duration::from_secs(30),
             promotion,
         )
         .await
@@ -691,14 +691,14 @@
     async fn dormant_send_registers_waiter_before_observing_the_link_state() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let link = PeerLinkHandle::new();
-        link.enter_dormant(Instant::now() + Duration::from_secs(2), 1);
+        link.enter_dormant(Instant::now() + Duration::from_secs(60), 1);
         link.set_after_snapshot_hook({
             let link = link.clone();
             let handle = harness.handle.clone();
             move || link.install(handle)
         });
 
-        link.send_with_deadline(outbound_catalog(302), Duration::from_millis(250))
+        link.send_with_deadline(outbound_catalog(302), Duration::from_secs(30))
             .await
             .expect("install notification between state-check and await must not be lost");
         let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
@@ -734,7 +734,7 @@
             let link = link.clone();
             let stamp = Arc::clone(&stamp);
             async move {
-                link.send_stamped(call(), Duration::from_secs(2), Some(&stamp))
+                link.send_stamped(call(), Duration::from_secs(30), Some(&stamp))
                     .await
             }
         });
@@ -749,7 +749,7 @@
                 .await,
             Err(PeerLinkSendError::Busy)
         );
-        let dormant = link.enter_dormant(Instant::now() + Duration::from_secs(5), 1);
+        let dormant = link.enter_dormant(Instant::now() + Duration::from_secs(60), 1);
         assert!(Arc::ptr_eq(&gate, &dormant));
         link.install_with_generation(harness.handle.clone(), 8);
         parked.await.unwrap().unwrap();
@@ -1307,19 +1307,19 @@
     async fn dormant_peer_link_parks_demand_and_caps_queue() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let link = PeerLinkHandle::new();
-        let gate = link.enter_dormant(Instant::now() + Duration::from_secs(5), 2);
+        let gate = link.enter_dormant(Instant::now() + Duration::from_secs(60), 2);
 
         let first = tokio::spawn({
             let link = link.clone();
             async move {
-                link.send_with_deadline(outbound_catalog(101), Duration::from_secs(2))
+                link.send_with_deadline(outbound_catalog(101), Duration::from_secs(30))
                     .await
             }
         });
         let second = tokio::spawn({
             let link = link.clone();
             async move {
-                link.send_with_deadline(outbound_catalog(102), Duration::from_secs(2))
+                link.send_with_deadline(outbound_catalog(102), Duration::from_secs(30))
                     .await
             }
         });

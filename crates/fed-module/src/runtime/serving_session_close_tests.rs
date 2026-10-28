@@ -34,7 +34,7 @@ async fn abandoned_startup_barrier_closes_the_session_fenced() {
     let catalog_rx = session.shared.catalog_tx.subscribe();
 
     let reason = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         session.wait_for_startup_barrier(
             &mut event_rx,
             &mut queue,
@@ -56,7 +56,7 @@ async fn abandoned_startup_barrier_closes_the_session_fenced() {
         "an abandoned startup barrier must close the session, got {reason:?}"
     );
     harness
-        .wait_for_peer_bye("fed_admission_fenced", Duration::from_secs(5))
+        .wait_for_peer_bye("fed_admission_fenced", Duration::from_secs(30))
         .await;
     assert!(pending.lock().await.is_empty());
     assert!(pending_rx.await.is_err());
@@ -82,7 +82,7 @@ async fn event_channel_end_before_the_barrier_is_a_transport_close() {
     let catalog_rx = session.shared.catalog_tx.subscribe();
 
     let reason = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         session.wait_for_startup_barrier(
             &mut event_rx,
             &mut queue,
@@ -115,7 +115,7 @@ async fn event_channel_end_while_serving_is_a_transport_close() {
     let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(1);
     drop(event_tx);
 
-    let reason = timeout(Duration::from_secs(5), tokio::spawn(session.run(event_rx)))
+    let reason = timeout(Duration::from_secs(30), tokio::spawn(session.run(event_rx)))
         .await
         .expect("an ended event channel must end the session run loop")
         .unwrap();

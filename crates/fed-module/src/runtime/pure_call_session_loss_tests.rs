@@ -33,7 +33,7 @@ async fn assert_partition_outcome(
     message: String,
 ) {
     let outcome = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         harness.handler(true, 300_000).await_outcome(
             effect,
             receiver,

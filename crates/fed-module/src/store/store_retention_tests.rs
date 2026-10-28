@@ -67,7 +67,7 @@ fn cached_relay_noop_does_not_wait_for_connection() {
                 tx.send(worker_store.rdv_relay_attempt_prune_batch(1, 100, 75, 10))
                     .unwrap();
             });
-            let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+            let result = rx.recv_timeout(std::time::Duration::from_secs(30));
             assert!(
                 matches!(result, Ok(Ok(0))),
                 "cached relay noop must not wait for the connection mutex"

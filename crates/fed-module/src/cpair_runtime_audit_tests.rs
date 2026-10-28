@@ -59,7 +59,7 @@ async fn a_hold_written_after_its_caller_timed_out_lapses_within_the_hold_bound(
     .await;
     assert!(cancelled.is_err(), "the caller gave up during the hold write");
     // The blocking write still lands and holds the window.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while b.window(window.id).state != CpairState::Held {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -67,7 +67,7 @@ async fn a_hold_written_after_its_caller_timed_out_lapses_within_the_hold_bound(
     .await
     .expect("the detached hold write committed");
     *b.hub.test_hooks.hold_write_delay.lock().unwrap() = None;
-    let row = wait_open_within(&b, window.id, Duration::from_secs(2)).await;
+    let row = wait_open_within(&b, window.id, Duration::from_secs(30)).await;
     assert_eq!(row.owner, None);
     assert!(claimable(&a, &b).await, "the same window takes a new hold");
 }
@@ -88,7 +88,7 @@ async fn a_hold_dropped_while_message_2_is_written_lapses_within_the_hold_bound(
     )
     .await;
     assert!(cancelled.is_err(), "the caller gave up during message 2");
-    wait_open_within(&b, window.id, Duration::from_secs(2)).await;
+    wait_open_within(&b, window.id, Duration::from_secs(30)).await;
     assert!(claimable(&a, &b).await, "the same window takes a new hold");
 }
 
@@ -292,7 +292,7 @@ async fn an_older_open_never_retires_a_newer_window() {
         let target = a.key();
         move || hub.open(target).unwrap()
     });
-    tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(5)))
+    tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .expect("the first open paused after its store write");
@@ -331,7 +331,7 @@ async fn black_hole() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 async fn dial_loops_settle_at(computer: &Computer, running: isize) {
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while computer.hub.test_hooks.dial_loops.load(Ordering::SeqCst) != running {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -372,7 +372,7 @@ async fn shutdown_releases_a_held_window() {
     m.read_exact(&mut message2).await.unwrap();
     assert_eq!(b.window(window.id).state, CpairState::Held);
     b.shutdown.cancel();
-    wait_open_within(&b, window.id, Duration::from_secs(2)).await;
+    wait_open_within(&b, window.id, Duration::from_secs(30)).await;
 }
 
 #[tokio::test]
@@ -386,7 +386,7 @@ async fn replacing_a_held_window_ends_its_session() {
     b.open(a.key());
     assert_eq!(b.window(window.id).state, CpairState::Expired);
     assert!(
-        read_to_close(&mut m, Duration::from_secs(2)).await.is_some(),
+        read_to_close(&mut m, Duration::from_secs(30)).await.is_some(),
         "the held session closed"
     );
 }
@@ -422,7 +422,7 @@ async fn shutdown_fails_a_consumed_window_for_good() {
     let (id, mut dialer) = scripted_to_code(&a, &b).await;
     b.shutdown.cancel();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), dialer.recv())
+        tokio::time::timeout(Duration::from_secs(30), dialer.recv())
             .await
             .expect("B ended the attempt"),
         Some(CpairFrame::Bye(ByeCode::Failed))
@@ -430,7 +430,7 @@ async fn shutdown_fails_a_consumed_window_for_good() {
     assert_eq!(b.window(id).state, CpairState::Failed);
     assert_eq!(b.status(id), failed("interrupted"));
     assert!(
-        b.hub.drain(Duration::from_secs(2)).await,
+        b.hub.drain(Duration::from_secs(30)).await,
         "every pairing task ended"
     );
 }

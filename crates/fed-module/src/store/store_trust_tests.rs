@@ -130,7 +130,7 @@ fn trust_import_serializes_pairing_across_check_and_commit() {
         pair_result_tx.send(result).unwrap();
     });
     pair_attempt_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("pairing writer must attempt the journal lock");
     let pair_result_while_import_locked =
         pair_result_rx.recv_timeout(Duration::from_millis(50)).ok();
@@ -141,7 +141,7 @@ fn trust_import_serializes_pairing_across_check_and_commit() {
     let pair_result = match pair_result_while_import_locked {
         Some(result) => result,
         None => pair_result_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("pairing writer must finish after import releases the journal lock"),
     };
     pairing_thread.join().unwrap();

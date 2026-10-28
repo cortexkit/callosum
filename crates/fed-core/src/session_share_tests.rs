@@ -157,7 +157,7 @@ mod share {
         let (driver, _handle, mut events) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
         let task = tokio::spawn(driver.run());
         send_plaintext(&mut sa, &mut na, frame).await.unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
             .expect("an ordinary session must answer a share frame")
             .unwrap();

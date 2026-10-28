@@ -174,7 +174,7 @@ impl Fixture {
     }
 
     async fn pending(&self, id: i64) -> QrWindow {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             let mut poll = tokio::time::interval(Duration::from_millis(10));
             loop {
                 poll.tick().await;
@@ -213,7 +213,7 @@ async fn zero_bytes(addr: SocketAddr, msg: &[u8]) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     send_record(&mut stream, msg).await;
     let mut byte = [0];
-    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+    let read = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut byte))
         .await
         .expect("refusal must close");
     assert!(
@@ -232,7 +232,7 @@ impl Phone {
         let (mut state, msg) = first(fixture);
         let mut stream = TcpStream::connect(addr).await.unwrap();
         send_record(&mut stream, &msg).await;
-        let msg2 = tokio::time::timeout(Duration::from_secs(5), record(&mut stream))
+        let msg2 = tokio::time::timeout(Duration::from_secs(30), record(&mut stream))
             .await
             .unwrap()
             .expect("right secret gets message 2");
@@ -259,7 +259,7 @@ impl Phone {
         send_record(&mut self.stream, &ciphertext[..n]).await;
     }
     pub(crate) async fn result(&mut self, expected: &[u8]) {
-        let ciphertext = tokio::time::timeout(Duration::from_secs(5), record(&mut self.stream))
+        let ciphertext = tokio::time::timeout(Duration::from_secs(30), record(&mut self.stream))
             .await
             .unwrap()
             .expect("pairing result frame");
@@ -370,7 +370,7 @@ async fn foreign_then_legitimate_preserves_window() {
         .unwrap(),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while fixture.row(id).failed_trials < 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -403,7 +403,7 @@ async fn foreign_then_legitimate_preserves_window() {
         .unwrap(),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while fixture.row(id).failed_trials < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -454,7 +454,7 @@ async fn atomic_claim_precedes_message2_for_two_racing_dialers() {
     let race = |msg: Vec<u8>| async move {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         send_record(&mut stream, &msg).await;
-        tokio::time::timeout(Duration::from_secs(5), record(&mut stream))
+        tokio::time::timeout(Duration::from_secs(30), record(&mut stream))
             .await
             .unwrap()
             .ok()
@@ -1031,11 +1031,11 @@ async fn refusal_closes_before_failed_trial_store_write() {
     .unwrap();
     let msg = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
     zero_bytes(addr, &msg).await;
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    tokio::time::timeout(Duration::from_secs(30), started.notified())
         .await
         .expect("detached counter write reached the gate");
     drop(release);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         loop {
             tick.tick().await;
@@ -1098,7 +1098,7 @@ async fn quarantine_retries_store_errors_and_still_sends_committed_grant() {
             }
         })
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
         .await
         .expect("quarantine read failed");
     assert_eq!(

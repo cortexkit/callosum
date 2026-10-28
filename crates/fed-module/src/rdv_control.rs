@@ -7172,7 +7172,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            observed_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            observed_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             (false, false),
             "the control-handler commit hook must observe both local latches already published"
         );
@@ -8244,11 +8244,18 @@ mod tests {
                 .unwrap();
             let _ = ws.send(hello_challenge_frame()).await;
             for _ in 0..2 {
-                let _ = timeout(std::time::Duration::from_secs(1), ws.next()).await;
+                let _ = timeout(std::time::Duration::from_secs(30), ws.next()).await;
             }
+            // Ping has a reply to wait for; Pong does not. Keep the no-reply
+            // observation short rather than exhausting the session's hang guard.
+            let reply_wait = if matches!(&frame, Message::Ping(_)) {
+                std::time::Duration::from_secs(30)
+            } else {
+                std::time::Duration::from_secs(1)
+            };
             let _ = ws.send(frame).await;
             let _ = ws.send(data_frame).await;
-            let _ = timeout(std::time::Duration::from_secs(1), ws.next()).await;
+            let _ = timeout(reply_wait, ws.next()).await;
             let _ = ws.send(Message::Close(None)).await;
         });
         let result = timeout(

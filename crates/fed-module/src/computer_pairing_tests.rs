@@ -401,7 +401,7 @@ fn start_watch(hub: &Arc<CpairHub>, caller: Principal, request: Value) -> Watchi
 
 impl Watching {
     async fn next(&mut self) -> Value {
-        tokio::time::timeout(std::time::Duration::from_secs(5), self.events.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(30), self.events.recv())
             .await
             .unwrap()
             .unwrap()

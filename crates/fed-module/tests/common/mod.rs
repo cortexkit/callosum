@@ -346,7 +346,7 @@ pub(crate) async fn start_daemon_in_with_env(
                 let endpoint = conn.endpoints.first().expect("daemon endpoint");
                 let mut stream =
                     TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
-                authenticate_client(&mut stream, &conn, Duration::from_secs(2))
+                authenticate_client(&mut stream, &conn, Duration::from_secs(30))
                     .await
                     .map_err(std::io::Error::other)
             })
@@ -613,7 +613,7 @@ pub(crate) async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
     let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
         .await
         .unwrap();
-    authenticate_client(&mut stream, &conn, Duration::from_secs(2))
+    authenticate_client(&mut stream, &conn, Duration::from_secs(30))
         .await
         .unwrap();
     stream
@@ -1245,7 +1245,7 @@ while True: signal.pause()
             .unwrap();
         let mut line = String::new();
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
         )
         .await

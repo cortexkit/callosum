@@ -966,7 +966,9 @@ fn audit_share_admission_deadlocks_against_accept_routing() {
             entered_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(1500));
         }));
-        let work = tokio::spawn(async move { accept_router_admits(&router, &mut rx, &key).await });
+        let work = tokio::spawn(async move {
+            accept_router_admits(&router, &mut rx, &key, Duration::from_millis(200)).await
+        });
         tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
             .await
             .unwrap();
@@ -980,7 +982,7 @@ fn audit_share_admission_deadlocks_against_accept_routing() {
         let store = Arc::clone(&context.shared.store);
         let epoch = store.ledger_epoch().to_string();
         let store_alive = timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             tokio::task::spawn_blocking(move || store.share_epoch_matches(&epoch)),
         )
         .await

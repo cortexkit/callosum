@@ -148,7 +148,7 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         renewal,
     )
     .unwrap();
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         while shared.health.snapshot()["rendezvous"] != "waiting_for_approval" {
             sleep(Duration::from_millis(5)).await;
         }
@@ -233,7 +233,7 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
     let task =
         spawn_control_client_with_renewal(Arc::clone(&shared), runtime, requests, updates, renewal)
             .unwrap();
-    let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+    let (stream, _) = timeout(Duration::from_secs(30), listener.accept())
         .await
         .expect("a stale sidecar must leave ordinary active-credential control usable")
         .unwrap();

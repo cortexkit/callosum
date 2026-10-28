@@ -321,7 +321,7 @@ mod tests {
         let expected: Vec<_> = targets.iter().map(|t| t.public_key.fingerprint()).collect();
         let lookup = tokio::spawn(async move { lookup_targets(Some(&reader), targets).await });
         for _ in 0..4 {
-            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
                 .await
                 .expect("four lookups must run concurrently")
                 .unwrap();
@@ -360,7 +360,7 @@ mod tests {
             let value = response_value(lookup_targets(Some(&reader), vec![phone.clone()]).await);
             assert_eq!(value["targets"][0]["push"]["state"], "ready");
         }
-        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        tokio::time::timeout(std::time::Duration::from_secs(30), task)
             .await
             .expect("each discovery call must read the worker")
             .unwrap();

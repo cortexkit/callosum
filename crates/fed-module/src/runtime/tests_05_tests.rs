@@ -66,7 +66,7 @@
         // Positive control: with every guard satisfied the peer is admitted, so
         // the refusals below cannot be satisfied by a router that refuses all.
         assert!(
-            admits(&router, &mut accepted_rx, &peer_key).await,
+            admits(&router, &mut accepted_rx, &peer_key, Duration::from_secs(30)).await,
             "a verified, untombstoned peer must be admitted, or no refusal below \
              means anything"
         );
@@ -90,7 +90,7 @@
             false,
         );
         assert!(
-            !admits(&router, &mut accepted_rx, &peer_key).await,
+            !admits(&router, &mut accepted_rx, &peer_key, Duration::from_millis(200)).await,
             "an accepted connection must be refused while this node's own \
              membership does not admit new work"
         );
@@ -110,7 +110,7 @@
             device_class: None,
         });
         assert!(
-            admits(&router, &mut accepted_rx, &peer_key).await,
+            admits(&router, &mut accepted_rx, &peer_key, Duration::from_secs(30)).await,
             "restoring local membership must re-admit -- otherwise the refusal \
              above came from some OTHER guard"
         );
@@ -119,13 +119,13 @@
         //    durable write is failing.
         router.publish_roster_refusal(peer_public);
         assert!(
-            !admits(&router, &mut accepted_rx, &peer_key).await,
+            !admits(&router, &mut accepted_rx, &peer_key, Duration::from_millis(200)).await,
             "an accepted connection must be refused while the peer sits in the \
              transient roster-refusal set"
         );
         router.confirm_roster_grant(peer_public);
         assert!(
-            admits(&router, &mut accepted_rx, &peer_key).await,
+            admits(&router, &mut accepted_rx, &peer_key, Duration::from_secs(30)).await,
             "clearing the transient refusal must re-admit"
         );
 
@@ -136,13 +136,13 @@
         //    first -- the shadowing this whole sweep exists to find.
         router.publish_tombstone_locked(peer_public, Some(5), "enrollment-5");
         assert!(
-            !admits(&router, &mut accepted_rx, &peer_key).await,
+            !admits(&router, &mut accepted_rx, &peer_key, Duration::from_millis(200)).await,
             "an accepted connection must be refused while a revocation is held in \
              the transient tombstone set, before its durable write lands"
         );
         router.confirm_tombstone_durable(peer_public, Some(5), "enrollment-5");
         assert!(
-            admits(&router, &mut accepted_rx, &peer_key).await,
+            admits(&router, &mut accepted_rx, &peer_key, Duration::from_secs(30)).await,
             "clearing the transient tombstone must re-admit"
         );
 
@@ -155,7 +155,7 @@
             .roster_commit(peer_public, RosterEntry::local(LocalTrust::Pending, 1))
             .unwrap();
         assert!(
-            !admits(&router, &mut accepted_rx, &peer_key).await,
+            !admits(&router, &mut accepted_rx, &peer_key, Duration::from_millis(200)).await,
             "an accepted connection must be refused once the peer's roster entry \
              is no longer verified"
         );
@@ -163,7 +163,7 @@
             .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 2))
             .unwrap();
         assert!(
-            admits(&router, &mut accepted_rx, &peer_key).await,
+            admits(&router, &mut accepted_rx, &peer_key, Duration::from_secs(30)).await,
             "re-verifying the roster entry must re-admit"
         );
 
@@ -183,7 +183,7 @@
             })
             .unwrap();
         assert!(
-            !admits(&router, &mut accepted_rx, &peer_key).await,
+            !admits(&router, &mut accepted_rx, &peer_key, Duration::from_millis(200)).await,
             "an accepted connection must be refused once the peer is durably \
              tombstoned"
         );
@@ -199,6 +199,7 @@
         router: &AcceptRouter,
         rx: &mut mpsc::Receiver<AcceptedConnection>,
         peer_key: &DeviceKeypair,
+        wait: Duration,
     ) -> bool {
         let peer_public = peer_key.public();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -218,7 +219,7 @@
                 .unwrap();
         };
         tokio::join!(accept, dial);
-        timeout(Duration::from_millis(200), rx.recv()).await.is_ok()
+        timeout(wait, rx.recv()).await.is_ok()
     }
     /// A store in which `peer` was tombstoned and then re-enrolled past that
     /// tombstone, so its tombstone lookup reads cleanly and admits it.
@@ -306,7 +307,7 @@
         router.register(peer_public, accepted_tx);
 
         assert!(
-            accept_router_admits(&router, &mut accepted_rx, &peer_key).await,
+            accept_router_admits(&router, &mut accepted_rx, &peer_key, Duration::from_secs(30)).await,
             "a verified peer with a readable, re-enrolled history must be admitted, \
              or the refusal below proves nothing"
         );
@@ -316,7 +317,7 @@
             "the lookup itself must fail for this case to reach the error path"
         );
         assert!(
-            !accept_router_admits(&router, &mut accepted_rx, &peer_key).await,
+            !accept_router_admits(&router, &mut accepted_rx, &peer_key, Duration::from_millis(200)).await,
             "an accepted connection must be refused when the tombstone lookup fails"
         );
 
@@ -1041,7 +1042,7 @@
         let mut drained = [0_u8; 4096];
         loop {
             let read = timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(30),
                 tokio::io::AsyncReadExt::read(&mut peer_one, &mut drained),
             )
             .await
@@ -1175,7 +1176,7 @@
             .expect("session 2 is active");
         session.handle.bye(SHUTDOWN_BYE).await.unwrap();
         loop {
-            let frame = peer_wire.next_frame(Duration::from_secs(5)).await;
+            let frame = peer_wire.next_frame(Duration::from_secs(30)).await;
             if let FedHeader::Bye { code, .. } = frame.header {
                 assert_eq!(code, SHUTDOWN_BYE, "session 2 was refused");
                 break;

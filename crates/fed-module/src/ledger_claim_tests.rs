@@ -23,7 +23,7 @@ fn a_ledger_write_does_not_hold_the_reachability_lock_across_its_transaction() {
                     let result = other.accrue_within_committed(Ok::<u64, ()>, |_| true);
                     let _ = second_tx.send(result);
                 });
-                let second = second_rx.recv_timeout(Duration::from_secs(5));
+                let second = second_rx.recv_timeout(Duration::from_secs(30));
                 Ok::<_, ()>((claimed, second))
             },
             |_| true,

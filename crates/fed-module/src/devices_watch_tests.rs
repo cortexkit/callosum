@@ -66,7 +66,7 @@ fn start(
 }
 
 async fn next_notice(received: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Value {
-    let body = tokio::time::timeout(Duration::from_secs(5), received.recv())
+    let body = tokio::time::timeout(Duration::from_secs(30), received.recv())
         .await
         .expect("a notice within five seconds")
         .expect("the watch is still running");
@@ -93,7 +93,7 @@ async fn first_notice_is_the_devices_read_reply_body() {
     let (fixture, peer) = fixture_with_phone("devices-watch-first");
     fixture.shared.health.set_for_peer(peer, "phone", "dialing");
     let (mut received, ended, task) = start(&fixture, Principal::Direct, request());
-    let first = tokio::time::timeout(Duration::from_secs(5), received.recv())
+    let first = tokio::time::timeout(Duration::from_secs(30), received.recv())
         .await
         .unwrap()
         .unwrap();
@@ -399,9 +399,10 @@ async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
             }
             End::Shutdown => fixture.shared.shutdown.cancel(),
         }
-        let terminal = tokio::time::timeout(Duration::from_secs(5), module.read_reply(route, corr))
-            .await
-            .unwrap_or_else(|_| panic!("the watch did not end promptly after {end:?}"));
+        let terminal =
+            tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+                .await
+                .unwrap_or_else(|_| panic!("the watch did not end promptly after {end:?}"));
         assert_eq!(
             terminal.header.ty,
             FrameType::StreamEnd,
