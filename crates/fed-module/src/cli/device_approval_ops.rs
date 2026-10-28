@@ -338,15 +338,17 @@ mod tests {
             shown.contains("Cancel the join request from \"Office computer\" (macos)? [y/N] "),
             "join cancel prompt text: {shown}"
         );
-        let calls = ops.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls[1],
-            (
-                crate::device_approvals::ANSWER.into(),
-                json!({"kind":"join","id":JOIN_ID,"decision":"cancel"})
-            )
-        );
+        {
+            let calls = ops.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[1],
+                (
+                    crate::device_approvals::ANSWER.into(),
+                    json!({"kind":"join","id":JOIN_ID,"decision":"cancel"})
+                )
+            );
+        }
         // Anything other than yes sends nothing.
         let ops = JoinOps {
             calls: Mutex::new(vec![]),
