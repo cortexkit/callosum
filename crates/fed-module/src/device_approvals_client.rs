@@ -1,0 +1,178 @@
+use super::*;
+use crate::cli::device_approval::{
+    removal_list, submit_enrollment_action, submit_removal_action, Failure, Http,
+};
+
+fn failure(_: impl std::fmt::Display) -> HandlerOutcome {
+    // Cloud bodies and credential diagnostics must not leak tokens into daemon replies.
+    error(
+        "fed_target_unavailable",
+        "device approval cloud or credential request failed; retry later",
+    )
+}
+fn cloud_failure(e: Failure) -> HandlerOutcome {
+    match e {
+        Failure::Refusal {
+            code,
+            status,
+            retry,
+        } => HandlerOutcome::ErrorWithDetail {
+            code: "fed_device_approval_refused".into(),
+            message: "cloud refused device approval request".into(),
+            detail: json!({"cloud_code":code,"http_status":status,"retry_after_s":retry}),
+        },
+        other => failure(other),
+    }
+}
+impl Cloud {
+    fn session(&self) -> Result<(Http, String, String), HandlerOutcome> {
+        let credential = crate::rdv_control::load_credential(&self.credential).map_err(failure)?;
+        #[derive(Deserialize)]
+        struct Identity {
+            account_id: String,
+            x25519_pubkey_hex: String,
+        }
+        let identity: Identity =
+            crate::rdv_renew::decode_token_claims(&credential.device_token).map_err(failure)?;
+        identity
+            .account_id
+            .parse::<fed_core::rdv::device_approval::Ulid>()
+            .map_err(failure)?;
+        if identity.x25519_pubkey_hex != self.device.public().to_hex() {
+            return Err(error(
+                "fed_target_unavailable",
+                "credential does not belong to this computer",
+            ));
+        }
+        let mut base = reqwest::Url::parse(&self.control).map_err(failure)?;
+        let scheme = match base.scheme() {
+            "wss" | "https" => "https",
+            "ws" | "http" => "http",
+            _ => {
+                return Err(error(
+                    "fed_target_unavailable",
+                    "unsupported rendezvous URL scheme",
+                ))
+            }
+        };
+        base.set_scheme(scheme)
+            .map_err(|_| error("fed_target_unavailable", "invalid rendezvous URL"))?;
+        base.set_path("/");
+        base.set_query(None);
+        base.set_fragment(None);
+        Ok((
+            Http::new(base.as_str()).map_err(cloud_failure)?,
+            credential.device_token,
+            identity.account_id,
+        ))
+    }
+}
+impl Backend for Cloud {
+    async fn renew(&self) -> Result<(), HandlerOutcome> {
+        // Validate ownership before possession renewal can sign anything.
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.session().map(|_| ()))
+            .await
+            .map_err(failure)??;
+        let renewal = crate::rdv_renew::Renewal::production(
+            self.credential.clone(),
+            &self.control,
+            self.device.clone(),
+        );
+        if renewal.check(true).await != crate::rdv_renew::CheckOutcome::Usable {
+            return Err(error(
+                "fed_target_unavailable",
+                "device credential possession renewal did not succeed; retry later",
+            ));
+        }
+        Ok(())
+    }
+    async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (http, token, account) = this.session()?;
+            let approvals: Approvals = http
+                .request("v1/device/approvals", Some(&token), None)
+                .map_err(cloud_failure)?
+                .value;
+            if approvals.cursor.is_some() {
+                return Err(error(
+                    "fed_target_unavailable",
+                    "approvals returned a non-null cursor",
+                ));
+            }
+            let removals = removal_list(&http, &token).map_err(cloud_failure)?;
+            let mut rows = Vec::new();
+            for v in approvals.enrollments {
+                if v.account != account {
+                    return Err(error(
+                        "fed_target_unavailable",
+                        "approval belongs to another account",
+                    ));
+                }
+                v.validate().map_err(failure)?;
+                if v.state == "pending" {
+                    rows.push(Pending::Join(v));
+                }
+            }
+            for v in removals {
+                if v.account != account {
+                    return Err(error(
+                        "fed_target_unavailable",
+                        "removal belongs to another account",
+                    ));
+                }
+                if v.state == "pending" {
+                    rows.push(Pending::Removal(v));
+                }
+            }
+            Ok(rows)
+        })
+        .await
+        .map_err(failure)?
+    }
+    fn validate_answer(&self, pending: &Pending, approve: bool) -> Result<(), HandlerOutcome> {
+        if let Pending::Removal(v) = pending {
+            if approve
+                && v.kind == "rotate-token"
+                && v.target_roster == "rendezvous"
+                && v.target_device_id == self.device.public().to_hex()
+            {
+                return Err(error(
+                    "fed_bad_request",
+                    "self rotation needs another active device or the protected wait",
+                ));
+            }
+        }
+        Ok(())
+    }
+    async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome> {
+        // Answer validation and operator consent precede even renewal signatures.
+        self.renew().await?;
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (http, token, _) = this.session()?;
+            match pending {
+                Pending::Join(v) => submit_enrollment_action(
+                    &http,
+                    &token,
+                    &this.device,
+                    &v,
+                    if approve { "approve" } else { "cancel" },
+                )
+                .map(Pending::Join),
+                Pending::Removal(v) => submit_removal_action(
+                    &http,
+                    &token,
+                    &this.device,
+                    &v,
+                    if approve { "authorize" } else { "cancel" },
+                )
+                .map(Pending::Removal),
+            }
+            .map_err(cloud_failure)
+        })
+        .await
+        .map_err(failure)?
+    }
+}

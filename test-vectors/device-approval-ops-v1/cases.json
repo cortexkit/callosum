@@ -1,0 +1,264 @@
+{
+  "cases": [
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 1,
+        "operator_prompts": 0
+      },
+      "id": "read_each_answerable_kind",
+      "reply": {
+        "approvals": [
+          {
+            "activate_after_ms": "4000172800000",
+            "automatic_hold": "coverage_incomplete",
+            "code": "877037854794",
+            "created_at_ms": "4000000000000",
+            "device_name": "Office computer",
+            "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+            "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+            "kind": "join",
+            "platform": "macos",
+            "predecessor": null
+          },
+          {
+            "automatic_hold": null,
+            "code": "877037854794",
+            "created_at_ms": "4000000000000",
+            "device_name": "Old computer",
+            "execute_after_ms": "4000172800000",
+            "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+            "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+            "kind": "removal",
+            "platform": "linux"
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.device_approvals_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ck",
+      "effects": {
+        "cloud_reads": 0,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "device approvals require a direct caller"
+      },
+      "id": "read_not_direct",
+      "request": {
+        "method": "callosum.device_approvals_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ck",
+      "effects": {
+        "cloud_reads": 0,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "device approvals require a direct caller"
+      },
+      "id": "answer_not_direct",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device approval code does not match"
+      },
+      "id": "bad_code_nothing_sent",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "000000000000",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 1,
+        "operator_prompts": 1
+      },
+      "id": "approve_success",
+      "reply": {
+        "approval": {
+          "activate_after_ms": "4000172800000",
+          "automatic_hold": "coverage_incomplete",
+          "code": "877037854794",
+          "created_at_ms": "4000000000000",
+          "device_name": "Office computer",
+          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join",
+          "platform": "macos",
+          "predecessor": null
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 1,
+        "operator_prompts": 0
+      },
+      "id": "cancel_success",
+      "reply": {
+        "approval": {
+          "activate_after_ms": "4000172800000",
+          "automatic_hold": "coverage_incomplete",
+          "code": "877037854794",
+          "created_at_ms": "4000000000000",
+          "device_name": "Office computer",
+          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join",
+          "platform": "macos",
+          "predecessor": null
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 1,
+        "operator_prompts": 1
+      },
+      "id": "removal_approve_success",
+      "reply": {
+        "approval": {
+          "automatic_hold": null,
+          "code": "877037854794",
+          "created_at_ms": "4000000000000",
+          "device_name": "Old computer",
+          "execute_after_ms": "4000172800000",
+          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal",
+          "platform": "linux"
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 1,
+        "operator_prompts": 0
+      },
+      "id": "removal_cancel_success",
+      "reply": {
+        "approval": {
+          "automatic_hold": null,
+          "code": "877037854794",
+          "created_at_ms": "4000000000000",
+          "device_name": "Old computer",
+          "execute_after_ms": "4000172800000",
+          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal",
+          "platform": "linux"
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 1
+      },
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "message": "operator confirmation declined or unavailable; nothing sent"
+      },
+      "id": "operator_refusal",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "kind": "join"
+        }
+      }
+    }
+  ],
+  "clock_ms": 4000000000000,
+  "version": "device-approval-ops-v1"
+}

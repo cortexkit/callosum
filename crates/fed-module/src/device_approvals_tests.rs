@@ -1,0 +1,405 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
+
+const NOW: u64 = 4_000_000_000_000;
+fn rows() -> Vec<Pending> {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-approval/responses.json"
+    ))
+    .unwrap();
+    let mut v: EnrollmentView =
+        serde_json::from_value(fixture["pending"]["enrollment"].clone()).unwrap();
+    v.created_at_ms = NOW.to_string();
+    v.activate_after_ms = (NOW + 172_800_000).to_string();
+    v.device_name = "Office\u{200b} computer".into();
+    let removal = RemovalView {
+        removal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAX".into(),
+        account: v.account.clone(),
+        target_roster: v.roster.clone(),
+        target_device_id: v.device_id.clone(),
+        target_approval_generation: "1".into(),
+        target_approval_fingerprint: v.fingerprint.clone(),
+        ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(),
+        x25519_pubkey_hex: v.x25519_pubkey_hex.clone(),
+        kind: "revoke".into(),
+        device_name: "Old computer".into(),
+        platform: "linux".into(),
+        signin_method: "email".into(),
+        created_at_ms: NOW.to_string(),
+        execute_after_ms: (NOW + 172_800_000).to_string(),
+        state: "pending".into(),
+        state_version: "1".into(),
+        automatic_hold: None,
+        owner_fenced: false,
+        external_cleanup_pending: false,
+    };
+    vec![Pending::Join(v), Pending::Removal(removal)]
+}
+#[derive(Default)]
+struct Fixture {
+    reads: AtomicUsize,
+    renewals: AtomicUsize,
+    writes: Mutex<Vec<(String, bool)>>,
+    fail: bool,
+}
+impl Backend for Fixture {
+    async fn renew(&self) -> Result<(), HandlerOutcome> {
+        self.renewals.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            Err(error("fed_target_unavailable", "cloud unavailable"))
+        } else {
+            Ok(rows())
+        }
+    }
+    async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome> {
+        self.renew().await?;
+        self.writes
+            .lock()
+            .unwrap()
+            .push((pending.kind().into(), approve));
+        Ok(pending)
+    }
+}
+fn request(row: &Pending, approve: bool) -> Value {
+    json!({"method":ANSWER,"params":{"kind":row.kind(),"id":row.id(),"decision":if approve {"approve"} else {"cancel"},"code":"877037854794"}})
+}
+fn outcome(outcome: HandlerOutcome) -> Value {
+    match outcome {
+        HandlerOutcome::Response(bytes) => {
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&reply).unwrap());
+            json!({"reply":reply})
+        }
+        HandlerOutcome::Error { code, message } => json!({"error":{"code":code,"message":message}}),
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => json!({"error":{"code":code,"message":message,"detail":detail}}),
+        _ => panic!("not a request reply"),
+    }
+}
+async fn vectors() -> Value {
+    let direct = Principal::Direct;
+    let module = Principal::Reserved {
+        module_id: "ck".into(),
+    };
+    let mut cases = Vec::new();
+    for (id, caller, value, refusal) in [
+        (
+            "read_each_answerable_kind",
+            &direct,
+            json!({"method":READ,"params":{}}),
+            false,
+        ),
+        (
+            "read_not_direct",
+            &module,
+            json!({"method":READ,"params":{}}),
+            false,
+        ),
+        (
+            "answer_not_direct",
+            &module,
+            request(&rows()[0], true),
+            false,
+        ),
+        (
+            "bad_code_nothing_sent",
+            &direct,
+            {
+                let mut r = request(&rows()[0], true);
+                r["params"]["code"] = json!("000000000000");
+                r
+            },
+            false,
+        ),
+        ("approve_success", &direct, request(&rows()[0], true), false),
+        ("cancel_success", &direct, request(&rows()[0], false), false),
+        (
+            "removal_approve_success",
+            &direct,
+            request(&rows()[1], true),
+            false,
+        ),
+        (
+            "removal_cancel_success",
+            &direct,
+            request(&rows()[1], false),
+            false,
+        ),
+        ("operator_refusal", &direct, request(&rows()[0], true), true),
+    ] {
+        let backend = Fixture::default();
+        let prompts = AtomicUsize::new(0);
+        let result = if value["method"] == READ {
+            read_with(Some(&backend), Some(caller), &value).await
+        } else {
+            answer_with(
+                Some(&backend),
+                Some(caller),
+                &value,
+                |summary| {
+                    prompts.fetch_add(1, Ordering::SeqCst);
+                    assert!(summary.contains("platform"));
+                    assert!(!summary.contains('\u{200b}'));
+                    async move {
+                        if refusal {
+                            Err(OperatorConfirmError::PresenceUnavailable)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+                std::future::pending(),
+            )
+            .await
+        };
+        let mut case = outcome(result);
+        case["id"] = json!(id);
+        case["caller"] = json!(if matches!(caller, Principal::Direct) {
+            "direct"
+        } else {
+            "reserved:ck"
+        });
+        case["request"] = value;
+        case["effects"] = json!({"cloud_reads":backend.reads.load(Ordering::SeqCst), "credential_renewals":backend.renewals.load(Ordering::SeqCst), "cloud_writes":backend.writes.lock().unwrap().len(), "operator_prompts":prompts.load(Ordering::SeqCst)});
+        cases.push(case);
+    }
+    json!({"version":"device-approval-ops-v1","clock_ms":NOW,"cases":cases})
+}
+#[tokio::test]
+async fn vectors_match_production() {
+    let mut expected = serde_json::to_string_pretty(&vectors().await).unwrap();
+    expected.push('\n');
+    if std::env::var_os("UPDATE_DEVICE_APPROVAL_VECTORS").is_some() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/device-approval-ops-v1");
+        std::fs::write(root.join("cases.json"), &expected).unwrap();
+        let mut sums = String::new();
+        for name in ["README.md", "cases.json"] {
+            let bytes = std::fs::read(root.join(name)).unwrap();
+            sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
+        }
+        std::fs::write(root.join("SHA256SUMS"), sums).unwrap();
+        return;
+    }
+    assert_eq!(
+        expected,
+        include_str!("../../../test-vectors/device-approval-ops-v1/cases.json")
+    );
+    let cases = vectors().await;
+    let cases = cases["cases"].as_array().unwrap();
+    for name in [
+        "read_not_direct",
+        "answer_not_direct",
+        "bad_code_nothing_sent",
+        "operator_refusal",
+    ] {
+        let case = cases.iter().find(|c| c["id"] == name).unwrap();
+        assert_eq!(case["effects"]["cloud_writes"], 0);
+        assert_eq!(case["effects"]["credential_renewals"], 0);
+        if name != "operator_refusal" {
+            assert_eq!(case["effects"]["operator_prompts"], 0);
+        }
+    }
+    assert_eq!(cases[0]["reply"]["approvals"][0]["code"], "877037854794");
+    assert_eq!(
+        cases[0]["reply"]["approvals"][0]["device_name"],
+        "Office computer"
+    );
+}
+#[test]
+fn vector_checksums() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/device-approval-ops-v1");
+    let manifest = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    let mut listed = Vec::new();
+    for line in manifest.lines() {
+        let (hash, name) = line.split_once("  ").unwrap();
+        assert_eq!(
+            hash,
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(root.join(name)).unwrap())
+            )
+        );
+        listed.push(name.to_string());
+    }
+    let mut files = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "SHA256SUMS")
+        .collect::<Vec<_>>();
+    files.sort();
+    listed.sort();
+    assert_eq!(files, listed);
+}
+#[tokio::test]
+async fn refusal_backoff_cancelled_and_bad_params_send_nothing() {
+    let backend = Fixture::default();
+    let r = request(&rows()[0], true);
+    let result = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &r,
+        |_| async {
+            Err(OperatorConfirmError::Backoff {
+                retry_after_ms: Some(1000),
+            })
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(
+        outcome(result)["error"]["code"],
+        "fed_operator_confirmation_backoff"
+    );
+    let result = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &r,
+        |_| async { panic!("cancelled request must not prompt") },
+        std::future::ready(()),
+    )
+    .await;
+    assert_eq!(
+        outcome(result)["error"]["code"],
+        "fed_operator_confirmation_refused"
+    );
+    for caller in [
+        None,
+        Some(Principal::Unverified),
+        Some(Principal::Reserved {
+            module_id: "ck".into(),
+        }),
+    ] {
+        assert_eq!(
+            outcome(read_with(Some(&backend), caller.as_ref(), &json!({"params":{}})).await)
+                ["error"]["code"],
+            "fed_not_authorized"
+        );
+        assert_eq!(
+            outcome(
+                answer_with(
+                    Some(&backend),
+                    caller.as_ref(),
+                    &r,
+                    |_| async { panic!("not direct") },
+                    std::future::pending()
+                )
+                .await
+            )["error"]["code"],
+            "fed_not_authorized"
+        );
+    }
+    for params in [json!({"extra":true}), json!(null)] {
+        assert_eq!(
+            outcome(
+                read_with(
+                    Some(&backend),
+                    Some(&Principal::Direct),
+                    &json!({"params":params})
+                )
+                .await
+            )["error"]["code"],
+            "fed_bad_request"
+        );
+    }
+    assert!(backend.writes.lock().unwrap().is_empty());
+    assert_eq!(backend.renewals.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn failures_are_not_empty_lists_and_fingerprint_is_checked() {
+    let backend = Fixture {
+        fail: true,
+        ..Fixture::default()
+    };
+    assert_eq!(
+        outcome(
+            read_with(
+                Some(&backend),
+                Some(&Principal::Direct),
+                &json!({"params":{}})
+            )
+            .await
+        )["error"]["code"],
+        "fed_target_unavailable"
+    );
+    let mut rows = rows();
+    if let Pending::Join(v) = &mut rows[0] {
+        v.fingerprint = "00".repeat(32);
+    }
+    assert!(rows[0].card().is_err());
+    let cloud = Cloud::new(
+        PathBuf::from("missing-approval-credential"),
+        "wss://example.invalid/v1/ws".into(),
+        Arc::new(DeviceKeypair::generate().unwrap()),
+    );
+    assert_eq!(
+        outcome(
+            read(
+                Some(&cloud),
+                Some(&Principal::Direct),
+                &json!({"params":{}})
+            )
+            .await
+        )["error"]["code"],
+        "fed_target_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn malformed_answers_and_unsupported_merges_are_refused_before_cloud_access() {
+    let backend = Fixture::default();
+    let valid = request(&rows()[0], true);
+    for (field, value) in [
+        ("kind", json!("merge")),
+        ("id", json!("not-a-ulid")),
+        ("decision", json!("allow")),
+        ("code", json!("123")),
+        ("caller", json!("direct")),
+    ] {
+        let mut r = valid.clone();
+        r["params"][field] = value;
+        let result = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &r,
+            |_| async { panic!("invalid input must not prompt") },
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(outcome(result)["error"]["code"], "fed_bad_request");
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.renewals.load(Ordering::SeqCst), 0);
+    assert!(backend.writes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn self_rotation_can_be_cancelled_but_not_approved_here() {
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let cloud = Cloud::new(
+        PathBuf::from("unused-credential"),
+        "wss://example.invalid/v1/ws".into(),
+        device.clone(),
+    );
+    let mut row = rows().remove(1);
+    if let Pending::Removal(v) = &mut row {
+        v.kind = "rotate-token".into();
+        v.target_device_id = device.public().to_hex();
+    }
+    assert!(cloud.validate_answer(&row, false).is_ok());
+    assert!(
+        matches!(cloud.validate_answer(&row, true), Err(HandlerOutcome::Error { ref code, .. }) if code == "fed_bad_request")
+    );
+}

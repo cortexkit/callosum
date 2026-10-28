@@ -290,8 +290,8 @@ pub(crate) async fn pair_computer(
 }
 
 /// The daemon's management surface, reached as its direct caller.
-struct DaemonOps {
-    consumer: subc_client_rs::SubcConsumer,
+pub(super) struct DaemonOps {
+    pub(super) consumer: subc_client_rs::SubcConsumer,
 }
 
 impl DaemonOps {
