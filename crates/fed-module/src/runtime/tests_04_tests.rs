@@ -13,7 +13,7 @@
         let (barrier_tx, barrier_rx) = oneshot::channel();
         let buffered = Arc::new(Notify::new());
         let buffered_signal = buffered.notified();
-        let (mut session, events, dispatch, _link) = harness.peer_session(
+        let (mut session, mut events, dispatch, _link) = harness.peer_session(
             Some(StartupBarrier {
                 done: barrier_rx,
                 pending_status: Arc::clone(&pending),
@@ -26,7 +26,29 @@
         };
         let aggregate = Arc::clone(&session.shared.startup_buffer_budget);
         let recovery_handle = session.handle.clone();
-        let session_task = tokio::spawn(session.run(events));
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let forward_events = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if matches!(event, SessionEvent::Closed(_)) {
+                    closed_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    let _ = event_tx.send(event).await;
+                    break;
+                }
+                if event_tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
+        // Production aborts the driver as soon as the owner returns.
+        let driver_abort = harness.driver_task.abort_handle();
+        let session_task = tokio::spawn(async move {
+            let reason = session.run(event_rx).await;
+            driver_abort.abort();
+            reason
+        });
 
         harness
             .send_mutating_call(&EffectRef {
@@ -45,6 +67,25 @@
             })
             .await;
 
+        timeout(Duration::from_secs(30), closed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!session_task.is_finished(), "the owner must wait for Closed");
+        // A recovery query may insert after the first clear, then pause before
+        // sending. Delay terminal-event delivery to exercise the final clear.
+        let (late_tx, late_rx) = oneshot::channel();
+        pending.lock().await.insert(
+            EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 101,
+            },
+            late_tx,
+        );
+        release_tx.send(()).unwrap();
+        harness
+            .wait_for_peer_bye(STARTUP_BUFFER_OVERFLOW_BYE, Duration::from_secs(30))
+            .await;
         let reason = timeout(Duration::from_secs(30), session_task)
             .await
             .expect("count overflow must close the session")
@@ -54,6 +95,8 @@
             CloseReason::LocalBye { code } if code == STARTUP_BUFFER_OVERFLOW_BYE
         ));
         assert!(pending.lock().await.is_empty());
+        assert!(late_rx.await.is_err());
+        forward_events.await.unwrap();
         assert!(recovery_handle
             .set_watermark(EffectRef {
                 incarnation: INC_B.to_string(),
@@ -98,6 +141,9 @@
         assert_eq!(aggregate.retained_body_bytes(), 64);
         harness.send_call_body(2, vec![b'b'; 65]).await;
 
+        harness
+            .wait_for_peer_bye(STARTUP_BUFFER_OVERFLOW_BYE, Duration::from_secs(30))
+            .await;
         let reason = timeout(Duration::from_secs(30), session_task)
             .await
             .expect("body above the byte quota must close the session")

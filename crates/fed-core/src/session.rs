@@ -1378,13 +1378,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             if let Some(observer) = &self.liveness_observer {
                 *observer.lock().unwrap() = (stale_at, episode.is_some());
             }
-            // A local close sends its bye only between outbound frames: a frame
-            // already being written is finished first, under the write deadline,
-            // and frames queued behind it are dropped. A protocol violation's
-            // bye is best-effort (fed-wire §12) and is skipped while a frame is
-            // being written. Once closing, inbound traffic cannot extend the
-            // finite deadlines that bound these final writes, and a later close
-            // does not replace the reason or the bye of the first.
+            // Queue local and violation byes after the active outbound frame and
+            // drop later queued frames. The active frame keeps its existing
+            // write deadline; if its write fails or times out, close without a
+            // bye (violation byes are best-effort under fed-wire §12). Once
+            // closing, inbound traffic cannot extend the finite deadlines for
+            // these final writes, and a later close cannot replace the first
+            // reason or bye.
             macro_rules! close {
                 ($reason:expr) => {{
                     let reason = $reason;
@@ -1392,7 +1392,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     if closing.is_none() {
                         let bye = match &reason {
                             CloseReason::LocalBye { code } => bye_header(code, ""),
-                            CloseReason::Violation { what } if outbound.is_none() => {
+                            CloseReason::Violation { what } => {
                                 bye_header("fed_protocol_violation", what)
                             }
                             _ => break 'pump reason,
@@ -3576,7 +3576,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn assembly_deadline_survives_rescue_with_pending_write() {
-        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let (driver, handle, mut events, mut peer, mut noise, script) = scripted_driver().await;
         script.lock().unwrap().write_allowance = Some(1);
         let header = call_header(INC_B, 1, "stub", None, None, None, 300_000);
         let mut partial = encode_frame(&header, &[b'x'; 100]).unwrap();
@@ -3606,13 +3606,27 @@ mod tests {
         }
         tokio::time::advance(Duration::from_secs(2)).await;
         script.lock().unwrap().write_allowance = Some(1);
+        // Leave staleness budget for the final writes; only the original
+        // assembly deadline should begin the close, despite this fresh input.
+        script_record(&script, &mut noise, b"x");
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            handle.is_closed(),
+            "assembly expired while the write was blocked"
+        );
+        script.lock().unwrap().write_allowance = None;
         assert!(futures_util::poll!(run.as_mut()).is_ready());
         assert!(matches!(
             events.try_recv(),
-            Ok(SessionEvent::Closed(CloseReason::Violation { .. }))
+            Ok(SessionEvent::Closed(CloseReason::Violation { what }))
+                if what == "frame assembly exceeded 60s budget"
         ));
+        let frames = frames_written_to(&mut peer, &mut noise).await;
+        assert!(matches!(&frames[..], [frame, bye]
+            if matches!(frame.header, FedHeader::Keepalive { .. })
+            && matches!(&bye.header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")));
     }
 
     #[tokio::test(start_paused = true)]

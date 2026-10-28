@@ -1778,7 +1778,7 @@
     #[tokio::test]
     async fn startup_process_quota_exhaustion_closes_the_second_session() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let (session, _driver_events, _dispatch, _link) = harness.peer_session(None, None);
+        let (session, mut driver_events, _dispatch, _link) = harness.peer_session(None, None);
         let aggregate = Arc::new(StartupBufferBudget::new(6));
         let policy = StartupBufferPolicy {
             event_limit: 8,
@@ -1803,11 +1803,21 @@
         );
         let (event_tx, mut event_rx) = mpsc::channel(1);
         event_tx.send(startup_call_event(2, 3)).await.unwrap();
+        // After the synthetic overflow, forward the real driver's terminal
+        // event so the owner can wait for its graceful close to finish.
+        let forward_events = tokio::spawn(async move {
+            while let Some(event) = driver_events.recv().await {
+                if event_tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
         let (barrier_tx, barrier_rx) = oneshot::channel();
         let catalog_rx = session.shared.catalog_tx.subscribe();
 
-        let reason = session
-            .wait_for_startup_barrier(
+        let reason = timeout(
+            Duration::from_secs(30),
+            session.wait_for_startup_barrier(
                 &mut event_rx,
                 &mut second_session_queue,
                 StartupBarrier {
@@ -1815,9 +1825,14 @@
                     pending_status: Arc::clone(&pending),
                 },
                 &catalog_rx,
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("process quota overflow must finish closing the driver");
 
+        harness
+            .wait_for_peer_bye(STARTUP_BUFFER_OVERFLOW_BYE, Duration::from_secs(30))
+            .await;
         assert!(matches!(
             reason,
             Some(CloseReason::LocalBye { code }) if code == STARTUP_BUFFER_OVERFLOW_BYE
@@ -1829,5 +1844,6 @@
         assert!(barrier_tx.send(()).is_err());
         drop(first_session_queue);
         assert_eq!(aggregate.retained_body_bytes(), 0);
+        forward_events.await.unwrap();
         harness.cleanup();
     }

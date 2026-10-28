@@ -1017,6 +1017,7 @@ impl PeerSession {
                         if let Some(frame) = self.route_startup_frame(frame, &barrier.pending_status).await {
                             if let Err(overflow) = buffered_events.try_push(SessionEvent::Frame(frame)) {
                                 return Some(self.startup_buffer_overflow(
+                                    events,
                                     buffered_events,
                                     &barrier.pending_status,
                                     overflow,
@@ -1031,6 +1032,7 @@ impl PeerSession {
                     Some(event @ SessionEvent::CatalogFrame { .. }) => {
                         if let Err(overflow) = buffered_events.try_push(event) {
                             return Some(self.startup_buffer_overflow(
+                                events,
                                 buffered_events,
                                 &barrier.pending_status,
                                 overflow,
@@ -1044,12 +1046,13 @@ impl PeerSession {
                     Some(event @ SessionEvent::RekeyDue { .. })
                     | Some(event @ SessionEvent::SessionAssertion { .. }) => {
                         if let Err(overflow) = buffered_events.try_push(event) {
-                            return Some(self.startup_buffer_overflow(buffered_events, &barrier.pending_status, overflow).await);
+                            return Some(self.startup_buffer_overflow(events, buffered_events, &barrier.pending_status, overflow).await);
                         }
                     }
                     Some(event @ SessionEvent::Keepalive { .. }) => {
                         if let Err(overflow) = buffered_events.try_push(event) {
                             return Some(self.startup_buffer_overflow(
+                                events,
                                 buffered_events,
                                 &barrier.pending_status,
                                 overflow,
@@ -1155,6 +1158,7 @@ impl PeerSession {
                         // releasing that slot lets the older front event reacquire.
                         if let Err(overflow) = buffered_events.try_push(event) {
                             return Err(self.startup_buffer_overflow(
+                                events,
                                 buffered_events,
                                 &self.link.pending_status,
                                 overflow,
@@ -1169,6 +1173,7 @@ impl PeerSession {
 
     async fn startup_buffer_overflow(
         &self,
+        events: &mut mpsc::Receiver<SessionEvent>,
         buffered_events: &mut StartupEventQueue,
         pending_status: &PendingStatusQueries,
         overflow: StartupBufferOverflow,
@@ -1180,14 +1185,24 @@ impl PeerSession {
             self.peer().name
         );
         let _ = self.handle.bye(STARTUP_BUFFER_OVERFLOW_BYE).await;
-        // A recovery query can begin after the first clear. Fence transport writes,
-        // then clear again: pre-fence waiters are woken by the clear, while any
-        // post-fence query removes itself immediately when its send is refused.
+        // Keep the owner alive until the driver reports Closed, allowing the
+        // active frame and bye to finish if writes succeed within their existing
+        // deadlines. Fencing now, or returning so the owner aborts the driver,
+        // would discard the bye. Drop intervening events rather than dispatching
+        // them while the session is closing.
+        let reason = loop {
+            match events.recv().await {
+                Some(SessionEvent::Closed(reason)) => break reason,
+                None => break Self::session_events_closed(),
+                Some(_) => {}
+            }
+        };
+        // A recovery query can begin after the first clear. Once the driver has
+        // closed, fence and clear again; later queries have their sends refused
+        // and remove their own pending entries.
         self.handle.fence();
         pending_status.lock().await.clear();
-        CloseReason::LocalBye {
-            code: STARTUP_BUFFER_OVERFLOW_BYE.to_string(),
-        }
+        reason
     }
 
     pub(super) async fn route_startup_frame(
