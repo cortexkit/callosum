@@ -52,7 +52,9 @@ pub async fn handle_value(
             message: "device identity is not available".into(),
         };
     };
-    let read = tokio::task::spawn_blocking(move || runtime.paired_devices_read()).await;
+    let read =
+        crate::blocking::run_blocking("paired devices read", move || runtime.paired_devices_read())
+            .await;
     let read = match read {
         Ok(Ok(devices)) => Ok(devices),
         Ok(Err(error)) => {

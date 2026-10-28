@@ -244,6 +244,7 @@ impl PeerAdmission {
                 test_force_mint_busy: false,
             }),
             poison_published: std::sync::atomic::AtomicBool::new(false),
+            publication_failed: AtomicBool::new(false),
             reconcile_lock: Arc::new(Mutex::new(())),
             reconcile_sequence: AtomicU64::new(1),
             #[cfg(test)]
@@ -647,12 +648,12 @@ impl PeerAdmission {
         };
         let guard = Arc::clone(&self.reconcile_lock).lock_owned().await;
         let admission = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        self.run_authority_blocking("exposure recovery", move || {
             let _guard = guard;
             admission.recover_indeterminate_exposure_locked(peer, &store)
         })
         .await
-        .expect("exposure recovery task panicked")
+        .map_err(|error| StoreError::Backend(error.to_string()))?
     }
 
     fn exposure_retry_is_current_locked(
@@ -879,12 +880,16 @@ impl PeerAdmission {
             };
             let admission = Arc::clone(&self);
             let store = Arc::clone(&store);
-            let result = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                admission.exposure_retry_step(peer, &store)
-            })
-            .await
-            .expect("exposure retry task panicked");
+            let result = self
+                .run_authority_blocking("exposure retry", move || {
+                    let _guard = guard;
+                    admission.exposure_retry_step(peer, &store)
+                })
+                .await;
+            let Ok(result) = result else {
+                self.finish_exposure_retry_worker();
+                return;
+            };
             match result {
                 Ok(true) => return,
                 Ok(false) => backoff = EXPOSURE_RECOVERY_RETRY_INITIAL,
@@ -979,7 +984,7 @@ impl PeerAdmission {
     pub(crate) async fn reconcile_exposure(self: &Arc<Self>, claims: MemberExposureClaims) -> bool {
         let guard = Arc::clone(&self.reconcile_lock).lock_owned().await;
         let admission = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        self.run_authority_blocking("exposure reconciliation", move || {
             // Keep per-peer serialization through the durable compare-and-swap
             // and publication of the committed exposure record in memory, even
             // if the async caller is cancelled.
@@ -987,7 +992,7 @@ impl PeerAdmission {
             admission.reconcile_exposure_blocking(claims)
         })
         .await
-        .expect("exposure reconciliation task panicked")
+        .unwrap_or(false)
     }
 
     fn reconcile_exposure_blocking(self: &Arc<Self>, claims: MemberExposureClaims) -> bool {
@@ -2705,29 +2710,53 @@ impl PeerAdmission {
     }
 
     fn lock_for_drop(&self) -> (std::sync::MutexGuard<'_, PeerAdmissionState>, bool) {
-        match self.state.lock() {
-            Ok(state) => (state, false),
-            Err(poisoned) => {
-                let mut state = poisoned.into_inner();
-                // Poison means counters cannot be trusted. Fence admission directly
-                // without walking obligation transitions that assume intact counters.
-                state.tombstoned = true;
-                state.membership_latched = true;
-                state.exposure_indeterminate = true;
-                state.origin_send_log.ready = false;
-                state.tombstone_token.cancel();
-                state.membership_token.cancel();
-                state.gate = MutationGateState::Closed("peer admission state poisoned".into());
-                for generation in state.generations.values_mut() {
-                    generation.minting = false;
-                }
-                if let Some(session) = state.session.as_ref() {
-                    session.handle.fence();
-                    session.fence.cancel();
-                }
-                (state, true)
-            }
+        let mut state = match self.state.lock() {
+            Ok(state) if !self.publication_failed.load(Ordering::Acquire) => return (state, false),
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // A poisoned lock or failed publication makes authority uncertain.
+        // Fence directly without walking obligation transitions that assume
+        // intact counters.
+        state.tombstoned = true;
+        state.membership_latched = true;
+        state.exposure_indeterminate = true;
+        state.origin_send_log.ready = false;
+        state.tombstone_token.cancel();
+        state.membership_token.cancel();
+        state.gate =
+            MutationGateState::Closed(if self.publication_failed.load(Ordering::Acquire) {
+                "peer authority publication failed".into()
+            } else {
+                "peer admission state poisoned".into()
+            });
+        for generation in state.generations.values_mut() {
+            generation.minting = false;
         }
+        if let Some(session) = state.session.as_ref() {
+            session.handle.fence();
+            session.fence.cancel();
+        }
+        (state, true)
+    }
+
+    pub(crate) fn fail_publication(&self) {
+        self.publication_failed.store(true, Ordering::Release);
+        drop(self.lock_state());
+    }
+
+    pub(super) async fn run_authority_blocking<T, F>(
+        self: &Arc<Self>,
+        label: &'static str,
+        work: F,
+    ) -> Result<T, crate::blocking::BlockingTaskFailed>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let admission = Arc::clone(self);
+        crate::blocking::run_blocking_guarded(label, work, move || admission.fail_publication())
+            .await
     }
 
     pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, PeerAdmissionState> {

@@ -54,9 +54,11 @@ fn store_failure_is_logged_with_its_error_before_the_refusal() {
 
 #[tokio::test]
 async fn panicked_lookup_is_logged_before_the_refusal() {
-    let task: tokio::task::JoinHandle<()> =
-        tokio::spawn(async { panic!("inventory lookup exploded") });
-    let join_error = task.await.unwrap_err();
+    let join_error = crate::blocking::run_blocking::<(), _>("inventory lookup", || {
+        panic!("inventory lookup exploded")
+    })
+    .await
+    .unwrap_err();
     let mut result = Some(serde_json::json!({}));
     let log = captured_log(|| result = inventory_or_log(Err(join_error)));
     assert_eq!(result, None);

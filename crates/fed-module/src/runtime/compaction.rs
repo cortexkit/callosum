@@ -12,7 +12,7 @@ pub(super) async fn run_origin_compaction_pass(
 ) -> bool {
     let discovery_store = Arc::clone(store);
     let discovery_peer_fp = peer_fp.to_string();
-    let epochs = match tokio::task::spawn_blocking(move || {
+    let epochs = match run_blocking("compaction epoch scan", move || {
         discovery_store
             .send_log_compaction_epochs(&discovery_peer_fp)
             .map_err(|error| error.to_string())
@@ -37,7 +37,7 @@ pub(super) async fn run_origin_compaction_pass(
         let unit_peer_fp = peer_fp.to_string();
         let unit_admission = Arc::clone(admission);
         let unit_epoch = epoch.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = run_blocking("send-log compaction", move || {
             let Some(fence) = unit_admission.try_begin_compaction(&unit_epoch) else {
                 return OriginCompactionEpochOutcome::Skipped;
             };

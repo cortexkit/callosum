@@ -566,10 +566,12 @@ async fn open_boot_store_off_worker(
     descriptor: cortexkit_store_types::StorageDescriptor,
     machine_id: Option<MachineId>,
 ) -> Result<Arc<FedStore>, String> {
-    tokio::task::spawn_blocking(move || open_boot_store(&descriptor, machine_id.as_ref()))
-        .await
-        .map_err(|error| format!("store open task failed: {error}"))?
-        .map(Arc::new)
+    run_blocking("boot store setup", move || {
+        open_boot_store(&descriptor, machine_id.as_ref())
+    })
+    .await
+    .map_err(|error| format!("store open task failed: {error}"))?
+    .map(Arc::new)
 }
 
 #[cfg(test)]
@@ -735,7 +737,7 @@ async fn run_module() -> Result<Stop, String> {
         .rendezvous
         .as_ref()
         .map(|config| config.device_token_path.clone());
-    tokio::task::spawn_blocking(move || {
+    run_blocking("QR credential selection", move || {
         qr_store.qr_select_credential(qr_credential_path.as_deref(), fed_core::time::now_ms())
     })
     .await
@@ -745,7 +747,7 @@ async fn run_module() -> Result<Stop, String> {
     // window owned or consumed by the previous process is failed for good,
     // and a hold its connection took is released.
     let cpair_store = store.clone();
-    tokio::task::spawn_blocking(move || {
+    run_blocking("pairing window recovery", move || {
         cpair_store.cpair_recover_after_restart(fed_core::time::now_ms())
     })
     .await
@@ -804,7 +806,7 @@ async fn run_module() -> Result<Stop, String> {
     // The roster replay is the authority barrier: every durable row is
     // published into each in-memory admission before the WAN socket binds.
     let build_shared = Arc::clone(&shared);
-    let (runtimes, router, rendezvous_runtime) = tokio::task::spawn_blocking(move || {
+    let (runtimes, router, rendezvous_runtime) = run_blocking("runtime construction", move || {
         let shared = build_shared;
         build_runtimes_with_control(Arc::clone(&shared))
     })

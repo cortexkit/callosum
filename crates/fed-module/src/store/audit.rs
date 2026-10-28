@@ -76,7 +76,10 @@ impl FedStore {
         if event.outcome.as_deref() != Some("response") {
             let store = Arc::clone(self);
             let individual = event.clone();
-            match tokio::task::spawn_blocking(move || store.append_audit_batch(&[individual])).await
+            match crate::blocking::run_blocking("pure audit append", move || {
+                store.append_audit_batch(&[individual])
+            })
+            .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {

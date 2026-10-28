@@ -15,6 +15,8 @@
 //! write and the in-memory update that must accompany it stay together.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 
 /// Why a blocking-pool task produced no value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,19 +37,27 @@ pub struct BlockingTaskFailed {
 }
 
 impl BlockingTaskFailed {
+    fn from_panic(label: &'static str, payload: Box<dyn std::any::Any + Send>) -> Self {
+        let message = payload
+            .downcast_ref::<&'static str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_owned());
+        Self {
+            label,
+            failure: BlockingFailure::Panicked(message),
+        }
+    }
+
     fn from_join(label: &'static str, error: tokio::task::JoinError) -> Self {
-        let failure = if error.is_panic() {
-            let payload = error.into_panic();
-            let message = payload
-                .downcast_ref::<&'static str>()
-                .map(|message| (*message).to_owned())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "non-string panic payload".to_owned());
-            BlockingFailure::Panicked(message)
+        if error.is_panic() {
+            Self::from_panic(label, error.into_panic())
         } else {
-            BlockingFailure::Cancelled
-        };
-        Self { label, failure }
+            Self {
+                label,
+                failure: BlockingFailure::Cancelled,
+            }
+        }
     }
 }
 
@@ -72,20 +82,71 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    start_blocking(label, work).await
+}
+
+/// An eagerly started worker. Dropping the future detaches, but does not stop,
+/// its synchronous work, just like dropping a Tokio blocking join handle.
+pub type BlockingTask<T> = Pin<Box<dyn Future<Output = Result<T, BlockingTaskFailed>> + Send>>;
+
+pub fn start_blocking<T, F>(label: &'static str, work: F) -> BlockingTask<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    start_blocking_guarded(label, work, || {})
+}
+
+/// Run an authority publication with a failure action on the blocking worker.
+/// The action must fence the affected authority or request shutdown: a panic
+/// may follow a durable commit, even if the awaiting caller was cancelled.
+pub async fn run_blocking_guarded<T, F, H>(
+    label: &'static str,
+    work: F,
+    on_panic: H,
+) -> Result<T, BlockingTaskFailed>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    H: FnOnce() + Send + 'static,
+{
+    start_blocking_guarded(label, work, on_panic).await
+}
+
+fn start_blocking_guarded<T, F, H>(label: &'static str, work: F, on_panic: H) -> BlockingTask<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    H: FnOnce() + Send + 'static,
+{
     #[cfg(any(test, feature = "fault-hooks"))]
     let inject_panic = fault::take(label);
+    let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
     let joined = tokio::task::spawn_blocking(move || {
-        #[cfg(any(test, feature = "fault-hooks"))]
-        if inject_panic {
-            panic!("injected panic in the {label} blocking task");
-        }
-        work()
-    })
-    .await;
-    joined.map_err(|error| {
-        let failed = BlockingTaskFailed::from_join(label, error);
-        tracing::error!(target: "blocking", "{failed}");
-        failed
+        tracing::dispatcher::with_default(&dispatcher, || {
+            let _entered = span.enter();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(any(test, feature = "fault-hooks"))]
+                if inject_panic {
+                    panic!("injected panic in the {label} blocking task");
+                }
+                work()
+            }))
+            .map_err(|payload| {
+                let failed = BlockingTaskFailed::from_panic(label, payload);
+                tracing::error!(target: "blocking", "{failed}");
+                on_panic();
+                failed
+            })
+        })
+    });
+    Box::pin(async move {
+        joined.await.map_err(|error| {
+            let failed = BlockingTaskFailed::from_join(label, error);
+            tracing::error!(target: "blocking", "{failed}");
+            failed
+        })?
     })
 }
 

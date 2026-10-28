@@ -34,7 +34,7 @@ pub(super) async fn maintenance(shared: Arc<Shared>) {
             () = shared.shutdown.cancelled() => return,
             _ = interval.tick() => {
                 let store = Arc::clone(&shared.store);
-                let _ = tokio::time::timeout(SHARE_STORE_BOUND, tokio::task::spawn_blocking(move || {
+                let _ = tokio::time::timeout(SHARE_STORE_BOUND, run_blocking("share maintenance", move || {
                     if !store.share_ready() { store.share_boot_sweep()?; }
                     store.share_prune(unix_now_ms())
                 })).await;
@@ -267,7 +267,7 @@ async fn serve(
             _ = epoch_tick.tick() => {
                 let store = Arc::clone(&shared.store);
                 let expected = epoch.clone();
-                let valid = tokio::task::spawn_blocking(move || store.share_epoch_matches(&expected)).await;
+                let valid = run_blocking("share epoch check", move || store.share_epoch_matches(&expected)).await;
                 if !matches!(valid, Ok(Ok(true))) { return; }
             }
         }
@@ -337,7 +337,7 @@ async fn call(
         let deadline = std::time::Instant::now() + SHARE_STORE_BOUND;
         tokio::time::timeout(
             SHARE_STORE_BOUND,
-            tokio::task::spawn_blocking(move || {
+            run_blocking("share admission", move || {
                 let pre_authorized = admission.share_authorize(&peer, &module, &method, None);
                 store.share_admit(
                     ShareRequest {
@@ -522,7 +522,7 @@ fn cap_outcome(kind: ShareResultKind, body: Vec<u8>) -> ShareReply {
 async fn append_refusal_audit(store: Arc<FedStore>, event: AuditEvent) {
     let _ = tokio::time::timeout(
         SHARE_STORE_BOUND,
-        tokio::task::spawn_blocking(move || store.append_audit(&event)),
+        run_blocking("share refusal audit", move || store.append_audit(&event)),
     )
     .await;
 }
@@ -572,7 +572,7 @@ async fn finish(
     let deadline = std::time::Instant::now() + SHARE_STORE_BOUND;
     match tokio::time::timeout(
         SHARE_STORE_BOUND,
-        tokio::task::spawn_blocking(move || {
+        run_blocking("share outcome commit", move || {
             store.share_finish(
                 &peer,
                 &id,

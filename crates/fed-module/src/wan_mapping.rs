@@ -296,7 +296,7 @@ where
         let credential_path = self.credential_path.clone();
         #[cfg(test)]
         let blocking_hook = self.blocking_hook.clone();
-        let credential = tokio::task::spawn_blocking(move || {
+        let credential = crate::blocking::run_blocking("WAN credential read", move || {
             #[cfg(test)]
             blocking_hook.run();
             load_credential(&credential_path)
@@ -534,7 +534,7 @@ impl StoredReachabilityMemory {
         let store = Arc::clone(&self.store);
         #[cfg(test)]
         let blocking_hook = self.blocking_hook.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run_blocking("WAN reachability store", move || {
             #[cfg(test)]
             blocking_hook.run();
             operation(&store)

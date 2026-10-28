@@ -8,6 +8,92 @@
 use super::*;
 use crate::blocking::fault;
 
+#[tokio::test]
+async fn sweep_hello_read_panic_returns_error() {
+    let fixture = dormant_relay_test_manager("sweep-hello-read");
+    let preparation = fixture.manager.preparation_context();
+    assert!(preparation.local_announcement().await.is_ok());
+    fault::arm_panic("hello identity read");
+    let error = preparation.local_announcement().await.unwrap_err();
+    assert_eq!(error.label, "hello identity read");
+    assert!(matches!(error.failure, crate::blocking::BlockingFailure::Panicked(_)));
+    assert_eq!(fault::pending("hello identity read"), 0);
+    assert!(!fixture.shared.shutdown.is_cancelled());
+    fixture.shared.shutdown.cancel();
+    std::fs::remove_dir_all(fixture.root).unwrap();
+}
+
+#[tokio::test]
+async fn sweep_roster_commit_panic_fences_peer() {
+    let (root, shared) = catalog_test_shared("sweep-roster-commit", vec![]);
+    let registry = RendezvousRuntime::new(Arc::clone(&shared), AcceptRouter::new(Arc::clone(&shared.store)));
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let previous = RosterEntry::local(LocalTrust::Verified, 1);
+    shared.store.roster_commit(peer, previous.clone()).unwrap();
+    shared.roster.publish(peer, previous.clone());
+    let runtime = registry.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+    assert!(runtime.admission.new_session_allowed());
+    let fired = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&fired);
+    *registry.after_roster_commit.lock().unwrap() = Some(Box::new(move || {
+        observed.store(true, Ordering::Release);
+        panic!("after durable roster commit before publication");
+    }));
+    assert!(!registry.apply_roster_change(peer, RosterEntry::local(LocalTrust::Verified, 2)).await);
+    assert!(fired.load(Ordering::Acquire));
+    let durable = shared.store.roster_entry(peer).unwrap().unwrap();
+    assert_eq!(durable.roster_version, 2);
+    assert_eq!(shared.roster.entry(peer), Some(previous));
+    assert!(!runtime.admission.new_session_allowed());
+    assert!(runtime.admission.hard_fenced());
+    runtime.admission.publish_roster_entry(durable);
+    assert!(!runtime.admission.new_session_allowed(), "a later grant must not reopen an indeterminate runtime");
+    assert!(!shared.shutdown.is_cancelled(), "a known peer is fenced without stopping unrelated peers");
+
+    // A caller can disappear after the transaction starts. The worker must
+    // still prevent new peer sessions if publication panics after the commit.
+    let detached_peer = DeviceKeypair::generate().unwrap().public();
+    shared.store.roster_commit(detached_peer, RosterEntry::local(LocalTrust::Verified, 1)).unwrap();
+    shared.roster.publish(detached_peer, RosterEntry::local(LocalTrust::Verified, 1));
+    let detached = registry.add_peer_runtime(peer_for_tombstone_test(detached_peer), PeerOrigin::StaticProfile);
+    let (entered, waiting) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *registry.after_roster_commit.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(30)).unwrap();
+        panic!("detached commit before publication");
+    }));
+    let publisher = registry.clone();
+    let caller = tokio::spawn(async move {
+        publisher.apply_roster_change(detached_peer, RosterEntry::local(LocalTrust::Verified, 2)).await
+    });
+    tokio::time::timeout(Duration::from_secs(30), waiting).await.unwrap().unwrap();
+    caller.abort();
+    let cancelled = caller.await.unwrap_err();
+    release.send(()).unwrap();
+    assert!(cancelled.is_cancelled());
+    async_progress_probe::wait_until(&detached.admission.changed, || detached.admission.publication_failed.load(Ordering::Acquire)).await;
+    assert_eq!(shared.store.roster_entry(detached_peer).unwrap().unwrap().roster_version, 2);
+    assert!(!detached.admission.new_session_allowed());
+    shared.shutdown.cancel();
+    drop((detached, runtime, registry, shared));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn sweep_grace_scan_panic_requests_shutdown() {
+    let (root, shared) = catalog_test_shared("sweep-grace-scan", vec![]);
+    let registry = RendezvousRuntime::new(Arc::clone(&shared), AcceptRouter::new(Arc::clone(&shared.store)));
+    registry.sweep_assertion_grace(unix_now_ms()).await;
+    assert!(!shared.shutdown.is_cancelled());
+    fault::arm_panic("grace sweep read");
+    registry.sweep_assertion_grace(unix_now_ms()).await;
+    assert_eq!(fault::pending("grace sweep read"), 0);
+    assert!(shared.shutdown.is_cancelled());
+    drop((registry, shared));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The peer manager's admission reads refuse when their task panics: the
 /// tombstone read says tombstoned, the turn gate says Tombstoned and the dial
 /// check says no. Each read is first run unarmed to show it would admit.

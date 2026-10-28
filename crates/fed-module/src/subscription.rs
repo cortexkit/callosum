@@ -1853,9 +1853,11 @@ impl SubscriptionRelay {
     /// Append rows in order. More than one goes in a single transaction.
     async fn append_audits(&self, events: Vec<AuditEvent>) {
         let store = Arc::clone(&self.store);
-        let appended = tokio::task::spawn_blocking(move || match events.as_slice() {
-            [event] => store.append_audit(event),
-            events => store.append_audit_batch(events),
+        let appended = crate::blocking::run_blocking("subscription audit append", move || {
+            match events.as_slice() {
+                [event] => store.append_audit(event),
+                events => store.append_audit_batch(events),
+            }
         })
         .await;
         match appended {

@@ -141,7 +141,11 @@ async fn append(store: &Weak<FedStore>, rows: Vec<AuditEvent>) {
             return;
         };
         let attempt = Arc::clone(&rows);
-        match tokio::task::spawn_blocking(move || store.append_audit_batch(&attempt)).await {
+        match crate::blocking::run_blocking("read audit summary append", move || {
+            store.append_audit_batch(&attempt)
+        })
+        .await
+        {
             Ok(Ok(())) => return,
             Ok(Err(error)) => {
                 tracing::error!(target: "store", "read audit summary append failed, retrying: {error}")

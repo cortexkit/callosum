@@ -819,7 +819,7 @@
     #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn exposure_retry_worker_panic_releases_owner() {
-        let (root, store, authority, peer) = exposure_test_authority();
+        let (root, store, authority, _peer) = exposure_test_authority();
         let request = ExposureRetryRequest {
             token: 1,
             cas_base: 0,
@@ -839,22 +839,7 @@
         }
         *authority.exposure_retry_dependency.lock().unwrap() =
             Some(Box::new(|| panic!("fake exposure dependency panic")));
-        authority.enqueue_exposure_retry(request.clone());
-        let task = authority
-            .exposure_retry_task
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap();
-        assert!(task.await.unwrap_err().is_panic());
-        assert!(
-            !authority.exposure_retry_state().0,
-            "exposure panic stranded retry ownership"
-        );
-        let mut newer = request;
-        newer.token = 2;
-        authority.state.lock().unwrap().latch_owner = Some(2);
-        authority.enqueue_exposure_retry(newer);
+        authority.enqueue_exposure_retry(request);
         let task = authority
             .exposure_retry_task
             .lock()
@@ -862,14 +847,16 @@
             .take()
             .unwrap();
         task.await.unwrap();
-        assert_eq!(authority.exposure_retry_state(), (false, None, 2));
-        assert_eq!(
-            store
-                .exposure_record(peer)
-                .unwrap()
-                .unwrap()
-                .exposure_generation,
-            1
+        assert!(
+            !authority.exposure_retry_state().0,
+            "exposure panic stranded retry ownership"
+        );
+        // A panic leaves the durable publication outcome unknown. Releasing
+        // the retry owner must not make the same admission object usable again.
+        assert!(authority.publication_failed.load(Ordering::Acquire));
+        assert!(
+            !authority.new_session_allowed(),
+            "publication failure must keep the peer fenced"
         );
         // Close every SQLite owner before deleting the fixture on Windows.
         drop((authority, store));

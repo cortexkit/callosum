@@ -1971,7 +1971,7 @@ impl PeerSession {
                 let lookup_panics = Arc::clone(&self.test_effect_status_lookup_panics);
                 tokio::spawn(async move {
                     let lookup_epoch = epoch.clone();
-                    let answer = tokio::task::spawn_blocking(move || {
+                    let answer = run_blocking("effect status list", move || {
                         #[cfg(test)]
                         if lookup_panics.load(Ordering::SeqCst) {
                             panic!("forced effect-status list lookup failure");
@@ -2050,7 +2050,7 @@ impl PeerSession {
                 #[cfg(test)]
                 let lookup_panics = Arc::clone(&self.test_effect_status_lookup_panics);
                 tokio::spawn(async move {
-                    let answer = tokio::task::spawn_blocking(move || {
+                    let answer = run_blocking("effect status lookup", move || {
                         #[cfg(test)]
                         if lookup_panics.load(Ordering::SeqCst) {
                             panic!("forced effect-status lookup failure");

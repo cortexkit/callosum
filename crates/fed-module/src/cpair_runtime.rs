@@ -470,7 +470,7 @@ impl CpairHub {
                     () = tokio::time::sleep(lifetime) => {
                         let Some(hub) = hub.upgrade() else { return };
                         let store = Arc::clone(&hub.store);
-                        let ended = tokio::task::spawn_blocking(move || {
+                        let ended = crate::blocking::run_blocking("pairing expiry lookup", move || {
                             store
                                 .cpair_window(id, now_ms())
                                 .ok()
@@ -756,7 +756,7 @@ pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
         .hold_write_delay
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let window = tokio::task::spawn_blocking(move || {
+    let window = crate::blocking::run_blocking("pairing hold", move || {
         #[cfg(test)]
         if let Some(delay) = delay {
             std::thread::sleep(delay);
@@ -809,8 +809,11 @@ impl Drop for HoldRelease {
             let _ = store.cpair_release_hold(id, &token);
         };
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn_blocking(release);
+            Ok(_) => {
+                drop(crate::blocking::start_blocking(
+                    "pairing hold release",
+                    release,
+                ));
             }
             Err(_) => release(),
         }
@@ -1041,7 +1044,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         work: impl FnOnce(&FedStore) -> Result<T, cortexkit_store::StoreError> + Send + 'static,
     ) -> Option<T> {
         let store = Arc::clone(&self.hub.store);
-        match tokio::task::spawn_blocking(move || work(&store)).await {
+        match crate::blocking::run_blocking("pairing session store", move || work(&store)).await {
             Ok(Ok(value)) => Some(value),
             Ok(Err(error)) => {
                 tracing::warn!(target: "runtime", "computer pairing window store write failed: {error}");
@@ -1589,10 +1592,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             .and_then(|config| config.profile.as_ref());
         let Some(profile) = profile else {
             return GrantWait::Done(
-                tokio::task::spawn_blocking(move || grant(&store).ok())
-                    .await
-                    .ok()
-                    .flatten(),
+                crate::blocking::run_blocking("pairing store-only grant", move || {
+                    grant(&store).ok()
+                })
+                .await
+                .ok()
+                .flatten(),
             );
         };
         let guard = tokio::select! {
@@ -1602,7 +1607,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             guard = Arc::clone(&profile.lock).lock_owned() => guard,
         };
         let (path, store_path) = (profile.path.clone(), profile.store_path.clone());
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = crate::blocking::run_blocking("pairing profile grant", move || {
             let _guard = guard;
             if let Err(error) =
                 crate::cli::computer_pair::add_pending_peer(&path, &store_path, peer, &name)
@@ -1668,7 +1673,7 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
         let store = Arc::clone(&hub.store);
         let id = window.id;
         let target = window.target;
-        let still_open = tokio::task::spawn_blocking(move || {
+        let still_open = crate::blocking::run_blocking("pairing dial window", move || {
             store
                 .cpair_window(id, now_ms())
                 .ok()
@@ -1682,14 +1687,15 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
             return;
         }
         let store = Arc::clone(&hub.store);
-        let candidates: Vec<String> = tokio::task::spawn_blocking(move || {
-            crate::runtime::cpair_direct_candidates(&store, target, now_ms())
-                .into_iter()
-                .map(|candidate| candidate.addr)
-                .collect()
-        })
-        .await
-        .unwrap_or_default();
+        let candidates: Vec<String> =
+            crate::blocking::run_blocking("pairing dial candidates", move || {
+                crate::runtime::cpair_direct_candidates(&store, target, now_ms())
+                    .into_iter()
+                    .map(|candidate| candidate.addr)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
         #[cfg(test)]
         let candidates = {
             hub.test_hooks

@@ -1914,7 +1914,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let drain = Arc::clone(&self.drain);
         let blocking_precommit = Arc::clone(&precommit);
         let reservation_bytes = self.peer_max_body_bytes;
-        let mut admission_task = tokio::task::spawn_blocking(move || {
+        let mut admission_task = crate::blocking::start_blocking("ledger admission", move || {
             let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
             // After the daemon's drain notice no new call may start, so
             // no execution slot is granted. The check sits in the slot
@@ -2535,7 +2535,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             // when it succeeds: the per-minute read summary has no place for
             // a length, and an upload is not a read.
             let individual_store = Arc::clone(&store);
-            match tokio::task::spawn_blocking(move || {
+            match crate::blocking::run_blocking("call audit append", move || {
                 individual_store.append_audit_batch(&[audit_event])
             })
             .await
@@ -3116,7 +3116,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         let store = Arc::clone(&self.store);
         // Audit failure must not take down the data plane, but it must scream:
         // it means the tamper-evident record has a gap.
-        match tokio::task::spawn_blocking(move || store.append_audit(&event)).await {
+        match crate::blocking::run_blocking("refusal audit append", move || {
+            store.append_audit(&event)
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::error!(target: "forwarder", "audit append failed: {e}"),
             Err(e) => tracing::error!(target: "forwarder", "audit append task failed: {e}"),
@@ -3450,8 +3454,8 @@ pub(crate) fn target_unavailable_error_body(hint: Option<&HostRefusalHint>) -> V
 
 async fn ledger_completion_unit<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(work).await
+) -> Result<T, crate::blocking::BlockingTaskFailed> {
+    crate::blocking::run_blocking("ledger completion", work).await
 }
 
 /// Human-readable text for the `fed_session_closed` terminal.
