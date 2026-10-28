@@ -62,9 +62,182 @@ async fn local_bye_during_credit_wait_finishes_the_frame_in_flight_then_sends_th
     let frames = frames_written_to(&mut peer, &mut noise).await;
     assert_eq!(frames.len(), 2, "{frames:?}");
     assert!(matches!(frames[0].header, FedHeader::CallFrame { .. }));
-    assert_eq!(frames[0].body, body, "the frame in flight is finished whole");
+    assert_eq!(
+        frames[0].body, body,
+        "the frame in flight is finished whole"
+    );
     assert!(matches!(&frames[1].header, FedHeader::Bye { code, .. } if code == "fed_rekey"));
     drop(held);
+}
+
+async fn small_duplex_driver() -> (
+    SessionDriver<WritePendingStream<TestStream>>,
+    SessionHandle,
+    mpsc::Receiver<SessionEvent>,
+    TestStream,
+    NoiseSession,
+    oneshot::Receiver<()>,
+) {
+    let ((_, noise, negotiated), (_, peer_noise, _)) = establish_pair(CarrierKind::Tcp).await;
+    // Hello sends precede reads on both ends, so negotiate before switching to
+    // a pipe too small for a hello, let alone the outbound application frame.
+    let (stream, peer) = tokio::io::duplex(64);
+    let mut ours = params("alice", INC_A);
+    ours.keepalive_interval_ms = 300_000;
+    let (stream, blocked) = WritePendingStream::new(Box::new(stream) as TestStream);
+    let (driver, handle, events) = SessionDriver::new(stream, noise, negotiated, ours);
+    (driver, handle, events, Box::new(peer), peer_noise, blocked)
+}
+
+#[tokio::test(start_paused = true)]
+async fn violation_during_write_finishes_the_frame_then_sends_bye_and_eof() {
+    let (driver, handle, mut events, mut peer, mut noise, mut blocked) =
+        small_duplex_driver().await;
+    let body = vec![b'x'; MAX_PLAINTEXT * 2];
+    handle
+        .send(OutboundFrame {
+            header_json: call_frame_header(INC_B, 1, "response", false, true, false),
+            body: body.clone(),
+        })
+        .await
+        .unwrap();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    blocked
+        .try_recv()
+        .expect("the small duplex is full mid-frame");
+    noise
+        .send_all(&mut peer, &encode_frame(br#"{"type":0}"#, &[]).unwrap())
+        .await
+        .unwrap();
+    let completed = futures_util::poll!(run.as_mut()).is_ready();
+    assert!(handle.is_closed(), "the violation closes command admission");
+
+    let receive = async {
+        let mut assembler = FrameAssembler::new(body.len());
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let record = read_outer_record(&mut peer)
+                .await
+                .expect("the peer must receive the complete frame and violation bye");
+            frames.extend(
+                assembler
+                    .feed(&noise.decrypt_message(&record).unwrap())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(frames.len(), 2);
+        assert!(matches!(frames[0].header, FedHeader::CallFrame { .. }));
+        assert_eq!(frames[0].body, body);
+        assert!(
+            matches!(&frames[1].header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")
+        );
+        let mut byte = [0];
+        assert_eq!(
+            tokio::io::AsyncReadExt::read(&mut peer, &mut byte)
+                .await
+                .unwrap(),
+            0
+        );
+    };
+    let finish = async {
+        if !completed {
+            run.await;
+        }
+    };
+    tokio::join!(finish, receive);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::Closed(CloseReason::Violation { .. }))
+    ));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn violation_during_write_keeps_the_existing_deadline_without_a_bye() {
+    let (driver, handle, mut events, mut peer, mut noise, mut blocked) =
+        small_duplex_driver().await;
+    let window = Duration::from_millis(driver.negotiated.peer_keepalive_interval_ms * 3);
+    handle
+        .send(OutboundFrame {
+            header_json: call_frame_header(INC_B, 1, "response", false, true, false),
+            body: vec![b'x'; MAX_PLAINTEXT * 2],
+        })
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    blocked
+        .try_recv()
+        .expect("the small duplex is full mid-frame");
+    // Closing late in the write budget must not grant a fresh budget.
+    tokio::time::advance(window - Duration::from_millis(1)).await;
+    noise
+        .send_all(&mut peer, &encode_frame(br#"{"type":0}"#, &[]).unwrap())
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    assert!(
+        handle.is_closed(),
+        "the violation was processed before the deadline"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(run.as_mut()).is_ready());
+    assert_eq!(started.elapsed(), window);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::Closed(CloseReason::Stale))
+    ));
+    let mut bytes = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(
+        bytes.len(),
+        64,
+        "only the initial partial record was written; no bye"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn violation_during_flush_sends_bye_without_reading_later_input() {
+    let (driver, handle, mut events, mut peer, mut noise, script) = scripted_driver().await;
+    script.lock().unwrap().block_flush = true;
+    handle
+        .send(OutboundFrame {
+            header_json: call_frame_header(INC_B, 1, "response", false, true, false),
+            body: b"finished bytes".to_vec(),
+        })
+        .await
+        .unwrap();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    script_record(
+        &script,
+        &mut noise,
+        &encode_frame(br#"{"type":0}"#, &[]).unwrap(),
+    );
+    let later = script_record(
+        &script,
+        &mut noise,
+        &encode_frame(&keepalive_header(None), &[]).unwrap(),
+    );
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    assert!(handle.is_closed());
+    assert_eq!(script.lock().unwrap().bytes.len(), later);
+    script.lock().unwrap().block_flush = false;
+    assert!(futures_util::poll!(run.as_mut()).is_ready());
+    let frames = frames_written_to(&mut peer, &mut noise).await;
+    assert!(matches!(&frames[..], [frame, bye]
+        if frame.body == b"finished bytes"
+        && matches!(&bye.header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")));
+    assert_eq!(script.lock().unwrap().bytes.len(), later);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::Closed(CloseReason::Violation { .. }))
+    ));
+    assert!(events.try_recv().is_err());
 }
 
 /// A local close whose bye cannot be written does not report `LocalBye`,
