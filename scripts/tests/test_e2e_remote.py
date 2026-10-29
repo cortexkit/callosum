@@ -84,7 +84,7 @@ exit "${MOCK_SUITE_EXIT:-0}"
         result = self.run_wrapper()
         self.assertEqual(result.returncode, 0, result.stderr)
         call, = self.calls()
-        self.assertEqual(call[:6], ["motor", "run", "--vcpus", "8", "--timeout", "5400"])
+        self.assertEqual(call[:6], ["motor", "run", "--vcpus", "16", "--timeout", "5400"])
         self.assertEqual(call[call.index("--sibling") + 1], str(self.sibling))
         self.assertEqual((self.base / "env").read_text().splitlines(),
                          [str(self.sibling), str(self.root / "target/subc")])

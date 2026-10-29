@@ -54,7 +54,7 @@ gate_run_once() {
     local status
     rm -f "$tmp/secret"
     {
-        ck motor run --vcpus 8 --timeout 3600 --secret-file "$tmp/secret" --cwd "$gate" \
+        ck motor run --vcpus 16 --timeout 3600 --secret-file "$tmp/secret" --cwd "$gate" \
             -- 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 scripts/local-gates.sh' \
             2>&1 1>&3 3>&- | tee "$tmp/stderr" >&2 3>&-
         status=${PIPESTATUS[0]}

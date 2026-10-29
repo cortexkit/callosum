@@ -6,4 +6,4 @@ root="$(cd "$(dirname "$0")/.." && pwd)" || exit 1
 cd "$root" || exit 1
 
 source scripts/lib/motor_submit.sh
-motor_submit e2e-remote 8 5400 bash scripts/e2e-gates.sh
+motor_submit e2e-remote 16 5400 bash scripts/e2e-gates.sh

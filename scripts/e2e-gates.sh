@@ -37,7 +37,7 @@ fi
 # Suites are independent (port-0 rigs, per-rig XDG dirs on tmpfs, a
 # process-safe daemon build cache), so run them concurrently. Build the test
 # binary first so the concurrent cargo invocations only take the lock briefly.
-parallel="${CALLOSUM_E2E_PARALLEL:-4}"
+parallel="${CALLOSUM_E2E_PARALLEL:-8}"
 run_gate it-build cargo test --locked -p fed-module --test it --test identity_read_e2e --no-run || :
 running=0
 spawn() {

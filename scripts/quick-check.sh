@@ -10,7 +10,7 @@ if [[ "${CALLOSUM_IN_JOB:-}" != 1 && "${CALLOSUM_LOCAL:-}" != 1 ]]; then
     # checkout, but preserve the original arguments for the script in the job.
     base_sha=$(git rev-parse --verify --end-of-options "$base^{commit}") || exit 1
     source scripts/lib/motor_submit.sh
-    motor_submit quick-check 8 5400 env "CALLOSUM_QUICK_BASE_SHA=$base_sha" bash scripts/quick-check.sh "$@"
+    motor_submit quick-check 16 5400 env "CALLOSUM_QUICK_BASE_SHA=$base_sha" bash scripts/quick-check.sh "$@"
     exit $?
 fi
 if [[ "${CALLOSUM_IN_JOB:-}" == 1 ]]; then
