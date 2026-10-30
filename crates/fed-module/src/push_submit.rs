@@ -780,7 +780,13 @@ mod tests {
         // What a producer sends to the local op, paired with the worker body
         // the op builds from it, so a producer can pin its own request bytes.
         let mut accepted = Vec::new();
-        for kind in ["delivery", "thread_update", "room_mention", "retraction", "resolved"] {
+        for kind in [
+            "delivery",
+            "thread_update",
+            "room_mention",
+            "retraction",
+            "resolved",
+        ] {
             let mut p = params();
             p["kind"] = json!(kind);
             let op_body = body(p);
