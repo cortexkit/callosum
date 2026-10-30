@@ -502,6 +502,7 @@ struct State {
     backoff: Option<Duration>,
     renewed_token: Option<String>,
     failed_attempts: u64,
+    refusal: Option<RetryReason>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -511,10 +512,11 @@ pub(crate) enum CheckOutcome {
     Terminal,
 }
 
-/// One instance is shared by the timer and expired-control recovery. Holding
-/// its mutex through an exchange prevents duplicate challenges and ensures
-/// both callers observe the same terminal refusal and retry deadline.
-pub(crate) struct Renewal {
+/// One instance is shared by the timer, approval operations and expired-token
+/// recovery on control WebSocket connections. Holding its mutex through an
+/// exchange prevents duplicate challenges and ensures all callers observe the
+/// same terminal refusal and retry deadline.
+pub struct Renewal {
     path: PathBuf,
     base: Result<String, Failure>,
     keypair: Arc<DeviceKeypair>,
@@ -522,6 +524,12 @@ pub(crate) struct Renewal {
     clock: Arc<dyn RenewalClock>,
     state: Mutex<State>,
     warned: Arc<StdMutex<HashSet<RetryReason>>>,
+}
+
+pub(crate) struct ApprovalRenewalRefusal {
+    pub code: &'static str,
+    pub status: Option<u16>,
+    pub retry_after_s: Option<u64>,
 }
 
 impl Renewal {
@@ -532,8 +540,7 @@ impl Renewal {
         http: Arc<dyn RenewalHttp>,
         clock: Arc<dyn RenewalClock>,
     ) -> Self {
-        // The timer and control recovery can share instances or construct new
-        // ones. Warning history belongs to the process, not to a credential;
+        // Warning history belongs to the process, not to a credential;
         // a successful renewal clears it.
         static WARNED: OnceLock<Arc<StdMutex<HashSet<RetryReason>>>> = OnceLock::new();
         Self {
@@ -549,11 +556,7 @@ impl Renewal {
         }
     }
 
-    pub(crate) fn production(
-        path: PathBuf,
-        control_url: &str,
-        keypair: Arc<DeviceKeypair>,
-    ) -> Self {
+    pub fn production(path: PathBuf, control_url: &str, keypair: Arc<DeviceKeypair>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
@@ -676,6 +679,39 @@ impl Renewal {
 
     pub(crate) async fn check(&self, force: bool) -> CheckOutcome {
         let mut state = self.state.lock().await;
+        self.check_locked(force, &mut state).await
+    }
+
+    pub(crate) async fn check_for_approval(&self) -> Result<(), ApprovalRenewalRefusal> {
+        let mut state = self.state.lock().await;
+        let outcome = self.check_locked(true, &mut state).await;
+        if outcome == CheckOutcome::Usable {
+            return Ok(());
+        }
+        let retry_after_s = match outcome {
+            CheckOutcome::RetryAt(deadline) => {
+                let delay = deadline.saturating_duration_since(Instant::now());
+                Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
+            }
+            _ => None,
+        };
+        Err(ApprovalRenewalRefusal {
+            code: state
+                .refusal
+                .and_then(|r| r.refusal_code)
+                .unwrap_or_else(|| {
+                    if state.refusal.and_then(|r| r.http_status) == Some(429) {
+                        "rate_limited"
+                    } else {
+                        "renewal_unavailable"
+                    }
+                }),
+            status: state.refusal.and_then(|r| r.http_status),
+            retry_after_s,
+        })
+    }
+
+    async fn check_locked(&self, force: bool, state: &mut State) -> CheckOutcome {
         let path = self.path.clone();
         let keypair = Arc::clone(&self.keypair);
         let credential = crate::blocking::run_blocking("rendezvous renewal read", move || {
@@ -688,8 +724,8 @@ impl Renewal {
         let snapshot = match credential {
             Ok(Ok(Some(credential))) => credential,
             Ok(Ok(None)) => return CheckOutcome::RetryAt(Instant::now() + CHECK_INTERVAL),
-            Ok(Err(_)) => return self.retry_later(&mut state, retry("credential.read")),
-            Err(_) => return self.retry_later(&mut state, retry("credential.read_task")),
+            Ok(Err(_)) => return self.retry_later(state, retry("credential.read")),
+            Err(_) => return self.retry_later(state, retry("credential.read_task")),
         };
         let token = snapshot.device_token.clone();
         if state.observed_token.as_ref() != Some(&token) {
@@ -710,11 +746,11 @@ impl Renewal {
         }
         let old = match claims(&token) {
             Ok(old) => old,
-            Err(failure) => return self.retry_later(&mut state, failure),
+            Err(failure) => return self.retry_later(state, failure),
         };
         let expiry = match old.expires_at_ms.parse_u64() {
             Ok(expiry) => expiry,
-            Err(_) => return self.retry_later(&mut state, retry("current_token.expiry")),
+            Err(_) => return self.retry_later(state, retry("current_token.expiry")),
         };
         // Local time only schedules the timer's renewal. A forced check comes
         // from credential-expired recovery; it skips the service only when this
@@ -737,8 +773,8 @@ impl Renewal {
                 .await;
                 match write {
                     Ok(Ok(())) => {}
-                    Ok(Err(_)) => return self.retry_later(&mut state, retry("credential.write")),
-                    Err(_) => return self.retry_later(&mut state, retry("credential.write_task")),
+                    Ok(Err(_)) => return self.retry_later(state, retry("credential.write")),
+                    Err(_) => return self.retry_later(state, retry("credential.write_task")),
                 }
                 let failed_attempts = state.failed_attempts;
                 *state = State {
@@ -759,6 +795,15 @@ impl Renewal {
             }
             Err(Failure::Terminal(code)) => {
                 state.terminal = true;
+                state.refusal = Some(RetryReason::http(
+                    "renew.refusal",
+                    if code == "account_not_active" {
+                        403
+                    } else {
+                        401
+                    },
+                    Some(&code),
+                ));
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
                 CheckOutcome::Terminal
@@ -767,13 +812,14 @@ impl Renewal {
                 // Stored like a service refusal: a changed credential resets
                 // the state above, so a re-enrolled device is evaluated again.
                 state.terminal = true;
+                state.refusal = None;
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.keypair.public().fingerprint());
                 CheckOutcome::Terminal
             }
-            Err(failure @ Failure::Retry { .. }) => self.retry_later(&mut state, failure),
+            Err(failure @ Failure::Retry { .. }) => self.retry_later(state, failure),
             Err(Failure::FreshChallenge(reason)) => self.retry_later(
-                &mut state,
+                state,
                 Failure::Retry {
                     delay: None,
                     reason,
@@ -801,6 +847,7 @@ impl Renewal {
         let now = Instant::now();
         let deadline = now.checked_add(delay).unwrap_or(now + CHECK_INTERVAL);
         state.next_attempt = Some(deadline);
+        state.refusal = Some(reason);
         state.failed_attempts = state.failed_attempts.saturating_add(1);
         if self.warned.lock().unwrap().insert(reason) {
             tracing::warn!(target: "rdv-renew", "rendezvous device credential renewal retry: reason={} http_status={:?} refusal_code={:?} transport={:?}; next attempt in {}s; device={}", reason.site, reason.http_status, reason.refusal_code, reason.transport, (deadline - now).as_secs(), self.keypair.public().fingerprint());

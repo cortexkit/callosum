@@ -163,8 +163,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-core/src/rdv/approval_notices_tests.rs",
     },
     "test-vectors/device-approval-ops-v1/cases.json": {
-        "sha256": "54659857e69774b4b554a3184ab4e17c557092f4a99a8bb7c4a3f08551e34538",
-        "source_repo": "callosum (production-generated device-approval management operations v1)",
+        "sha256": "3cf0319e3475dd86487137913e13476ffc65d2a21feeaccdbc2be905c15f7030",
+        "source_repo": "callosum (production-generated device-approval management operations v1.2)",
         "source_path": "crates/fed-module/src/device_approvals_tests.rs",
     },
     "test-vectors/device-approval/rendezvous.json": {

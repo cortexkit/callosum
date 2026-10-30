@@ -49,6 +49,10 @@ update the `cases.json` pin in `test-vectors/scan-vendored-ids.py` too.
 
 ## Changes
 
+- v1.2: reads make no credential renewal; effects only, reply bytes unchanged.
+  Valid-token answers also make no credential renewal; their fresh action
+  challenge signatures do not require a newly renewed bearer.
+
 - `device-approval-ops-v1.1`: join cards (`read_each_answerable_kind`,
   `approve_success`, `cancel_success`) omit the `code` field; removal cards
   keep it. The answer still compares a separately computed code for both

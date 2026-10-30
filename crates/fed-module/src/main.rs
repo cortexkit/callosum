@@ -701,13 +701,21 @@ async fn run_module() -> Result<Stop, String> {
     } else {
         RendezvousHealth::Disabled
     });
-    if let Some(config) = profile.rendezvous.as_ref() {
+    let renewal = profile.rendezvous.as_ref().map(|config| {
+        Arc::new(fed_module::rdv_renew::Renewal::production(
+            config.device_token_path.clone(),
+            &config.control_url,
+            Arc::clone(&keypair),
+        ))
+    });
+    if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
         let _ = handler_state
             .device_approvals
             .set(device_approvals::Cloud::new(
                 config.device_token_path.clone(),
                 config.control_url.clone(),
                 Arc::clone(&keypair),
+                Arc::clone(renewal),
             ));
     }
     let push_device_reader = profile
@@ -909,12 +917,15 @@ async fn run_module() -> Result<Stop, String> {
     for runtime in runtimes {
         rendezvous_runtime.spawn_peer_runtime(runtime);
     }
-    let rdv_task = spawn_control_client(
-        Arc::clone(&shared),
-        Arc::clone(&rendezvous_runtime),
-        relay_requests,
-        candidate_updates,
-    );
+    let rdv_task = renewal.and_then(|renewal| {
+        spawn_control_client(
+            Arc::clone(&shared),
+            Arc::clone(&rendezvous_runtime),
+            relay_requests,
+            candidate_updates,
+            renewal,
+        )
+    });
     let roster_poller = rendezvous_runtime.spawn_roster_poller();
     let assertion_grace_sweeper = rendezvous_runtime.spawn_assertion_grace_sweeper();
     let exposure_recovery = rendezvous_runtime.spawn_exposure_recovery();

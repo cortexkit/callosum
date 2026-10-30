@@ -620,8 +620,21 @@ The CLI surface is `devices list|approve <id>|cancel <id>|remove <x25519 hex>
 `--key`, and `--control-url`. Other-device initiation additionally requires
 `--account-file` (owner-only, nonempty human bearer). Names never select a target.
 `--store` (or the normal daemon store resolution) selects the local registry copy.
-Active-device operations reuse possession renewal before the HTTP facade; self
+CLI active-device operations reuse possession renewal before the HTTP facade; self
 revoke remains bearer-free and does not require that renewal.
+The local `callosum.device_approvals_read` and `callosum.device_approval_answer`
+operations instead use the current device token as-is. These routes need a valid,
+unexpired active installed rendezvous device bearer, not a newly renewed token.
+Mutations also need their own fresh enrollment approval/cancel (A) or removal (D)
+challenge proof. Only HTTP 401 `device_token_expired` triggers one
+possession renewal and one retry. HTTP 401 `revoked` (including a stale token id or
+version) refuses without renewal. Reads, answer preflight and answer submission
+share the daemon timer's renewal instance, including its retry deadline and token
+reuse. Caller authorization and params precede preflight; code/context validation
+and operator confirmation precede action signatures. An expired preflight may
+renew possession before the code check, but never approves the answer. Renewal
+refusals use `fed_device_approval_refused` with `cloud_code`, `http_status` and
+`retry_after_s`, including the remaining delay on a backed-off retry.
 `withdraw <credential-path> --key <path>` cancels this computer's own enrollment.
 Cards show bounded untrusted names as escaped text, platform, stored sign-in
 method, creation time, state, full id and the locally computed 12-digit code in

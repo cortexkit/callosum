@@ -76,18 +76,13 @@ impl Backend for Cloud {
         })
         .await
         .map_err(failure)??;
-        let renewal = crate::rdv_renew::Renewal::production(
-            self.credential.clone(),
-            &self.control,
-            self.device.clone(),
-        );
-        if renewal.check(true).await != crate::rdv_renew::CheckOutcome::Usable {
-            return Err(error(
-                "fed_target_unavailable",
-                "device credential possession renewal did not succeed; retry later",
-            ));
-        }
-        Ok(())
+        self.renewal.check_for_approval().await.map_err(|refusal| {
+            HandlerOutcome::ErrorWithDetail {
+                code: "fed_device_approval_refused".into(),
+                message: "cloud refused device approval request".into(),
+                detail: json!({"cloud_code":refusal.code,"http_status":refusal.status,"retry_after_s":refusal.retry_after_s}),
+            }
+        })
     }
     async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
         let this = self.clone();
@@ -149,8 +144,24 @@ impl Backend for Cloud {
         Ok(())
     }
     async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome> {
-        // Answer validation and operator consent precede even renewal signatures.
-        self.renew().await?;
+        // Action signatures follow validation and consent. Possession renewal is
+        // independent, and runs only if the service refuses an expired token.
+        match self.submit_once(pending.clone(), approve).await {
+            Err(e) if token_expired(&e) => {
+                self.renew().await?;
+                self.submit_once(pending, approve).await
+            }
+            result => result,
+        }
+    }
+}
+
+impl Cloud {
+    async fn submit_once(
+        &self,
+        pending: Pending,
+        approve: bool,
+    ) -> Result<Pending, HandlerOutcome> {
         let this = self.clone();
         crate::blocking::run_blocking("device approval action", move || {
             let (http, token, _) = this.session()?;
