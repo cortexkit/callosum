@@ -1950,7 +1950,14 @@ impl RendezvousRuntime {
             return Ok(());
         };
         if pubkey == self.shared.keypair.public() {
-            return Ok(());
+            let store = Arc::clone(&self.shared.store);
+            let name = row.name.clone();
+            return self
+                .run_peer_publication(pubkey, "own registry name publication", move || {
+                    store.rdv_apply_own_registry_name_bound(pubkey, &name, binding.as_deref())
+                })
+                .await
+                .map_err(|error| StoreError::Backend(error.to_string()))?;
         }
         let supersession_generation = row
             .supersession_generation
@@ -2432,13 +2439,14 @@ impl RendezvousRuntime {
                 match runtime
                     .shared
                     .store
-                    .rdv_apply_authoritative_registry_snapshot_bound(
+                    .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
                         &authoritative_rows,
                         authoritative_server_seq,
                         &platforms,
                         &names,
                         binding.as_deref(),
                         &ed25519_keys,
+                        Some(runtime.shared.keypair.public()),
                     ) {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {

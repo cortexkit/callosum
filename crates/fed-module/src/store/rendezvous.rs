@@ -126,12 +126,26 @@ impl FedStore {
             }
             snapshot
                 .query_row(
-                    "SELECT registry_name FROM rdv_registry_platform
-                     WHERE peer_pubkey_hex = ?1 AND registry_name IS NOT NULL",
+                    "SELECT name FROM rdv_own_registry_name
+                     WHERE own_pubkey_hex = ?1
+                       AND binding = (SELECT binding FROM qr_account_snapshot WHERE id = 1)",
                     rusqlite::params![own.to_hex()],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
+        })
+    }
+
+    /// Store only this computer's signed label: a named registry platform row
+    /// would also offer this computer in the registry pairing picker.
+    pub(crate) fn rdv_apply_own_registry_name_bound(
+        &self,
+        own: PublicKey,
+        name: &str,
+        binding: Option<&str>,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            replace_own_registry_name_tx(tx, Some((own, name)), binding)
         })
     }
 
@@ -146,6 +160,10 @@ impl FedStore {
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             let peer_hex = peer.to_hex();
+            tx.execute(
+                "DELETE FROM rdv_own_registry_name WHERE own_pubkey_hex = ?1",
+                [&peer_hex],
+            )?;
             for table in [
                 "rdv_candidates",
                 "qr_account_devices",
@@ -261,6 +279,30 @@ impl FedStore {
         binding: Option<&str>,
         ed25519_keys: &[(PublicKey, &str)],
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+            rows,
+            authoritative_server_seq,
+            platforms,
+            names,
+            binding,
+            ed25519_keys,
+            None,
+        )
+    }
+
+    /// Commit the local label with the signed snapshot, without adding a
+    /// local platform hint to the peer pairing picker.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+        &self,
+        rows: &[RdvAuthoritativeRegistryRow<'_>],
+        authoritative_server_seq: u64,
+        platforms: &[(PublicKey, &str)],
+        names: &[(PublicKey, &str)],
+        binding: Option<&str>,
+        ed25519_keys: &[(PublicKey, &str)],
+        own: Option<PublicKey>,
+    ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
         #[cfg(feature = "fault-hooks")]
         if self
             .fault_hooks
@@ -293,6 +335,10 @@ impl FedStore {
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_write_transaction(self, |tx| {
             pairing::snapshot(tx, rows, names, binding)?;
+            let own_name = own
+                .filter(|own| present.contains(own))
+                .and_then(|own| names.iter().find(|(key, _)| *key == own).copied());
+            replace_own_registry_name_tx(tx, own_name, binding)?;
             tx.execute("DELETE FROM rdv_registry_approval_keys", [])?;
             purge_candidates_absent_from(tx, &present)?;
             tx.execute("UPDATE rdv_registry_platform SET registry_name = NULL", [])?;
@@ -300,7 +346,9 @@ impl FedStore {
                 upsert_registry_platform_tx(tx, *peer, platform)?;
             }
             for (peer, name) in names {
-                tx.execute("UPDATE rdv_registry_platform SET registry_name = ?2 WHERE peer_pubkey_hex = ?1", rusqlite::params![peer.to_hex(), name])?;
+                if Some(*peer) != own {
+                    tx.execute("UPDATE rdv_registry_platform SET registry_name = ?2 WHERE peer_pubkey_hex = ?1", rusqlite::params![peer.to_hex(), name])?;
+                }
             }
             let mut reconciliations = Vec::new();
             for (pubkey, candidate_row, generation, enrollment_id, reenrolled_after_tombstone) in
@@ -1617,6 +1665,24 @@ pub(super) fn rdv_is_tombstoned_conn(
         )
     })?;
     Ok(maximum >= superseded_through)
+}
+
+fn replace_own_registry_name_tx(
+    tx: &rusqlite::Transaction<'_>,
+    own_name: Option<(PublicKey, &str)>,
+    binding: Option<&str>,
+) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM rdv_own_registry_name", [])?;
+    if let (Some((own, name)), Some(binding)) = (own_name, binding) {
+        if pairing::approval_binding_matches(tx, binding)? {
+            tx.execute(
+                "INSERT INTO rdv_own_registry_name (id, own_pubkey_hex, name, binding)
+                 VALUES (1, ?1, ?2, ?3)",
+                rusqlite::params![own.to_hex(), name, binding],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn bounded_relay_attempt_text(value: &str) -> String {

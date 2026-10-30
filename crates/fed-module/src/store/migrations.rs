@@ -1061,4 +1061,15 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 59,
+        statements: "
+            CREATE TABLE rdv_own_registry_name (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                own_pubkey_hex TEXT NOT NULL,
+                name TEXT NOT NULL,
+                binding TEXT NOT NULL
+            );
+        ",
+    },
 ];

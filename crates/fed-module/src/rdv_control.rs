@@ -2634,6 +2634,15 @@ where
     let pubkey = PublicKey::from_hex(&row.x25519_pubkey_hex)
         .map_err(|e| ControlError::Protocol(format!("registry row has invalid public key: {e}")))?;
     if pubkey == shared.keypair.public() {
+        if matches!(persistence, RegistryRowPersistence::PerRow) {
+            runtime
+                .apply_registry_row_bound(&row, authoritative_server_seq, state.qr_binding.clone())
+                .await
+                .map_err(|error| {
+                    tracing::warn!(target: "rdv-control", "could not persist this computer's registry name: {error}");
+                    ControlError::RegistryDeltaNotDurable
+                })?;
+        }
         // Load-bearing beyond bookkeeping: this is the ONLY writer of
         // `local_candidates`, and a ConnectAccept advertises that field to the
         // peer. If the registry snapshot ever stopped carrying this device's own
@@ -6710,6 +6719,121 @@ mod tests {
             enrollment_id: "enrollment-test".to_string(),
             supersession_generation: Some(DecimalString::new("2").unwrap()),
         }
+    }
+
+    #[tokio::test]
+    async fn own_registry_name_follows_snapshot_delta_and_withdrawal_without_becoming_pairable() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let inventory = crate::devices_read::fixture::InventoryFixture::with_store(
+            "own-registry-name",
+            f.phone,
+            Arc::clone(&f.store),
+            Arc::clone(&f.local),
+        );
+        let own = f.local.public();
+        let binding = selected_qr_credential_binding(&f.credential)
+            .unwrap()
+            .unwrap();
+        let mut state = SessionState::new();
+        state.qr_binding = Some(binding);
+        let mut sink = RecordingSink::default();
+        let mut row = registry_row(own, refreshed_self_candidates(1));
+        row.platform = "macos".into();
+        row.name = "This\u{200b} Mac".into();
+        let name = || inventory.runtime.devices_read().unwrap()["self"]["account_name"].clone();
+        let configured_peer_count = inventory.runtime.peer_count();
+
+        handle_signed_payload(
+            &mut sink,
+            &inventory.shared,
+            &inventory.runtime,
+            &mut state,
+            SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![row.clone()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(name(), "This Mac", "snapshot name must be display-safe");
+        assert!(state.saw_self_row);
+        assert_eq!(state.local_candidates, row.candidates);
+        assert!(f.store.rdv_candidates(own).unwrap().is_empty());
+        assert!(f.store.rdv_registry_platform(own).unwrap().is_none());
+        assert!(crate::store::rdv_cli_registry_pairing_devices(&f.path)
+            .unwrap()
+            .is_empty());
+        let candidates = crate::store::rdv_cli_pairing_candidates(&f.path, own).unwrap();
+        assert!(candidates.registry_synced);
+        assert!(candidates.devices.is_empty());
+        assert_eq!(inventory.runtime.peer_count(), configured_peer_count);
+        assert!(inventory.runtime.peer_keys(own).is_none());
+        assert!(f.store.roster_get(own).unwrap().is_none());
+
+        row.name = "Renamed Mac".into();
+        for (seq, change, expected) in [
+            (2, RegistryChange::Updated, serde_json::json!("Renamed Mac")),
+            (3, RegistryChange::Removed, serde_json::Value::Null),
+            (4, RegistryChange::Added, serde_json::json!("Renamed Mac")),
+        ] {
+            handle_signed_payload(
+                &mut sink,
+                &inventory.shared,
+                &inventory.runtime,
+                &mut state,
+                SignedPayload::RegistryDelta(RegistryDelta {
+                    server_seq: DecimalString::from(seq),
+                    device: row.clone(),
+                    change,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(name(), expected);
+            assert!(crate::store::rdv_cli_registry_pairing_devices(&f.path)
+                .unwrap()
+                .is_empty());
+            assert!(crate::store::rdv_cli_pairing_candidates(&f.path, own)
+                .unwrap()
+                .devices
+                .is_empty());
+        }
+
+        assert!(
+            inventory
+                .runtime
+                .apply_registry_snapshot_bound(&[], 5, state.qr_binding.clone())
+                .await
+        );
+        assert_eq!(name(), serde_json::Value::Null);
+
+        inventory
+            .runtime
+            .apply_registry_row_bound(&row, 6, state.qr_binding.clone())
+            .await
+            .unwrap();
+        assert_eq!(name(), "Renamed Mac");
+        assert_eq!(f.store.rdv_own_registry_name(f.phone).unwrap(), None);
+        f.store.rdv_withdraw_registry_peer(own).unwrap();
+        assert_eq!(name(), serde_json::Value::Null);
+
+        inventory
+            .runtime
+            .apply_registry_row_bound(&row, 7, state.qr_binding.clone())
+            .await
+            .unwrap();
+        f.change_account("account-b", "22");
+        assert_eq!(name(), serde_json::Value::Null);
+        f.store
+            .qr_select_credential(Some(&f.credential), unix_now_ms())
+            .unwrap();
+        f.change_account("account-a", "11");
+        f.seed(&[own]);
+        assert_eq!(
+            name(),
+            serde_json::Value::Null,
+            "rebinding clears the old label"
+        );
     }
 
     fn initiator_peers(local: PublicKey, count: usize) -> Vec<PublicKey> {

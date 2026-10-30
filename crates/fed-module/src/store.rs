@@ -345,6 +345,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "qr_credential_selector",
     "rdv_candidates",
     "rdv_registry_platform",
+    "rdv_own_registry_name",
     "rdv_ack_outbox",
     "rdv_join_notices",
     "rdv_pairing_windows",

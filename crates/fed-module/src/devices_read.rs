@@ -229,13 +229,14 @@ mod tests {
             .unwrap()
             .unwrap();
         f.store
-            .rdv_apply_authoritative_registry_snapshot_bound(
+            .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
                 &[(own, &[][..], None, None, false)],
                 2,
-                &[(own, "macos")],
+                &[],
                 &[(own, "This\u{200b} Mac")],
                 Some(&binding),
                 &[],
+                Some(own),
             )
             .unwrap();
         assert_eq!(

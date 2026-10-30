@@ -199,6 +199,7 @@ fn invalidate(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> 
         tx.execute("DELETE FROM qr_account_snapshot", [])?;
         tx.execute("DELETE FROM qr_account_devices", [])?;
         tx.execute("DELETE FROM rdv_registry_approval_keys", [])?;
+        tx.execute("DELETE FROM rdv_own_registry_name", [])?;
     }
     Ok(())
 }

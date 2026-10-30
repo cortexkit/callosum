@@ -13,6 +13,7 @@ needs no question. Everything under "Ask first" does.
   (`cfg(target_os = "macos")`), and that needs asking first.
 - **If the build server refuses a job before it starts, retry it.** A refusal
   means the job never ran.
+- If a 16c job is refused before start for capacity, drop to 8c without asking.
 - **The daemon end-to-end suites need the subconscious sibling.**
   `scripts/quick-check.sh <base>` submits them with it. If your sandbox can't
   run that, say so in your report and the head runs it.
