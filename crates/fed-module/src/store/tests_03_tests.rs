@@ -2046,13 +2046,15 @@
     fn not_dispatched_migration_preserves_existing_rows_binary_flags_and_indexes() {
         let dir = temp_dir("not-dispatched-migration");
         let store = open_sqlite(&descriptor(&dir)).unwrap();
-        store.migrate("fed", &MIGRATIONS[..58]).unwrap();
+        store.migrate("fed", &MIGRATIONS[..59]).unwrap();
         store.with_conn(|conn| conn.execute_batch(
             "INSERT INTO dedup_ledger
              (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
               recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes, outcome_binary)
              VALUES ('peer','inc',1,'admitted',NULL,NULL,4,NULL,6,NULL,64,0),
-                    ('peer','inc',2,'recorded','response',X'00ff',4,5,6,7,0,1);"
+                    ('peer','inc',2,'recorded','response',X'00ff',4,5,6,7,0,1);
+             INSERT INTO rdv_own_registry_name (id, own_pubkey_hex, name, binding)
+             VALUES (1, 'own-key', 'registry-name', 'binding');"
         )).unwrap();
         let snapshot = |conn: &rusqlite::Connection| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
             let mut statement = conn.prepare("SELECT * FROM dedup_ledger ORDER BY seq")?;
@@ -2061,11 +2063,22 @@
             rows
         };
         let before = store.with_conn(snapshot).unwrap();
-        store.migrate("fed", &MIGRATIONS[58..]).unwrap();
+        assert_eq!(MIGRATIONS[59].version, 60);
+        store.migrate("fed", &MIGRATIONS[59..]).unwrap();
         assert_eq!(store.with_conn(snapshot).unwrap(), before);
         store.with_conn(|conn| {
             assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN ('dedup_ledger_peer_state_seq','dedup_ledger_orphan_reservations','dedup_ledger_retention_age')", [], |row| row.get::<_, i64>(0))?, 3);
-            assert!(conn.execute("INSERT INTO dedup_ledger (peer_fp,incarnation,seq,state,admitted_ms) VALUES ('peer','inc',3,'not_dispatched',0)", []).is_err());
+            assert_eq!(conn.execute(
+                "INSERT INTO dedup_ledger
+                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
+                  recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes, outcome_binary)
+                 VALUES ('peer','inc',3,'not_dispatched',NULL,NULL,4,5,6,7,0,0)", []
+            )?, 1, "migration 60 must accept a fully valid non-dispatch proof");
+            assert!(conn.execute("INSERT INTO dedup_ledger (peer_fp,incarnation,seq,state,admitted_ms) VALUES ('peer','inc',4,'not_dispatched',0)", []).is_err());
+            assert_eq!(conn.query_row(
+                "SELECT own_pubkey_hex, name, binding FROM rdv_own_registry_name WHERE id = 1", [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            )?, ("own-key".into(), "registry-name".into(), "binding".into()));
             Ok(())
         }).unwrap();
         drop(store);
