@@ -284,6 +284,9 @@ impl SurfaceDispatch for ManagementSurface {
 /// wrapper (fed-wire §8.5 taxonomy).
 #[derive(Debug, Clone)]
 pub enum DispatchOutcome {
+    /// Every attempt is proven never forwarded; ledgered calls persist the
+    /// proof before externalizing the sanitized host refusal.
+    NotDispatched(String, Option<HostRefusalHint>),
     /// The peer route failed the consumed-service harness fence; nothing was sent.
     NotExposed,
     /// The module answered; bytes and its BINARY flag relay verbatim as `k:"response"`.
@@ -454,6 +457,16 @@ impl From<&InboundCall> for CallMeta {
 
 /// Admission policy for ring-backed pure calls and transactional ledgered calls.
 pub trait EffectAdmission: Send + Sync + 'static {
+    /// Atomically record non-dispatch and its audit. An unsupported policy
+    /// fails closed rather than letting a caller retry an unrecorded proof.
+    fn not_dispatched_audited(
+        &self,
+        _peer_fp: &str,
+        _call: &CallMeta,
+        _audit: &[AuditEvent],
+    ) -> Result<(), String> {
+        Err("admission policy cannot persist non-dispatch".to_string())
+    }
     /// Peer-scoped authority for pure reservations and settled effects.
     fn pure_dedup(&self) -> Arc<PureDedupTracker>;
 
@@ -2484,6 +2497,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
         let (frame, outcome_code, detail, should_settle) = match dispatch_frame {
+            DispatchFrame::NotDispatched { .. } => unreachable!("pure calls have no proof row"),
             DispatchFrame::Terminal {
                 frame,
                 outcome_code,
@@ -2663,7 +2677,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         outcome,
                         true,
                     );
-                    let (frame, outcome_code, detail, should_settle) = match dispatch_frame {
+                    let (frame, outcome_code, detail, should_settle, not_dispatched) = match dispatch_frame {
                         DispatchFrame::Terminal {
                             frame,
                             outcome_code,
@@ -2672,15 +2686,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                             let (frame, outcome_code) =
                                 cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
                             let detail = audit_module_error_detail(outcome_code, detail);
-                            (frame, outcome_code, detail, true)
+                            (frame, outcome_code, detail, true, false)
                         }
+                        DispatchFrame::NotDispatched { frame } =>
+                            (frame, "fed_target_unavailable", None, true, true),
                         DispatchFrame::Ambiguous => {
                             let (frame, outcome_code) = control_terminal(
                                 &settlement_effect,
                                 FED_DISPATCH_AMBIGUOUS,
                                 "local dispatch outcome is unknown",
                             );
-                            (frame, outcome_code, None, false)
+                            (frame, outcome_code, None, false, false)
                         }
                     };
                     let settled = settlement_state
@@ -2695,6 +2711,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             &frame,
                             (outcome_code, detail.as_deref()),
                             started.elapsed().as_millis() as u64,
+                            not_dispatched,
                         ) {
                             if !settlement_admission
                                 .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect)
@@ -2733,6 +2750,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 settlement_effect.seq
                             );
                         }
+                    }
+                    if not_dispatched && !settled {
+                        return (control_terminal(&settlement_effect, FED_DISPATCH_AMBIGUOUS,
+                            "non-dispatch proof could not be recorded").0, false);
                     }
                     (frame, settled)
                 })
@@ -2843,6 +2864,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         &frame,
                                         (outcome_code, detail.as_deref()),
                                         started.elapsed().as_millis() as u64,
+                                        false,
                                     ) {
                                         if !admission.abandon_admitted(&peer_fingerprint, &effect) {
                                             tracing::error!(target: "forwarder",
@@ -2856,6 +2878,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                                             effect.incarnation,
                                             effect.seq
                                         );
+                                    }
+                                }
+                                Some(DispatchFrame::NotDispatched { frame }) => {
+                                    if let Err(error) = audit.settle(
+                                        admission.as_ref(), &call_meta, &frame,
+                                        ("fed_target_unavailable", None),
+                                        started.elapsed().as_millis() as u64, true,
+                                    ) {
+                                        log_refused_abandon(admission.abandon_admitted(&peer_fingerprint, &effect), &effect);
+                                        tracing::error!(target: "forwarder", "late non-dispatch completion failed: {error}");
                                     }
                                 }
                                 Some(DispatchFrame::Ambiguous) | None => {
@@ -3137,6 +3169,9 @@ enum TerminalChoice {
 }
 
 enum DispatchFrame {
+    NotDispatched {
+        frame: OutboundCallFrame,
+    },
     Terminal {
         frame: OutboundCallFrame,
         outcome_code: &'static str,
@@ -3514,7 +3549,30 @@ fn dispatch_outcome_to_frame(
     outcome: DispatchOutcome,
     ledgered: bool,
 ) -> DispatchFrame {
+    let outcome = if ledgered && matches!(outcome, DispatchOutcome::NotExposed) {
+        DispatchOutcome::NotDispatched(
+            "peer identity no longer permits the route".to_string(),
+            None,
+        )
+    } else {
+        outcome
+    };
     let (frame, outcome_code, detail) = match outcome {
+        DispatchOutcome::NotDispatched(detail, hint) => {
+            tracing::warn!(target: "forwarder", "dispatch proven unforwarded for {module}: {detail}");
+            let frame = OutboundCallFrame {
+                effect: effect.clone(),
+                kind: "error",
+                body: target_unavailable_error_body(hint.as_ref()),
+                binary: false,
+                body_omitted: false,
+                wire_handoff: None,
+            };
+            if ledgered {
+                return DispatchFrame::NotDispatched { frame };
+            }
+            (frame, "fed_target_unavailable", None)
+        }
         DispatchOutcome::NotExposed => (
             OutboundCallFrame::error(
                 effect,
@@ -3569,11 +3627,8 @@ fn dispatch_outcome_to_frame(
         DispatchOutcome::Unavailable(detail, hint) => {
             tracing::warn!(target: "forwarder", "dispatch unavailable for {module}: {detail}");
             if ledgered {
-                // The SDK can prove that it did not send, but the serving-ledger
-                // vocabulary cannot persist that proof without a fed-wire amendment.
-                // Preserve truth by leaving the row admitted and advising ambiguity.
-                // The host-refusal hint is dropped here: it changes no
-                // disposition, and a ledgered effect gets the advisory (§8.5).
+                // An unavailable target alone says nothing about earlier attempts.
+                // Only NotDispatched carries a whole-call proof.
                 return DispatchFrame::Ambiguous;
             }
             (
@@ -3760,6 +3815,7 @@ impl LedgeredAudit<'_> {
         frame: &OutboundCallFrame,
         outcome: (&str, Option<&str>),
         duration_ms: u64,
+        not_dispatched: bool,
     ) -> Result<(), String> {
         let rows = [
             allowed_audit_event(
@@ -3778,14 +3834,21 @@ impl LedgeredAudit<'_> {
                 duration_ms,
             ),
         ];
-        match admission.settle_audited(
-            self.peer_fingerprint,
-            call,
-            frame.kind,
-            &frame.body,
-            frame.binary,
-            &rows,
-        ) {
+        let result = if not_dispatched {
+            admission
+                .not_dispatched_audited(self.peer_fingerprint, call, &rows)
+                .map(|()| true)
+        } else {
+            admission.settle_audited(
+                self.peer_fingerprint,
+                call,
+                frame.kind,
+                &frame.body,
+                frame.binary,
+                &rows,
+            )
+        };
+        match result {
             Ok(true) => Ok(()),
             Ok(false) => {
                 if let Err(error) = self.store.append_audit_batch(&rows) {
@@ -4474,6 +4537,15 @@ mod tests {
     }
 
     impl EffectAdmission for FailingSettlementAdmission {
+        fn not_dispatched_audited(
+            &self,
+            _peer_fp: &str,
+            _call: &CallMeta,
+            _audit: &[AuditEvent],
+        ) -> Result<(), String> {
+            assert!(!self.panic, "scripted non-dispatch completion panic");
+            Err("private storage failure".into())
+        }
         fn pure_dedup(&self) -> Arc<PureDedupTracker> {
             self.inner.pure_dedup()
         }
@@ -7730,7 +7802,9 @@ mod tests {
             false,
         ) {
             DispatchFrame::Terminal { frame, .. } => frame,
-            DispatchFrame::Ambiguous => panic!("module error must produce a terminal"),
+            DispatchFrame::Ambiguous | DispatchFrame::NotDispatched { .. } => {
+                panic!("module error must produce a terminal")
+            }
         };
 
         json!({
@@ -8321,7 +8395,9 @@ mod tests {
                     false,
                 ) {
                     DispatchFrame::Terminal { frame, .. } => frame,
-                    DispatchFrame::Ambiguous => panic!("unledgered unavailable must be terminal"),
+                    DispatchFrame::Ambiguous | DispatchFrame::NotDispatched { .. } => {
+                        panic!("unledgered unavailable must be terminal")
+                    }
                 };
                 json!({
                     "name": name,
@@ -9517,11 +9593,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    async fn assert_settlement_failure_terminal(panic: bool) {
+    async fn assert_settlement_failure_terminal(panic: bool, proof: bool) {
         let profile = test_peer();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: b"unpersisted".to_vec(),
-            binary: false,
+        let dispatch = Arc::new(FakeDispatch::quick(if proof {
+            DispatchOutcome::NotDispatched("before queue".into(), None)
+        } else {
+            DispatchOutcome::Response {
+                body: b"unpersisted".to_vec(),
+                binary: false,
+            }
         }));
         let (store, dir) = temp_store("settle-failure-terminal");
         let (mut forwarder, mut rx) = ledger_forwarder(
@@ -9578,12 +9658,266 @@ mod tests {
 
     #[tokio::test]
     async fn settle_failure_emits_ambiguous_terminal_and_keeps_admitted_row() {
-        assert_settlement_failure_terminal(false).await;
+        assert_settlement_failure_terminal(false, false).await;
     }
 
     #[tokio::test]
     async fn settle_task_panic_emits_ambiguous_terminal_and_keeps_admitted_row() {
-        assert_settlement_failure_terminal(true).await;
+        assert_settlement_failure_terminal(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn non_dispatch_storage_failure_and_completion_panic_never_emit_not_sent() {
+        assert_settlement_failure_terminal(false, true).await;
+        assert_settlement_failure_terminal(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn harness_refusal_before_admission_has_no_row_but_identity_change_records_a_proof() {
+        for late in [false, true] {
+            let allowed = Arc::new(std::sync::atomic::AtomicBool::new(late));
+            let inner = crate::subc::ConsumerDispatchShared::disconnected();
+            inner.set_scripted_outcome(DispatchOutcome::Response {
+                body: b"must not run".to_vec(),
+                binary: false,
+            });
+            let provider = Arc::clone(&allowed);
+            let dispatch = Arc::new(crate::subc::PeerDispatch::with_identity_provider(
+                Arc::clone(&inner),
+                Arc::new(move || {
+                    subc_protocol::BindIdentity::new(
+                        ".",
+                        if provider.load(Ordering::SeqCst) {
+                            "fed-computer:abc"
+                        } else {
+                            "fed-phone:abc"
+                        },
+                        "identity-change-test",
+                    )
+                }),
+            ));
+            let (store, dir) = temp_store("harness-proof");
+            let own = fed_core::identity::DeviceKeypair::generate()
+                .unwrap()
+                .public();
+            let peer_key = fed_core::identity::DeviceKeypair::generate()
+                .unwrap()
+                .public();
+            let profile = Profile::parse_with_computer_peers(&json!({
+                "device_key_path": "/tmp/fed.key",
+                "expose_profiles": {"test": {"expose": [{"module":"claustrum","operation":"secret.unlisted"}]}},
+                "peers": [{"name":"p", "public_key_hex": peer_key.to_hex(), "expose_profile":"test",
+                    "bind_identity":{"project_root":"/a","session":"s"}}]
+            }).to_string(), own, |_| true).unwrap();
+            let mut catalog = management_catalog(1, WireOpKind::Mutate);
+            catalog.modules[0].module_id = "claustrum".into();
+            catalog.modules[0].management.as_mut().unwrap().operations[0].name =
+                "secret.unlisted".into();
+            let admission = Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                PureDedupTracker::new(),
+            ));
+            let (fwd, mut rx, _, _catalog) =
+                catalog_forwarder(dispatch, admission, Arc::clone(&store), 4, true, catalog);
+            if late {
+                store.fault_hooks().arm_callback(
+                    FaultPoint::AfterAdmittedFsyncBeforeDispatch,
+                    move || {
+                        allowed.store(false, Ordering::SeqCst);
+                    },
+                );
+            }
+            let mut inbound = management_call(1, "claustrum", "secret.unlisted");
+            inbound.mutating = Some(true);
+            inbound.authority_snapshot.static_expose = Arc::from([ExposeEntry::Operation {
+                module: "claustrum".into(),
+                operation: "secret.unlisted".into(),
+            }]);
+            fwd.on_call(&profile.peers[0], inbound).await;
+            assert_eq!(
+                error_code(&recv_frame(&mut rx, "harness refusal").await),
+                if late {
+                    "fed_target_unavailable"
+                } else {
+                    "fed_not_exposed"
+                }
+            );
+            assert_eq!(inner.dispatched_calls(), 0);
+            assert_eq!(
+                store.ledger_lookup("fp", &effect(1)).unwrap(),
+                if late {
+                    LedgerAnswer::NotDispatched
+                } else {
+                    LedgerAnswer::NotFound {
+                        ledger_complete: true,
+                    }
+                }
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn every_non_dispatch_proof_class_commits_before_the_live_refusal() {
+        for cause in [
+            "RouteOpenRefused",
+            "RouteOpenAbandoned",
+            "BeforeQueue",
+            "WriterCapacity",
+            "WriterRejected",
+            "DaemonRefusedBeforeForward",
+            "StaleRouteHandle",
+            "CapabilityUnprovided",
+            "CapabilityAmbiguous",
+            "InvalidCapabilityIdentifier",
+            "ConsumerNotConnected",
+        ] {
+            let profile = test_peer();
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::NotDispatched(
+                cause.into(),
+                None,
+            )));
+            let (store, dir) = temp_store(cause);
+            let (fwd, mut rx) = ledger_forwarder(
+                Arc::clone(&dispatch),
+                Arc::clone(&store),
+                4,
+                64,
+                u64::MAX,
+                Duration::from_secs(30),
+            );
+            fwd.on_call(
+                &profile.peers[0],
+                effects_call(1, "stub", "stub_echo", true),
+            )
+            .await;
+            assert_eq!(
+                error_code(&recv_frame(&mut rx, cause).await),
+                "fed_target_unavailable",
+                "{cause}"
+            );
+            assert_eq!(
+                store.ledger_lookup("fp", &effect(1)).unwrap(),
+                LedgerAnswer::NotDispatched,
+                "{cause}"
+            );
+            assert_eq!(store.ledger_quota_usage("fp").unwrap(), (1, 0));
+            assert_eq!(
+                audit_decisions(&dir, &effect(1)),
+                vec!["allowed", "settled"]
+            );
+            for mutating in [true, false] {
+                fwd.on_call(
+                    &profile.peers[0],
+                    effects_call(1, "stub", "stub_echo", mutating),
+                )
+                .await;
+                assert_eq!(
+                    error_code(&recv_frame(&mut rx, "fenced proof replay").await),
+                    "fed_seq_fenced"
+                );
+            }
+            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_non_dispatch_after_cancel_persists_without_a_second_terminal() {
+        let profile = test_peer();
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::NotDispatched(
+            "route open abandoned".into(),
+            None,
+        )));
+        let (store, dir) = temp_store("late-proof");
+        let (fwd, mut rx, drain) = drained_ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            Duration::from_secs(30),
+        );
+        fwd.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        tokio::time::timeout(TEST_EVENT_DEADLINE, dispatch.call_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        fwd.on_cancel(&effect(1));
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "cancel advisory").await),
+            "fed_cancelled"
+        );
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            }
+        );
+        dispatch.release_call();
+        wait_for_gauge(&drain, 0).await;
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotDispatched
+        );
+        assert_eq!(
+            audit_decisions(&dir, &effect(1)),
+            vec!["allowed", "settled"]
+        );
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn crash_after_non_dispatch_fsync_before_terminal_keeps_the_proof() {
+        let profile = test_peer();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::NotDispatched(
+            "before queue".into(),
+            None,
+        )));
+        let (store, dir) = temp_store("proof-fsync-cut");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(30),
+        );
+        let (tx, signal) = std::sync::mpsc::channel();
+        store.fault_hooks().arm_callback(
+            FaultPoint::AfterOutcomeFsyncBeforeTerminalSend,
+            move || {
+                tx.send(()).unwrap();
+                panic!("simulated crash after durable non-dispatch");
+            },
+        );
+        fwd.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        wait_for_test_signal(signal, "proof must reach the fsync cut").await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err());
+        store.fault_hooks().clear();
+        drop(fwd);
+        drop(dispatch);
+        drop(rx);
+        drop(store);
+        let reopened = reopen_after_blocking_work(&dir, Duration::from_secs(30)).await;
+        assert_eq!(
+            reopened.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotDispatched
+        );
+        assert!(reopened.ledger_orphans("fp", INC).unwrap().is_empty());
+        drop(reopened);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

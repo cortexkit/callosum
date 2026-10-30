@@ -1072,4 +1072,43 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 60,
+        statements: "
+            CREATE TABLE dedup_ledger_v60 (
+                peer_fp TEXT NOT NULL,
+                incarnation TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('admitted', 'recorded', 'not_dispatched')),
+                outcome_kind TEXT NULL,
+                outcome_body BLOB NULL,
+                admitted_ms INTEGER NOT NULL,
+                recorded_ms INTEGER NULL,
+                admitted_reachable_ms INTEGER NOT NULL DEFAULT 0,
+                recorded_reachable_ms INTEGER NULL,
+                reservation_bytes INTEGER NOT NULL DEFAULT 0,
+                outcome_binary INTEGER NOT NULL DEFAULT 0
+                    CHECK (outcome_binary IN (0, 1) AND (outcome_binary = 0 OR outcome_kind = 'response')),
+                CHECK (state != 'not_dispatched' OR
+                    (outcome_kind IS NULL AND outcome_body IS NULL AND outcome_binary = 0
+                     AND reservation_bytes = 0 AND recorded_ms IS NOT NULL
+                     AND recorded_reachable_ms IS NOT NULL)),
+                PRIMARY KEY (peer_fp, incarnation, seq)
+            );
+            INSERT INTO dedup_ledger_v60
+                SELECT peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
+                       admitted_ms, recorded_ms, admitted_reachable_ms, recorded_reachable_ms,
+                       reservation_bytes, outcome_binary FROM dedup_ledger;
+            DROP TABLE dedup_ledger;
+            ALTER TABLE dedup_ledger_v60 RENAME TO dedup_ledger;
+            CREATE INDEX dedup_ledger_peer_state_seq
+                ON dedup_ledger (peer_fp, incarnation, state, seq);
+            CREATE INDEX dedup_ledger_orphan_reservations
+                ON dedup_ledger (peer_fp, incarnation, seq)
+                WHERE state = 'admitted' AND reservation_bytes > 0;
+            CREATE INDEX dedup_ledger_retention_age
+                ON dedup_ledger (peer_fp, incarnation,
+                    COALESCE(recorded_reachable_ms, admitted_reachable_ms), seq, state);
+        ",
+    },
 ];

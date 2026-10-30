@@ -2191,6 +2191,18 @@ pub(super) fn effect_status_answer_for_session(
             );
             (header, Vec::new(), EffectStatusKind::NotFound)
         }
+        Ok(CappedLedgerAnswer::NotDispatched) => {
+            let header = effect_status_result_header(
+                &effect.incarnation,
+                effect.seq,
+                store.ledger_epoch(),
+                EffectStatusKind::NotFound,
+                None,
+                false,
+                true,
+            );
+            (header, Vec::new(), EffectStatusKind::NotFound)
+        }
         Ok(CappedLedgerAnswer::Confirmed) if v2 => {
             let header = effect_status_result_header(
                 &effect.incarnation,

@@ -1838,3 +1838,255 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
+    #[test]
+    fn not_dispatched_transition_is_guarded_durable_and_releases_once() {
+        let dir = temp_dir("not-dispatched");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: "11111111-1111-4111-8111-111111111111".into(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed("peer", &effect, 64, 10, 1000, 0, None, &mut || true)
+            .unwrap();
+        let before = store.ledger_lookup("peer", &effect).unwrap();
+        assert_eq!(
+            before,
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            }
+        );
+        store
+            .ledger_record_not_dispatched_audited("peer", &effect, 7, &[])
+            .unwrap();
+        assert_eq!(store.ledger_quota_usage("peer").unwrap(), (1, 0));
+        assert_eq!(
+            store.ledger_lookup("peer", &effect).unwrap(),
+            LedgerAnswer::NotDispatched
+        );
+        assert_eq!(
+            store.ledger_lookup_capped("peer", &effect, 0).unwrap(),
+            CappedLedgerAnswer::NotDispatched
+        );
+        assert_eq!(
+            store
+                .ledger_record_not_dispatched_audited("peer", &effect, 0, &[])
+                .unwrap(),
+            LedgerApplyResult::Noop
+        );
+        assert!(matches!(
+            store.ledger_record("peer", &effect, "response", b"ran", false, 0),
+            Err(LedgerRecordError::Conflict)
+        ));
+        let mut acquired = false;
+        assert_eq!(
+            store
+                .ledger_admit_typed("peer", &effect, 64, 0, 0, 0, None, &mut || {
+                    acquired = true;
+                    true
+                })
+                .unwrap()
+                .decision,
+            LedgerAdmitDecision::Fenced
+        );
+        assert!(!acquired);
+        store.abandon_admitted("peer", &effect).unwrap();
+        store
+            .ledger_record_not_dispatched_audited("peer", &effect, 0, &[])
+            .unwrap();
+        assert!(!store.has_queued_orphan_releases("peer").unwrap());
+        assert_eq!(store.ledger_quota_usage("peer").unwrap(), (1, 0));
+        assert!(store
+            .ledger_orphans("peer", &effect.incarnation)
+            .unwrap()
+            .is_empty());
+        drop(store);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(
+            store.ledger_lookup("peer", &effect).unwrap(),
+            LedgerAnswer::NotDispatched
+        );
+        store.store.with_conn(|conn| {
+                let row: (Option<String>, Option<Vec<u8>>, i64, i64, i64) = conn.query_row(
+                    "SELECT outcome_kind, outcome_body, reservation_bytes, recorded_reachable_ms, outcome_binary FROM dedup_ledger", [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+                assert_eq!(row, (None, None, 0, 7, 0));
+                Ok(())
+            }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn not_dispatched_confirmation_and_watermark_retention_preserve_answer_order() {
+        let dir = temp_dir("not-dispatched-retention");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: "11111111-1111-4111-8111-111111111111".into(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed("peer", &effect, 64, 10, 1000, 0, None, &mut || true)
+            .unwrap();
+        store
+            .ledger_record_not_dispatched_audited("peer", &effect, 0, &[])
+            .unwrap();
+        store
+            .ledger_apply_confirmed_ranges(
+                "peer",
+                &[fed_core::frame::ConfirmedRange {
+                    incarnation: effect.incarnation.clone(),
+                    from: 1,
+                    to: 1,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            store.ledger_lookup("peer", &effect).unwrap(),
+            LedgerAnswer::Confirmed
+        );
+        assert_eq!(
+            store
+                .ledger_lookup_for_session("peer", &effect, false)
+                .unwrap(),
+            LedgerAnswer::Expired
+        );
+        assert_eq!(
+            store.ledger_lookup_capped("peer", &effect, 0).unwrap(),
+            CappedLedgerAnswer::Confirmed
+        );
+        store.ledger_prune_due("peer", 99, 100).unwrap();
+        assert_eq!(store.ledger_quota_usage("peer").unwrap(), (1, 0));
+        store.ledger_prune_due("peer", 100, 100).unwrap();
+        assert_eq!(store.ledger_quota_usage("peer").unwrap(), (0, 0));
+        assert_eq!(
+            store
+                .ledger_meta_get("peer", &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .expired_floor_seq,
+            None
+        );
+        assert_eq!(
+            store.ledger_lookup("peer", &effect).unwrap(),
+            LedgerAnswer::Confirmed
+        );
+        let next = EffectRef {
+            seq: 2,
+            ..effect.clone()
+        };
+        store
+            .ledger_admit_typed("peer", &next, 64, 10, 1000, 0, None, &mut || true)
+            .unwrap();
+        store
+            .ledger_record_not_dispatched_audited("peer", &next, 0, &[])
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer", &next)
+            .unwrap();
+        store.ledger_prune_due("peer", 100, 100).unwrap();
+        assert_eq!(
+            store.ledger_lookup("peer", &next).unwrap(),
+            LedgerAnswer::Expired
+        );
+        assert_eq!(
+            store
+                .ledger_meta_get("peer", &next.incarnation)
+                .unwrap()
+                .unwrap()
+                .expired_floor_seq,
+            Some(2)
+        );
+        assert_eq!(store.ledger_quota_usage("peer").unwrap(), (0, 0));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn not_dispatched_cannot_overwrite_a_recorded_terminal_or_an_unreserved_orphan() {
+        let dir = temp_dir("not-dispatched-conflict");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: "11111111-1111-4111-8111-111111111111".into(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed("peer", &effect, 64, 10, 1000, 0, None, &mut || true)
+            .unwrap();
+        store
+            .ledger_record("peer", &effect, "response", b"ran", false, 0)
+            .unwrap();
+        assert!(matches!(
+            store.ledger_record_not_dispatched_audited("peer", &effect, 0, &[]),
+            Err(LedgerRecordError::Conflict)
+        ));
+        let next = EffectRef {
+            seq: 2,
+            ..effect.clone()
+        };
+        store
+            .ledger_admit_typed("peer", &next, 64, 10, 1000, 0, None, &mut || true)
+            .unwrap();
+        store.abandon_admitted("peer", &next).unwrap();
+        assert!(matches!(
+            store.ledger_record_not_dispatched_audited("peer", &next, 0, &[]),
+            Err(LedgerRecordError::UnreservedOrphan)
+        ));
+        assert_eq!(
+            store.ledger_lookup("peer", &next).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            }
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn not_dispatched_migration_preserves_existing_rows_binary_flags_and_indexes() {
+        let dir = temp_dir("not-dispatched-migration");
+        let store = open_sqlite(&descriptor(&dir)).unwrap();
+        store.migrate("fed", &MIGRATIONS[..58]).unwrap();
+        store.with_conn(|conn| conn.execute_batch(
+            "INSERT INTO dedup_ledger
+             (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
+              recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes, outcome_binary)
+             VALUES ('peer','inc',1,'admitted',NULL,NULL,4,NULL,6,NULL,64,0),
+                    ('peer','inc',2,'recorded','response',X'00ff',4,5,6,7,0,1);"
+        )).unwrap();
+        let snapshot = |conn: &rusqlite::Connection| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+            let mut statement = conn.prepare("SELECT * FROM dedup_ledger ORDER BY seq")?;
+            let count = statement.column_count();
+            let rows = statement.query_map([], |row| (0..count).map(|i| row.get(i)).collect())?.collect();
+            rows
+        };
+        let before = store.with_conn(snapshot).unwrap();
+        store.migrate("fed", &MIGRATIONS[58..]).unwrap();
+        assert_eq!(store.with_conn(snapshot).unwrap(), before);
+        store.with_conn(|conn| {
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN ('dedup_ledger_peer_state_seq','dedup_ledger_orphan_reservations','dedup_ledger_retention_age')", [], |row| row.get::<_, i64>(0))?, 3);
+            assert!(conn.execute("INSERT INTO dedup_ledger (peer_fp,incarnation,seq,state,admitted_ms) VALUES ('peer','inc',3,'not_dispatched',0)", []).is_err());
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "fault-hooks")]
+    #[test]
+    fn not_dispatched_failed_commit_preserves_admission_reservation_and_clock() {
+        let dir = temp_dir("not-dispatched-rollback");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef { incarnation: "11111111-1111-4111-8111-111111111111".into(), seq: 1 };
+        store.ledger_admit_typed("peer", &effect, 64, 10, 1000, 0, None, &mut || true).unwrap();
+        store.fault_hooks().arm(FaultPoint::AfterLedgerRecordRowBeforeCounter);
+        assert!(store.ledger_record_not_dispatched_audited("peer", &effect, 7, &[]).is_err());
+        store.fault_hooks().clear();
+        assert_eq!(store.ledger_lookup("peer", &effect).unwrap(), LedgerAnswer::NotFound { ledger_complete: false });
+        assert_eq!(store.ledger_quota_usage("peer").unwrap(), (1, 64));
+        assert_eq!(store.ledger_meta_get("peer", &effect.incarnation).unwrap().unwrap().reachable_time_ms, 0);
+        store.ledger_record_not_dispatched_audited("peer", &effect, 7, &[]).unwrap();
+        assert_eq!(store.ledger_lookup("peer", &effect).unwrap(), LedgerAnswer::NotDispatched);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }

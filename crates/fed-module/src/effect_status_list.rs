@@ -44,7 +44,14 @@ pub fn pack_effect_status_list(
     let mut answered = Vec::with_capacity(effects.len());
     let mut remaining = negotiated_cap;
     for effect in effects {
-        let (item, bytes) = match lookup(effect, remaining)? {
+        let answer = match lookup(effect, remaining)? {
+            CappedLedgerAnswer::NotDispatched => CappedLedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            answer => answer,
+        };
+        let (item, bytes) = match answer {
+            CappedLedgerAnswer::NotDispatched => unreachable!("proof collapsed at status boundary"),
             CappedLedgerAnswer::Recorded { kind, body } => {
                 let k = match kind.as_str() {
                     "response" => CallFrameKind::Response,

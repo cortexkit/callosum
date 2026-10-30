@@ -1260,6 +1260,9 @@ type LedgerOutcomeRow = (String, Option<String>, Option<Vec<u8>>, bool);
 /// Serving-side answer for one effect lookup (fed-wire §8.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerAnswer {
+    /// A terminal proof, kept distinct from a miss so neither a mutating nor a
+    /// pure resend of the same effect id can dispatch again.
+    NotDispatched,
     Recorded {
         kind: String,
         body: Vec<u8>,
@@ -1283,6 +1286,7 @@ pub enum CappedLedgerBody {
 /// materializing the BLOB from SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CappedLedgerAnswer {
+    NotDispatched,
     Recorded {
         kind: String,
         body: CappedLedgerBody,

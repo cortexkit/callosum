@@ -420,6 +420,7 @@ impl LedgerAdmission {
             },
             Ok(
                 LedgerAnswer::Confirmed
+                | LedgerAnswer::NotDispatched
                 | LedgerAnswer::NotFound {
                     ledger_complete: false,
                 },
@@ -443,6 +444,21 @@ impl LedgerAdmission {
 }
 
 impl EffectAdmission for LedgerAdmission {
+    fn not_dispatched_audited(
+        &self,
+        peer_fp: &str,
+        call: &CallMeta,
+        audit: &[AuditEvent],
+    ) -> Result<(), String> {
+        let record = |delta| {
+            self.store
+                .ledger_record_not_dispatched_audited(peer_fp, &call.effect, delta, audit)
+        };
+        self.reachability
+            .accrue_within_committed(record, |result| result.committed())
+            .map(|_| ())
+            .map_err(|error| format!("serving ledger non-dispatch write failed: {error}"))
+    }
     fn pure_dedup(&self) -> Arc<PureDedupTracker> {
         Arc::clone(&self.pure_dedup)
     }

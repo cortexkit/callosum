@@ -2080,3 +2080,75 @@
     fn harness_peer_fp8(harness: &Harness) -> String {
         harness.peer_fp[..8].to_string()
     }
+    #[test]
+    fn non_dispatch_status_is_complete_after_restart_and_preserves_single_list_precedence() {
+        let dir = temp_dir("non-dispatch-status");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "proof-peer";
+        let effect = EffectRef {
+            incarnation: INC_B.into(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_typed(peer, &effect, 64, 10, 1000, 0, None, &mut || true)
+            .unwrap();
+        store
+            .ledger_record_not_dispatched_audited(peer, &effect, 0, &[])
+            .unwrap();
+        drop(store);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for v2 in [false, true] {
+            let (header, body) = effect_status_answer_for_session(&store, peer, &effect, 0, v2);
+            let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
+            assert_eq!(header["status"], "not_found");
+            assert_eq!(header["ledger_complete"], true);
+            assert_eq!(header["ledger_epoch"], store.ledger_epoch());
+            assert!(body.is_empty());
+        }
+        let list_status = |expected: &str| {
+            let frame = crate::effect_status_list::pack_effect_status_list(
+                7,
+                store.ledger_epoch(),
+                std::slice::from_ref(&effect),
+                64,
+                peer,
+                |effect, cap| store.ledger_lookup_capped(peer, effect, cap),
+            )
+            .unwrap();
+            let header: serde_json::Value = serde_json::from_slice(&frame.header_json).unwrap();
+            assert_eq!(header["items"][0]["status"], expected);
+            assert_eq!(header["items"][0]["ledger_complete"], true);
+            assert!(frame.body.is_empty());
+        };
+        list_status("not_found");
+        store
+            .ledger_apply_confirmed_ranges(
+                peer,
+                &[fed_core::frame::ConfirmedRange {
+                    incarnation: effect.incarnation.clone(),
+                    from: 1,
+                    to: 1,
+                }],
+            )
+            .unwrap();
+        list_status("confirmed");
+        for (v2, expected) in [(false, "expired"), (true, "confirmed")] {
+            let (header, _) = effect_status_answer_for_session(&store, peer, &effect, 0, v2);
+            let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
+            assert_eq!(header["status"], expected);
+        }
+        let mut meta = store
+            .ledger_meta_get(peer, &effect.incarnation)
+            .unwrap()
+            .unwrap();
+        meta.expired_floor_seq = Some(1);
+        store
+            .ledger_meta_set(peer, &effect.incarnation, &meta)
+            .unwrap();
+        list_status("expired");
+        let (header, _) = effect_status_answer_for_session(&store, peer, &effect, 0, true);
+        let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
+        assert_eq!(header["status"], "expired");
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }

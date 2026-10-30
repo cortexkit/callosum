@@ -1644,7 +1644,20 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
     // `route_open_refusal` is `None` for every other failure, including a
     // `NotSent` that is not a refusal (a dropped connection, for example).
     let hint = error.route_open_refusal().and_then(host_refusal_hint);
+    // The SDK's whole-call proof trusts ConnectionInfo.daemon_ver from the
+    // daemon-written connection file used by the successful handshake. The
+    // version is not HMAC-covered; same-user file tampering is outside the
+    // local trust boundary, just as for the daemon id and endpoint in that file.
+    let proven = allows_non_dispatch_proof(error.never_forwarded(), error.not_sent_cause());
     match error {
+        CallError::Module(body)
+            if matches!(
+                body.code.as_str(),
+                "module_reloading" | "unknown_channel" | "stale_route_epoch"
+            ) =>
+        {
+            DispatchOutcome::Ambiguous(format!("unproven data-plane refusal: {}", body.code))
+        }
         // The module's own typed error: relays verbatim (§8.5). The consumer
         // already decoded the ErrorBody, so re-serialize the same two fields;
         // ErrorBody is a closed struct, so this is value-identical to the
@@ -1653,7 +1666,8 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
             serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
         ),
         // Proof of non-execution: module down/unroutable class.
-        CallError::NotSent(e) => DispatchOutcome::Unavailable(e.to_string(), hint),
+        CallError::NotSent(e) if proven => DispatchOutcome::NotDispatched(e.to_string(), hint),
+        CallError::NotSent(e) => DispatchOutcome::Ambiguous(format!("unproven non-dispatch: {e}")),
         CallError::OutcomeUnknown(e) => {
             DispatchOutcome::Ambiguous(format!("outcome unknown after send: {e}"))
         }
@@ -1664,26 +1678,46 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
         // binding BEFORE sending any frame, so this is proof of non-execution:
         // the module never saw the call.
         CallError::StaleRouteHandle(handle) => {
-            DispatchOutcome::Unavailable(format!("route handle went stale: {handle:?}"), None)
+            DispatchOutcome::NotDispatched(format!("route handle went stale: {handle:?}"), None)
         }
         // Capability lookup found no registered provider before it selected a
         // route, so no target module could have received the call.
-        CallError::CapabilityUnprovided { capability } => {
-            DispatchOutcome::Unavailable(format!("capability was not provided: {capability}"), None)
-        }
+        CallError::CapabilityUnprovided { capability } => DispatchOutcome::NotDispatched(
+            format!("capability was not provided: {capability}"),
+            None,
+        ),
         // Capability lookup found multiple providers before it selected a
         // route, so the SDK did not dispatch to any target module.
-        CallError::CapabilityAmbiguous { capability, .. } => DispatchOutcome::Unavailable(
+        CallError::CapabilityAmbiguous { capability, .. } => DispatchOutcome::NotDispatched(
             format!("capability matched multiple providers: {capability}"),
             None,
         ),
         // The SDK rejects an invalid capability name while validating the
         // request, before resolving or dispatching it to a target module.
-        CallError::InvalidCapabilityIdentifier { capability } => DispatchOutcome::Unavailable(
+        CallError::InvalidCapabilityIdentifier { capability } => DispatchOutcome::NotDispatched(
             format!("invalid capability identifier: {capability}"),
             None,
         ),
     }
+}
+
+fn allows_non_dispatch_proof(
+    never_forwarded: Option<bool>,
+    cause: Option<subc_client_rs::consumer::NotSentCause>,
+) -> bool {
+    use subc_client_rs::consumer::NotSentCause;
+    never_forwarded == Some(true)
+        && matches!(
+            cause,
+            Some(
+                NotSentCause::RouteOpenRefused { .. }
+                    | NotSentCause::RouteOpenAbandoned
+                    | NotSentCause::BeforeQueue
+                    | NotSentCause::WriterCapacity
+                    | NotSentCause::WriterRejected
+                    | NotSentCause::DaemonRefusedBeforeForward { .. }
+            )
+        )
 }
 
 /// Reduce the daemon's `route.open` refusal to the closed hint fed-wire §8.5
@@ -1860,7 +1894,7 @@ impl LocalDispatch for PeerDispatch {
         }
         let Some(consumer) = self.inner.consumer() else {
             // Nothing was sent, so the module cannot have run the call.
-            return DispatchOutcome::Unavailable(CONSUMER_NOT_CONNECTED.to_string(), None);
+            return DispatchOutcome::NotDispatched(CONSUMER_NOT_CONNECTED.to_string(), None);
         };
         // The two SDK calls return different future types, so each branch
         // awaits its own reply; both register the cancel handle the same way.
@@ -2184,12 +2218,21 @@ pub(crate) mod scripted_daemon {
     pub(crate) async fn start_with_manual_route_opens(
         label: &str,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
-        start_with_route_opens(label, false).await
+        start_with_version(label, false, "test").await
     }
 
     async fn start_with_route_opens(
         label: &str,
         accept_route_opens: bool,
+    ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
+        start_with_version(label, accept_route_opens, "test").await
+    }
+
+    /// Select the connection-file version to exercise the SDK's trust gate.
+    pub(crate) async fn start_with_version(
+        label: &str,
+        accept_route_opens: bool,
+        daemon_version: &str,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
         static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -2215,7 +2258,7 @@ pub(crate) mod scripted_daemon {
                 key: KEY.to_vec(),
                 daemon_id: DAEMON_ID,
                 pid: std::process::id(),
-                daemon_ver: "test".to_string(),
+                daemon_ver: daemon_version.to_string(),
             },
         )
         .unwrap();
@@ -2704,15 +2747,13 @@ mod tests {
             )) as Box<dyn std::error::Error + Send + Sync>
         };
 
-        // NotSent: the SDK refused before emitting a frame, so non-execution is
-        // PROVEN and the origin may retry.
+        // A NotSent built outside the SDK has no typed whole-call proof.
         assert!(
             matches!(
                 classify_call_error(CallError::NotSent(io())),
-                DispatchOutcome::Unavailable(..)
+                DispatchOutcome::Ambiguous(_)
             ),
-            "NotSent is proof the module never saw the call; classifying it \
-             Ambiguous would strand a mutation that provably did not run"
+            "an untyped NotSent must never authorize a mutation retry"
         );
 
         // OutcomeUnknown: the body WAS accepted by the writer path. The module
@@ -2743,28 +2784,8 @@ mod tests {
             DispatchOutcome::Internal(_)
         ));
 
-        // NOT COVERED HERE: `StaleRouteHandle`. `RouteHandle`'s constructor is
-        // `pub(crate)` to the SDK, so a stale handle cannot be built from this
-        // crate -- confirmed by mutation, rewriting the arm to Ambiguous leaves
-        // this test green. Reaching it needs an SDK-side test constructor or a
-        // live reconnect, and inventing a local stand-in would test the
-        // stand-in.
-        //
-        // Left as a recorded gap rather than escalated, because drift on THIS
-        // arm cannot cause a double execution. Verified at source: for a
-        // LEDGERED call the forwarder collapses Unavailable, Internal and
-        // Ambiguous onto the same non-settling `fed_dispatch_ambiguous`
-        // terminal, deliberately -- the SDK can prove it did not send, but the
-        // serving-ledger vocabulary cannot persist that proof without a fed-wire
-        // amendment, so it advises ambiguity instead. On the exactly-once path
-        // the three are already indistinguishable.
-        //
-        // The distinction is therefore load-bearing only for PURE calls, where
-        // it selects the wire code the peer sees (`fed_target_unavailable` vs a
-        // non-settling advisory) and no ledger row exists to corrupt. That is a
-        // real difference and worth keeping correct; it is not an exactly-once
-        // hazard, which is why it does not justify a cross-repo change to reach
-        // it.
+        // RouteHandle construction is SDK-private; managed calls normalize a
+        // stale handle after a sent attempt into NotSent with the whole-call bit.
     }
 
     #[test]
@@ -2773,7 +2794,7 @@ mod tests {
             classify_call_error(CallError::CapabilityUnprovided {
                 capability: "required-capability".to_string(),
             }),
-            DispatchOutcome::Unavailable(..)
+            DispatchOutcome::NotDispatched(..)
         ));
     }
 
@@ -2784,7 +2805,7 @@ mod tests {
                 capability: "required-capability".to_string(),
                 claimants: vec!["first-provider".to_string(), "second-provider".to_string()],
             }),
-            DispatchOutcome::Unavailable(..)
+            DispatchOutcome::NotDispatched(..)
         ));
     }
 
@@ -2794,7 +2815,7 @@ mod tests {
             classify_call_error(CallError::InvalidCapabilityIdentifier {
                 capability: "invalid capability".to_string(),
             }),
-            DispatchOutcome::Unavailable(..)
+            DispatchOutcome::NotDispatched(..)
         ));
     }
 
@@ -2928,17 +2949,56 @@ mod tests {
     }
 
     #[test]
-    fn a_not_sent_that_is_not_a_route_open_refusal_carries_no_hint() {
+    fn an_untyped_not_sent_stays_ambiguous_without_a_host_hint() {
         let outcome = classify_call_error(CallError::NotSent(Box::new(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "connection to the daemon dropped",
         ))));
         match outcome {
-            DispatchOutcome::Unavailable(detail, hint) => {
+            DispatchOutcome::Ambiguous(detail) => {
                 assert!(detail.contains("connection to the daemon dropped"));
-                assert_eq!(hint, None);
             }
-            other => panic!("NotSent must classify as Unavailable, got {other:?}"),
+            other => panic!("untyped NotSent must remain ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_dispatch_proof_requires_every_attempt_and_an_allowlisted_typed_cause() {
+        use subc_client_rs::NotSentCause::*;
+        // WriterCapacity, WriterRejected and CompletionFailed have SDK-private
+        // constructors in 0.32.19. Their classification is covered here at the
+        // predicate boundary, not end to end through the scripted daemon.
+        let allowed = [
+            RouteOpenRefused {
+                code: "module_reloading".into(),
+            },
+            RouteOpenAbandoned,
+            BeforeQueue,
+            WriterCapacity,
+            WriterRejected,
+            DaemonRefusedBeforeForward {
+                code: "module_reloading".into(),
+            },
+        ];
+        for cause in allowed {
+            assert!(
+                allows_non_dispatch_proof(Some(true), Some(cause.clone())),
+                "{cause:?}"
+            );
+            for bit in [Some(false), None] {
+                assert!(
+                    !allows_non_dispatch_proof(bit, Some(cause.clone())),
+                    "{bit:?} {cause:?}"
+                );
+            }
+        }
+        for cause in [Some(InvalidResponse), Some(CompletionFailed), None] {
+            for bit in [Some(true), Some(false), None] {
+                assert!(
+                    !allows_non_dispatch_proof(bit, cause.clone()),
+                    "{bit:?} {cause:?}"
+                );
+            }
         }
     }
 

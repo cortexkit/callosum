@@ -455,9 +455,10 @@ async fn call(
                         crate::forwarder::relayed_module_error_body(body),
                     ),
                 ),
-                Some(crate::forwarder::DispatchOutcome::Unavailable(..)) => {
-                    ("not_run", ShareReply::error("fed_target_unavailable", true))
-                }
+                Some(
+                    crate::forwarder::DispatchOutcome::Unavailable(..)
+                    | crate::forwarder::DispatchOutcome::NotDispatched(..),
+                ) => ("not_run", ShareReply::error("fed_target_unavailable", true)),
                 Some(crate::forwarder::DispatchOutcome::Internal(_)) => {
                     ("not_run", ShareReply::error("fed_target_unavailable", true))
                 }

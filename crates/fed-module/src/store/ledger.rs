@@ -245,7 +245,12 @@ impl FedStore {
                         committed: false,
                     });
                 }
-                if state != "admitted" || kind.is_some() || body.is_some() {
+                if state == "not_dispatched" {
+                    if reservation != 0 || kind.is_some() || body.is_some() || binary {
+                        return Err(counter_error("malformed not_dispatched serving-ledger row"));
+                    }
+                    validate_not_dispatched_row(&transaction, peer_fp, effect)?;
+                } else if state != "admitted" || kind.is_some() || body.is_some() {
                     return Err(counter_error("malformed serving-ledger row"));
                 }
             }
@@ -451,11 +456,57 @@ impl FedStore {
         reachable_delta_ms: u64,
         audit: &[AuditEvent],
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
+        self.ledger_finish_audited(
+            peer_fp,
+            effect,
+            kind,
+            body,
+            binary,
+            reachable_delta_ms,
+            audit,
+            false,
+        )
+    }
+
+    /// Persist a proof of non-dispatch, releasing the live reservation in the
+    /// same transaction as its audit. Never replaces a different terminal.
+    pub fn ledger_record_not_dispatched_audited(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        reachable_delta_ms: u64,
+        audit: &[AuditEvent],
+    ) -> Result<LedgerApplyResult, LedgerRecordError> {
+        self.ledger_finish_audited(
+            peer_fp,
+            effect,
+            "",
+            &[],
+            false,
+            reachable_delta_ms,
+            audit,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ledger_finish_audited(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        kind: &str,
+        body: &[u8],
+        binary: bool,
+        reachable_delta_ms: u64,
+        audit: &[AuditEvent],
+        not_dispatched: bool,
+    ) -> Result<LedgerApplyResult, LedgerRecordError> {
         let recorded_ms = now_unix_ms();
         let release_keys = self
             .pending_release_keys(peer_fp)
             .map_err(LedgerRecordError::Store)?;
         let mut state_error = None;
+        let mut repeated_proof = false;
         let result = with_write_transaction(self, |conn| {
             drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
             let row: Option<LedgerRowState> = conn
@@ -485,6 +536,28 @@ impl FedStore {
             };
             let reservation = checked_nonnegative(reservation_bytes, "reservation_bytes")? as u64;
 
+            if state == "not_dispatched" {
+                if reservation != 0
+                    || stored_kind.is_some()
+                    || stored_body.is_some()
+                    || stored_binary
+                {
+                    return Err(counter_error("malformed not_dispatched serving-ledger row"));
+                }
+                validate_not_dispatched_row(conn, peer_fp, effect)?;
+                if !not_dispatched {
+                    tracing::error!(target: "store", "module outcome conflicts with non-dispatch proof for {peer_fp} {}:{}", effect.incarnation, effect.seq);
+                    state_error = Some(LedgerRecordError::Conflict);
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                repeated_proof = true;
+                accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+                return Ok(if reachable_delta_ms > 0 {
+                    LedgerApplyResult::Committed
+                } else {
+                    LedgerApplyResult::Noop
+                });
+            }
             if state == "recorded" {
                 if reservation != 0 {
                     return Err(counter_error(
@@ -495,7 +568,11 @@ impl FedStore {
                     .ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
                 let stored_body = stored_body
                     .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
-                if stored_kind == kind && stored_body == body && stored_binary == binary {
+                if !not_dispatched
+                    && stored_kind == kind
+                    && stored_body == body
+                    && stored_binary == binary
+                {
                     accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
                     append_audit_rows_tx(conn, audit)?;
                     #[cfg(feature = "fault-hooks")]
@@ -559,7 +636,7 @@ impl FedStore {
             let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
             let changed = conn.execute(
                 "UPDATE dedup_ledger
-                 SET state = 'recorded', outcome_kind = ?4, outcome_body = ?5, recorded_ms = ?6,
+                 SET state = ?10, outcome_kind = ?4, outcome_body = ?5, recorded_ms = ?6,
                      recorded_reachable_ms = ?7, reservation_bytes = 0, outcome_binary = ?9
                  WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3
                    AND state = 'admitted' AND reservation_bytes = ?8",
@@ -567,13 +644,18 @@ impl FedStore {
                     peer_fp,
                     effect.incarnation,
                     sql_seq(effect.seq, "effect seq")?,
-                    kind,
-                    body,
+                    (!not_dispatched).then_some(kind),
+                    (!not_dispatched).then_some(body),
                     sql_seq(recorded_ms, "recorded_ms")?,
                     i64::try_from(meta.reachable_time_ms)
                         .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
                     reservation_bytes,
                     binary,
+                    if not_dispatched {
+                        "not_dispatched"
+                    } else {
+                        "recorded"
+                    },
                 ],
             )?;
             if changed != 1 {
@@ -609,7 +691,7 @@ impl FedStore {
                 "orphan release acknowledgement refused for {peer_fp}: {error}"
             );
         }
-        if !audit.is_empty() {
+        if !audit.is_empty() && !repeated_proof {
             self.notify_audit_append(audit.len() as u64);
         }
         Ok(result)
@@ -777,6 +859,7 @@ impl FedStore {
                     }
                     LedgerAnswer::Expired => CappedLedgerAnswer::Expired,
                     LedgerAnswer::Confirmed => CappedLedgerAnswer::Confirmed,
+                    LedgerAnswer::NotDispatched => CappedLedgerAnswer::NotDispatched,
                     LedgerAnswer::Recorded { .. } => unreachable!("recorded rows returned above"),
                 },
             )
@@ -1471,7 +1554,7 @@ pub(super) fn has_eligible_retention_rows(
                     ON d.peer_fp = r.peer_fp AND d.incarnation = r.incarnation
                    AND d.seq BETWEEN r.from_seq AND r.to_seq
                    WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation
-                     AND d.state = 'recorded' AND d.seq > m.confirmed_watermark_seq
+                      AND d.state IN ('recorded', 'not_dispatched') AND d.seq > m.confirmed_watermark_seq
                      AND COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms)
                          <= m.reachable_time_ms + ?2 - ?3
               ))))
@@ -1531,7 +1614,7 @@ pub(super) fn eligible_retention_candidates(
                ON r.peer_fp = d.peer_fp AND r.incarnation = d.incarnation
               AND d.seq BETWEEN r.from_seq AND r.to_seq
              WHERE d.peer_fp = ?1 AND d.incarnation = ?2
-               AND d.state = 'recorded' AND d.seq > ?3
+                AND d.state IN ('recorded', 'not_dispatched') AND d.seq > ?3
                AND COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms) <= ?4
          )",
     )?;
@@ -1594,7 +1677,7 @@ fn delete_eligible_ledger_rows(
          WHERE peer_fp = ?1
            AND incarnation = ?2
            AND seq <= ?3
-           AND state IN ('recorded', 'admitted')
+            AND state IN ('recorded', 'admitted', 'not_dispatched')
            AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
          RETURNING seq, state, reservation_bytes, LENGTH(outcome_body)",
     )?;
@@ -1649,6 +1732,11 @@ fn delete_eligible_ledger_rows(
                     )?;
                 }
             }
+            "not_dispatched" => {
+                if reservation != 0 || settled.is_some() {
+                    return Err(counter_error("malformed not_dispatched serving-ledger row"));
+                }
+            }
             _ => return Err(counter_error("unknown serving-ledger row state")),
         }
         pruned.row_count = checked_u64_add(pruned.row_count, 1, "pruned row_count")?;
@@ -1671,14 +1759,14 @@ fn delete_eligible_confirmed_rows(
 ) -> rusqlite::Result<PrunedLedgerRows> {
     let mut statement = conn.prepare_cached(
         "DELETE FROM dedup_ledger
-         WHERE peer_fp = ?1 AND incarnation = ?2 AND state = 'recorded'
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND state IN ('recorded', 'not_dispatched')
            AND seq > ?3
            AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
            AND EXISTS (SELECT 1 FROM ledger_confirmed_ranges AS r
                        WHERE r.peer_fp = dedup_ledger.peer_fp
                          AND r.incarnation = dedup_ledger.incarnation
                          AND dedup_ledger.seq BETWEEN r.from_seq AND r.to_seq)
-         RETURNING LENGTH(outcome_body), reservation_bytes",
+          RETURNING LENGTH(outcome_body), reservation_bytes, state",
     )?;
     let rows = statement.query_map(
         rusqlite::params![
@@ -1689,16 +1777,28 @@ fn delete_eligible_confirmed_rows(
                 "reachable-time retention cutoff does not fit sqlite INTEGER"
             ))?
         ],
-        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+        |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
     )?;
     let mut pruned = PrunedLedgerRows::default();
     for row in rows {
-        let (body_len, reservation) = row?;
+        let (body_len, reservation, state) = row?;
         if reservation != 0 {
             return Err(counter_error("recorded row retains reservation_bytes"));
         }
-        let body_len =
-            body_len.ok_or_else(|| counter_error("recorded row has a NULL outcome body"))?;
+        let body_len = if state == "not_dispatched" {
+            if body_len.is_some() {
+                return Err(counter_error("not_dispatched row has an outcome body"));
+            }
+            0
+        } else {
+            body_len.ok_or_else(|| counter_error("recorded row has a NULL outcome body"))?
+        };
         pruned.row_count = checked_u64_add(pruned.row_count, 1, "pruned row_count")?;
         if counts_toward_quota {
             pruned.charged_row_count =
@@ -1883,7 +1983,7 @@ fn drain_orphan_releases(
             continue;
         };
         let reservation = checked_nonnegative(reservation, "reservation_bytes")? as u64;
-        if state == "recorded" {
+        if state == "recorded" || state == "not_dispatched" {
             if reservation != 0 {
                 return Err(counter_error(
                     "recorded row queued for abandonment retains reservation_bytes",
@@ -1996,6 +2096,12 @@ fn lookup_unrecorded_ledger_answer(
     effect: &EffectRef,
     state: Option<&str>,
 ) -> rusqlite::Result<LedgerAnswer> {
+    if !matches!(state, None | Some("admitted" | "not_dispatched")) {
+        return Err(counter_error("unknown serving-ledger row state"));
+    }
+    if state == Some("not_dispatched") {
+        validate_not_dispatched_row(conn, peer_fp, effect)?;
+    }
     let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?;
     if meta
         .as_ref()
@@ -2012,11 +2118,39 @@ fn lookup_unrecorded_ledger_answer(
     if confirmed_range_contains(conn, peer_fp, &effect.incarnation, effect.seq)? {
         return Ok(LedgerAnswer::Confirmed);
     }
+    if state == Some("not_dispatched") {
+        return Ok(LedgerAnswer::NotDispatched);
+    }
     // A plain miss is complete only within this on-disk epoch; callers needing
     // cross-restart honesty also compare the ledger epoch.
     Ok(LedgerAnswer::NotFound {
         ledger_complete: true,
     })
+}
+
+fn validate_not_dispatched_row(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    effect: &EffectRef,
+) -> rusqlite::Result<()> {
+    let valid: bool = conn.query_row(
+        "SELECT outcome_kind IS NULL AND outcome_body IS NULL AND outcome_binary = 0
+            AND reservation_bytes = 0 AND recorded_ms IS NOT NULL
+            AND recorded_reachable_ms IS NOT NULL AND recorded_reachable_ms >= 0
+         FROM dedup_ledger WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3
+            AND state = 'not_dispatched'",
+        rusqlite::params![
+            peer_fp,
+            effect.incarnation,
+            sql_seq(effect.seq, "effect seq")?
+        ],
+        |row| row.get(0),
+    )?;
+    if valid {
+        Ok(())
+    } else {
+        Err(counter_error("malformed not_dispatched serving-ledger row"))
+    }
 }
 
 fn query_ledger_meta(

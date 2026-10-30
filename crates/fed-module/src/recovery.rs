@@ -1927,6 +1927,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_dispatch_recovery_requires_agreement_of_intent_hello_and_answer_epochs() {
+        for persisted in ["peer-ledger-epoch", "previous-ledger-epoch"] {
+            for answer_epoch in ["peer-ledger-epoch", "other-answer-epoch"] {
+                let mut harness = Harness::new().await;
+                let effect = EffectRef {
+                    incarnation: harness.store.incarnation().into(),
+                    seq: 1,
+                };
+                harness
+                    .store
+                    .send_log_intent(
+                        &harness.peer_fp,
+                        PEER_INCARNATION,
+                        persisted,
+                        &effect,
+                        "remote",
+                        "mutate",
+                    )
+                    .unwrap();
+                let task = harness.spawn_recovery();
+                assert_eq!(harness.next_status_query().await, effect);
+                // A non-dispatch proof has no special wire word: recovery sees
+                // exactly the complete miss supported by effects-v1 origins.
+                harness
+                    .send_status_at_epoch(
+                        &effect,
+                        answer_epoch,
+                        (EffectStatusKind::NotFound, None, false, true),
+                        vec![],
+                    )
+                    .await;
+                assert_eq!(
+                    timeout(Duration::from_secs(30), task)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ReconcileResult::Complete
+                );
+                assert_eq!(
+                    harness.store.send_log_get(&effect).unwrap().unwrap().state,
+                    if persisted == "peer-ledger-epoch" && answer_epoch == "peer-ledger-epoch" {
+                        "not_sent"
+                    } else {
+                        "ambiguous"
+                    },
+                    "intent={persisted}, hello=peer-ledger-epoch, answer={answer_epoch}"
+                );
+                harness.cleanup();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn reconciliation_maps_incomplete_misses_to_ambiguous() {
         let mut harness = Harness::new().await;
         let effect = harness.insert_unsettled(1);
