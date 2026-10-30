@@ -1706,6 +1706,9 @@ fn allows_non_dispatch_proof(
     cause: Option<subc_client_rs::consumer::NotSentCause>,
 ) -> bool {
     use subc_client_rs::consumer::NotSentCause;
+    // Requires SDK 0.32.20: an older reply waiter could mistake a missing
+    // accepted entry for an unwritten one. Its close -> NotSent retry then
+    // poisoned the whole-call history, even if a different cause ended the call.
     never_forwarded == Some(true)
         && matches!(
             cause,
@@ -2966,13 +2969,18 @@ mod tests {
     fn non_dispatch_proof_requires_every_attempt_and_an_allowlisted_typed_cause() {
         use subc_client_rs::NotSentCause::*;
         // WriterCapacity, WriterRejected and CompletionFailed have SDK-private
-        // constructors in 0.32.19. Their classification is covered here at the
+        // constructors in 0.32.20. Their classification is covered here at the
         // predicate boundary, not end to end through the scripted daemon.
         // The proof also requires SDK 0.32.20: in 0.32.19 a missing accepted
         // entry could become WriterRejected(true) in the deadline or close arm.
         // The close error could then retry, poisoning the whole-call history
         // even when a different cause ended the call. The fixed SDK must make
         // a missing entry after writer handoff OutcomeUnknown, never a proof.
+        // A public socket cannot deterministically pause between removal of an
+        // accepted pending entry and its completion. SDK not_sent_tests cover
+        // that private gap with removed_accepted_pending_deadline_is_outcome_unknown,
+        // removed_accepted_pending_close_is_outcome_unknown, and
+        // removed_accepted_pending_close_does_not_retry_whole_call.
         let allowed = [
             RouteOpenRefused {
                 code: "module_reloading".into(),

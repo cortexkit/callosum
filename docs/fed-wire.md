@@ -886,6 +886,11 @@ attempt: the SDK reports `never_forwarded() == Some(true)` and a typed
 `not_sent_cause()` in {`RouteOpenRefused`, `RouteOpenAbandoned`, `BeforeQueue`,
 `WriterCapacity`, `WriterRejected`, `DaemonRefusedBeforeForward`}. `InvalidResponse`,
 `CompletionFailed`, absent proof data, and future unlisted causes are not proofs.
+Implementations using subc-client-rs require 0.32.20 or a fixed successor: a
+pending entry missing after writer handoff MUST count as possibly written,
+yielding `OutcomeUnknown` rather than a retryable `NotSent`. Treating absence as
+unwritten can poison the whole-call proof across retries, regardless of the
+final cause.
 The SDK must normalize a late `StaleRouteHandle` after any sent attempt into
 `NotSent` carrying the accumulated whole-call bit; only a first-attempt stale
 handle is a standalone proof. Capability resolution failures before route
