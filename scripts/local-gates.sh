@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.." || exit 1
 }
 if [[ "${CALLOSUM_IN_JOB:-}" != 1 && "${CALLOSUM_LOCAL:-}" != 1 ]]; then
     source scripts/lib/motor_submit.sh
-    motor_submit local-gates 16 5400 bash scripts/local-gates.sh "$@"
+    motor_submit local-gates "${CALLOSUM_VCPUS:-16}" 5400 bash scripts/local-gates.sh "$@"
     exit $?
 fi
 if [[ "${CALLOSUM_IN_JOB:-}" != 1 && "${CALLOSUM_LOCAL:-}" == 1 ]]; then
