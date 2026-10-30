@@ -5,7 +5,7 @@
       "effects": {
         "cloud_reads": 1,
         "cloud_writes": 0,
-        "credential_renewals": 1,
+        "credential_renewals": 0,
         "operator_prompts": 0
       },
       "id": "read_each_answerable_kind",
@@ -132,7 +132,7 @@
       "effects": {
         "cloud_reads": 1,
         "cloud_writes": 1,
-        "credential_renewals": 1,
+        "credential_renewals": 0,
         "operator_prompts": 1
       },
       "id": "approve_success",
@@ -164,7 +164,7 @@
       "effects": {
         "cloud_reads": 1,
         "cloud_writes": 1,
-        "credential_renewals": 1,
+        "credential_renewals": 0,
         "operator_prompts": 0
       },
       "id": "cancel_success",
@@ -196,7 +196,7 @@
       "effects": {
         "cloud_reads": 1,
         "cloud_writes": 1,
-        "credential_renewals": 1,
+        "credential_renewals": 0,
         "operator_prompts": 0
       },
       "id": "join_cancel_without_code",
@@ -249,7 +249,7 @@
       "effects": {
         "cloud_reads": 1,
         "cloud_writes": 1,
-        "credential_renewals": 1,
+        "credential_renewals": 0,
         "operator_prompts": 1
       },
       "id": "removal_approve_success",
@@ -281,7 +281,7 @@
       "effects": {
         "cloud_reads": 1,
         "cloud_writes": 1,
-        "credential_renewals": 1,
+        "credential_renewals": 0,
         "operator_prompts": 0
       },
       "id": "removal_cancel_success",

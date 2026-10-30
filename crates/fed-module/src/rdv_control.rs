@@ -991,13 +991,8 @@ pub fn spawn_control_client(
     runtime: Arc<RendezvousRuntime>,
     relay_requests: RelayControlReceiver,
     candidate_updates: watch::Receiver<CandidateSet>,
+    renewal: Arc<Renewal>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let config = shared.profile.rendezvous.clone()?;
-    let renewal = Arc::new(Renewal::production(
-        config.device_token_path.clone(),
-        &config.control_url,
-        Arc::clone(&shared.keypair),
-    ));
     spawn_control_client_with_renewal(shared, runtime, relay_requests, candidate_updates, renewal)
 }
 
@@ -8503,7 +8498,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let (root, shared, runtime) =
             test_runtime_with_control("pong-stale-reconnect", listener.local_addr().unwrap());
-        let _config =
+        let config =
             control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
         let (first_authenticated, first_authenticated_rx) = tokio::sync::oneshot::channel();
         let (session_loop_ready, session_loop_ready_rx) = tokio::sync::oneshot::channel();
@@ -8558,6 +8553,11 @@ mod tests {
             Arc::clone(&runtime),
             relay_requests,
             candidate_updates,
+            Arc::new(Renewal::production(
+                config.device_token_path.clone(),
+                &config.control_url,
+                Arc::clone(&shared.keypair),
+            )),
         )
         .expect("test profile configures control");
 

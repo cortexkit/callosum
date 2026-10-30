@@ -1,4 +1,5 @@
 use super::*;
+use crate::rdv_control::load_credential;
 use ed25519_dalek::{Signature, VerifyingKey};
 use fed_core::rdv::{AccountSigningKeyPair, DecimalString, RawSignedEnvelope};
 use std::{
@@ -1678,6 +1679,11 @@ async fn daemon_bad_code_cannot_renew_sign_or_post_for_either_kind_or_decision()
                 dir.credential(),
                 server.url.clone(),
                 device.clone(),
+                Arc::new(crate::rdv_renew::Renewal::production(
+                    dir.credential(),
+                    &server.url,
+                    device.clone(),
+                )),
             );
             let result = crate::device_approvals::answer(
                 Some(&cloud),
@@ -1697,5 +1703,346 @@ async fn daemon_bad_code_cannot_renew_sign_or_post_for_either_kind_or_decision()
                 "only authenticated list GETs are allowed, even with an expired credential"
             );
         }
+    }
+}
+
+fn daemon_cloud(
+    h: &crate::rdv_renew::tests::Harness,
+    server: &Server,
+) -> crate::device_approvals::Cloud {
+    crate::device_approvals::Cloud::new(
+        h.path.clone(),
+        server.url.clone(),
+        h.keypair.clone(),
+        h.renewal.clone(),
+    )
+}
+
+async fn daemon_read(cloud: &crate::device_approvals::Cloud) -> subc_client_rs::HandlerOutcome {
+    crate::device_approvals::read(
+        Some(cloud),
+        Some(&subc_protocol::Principal::Direct),
+        &json!({"method":crate::device_approvals::READ,"params":{}}),
+    )
+    .await
+}
+
+fn empty_approval_lists(bearer: &'static str) -> Vec<Step> {
+    vec![
+        Step::get(
+            "/v1/device/approvals",
+            json!({"enrollments":[],"cursor":null}),
+        )
+        .bearer(Some(bearer)),
+        Step::get("/v1/device/removals", json!({"removals":[],"cursor":null})).bearer(Some(bearer)),
+    ]
+}
+
+#[tokio::test]
+async fn daemon_repeated_valid_reads_make_zero_renewal_exchanges() {
+    let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+    let bearer: &'static str = Box::leak(h.original.device_token.clone().into_boxed_str());
+    let server = Server::new((0..10).flat_map(|_| empty_approval_lists(bearer)).collect());
+    let cloud = daemon_cloud(&h, &server);
+    for _ in 0..10 {
+        assert!(matches!(
+            daemon_read(&cloud).await,
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+    }
+    assert_eq!(server.finish(), 20);
+    assert_eq!(h.http.count(), 0);
+    assert_eq!(
+        load_credential(&h.path).unwrap().device_token,
+        h.original.device_token
+    );
+}
+
+#[tokio::test]
+async fn daemon_expired_read_renews_once_and_retries_once() {
+    for expire_removal_list in [false, true] {
+        let h = crate::rdv_renew::tests::Harness::new(-1);
+        let old: &'static str = Box::leak(h.original.device_token.clone().into_boxed_str());
+        let replacement: &'static str = Box::leak(h.success().into_boxed_str());
+        let mut steps = Vec::new();
+        if expire_removal_list {
+            steps.push(
+                Step::get(
+                    "/v1/device/approvals",
+                    json!({"enrollments":[],"cursor":null}),
+                )
+                .bearer(Some(old)),
+            );
+        }
+        steps.push(
+            Step::get(
+                if expire_removal_list {
+                    "/v1/device/removals"
+                } else {
+                    "/v1/device/approvals"
+                },
+                Value::Null,
+            )
+            .bearer(Some(old))
+            .refusal(401, "device_token_expired"),
+        );
+        steps.extend(empty_approval_lists(replacement));
+        let server = Server::new(steps);
+        assert!(matches!(
+            daemon_read(&daemon_cloud(&h, &server)).await,
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+        assert_eq!(server.finish(), if expire_removal_list { 4 } else { 3 });
+        assert_eq!(h.http.count(), 2, "one renewal challenge and one proof");
+        assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+    }
+}
+
+#[tokio::test]
+async fn daemon_read_after_timer_renewal_reuses_token() {
+    for expired_refusal_in_flight in [false, true] {
+        let h = crate::rdv_renew::tests::Harness::new(-1);
+        let replacement: &'static str = Box::leak(h.success().into_boxed_str());
+        let mut steps = Vec::new();
+        if expired_refusal_in_flight {
+            let old: &'static str = Box::leak(h.original.device_token.clone().into_boxed_str());
+            let timer = h.renewal.clone();
+            let runtime = tokio::runtime::Handle::current();
+            steps.push(
+                Step::get("/v1/device/approvals", Value::Null)
+                    .bearer(Some(old))
+                    .check(move |_| {
+                        assert_eq!(
+                            runtime.block_on(timer.check(false)),
+                            crate::rdv_renew::CheckOutcome::Usable
+                        );
+                    })
+                    .refusal(401, "device_token_expired"),
+            );
+        } else {
+            assert_eq!(
+                h.renewal.check(false).await,
+                crate::rdv_renew::CheckOutcome::Usable
+            );
+            assert_eq!(h.http.count(), 2);
+        }
+        steps.extend(empty_approval_lists(replacement));
+        let server = Server::new(steps);
+        assert!(matches!(
+            daemon_read(&daemon_cloud(&h, &server)).await,
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+        assert_eq!(
+            server.finish(),
+            if expired_refusal_in_flight { 3 } else { 2 }
+        );
+        assert_eq!(
+            h.http.count(),
+            2,
+            "reuse the timer's renewal, even in forced recovery"
+        );
+    }
+}
+
+#[tokio::test]
+async fn daemon_renewal_refusal_preserves_typed_delay_and_shared_backoff() {
+    for timer_first in [false, true] {
+        for (cloud_code, status, proof_stage) in [
+            ("challenge_limit", 429, false),
+            ("rate_limited", 429, true),
+            ("renewal_unavailable", 503, false),
+        ] {
+            let h = crate::rdv_renew::tests::Harness::new(-1);
+            if proof_stage {
+                h.http.push(Ok(crate::rdv_renew::tests::reply(
+                    200,
+                    json!({"challenge_id":CHALLENGE,"nonce":NONCE,"expires_at_ms":"2000000000000"}),
+                )));
+            }
+            let mut reply = crate::rdv_renew::tests::reply(
+                status,
+                json!({"error":cloud_code,"retry_after_s":60}),
+            );
+            if status == 503 {
+                reply.body = b"<html>unavailable</html>".to_vec();
+            }
+            reply.retry_after_s = Some(120);
+            h.http.push(Ok(reply));
+            if timer_first {
+                assert!(matches!(
+                    h.renewal.check(false).await,
+                    crate::rdv_renew::CheckOutcome::RetryAt(_)
+                ));
+            }
+            let old: &'static str = Box::leak(h.original.device_token.clone().into_boxed_str());
+            let server = Server::new(
+                (0..2)
+                    .map(|_| {
+                        Step::get("/v1/device/approvals", Value::Null)
+                            .bearer(Some(old))
+                            .refusal(401, "device_token_expired")
+                    })
+                    .collect(),
+            );
+            let cloud = daemon_cloud(&h, &server);
+            for _ in 0..2 {
+                let subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } =
+                    daemon_read(&cloud).await
+                else {
+                    panic!("renewal rate limit must be typed");
+                };
+                assert_eq!(code, "fed_device_approval_refused");
+                assert_eq!(detail["cloud_code"], cloud_code);
+                assert_eq!(detail["http_status"], status);
+                assert!((61..=120).contains(&detail["retry_after_s"].as_u64().unwrap()));
+            }
+            assert_eq!(server.finish(), 2, "no list retry when renewal was refused");
+            assert!(matches!(
+                h.renewal.check(false).await,
+                crate::rdv_renew::CheckOutcome::RetryAt(_)
+            ));
+            assert_eq!(
+                h.http.count(),
+                if proof_stage { 2 } else { 1 },
+                "all paths honour the same renewal deadline"
+            );
+            assert_eq!(
+                load_credential(&h.path).unwrap().device_token,
+                h.original.device_token
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn daemon_actions_use_current_token_and_renew_only_on_expiry() {
+    for kind in ["join", "removal"] {
+        for approve in [false, true] {
+            for expired_stage in [None, Some("challenge"), Some("proof")] {
+                let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+                let target = DeviceKeypair::generate().unwrap();
+                let enrollment = view(&target, "pending");
+                let removal = removal(&target, "pending");
+                let old: &'static str = Box::leak(h.original.device_token.clone().into_boxed_str());
+                let bearer: &'static str = if expired_stage.is_some() {
+                    Box::leak(h.success().into_boxed_str())
+                } else {
+                    old
+                };
+                let (route, action, challenge, decided, code) = if kind == "join" {
+                    let action = if approve { "approve" } else { "cancel" };
+                    let challenge = a_challenge(&enrollment, &h.keypair, action);
+                    (
+                        "approvals",
+                        action,
+                        serde_json::to_value(&challenge).unwrap(),
+                        json!({"enrollment":view(&target, if approve { "active" } else { "cancelled" })}),
+                        enrollment.validate().unwrap(),
+                    )
+                } else {
+                    let action = if approve { "authorize" } else { "cancel" };
+                    let challenge = d_challenge(&removal, &h.keypair, action);
+                    let mut decided = removal.clone();
+                    decided.state = if approve { "retiring" } else { "cancelled" }.into();
+                    (
+                        "removals",
+                        action,
+                        serde_json::to_value(&challenge).unwrap(),
+                        json!({"removal":decided}),
+                        removal.validate().unwrap(),
+                    )
+                };
+                let challenge_path = format!("/v1/device/{route}/{ID}/challenge");
+                let proof_path = format!("/v1/device/{route}/{ID}/{action}");
+                let transcript = challenge["transcript"].as_str().unwrap();
+                let mut steps = vec![
+                    Step::get("/v1/device/approvals", json!({"enrollments":if kind == "join" { vec![enrollment] } else { vec![] },"cursor":null})).bearer(Some(old)),
+                    Step::get("/v1/device/removals", json!({"removals":if kind == "removal" { vec![removal] } else { vec![] },"cursor":null})).bearer(Some(old)),
+                ];
+                if let Some(stage) = expired_stage {
+                    if stage == "proof" {
+                        steps.push(Step::post(&challenge_path, &challenge).bearer(Some(old)));
+                        steps.push(
+                            Step::post(&proof_path, Value::Null)
+                                .bearer(Some(old))
+                                .check(signature_check(&h.keypair, transcript, "signature"))
+                                .refusal(401, "device_token_expired"),
+                        );
+                    } else {
+                        steps.push(
+                            Step::post(&challenge_path, Value::Null)
+                                .bearer(Some(old))
+                                .refusal(401, "device_token_expired"),
+                        );
+                    }
+                }
+                steps.push(Step::post(&challenge_path, &challenge).bearer(Some(bearer)));
+                steps.push(
+                    Step::post(&proof_path, &decided)
+                        .bearer(Some(bearer))
+                        .check(signature_check(&h.keypair, transcript, "signature")),
+                );
+                let count = steps.len();
+                let server = Server::new(steps);
+                let cloud = daemon_cloud(&h, &server);
+                let prompts = std::sync::atomic::AtomicUsize::new(0);
+                let reply = crate::device_approvals::answer(
+                    Some(&cloud), Some(&subc_protocol::Principal::Direct),
+                    &json!({"params":{"kind":kind,"id":ID,"decision":if approve { "approve" } else { "cancel" },"code":code.replace('-', "")}}),
+                    |_| { prompts.fetch_add(1, Ordering::SeqCst); async { Ok(()) } },
+                    std::future::pending(),
+                ).await;
+                assert!(
+                    matches!(reply, subc_client_rs::HandlerOutcome::Response(_)),
+                    "{reply:?}"
+                );
+                assert_eq!(server.finish(), count);
+                assert_eq!(prompts.load(Ordering::SeqCst), usize::from(approve));
+                assert_eq!(h.http.count(), if expired_stage.is_some() { 2 } else { 0 });
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn daemon_action_revocation_and_repeated_expiry_refuse_without_extra_renewal() {
+    use crate::device_approvals::{Backend, Pending};
+    for code in ["revoked", "device_token_revoked", "device_token_expired"] {
+        let h = crate::rdv_renew::tests::Harness::new(-1);
+        let target = DeviceKeypair::generate().unwrap();
+        let row = Pending::Join(view(&target, "pending"));
+        let old: &'static str = Box::leak(h.original.device_token.clone().into_boxed_str());
+        let mut steps =
+            vec![
+                Step::post(&format!("/v1/device/approvals/{ID}/challenge"), Value::Null)
+                    .bearer(Some(old))
+                    .refusal(401, code),
+            ];
+        if code == "device_token_expired" {
+            let replacement: &'static str = Box::leak(h.success().into_boxed_str());
+            steps.push(
+                Step::post(&format!("/v1/device/approvals/{ID}/challenge"), Value::Null)
+                    .bearer(Some(replacement))
+                    .refusal(401, code),
+            );
+        }
+        let count = steps.len();
+        let server = Server::new(steps);
+        let reply = daemon_cloud(&h, &server).submit(row, true).await;
+        let Err(subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code: local_code,
+            detail,
+            ..
+        }) = reply
+        else {
+            panic!("action refusal must remain typed");
+        };
+        assert_eq!(local_code, "fed_device_approval_refused");
+        assert_eq!(detail["cloud_code"], code);
+        assert_eq!(server.finish(), count);
+        assert_eq!(
+            h.http.count(),
+            if code == "device_token_expired" { 2 } else { 0 }
+        );
     }
 }

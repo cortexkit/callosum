@@ -115,6 +115,23 @@ pub(crate) trait Backend {
     async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome>;
 }
 
+fn token_expired(outcome: &HandlerOutcome) -> bool {
+    matches!(outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+        if code == "fed_device_approval_refused"
+            && detail["http_status"] == 401
+            && detail["cloud_code"] == "device_token_expired")
+}
+
+async fn pending_with_renewal<B: Backend>(backend: &B) -> Result<Vec<Pending>, HandlerOutcome> {
+    match backend.pending().await {
+        Err(e) if token_expired(&e) => {
+            backend.renew().await?;
+            backend.pending().await
+        }
+        result => result,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
@@ -162,10 +179,7 @@ async fn read_with<B: Backend>(
             "device approval credential is not configured",
         );
     };
-    if let Err(e) = backend.renew().await {
-        return e;
-    }
-    match backend.pending().await.and_then(|rows| {
+    match pending_with_renewal(backend).await.and_then(|rows| {
         rows.iter()
             .map(Pending::card)
             .collect::<Result<Vec<_>, _>>()
@@ -238,7 +252,10 @@ where
             "device approval credential is not configured",
         );
     };
-    let rows = match backend.pending().await {
+    // Only an expired-token refusal can renew during preflight. Renewal proves
+    // credential possession, not consent to the answer; action signatures still
+    // follow code validation and operator confirmation.
+    let rows = match pending_with_renewal(backend).await {
         Ok(rows) => rows,
         Err(e) => return e,
     };
@@ -317,13 +334,20 @@ pub struct Cloud {
     credential: PathBuf,
     control: String,
     device: Arc<DeviceKeypair>,
+    renewal: Arc<crate::rdv_renew::Renewal>,
 }
 impl Cloud {
-    pub fn new(credential: PathBuf, control: String, device: Arc<DeviceKeypair>) -> Self {
+    pub fn new(
+        credential: PathBuf,
+        control: String,
+        device: Arc<DeviceKeypair>,
+        renewal: Arc<crate::rdv_renew::Renewal>,
+    ) -> Self {
         Self {
             credential,
             control,
             device,
+            renewal,
         }
     }
 }

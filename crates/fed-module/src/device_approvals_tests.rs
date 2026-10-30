@@ -45,6 +45,8 @@ struct Fixture {
     renewals: AtomicUsize,
     writes: Mutex<Vec<(String, bool)>>,
     fail: bool,
+    token_refusals: AtomicUsize,
+    refusal_code: Option<&'static str>,
 }
 impl Backend for Fixture {
     async fn renew(&self) -> Result<(), HandlerOutcome> {
@@ -52,7 +54,14 @@ impl Backend for Fixture {
         Ok(())
     }
     async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        if read < self.token_refusals.load(Ordering::SeqCst) {
+            return Err(HandlerOutcome::ErrorWithDetail {
+                code: "fed_device_approval_refused".into(),
+                message: "cloud refused device approval request".into(),
+                detail: json!({"cloud_code":self.refusal_code.unwrap_or("device_token_expired"),"http_status":401,"retry_after_s":null}),
+            });
+        }
         if self.fail {
             Err(error("fed_target_unavailable", "cloud unavailable"))
         } else {
@@ -60,7 +69,6 @@ impl Backend for Fixture {
         }
     }
     async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome> {
-        self.renew().await?;
         self.writes
             .lock()
             .unwrap()
@@ -90,6 +98,101 @@ fn outcome(outcome: HandlerOutcome) -> Value {
         _ => panic!("not a request reply"),
     }
 }
+
+#[tokio::test]
+async fn repeated_valid_reads_do_not_renew_credentials() {
+    let backend = Fixture::default();
+    for _ in 0..10 {
+        let reply = read_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &json!({"method": READ, "params": {}}),
+        )
+        .await;
+        assert!(matches!(reply, HandlerOutcome::Response(_)));
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 10);
+    assert_eq!(backend.renewals.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn expired_read_renews_once_and_retries_only_once() {
+    for refusals in [1, 2] {
+        let backend = Fixture {
+            token_refusals: AtomicUsize::new(refusals),
+            ..Fixture::default()
+        };
+        let reply = read_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &json!({"params":{}}),
+        )
+        .await;
+        assert_eq!(matches!(reply, HandlerOutcome::Response(_)), refusals == 1);
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.renewals.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn revoked_tokens_refuse_typed_without_renewing_reads_or_answers() {
+    for code in [
+        "revoked",
+        "device_token_revoked",
+        "auth_failed",
+        "approver_removed",
+    ] {
+        let backend = Fixture {
+            token_refusals: AtomicUsize::new(2),
+            refusal_code: Some(code),
+            ..Fixture::default()
+        };
+        let read = read_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &json!({"params":{}}),
+        )
+        .await;
+        let answer = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &request(&rows()[0], true),
+            |_| async { panic!("refused preflight must not prompt") },
+            std::future::pending(),
+        )
+        .await;
+        for reply in [read, answer] {
+            let reply = outcome(reply);
+            assert_eq!(reply["error"]["code"], "fed_device_approval_refused");
+            assert_eq!(reply["error"]["detail"]["cloud_code"], code);
+        }
+        assert_eq!(backend.renewals.load(Ordering::SeqCst), 0);
+        assert!(backend.writes.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn expired_answer_preflight_renews_then_checks_the_code() {
+    let backend = Fixture {
+        token_refusals: AtomicUsize::new(1),
+        ..Fixture::default()
+    };
+    let mut request = request(&rows()[0], true);
+    request["params"]["code"] = json!("000000000000");
+    let reply = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &request,
+        |_| async { panic!("wrong code must not prompt") },
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(outcome(reply)["error"]["code"], "fed_bad_request");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.renewals.load(Ordering::SeqCst), 1);
+    assert!(backend.writes.lock().unwrap().is_empty());
+}
+
 /// A daemon with no prompt on this platform lets the typed code stand; a
 /// daemon that is merely unavailable sends nothing.
 #[tokio::test]
@@ -169,6 +272,7 @@ async fn answer_checks_separately_computed_code_for_both_kinds() {
             if approve { "approve" } else { "cancel" }
         );
         assert_eq!(backend.writes.lock().unwrap().len(), 1);
+        assert_eq!(backend.renewals.load(Ordering::SeqCst), 0);
         let backend = Fixture::default();
         let prompts = AtomicUsize::new(0);
         let mut wrong = request(row, approve);
@@ -564,10 +668,16 @@ async fn failures_are_not_empty_lists_and_fingerprint_is_checked() {
         v.fingerprint = "00".repeat(32);
     }
     assert!(rows[0].card().is_err());
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
     let cloud = Cloud::new(
         PathBuf::from("missing-approval-credential"),
         "wss://example.invalid/v1/ws".into(),
-        Arc::new(DeviceKeypair::generate().unwrap()),
+        device.clone(),
+        Arc::new(crate::rdv_renew::Renewal::production(
+            PathBuf::from("missing-approval-credential"),
+            "wss://example.invalid/v1/ws",
+            device,
+        )),
     );
     assert_eq!(
         outcome(
@@ -617,6 +727,11 @@ fn self_rotation_can_be_cancelled_but_not_approved_here() {
         PathBuf::from("unused-credential"),
         "wss://example.invalid/v1/ws".into(),
         device.clone(),
+        Arc::new(crate::rdv_renew::Renewal::production(
+            PathBuf::from("unused-credential"),
+            "wss://example.invalid/v1/ws",
+            device.clone(),
+        )),
     );
     let mut row = rows().remove(1);
     if let Pending::Removal(v) = &mut row {
