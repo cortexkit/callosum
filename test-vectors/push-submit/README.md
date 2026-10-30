@@ -46,20 +46,19 @@ version 2; in `refusals.json` the one-byte `Ag==` payload, a version 2 frame,
 now reads `is too short for version 2` instead of `has unknown version`; other
 files unchanged), and `push-submit-vectors-v3.0` (retires v1 with the same local
 refusal as an unknown version and regenerates producer requests and validation
-cases on v2; worker replies and transport responses unchanged).
+cases on v2; worker replies and transport responses unchanged), and
+`push-submit-vectors-v3.1` (adds the `room_mention` alert kind to `requests.json`
+and `accepted.json`; other files unchanged).
 Tags are immutable: a change to any file is a new tag. Tags
 are published after review; generating vectors does not create a tag.
 
-The `push-submit-vectors-v3.0` tag is pending review and dependency confirmation;
-it is not created by this change.
-
-SHA-256 of each file for `push-submit-vectors-v3.0`:
+SHA-256 of each file for `push-submit-vectors-v3.1`:
 
 | File | SHA-256 |
 | --- | --- |
-| `accepted.json` | `14d43959c785fdec81ce784605d763d80592830d78b8fd7951f97507f0593ea5` |
+| `accepted.json` | `9d81b5caf878d4cb11a32794763fd9f7277921a02c0322b582f5fa02c6fe10e1` |
 | `refusals.json` | `1ed700633d6ad31dfbf7a0b99c57365d6140c7b8ed5dec634dd2bee3586bd6ea` |
-| `requests.json` | `6767336acbe78d68f121a66deede79a3849539bc4d52dc8c04dc52bd478c019b` |
+| `requests.json` | `f603b44e55f7c4cbb9211901b4f2e51fec44123c1dab150ee1f2d6971f07349d` |
 | `responses.json` | `522535c4e16a80d6b332fc7ae851fea26b255c9ce918a3587e9121743266b759` |
 | `sealed-versions.json` | `18ce774c0fbfdb8b2da84893c5a238002ce79162868ae1ab28109455a88efd5b` |
 | `worker-replies.json` | `dc930353cf2fac49747afb1947a3533e079af39eae0b20d2460d7576911cda73` |

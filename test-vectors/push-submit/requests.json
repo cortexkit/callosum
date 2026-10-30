@@ -19,6 +19,14 @@
     "collapse_id": "thread:1",
     "environment": "sandbox",
     "interruption_level": "active",
+    "kind": "room_mention",
+    "sealed_payload_base64": "AgICAgICAgICAg==",
+    "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+  },
+  {
+    "collapse_id": "thread:1",
+    "environment": "sandbox",
+    "interruption_level": "active",
     "kind": "retraction",
     "sealed_payload_base64": "AgICAgICAgICAg==",
     "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
