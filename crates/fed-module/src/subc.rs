@@ -2968,6 +2968,11 @@ mod tests {
         // WriterCapacity, WriterRejected and CompletionFailed have SDK-private
         // constructors in 0.32.19. Their classification is covered here at the
         // predicate boundary, not end to end through the scripted daemon.
+        // The proof also requires SDK 0.32.20: in 0.32.19 a missing accepted
+        // entry could become WriterRejected(true) in the deadline or close arm.
+        // The close error could then retry, poisoning the whole-call history
+        // even when a different cause ended the call. The fixed SDK must make
+        // a missing entry after writer handoff OutcomeUnknown, never a proof.
         let allowed = [
             RouteOpenRefused {
                 code: "module_reloading".into(),

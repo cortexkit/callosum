@@ -9759,8 +9759,10 @@ mod tests {
         }
     }
 
+    // These labels drive the same already-classified fake outcome. This test
+    // pins downstream persistence and replay fences, not SDK classification.
     #[tokio::test]
-    async fn every_non_dispatch_proof_class_commits_before_the_live_refusal() {
+    async fn classified_non_dispatch_outcome_commits_before_refusal_and_fences_replays() {
         for cause in [
             "RouteOpenRefused",
             "RouteOpenAbandoned",

@@ -1929,7 +1929,11 @@ mod tests {
     #[tokio::test]
     async fn non_dispatch_recovery_requires_agreement_of_intent_hello_and_answer_epochs() {
         for persisted in ["peer-ledger-epoch", "previous-ledger-epoch"] {
-            for answer_epoch in ["peer-ledger-epoch", "other-answer-epoch"] {
+            for answer_epoch in [
+                "peer-ledger-epoch",
+                "other-answer-epoch",
+                "previous-ledger-epoch",
+            ] {
                 let mut harness = Harness::new().await;
                 let effect = EffectRef {
                     incarnation: harness.store.incarnation().into(),

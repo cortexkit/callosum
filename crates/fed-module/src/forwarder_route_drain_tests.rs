@@ -428,6 +428,7 @@ async fn route_open_cancelled_shared_opener_records_the_lost_answer_proof() {
 }
 
 async fn data_plane_proof(
+    code: &str,
     version: &str,
     first_marked: bool,
     final_marked: bool,
@@ -462,14 +463,18 @@ async fn data_plane_proof(
             request.header.channel,
             request.header.epoch,
             request.header.corr,
-            serde_json::to_vec(&json!({"code":"module_reloading","message":"refused"})).unwrap(),
+            serde_json::to_vec(&json!({"code":code,"message":"refused"})).unwrap(),
         );
         if marked {
             refusal.header.flags = refusal.header.flags.with_daemon_origin();
         }
         daemon.send(refusal);
     }
-    assert_eq!(error_code(&proof_terminal(&mut rx).await), expected);
+    assert_eq!(
+        error_code(&proof_terminal(&mut rx).await),
+        expected,
+        "{code} on daemon {version}"
+    );
     if expected == "fed_target_unavailable" {
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
@@ -491,14 +496,18 @@ async fn data_plane_proof(
 }
 
 #[tokio::test]
-async fn data_plane_module_reloading_after_resend_is_ambiguous_not_a_module_outcome() {
-    data_plane_proof("0.37.15", false, false, false, FED_DISPATCH_AMBIGUOUS).await;
+async fn data_plane_refusals_after_resend_are_ambiguous_not_module_outcomes() {
+    for code in ["module_reloading", "unknown_channel", "stale_route_epoch"] {
+        data_plane_proof(code, "0.37.15", false, false, false, FED_DISPATCH_AMBIGUOUS).await;
+    }
 }
 
 #[tokio::test]
 async fn marked_refusals_require_a_trusted_daemon_and_every_attempt_unforwarded() {
-    data_plane_proof("0.37.15", true, true, false, "fed_target_unavailable").await;
-    data_plane_proof("0.37.14", true, true, false, FED_DISPATCH_AMBIGUOUS).await;
-    data_plane_proof("0.37.15", false, true, false, FED_DISPATCH_AMBIGUOUS).await;
-    data_plane_proof("0.37.15", false, false, true, FED_DISPATCH_AMBIGUOUS).await;
+    for code in ["module_reloading", "unknown_channel", "stale_route_epoch"] {
+        data_plane_proof(code, "0.37.15", true, true, false, "fed_target_unavailable").await;
+        data_plane_proof(code, "0.37.14", true, true, false, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, "0.37.15", false, true, false, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, "0.37.15", false, false, true, FED_DISPATCH_AMBIGUOUS).await;
+    }
 }
