@@ -316,10 +316,11 @@ async fn call(
     // A share call runs on its own route, apart from the app session's: the
     // suffix keeps their SDK managed-route keys distinct, and the share bind
     // never stamps a release claim (see `share_bind_identity`).
+    // The vault's device-class rule is checked by `share_authorize`, after the
+    // record lookup. A check here, before the lookup, would answer a replay of
+    // an id that already ran with `never_ran: true` (fed-wire §8.10 sets it
+    // only for no row or a `not_run` row).
     let identity = share_bind_identity(&peer, Arc::clone(&admission));
-    if !crate::subc::peer_route_permits_module(&module, &identity()) {
-        return Ok(ShareReply::error("fed_not_exposed", true));
-    }
     let digest = request_digest(&module, &canonical.bytes);
     let peer_fp = peer.public_key.fingerprint();
     let store = Arc::clone(&shared.store);
@@ -455,11 +456,11 @@ async fn call(
                         crate::forwarder::relayed_module_error_body(body),
                     ),
                 ),
-                Some(
-                    crate::forwarder::DispatchOutcome::Unavailable(..)
-                    | crate::forwarder::DispatchOutcome::NotDispatched(..),
-                ) => ("not_run", ShareReply::error("fed_target_unavailable", true)),
-                Some(crate::forwarder::DispatchOutcome::Internal(_)) => {
+                // Only `NotDispatched` carries the SDK's whole-call proof that
+                // no attempt reached the module (fed-wire §8.8, r6.11).
+                // `Unavailable` and `Internal` carry no such proof, so they
+                // fall through to ambiguous below.
+                Some(crate::forwarder::DispatchOutcome::NotDispatched(..)) => {
                     ("not_run", ShareReply::error("fed_target_unavailable", true))
                 }
                 _ => (

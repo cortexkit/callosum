@@ -820,7 +820,7 @@ async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_prove
     let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
     phone.ready().await;
     let id = share_id(1);
-    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Unavailable(
+    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::NotDispatched(
         "route refused".into(),
         None,
     ));
@@ -1130,27 +1130,39 @@ async fn share_ambiguous_dispatch_never_readmits_or_claims_never_ran() {
 }
 
 #[tokio::test]
-async fn share_internal_dispatch_is_definitive_not_run_and_readmits() {
-    let mut h = Harness::new(&[]).await;
-    let (context, session, _events, dispatch) = context(&mut h);
-    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Internal(
-        "before route execution".into(),
-    ));
-    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
-    phone.ready().await;
-    let id = share_id(95);
-    error(
-        &phone.call(&id, "messages.send").await,
-        "fed_target_unavailable",
-        true,
-    );
-    assert_eq!(stored_share(&h.root, &id).0, "not_run");
-    dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: b"answer".to_vec(), binary: false });
-    assert_eq!(phone.call(&id, "messages.send").await.body, b"answer");
-    assert_eq!(stored_share(&h.root, &id).0, "recorded");
-    assert_eq!(dispatch.dispatched_calls(), 2);
-    drop(session);
-    h.cleanup();
+async fn share_unproven_dispatch_failures_are_ambiguous_and_never_rerun() {
+    // `Internal` and `Unavailable` carry no whole-call proof that the module
+    // never received the call, so neither may record `not_run` or answer
+    // `never_ran`; a replay must not dispatch again.
+    for (n, outcome) in [
+        crate::forwarder::DispatchOutcome::Internal("after route execution".into()),
+        crate::forwarder::DispatchOutcome::Unavailable("route lost".into(), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut h = Harness::new(&[]).await;
+        let (context, session, _events, dispatch) = context(&mut h);
+        dispatch.set_scripted_outcome(outcome);
+        let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+        phone.ready().await;
+        let id = share_id(95 + n as u64);
+        error(
+            &phone.call(&id, "messages.send").await,
+            ERR_DISPATCH_AMBIGUOUS,
+            false,
+        );
+        assert_eq!(stored_share(&h.root, &id).0, "ambiguous");
+        dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: b"answer".to_vec(), binary: false });
+        error(
+            &phone.call(&id, "messages.send").await,
+            ERR_DISPATCH_AMBIGUOUS,
+            false,
+        );
+        assert_eq!(dispatch.dispatched_calls(), 1);
+        drop(session);
+        h.cleanup();
+    }
 }
 
 #[tokio::test]
