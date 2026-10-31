@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# deploy-local reads the binary from CARGO_TARGET_DIR when it is set, and the
+# gate job sets it. Each case uses its own repo's target/, so clear it here.
+unset CARGO_TARGET_DIR
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 mkdir -p "$root/target"
 scratch="$(mktemp -d "$root/target/deploy-local-test.XXXXXX")"
