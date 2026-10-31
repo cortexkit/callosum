@@ -163,7 +163,7 @@ fn key(byte: u8) -> PublicKey {
 
 fn caller() -> Principal {
     Principal::Reserved {
-        module_id: "occipital".into(),
+        module_id: "claustrum".into(),
     }
 }
 
@@ -215,7 +215,7 @@ async fn missing_serving_identity_refuses_the_whole_reply() {
 }
 
 #[tokio::test]
-async fn only_daemon_stamped_occipital_or_claustrum_is_allowed() {
+async fn only_daemon_stamped_claustrum_is_allowed() {
     let fixture = Fixture::new();
     let runtime = fixture.runtime();
     assert_eq!(
@@ -235,6 +235,9 @@ async fn only_daemon_stamped_occipital_or_claustrum_is_allowed() {
         Some(Principal::Direct),
         Some(Principal::Unverified),
         Some(Principal::Reserved {
+            module_id: "occipital".into(),
+        }),
+        Some(Principal::Reserved {
             module_id: "prefrontal-core".into(),
         }),
         Some(Principal::Reserved {
@@ -242,7 +245,7 @@ async fn only_daemon_stamped_occipital_or_claustrum_is_allowed() {
         }),
     ] {
         let mut forged = request();
-        forged["principal"] = json!({"reserved": "occipital"});
+        forged["principal"] = json!({"reserved": "claustrum"});
         assert_eq!(
             response(
                 handle_value(
@@ -530,6 +533,13 @@ async fn vectors_match_production() {
         "name": "all_classes", "request": request(), "peers": peers,
         "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await),
     }));
+    let occipital = Principal::Reserved {
+        module_id: "occipital".into(),
+    };
+    cases.push(json!({
+        "name": "occipital_caller", "caller": "reserved:occipital", "request": request(),
+        "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&occipital), &request()).await),
+    }));
     for (name, principal, value) in [
         ("wrong_caller", Some(Principal::Direct), request()),
         (
@@ -549,7 +559,7 @@ async fn vectors_match_production() {
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(
-            &json!({"version":1, "caller":"reserved:occipital", "cases":cases})
+            &json!({"version":1, "caller":"reserved:claustrum", "cases":cases})
         )
         .unwrap()
     );

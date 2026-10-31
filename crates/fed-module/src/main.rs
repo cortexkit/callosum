@@ -395,7 +395,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: PAIRED_DEVICES_READ_OPERATION.to_string(),
-                    description: Some("Returns admitted peer fingerprints and pairing identities to occipital; local only.".to_string()),
+                    description: Some("Returns admitted peer fingerprints and pairing identities to claustrum; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {

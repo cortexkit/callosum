@@ -1434,7 +1434,7 @@ impl RendezvousRuntime {
         }
     }
 
-    /// Fresh durable eligibility and pairing identities for local interface approvals.
+    /// Fresh durable eligibility and pairing identities for the vault's local identity checks.
     pub(crate) fn paired_devices_read(
         &self,
     ) -> Result<Vec<crate::paired_devices_read::PairedDevice>, StoreError> {
