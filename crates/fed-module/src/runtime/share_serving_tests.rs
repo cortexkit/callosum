@@ -211,7 +211,7 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);
         let expected = format!("fed-{label}:{}", harness.peer_public.fingerprint());
-        let share = share_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir())();
+        let share = share_bind_identity(&session.peer, Arc::clone(&harness.admission))();
         assert_eq!(share.harness, expected);
         assert_eq!(share.build_class, None, "a share bind never stamps a release claim");
         assert_eq!(
@@ -219,7 +219,7 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
             format!("{}{}", session.peer.bind_identity.session, crate::subscription::SHARE_ROUTE_SESSION_SUFFIX),
             "a share call runs on its own route, apart from the app session's"
         );
-        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), harness.store.data_dir(), Arc::new(AtomicBool::new(false)))().harness, expected);
+        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), Arc::new(AtomicBool::new(false)))().harness, expected);
         let mut phone = Phone::open_with_claims(&context, &harness.phone_keypair, false, Some("share"), &claims).await;
         phone.ready().await;
         let frame = phone.call(&share_id(dispatch.dispatched_calls() as u64 + 1), "messages.send").await;

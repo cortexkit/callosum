@@ -131,15 +131,13 @@ async fn route_open(
     target: RouteTarget,
     session: &str,
 ) -> (u16, u32) {
-    let project_root = crate::common::unique_temp_dir("fed-wan-mutating-consumer").join(session);
-    std::fs::create_dir_all(&project_root).unwrap();
     let frame = control_rpc(
         stream,
         corr,
         json!({
             "op": "route.open",
             "target": target,
-            "identity": BindIdentity::new(project_root, "fed-wan-mutating".to_string(), session.to_string()),
+            "identity": BindIdentity::new("fed-wan-mutating".to_string(), session.to_string()),
         }),
     )
     .await;

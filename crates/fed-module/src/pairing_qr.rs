@@ -861,7 +861,7 @@ mod tests {
                 RouteTarget::ManagementSurface {
                     module_id: "callosum".into(),
                 },
-                BindIdentity::new("/tmp", "test", "test"),
+                BindIdentity::new("test", "test"),
             ))
             .await;
         let body = json!({"params":{"window_id":id,"words":WORDS}});

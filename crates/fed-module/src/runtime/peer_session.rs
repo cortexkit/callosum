@@ -458,16 +458,13 @@ pub(crate) fn device_class_identity(
 pub(super) fn peer_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
-    data_dir: &Path,
     release_build: Arc<AtomicBool>,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
     let peer = peer.clone();
-    let data_dir = data_dir.to_path_buf();
     Arc::new(move || {
         // The roster poller publishes ceremony and backfill changes into this
         // admission cache. Calls never open SQLite to choose their identity.
         let identity = subc_protocol::BindIdentity::new(
-            data_dir.clone(),
             super::stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
             peer.bind_identity.session.clone(),
         );
@@ -505,9 +502,8 @@ fn with_release_build_claim(
 pub(super) fn share_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
-    data_dir: &Path,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
-    let calls = peer_bind_identity(peer, admission, data_dir, Arc::new(AtomicBool::new(false)));
+    let calls = peer_bind_identity(peer, admission, Arc::new(AtomicBool::new(false)));
     Arc::new(move || {
         let mut identity = calls();
         identity
@@ -524,10 +520,9 @@ pub(super) fn share_bind_identity(
 pub(super) fn watch_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
-    data_dir: &Path,
     release_build: Arc<AtomicBool>,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
-    let calls = peer_bind_identity(peer, admission, data_dir, release_build);
+    let calls = peer_bind_identity(peer, admission, release_build);
     Arc::new(move || {
         let mut identity = calls();
         identity
@@ -607,7 +602,6 @@ impl PeerSession {
             peer_bind_identity(
                 peer,
                 Arc::clone(&self.link.admission),
-                self.shared.store.data_dir(),
                 Arc::clone(&self.release_build),
             ),
         ));

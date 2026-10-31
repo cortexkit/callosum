@@ -76,15 +76,13 @@ async fn control_rpc(
 }
 
 async fn route_open(stream: &mut TcpStream, module_id: &str) -> (u16, u32) {
-    let project_root = crate::common::unique_temp_dir("fed-wan-consumer");
-    std::fs::create_dir_all(&project_root).unwrap();
     let frame = control_rpc(
         stream,
         1,
         json!({
             "op": "route.open",
             "target": RouteTarget::ToolProvider { module_id: module_id.to_string() },
-            "identity": BindIdentity::new(project_root, "fed-wan-acceptance".to_string(), "wan-1".to_string()),
+            "identity": BindIdentity::new("fed-wan-acceptance".to_string(), "wan-1".to_string()),
         }),
     )
     .await;

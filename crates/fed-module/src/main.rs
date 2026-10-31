@@ -290,8 +290,9 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
 /// (nothing read it, so nothing failed); a declaration that can only be false
 /// is left absent rather than fenced.
 fn local_manifest(module_id: &str) -> ModuleManifest {
-    // No `capabilities` block is declared (the builder leaves it None). The
-    // one self-signal is `Busy`, anchored to the `ledgered_in_flight` health
+    // Neither bind handler reads a route project; request-level scope stays in
+    // the forwarded body. Declare that the daemon can omit bind projects.
+    // The one self-signal is `Busy`, anchored to the `ledgered_in_flight` health
     // gauge: while a peer's mutating call is between ledger admission and its
     // recorded outcome, the daemon's drain (restart, reload, disable, or its
     // own shutdown) waits for that outcome instead of stopping the module
@@ -342,6 +343,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
 
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .trust_tier(Some(TrustTier::FirstParty))
+        .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
+            provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string()],
+            requires: Vec::new(),
+            must_never_reach: Vec::new(),
+        }))
         .provenance(Some(provenance))
         .self_signals(Some(self_signals))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
@@ -776,7 +782,7 @@ async fn run_module() -> Result<Stop, String> {
         active_peers: Default::default(),
         sharing: Default::default(),
         catalog_hub_wake: Default::default(),
-        dispatch: ConsumerDispatchShared::connect(&connection_file, store.data_dir())
+        dispatch: ConsumerDispatchShared::connect(&connection_file)
             .await
             .map_err(|e| format!("consumer connect: {e}"))?,
         connection_file: connection_file.clone(),
@@ -2608,6 +2614,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn local_manifest_declares_bind_no_project() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        assert_eq!(
+            wire["capabilities"]["provides"],
+            json!(["bind-no-project/v1"])
+        );
+        assert_eq!(wire["capabilities"]["requires"], json!([]));
+        assert_eq!(wire["capabilities"]["must_never_reach"], json!([]));
+    }
+
     /// The local manifest declares exactly one self-signal, `Busy`, anchored
     /// to the `ledgered_in_flight` health gauge. Without it the daemon's drain
     /// does not wait for a peer's admitted mutating call and cuts it. This
@@ -2804,7 +2821,7 @@ mod tests {
             subc_protocol::RouteTarget::ManagementSurface {
                 module_id: "callosum".into(),
             },
-            subc_protocol::BindIdentity::new("/tmp", "test", "test"),
+            subc_protocol::BindIdentity::new("test", "test"),
         )
         .with_principal(subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),
@@ -2873,7 +2890,7 @@ mod tests {
                 subc_protocol::RouteTarget::ManagementSurface {
                     module_id: "callosum".into(),
                 },
-                subc_protocol::BindIdentity::new("/tmp", "test", "test"),
+                subc_protocol::BindIdentity::new("test", "test"),
             );
             match principal {
                 Some(principal) => request.with_principal(principal),

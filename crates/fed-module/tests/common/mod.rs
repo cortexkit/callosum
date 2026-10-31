@@ -672,15 +672,6 @@ pub(crate) async fn catalog_modules(
     value["modules"].as_array().cloned().unwrap_or_default()
 }
 
-/// The project directory every test consumer binds its routes with. A route
-/// only needs an existing directory to name, so all routes and test processes
-/// share this one fixed path; a directory created per route was never removed.
-fn consumer_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join("fed-e2e-consumer-project");
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
-
 /// Open a local tool-provider route on the consumer connection.
 pub(crate) async fn route_open(
     stream: &mut TcpStream,
@@ -691,12 +682,11 @@ pub(crate) async fn route_open(
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
-    // Every route shares one project directory, so each route this test
-    // process opens gets its own session name, and its daemons still see a
-    // distinct identity per route.
+    // Routes carry no project. Give each route its own session name so the
+    // daemon still sees a distinct identity per route.
     static ROUTES: AtomicU64 = AtomicU64::new(0);
     let session = format!("session-{}", ROUTES.fetch_add(1, Ordering::Relaxed) + 1);
-    let identity = BindIdentity::new(consumer_project_root(), "fed-e2e".to_string(), session);
+    let identity = BindIdentity::new("fed-e2e".to_string(), session);
     let frame = control_rpc(
         stream,
         corr,

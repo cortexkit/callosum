@@ -470,7 +470,7 @@ async fn sharing_sends_an_enrollment_kind_operator_confirm_over_the_daemon_route
             RouteTarget::ManagementSurface {
                 module_id: "callosum".into(),
             },
-            BindIdentity::new("/fixture", "test", "test"),
+            BindIdentity::new("test", "test"),
         ))
         .await;
     let corr = module

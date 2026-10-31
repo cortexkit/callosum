@@ -1532,9 +1532,9 @@ do not replace the existing window. The QR expires after five minutes; a
 claimed handshake has the existing two-minute confirmation deadline.
 
 No project parameter is accepted. New peer entries store only the existing
-session identity; a legacy `bind_identity.project_root` is ignored. For now,
-callosum stamps its own absolute store directory as `project_root` on every peer
-route and its own vault/key-read routes. A peer's session remains profile-authored;
+session identity; a legacy `bind_identity.project_root` is ignored. Every peer
+route and callosum's own vault/key-read routes carry no project.
+A peer's session remains profile-authored;
 callosum stamps its harness from the live roster class (fed-wire §8.4).
 
 ### Watch (subscription)

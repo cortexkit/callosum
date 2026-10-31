@@ -654,7 +654,9 @@ pub fn to_subc_operation_kind(kind: WireOpKind) -> ManagementOperationKind {
 
 /// The production [`LocalDispatch`]: the per-peer face over one shared
 /// `SubcConsumer`. The consumer connection is shared across peers; identity
-/// uses the store directory, the profile session, and the live roster-class stamp.
+/// carries no project. Its session comes from the profile; its `harness` field
+/// is `fed-<class>:<fingerprint>`, identifying the peer's current device class
+/// and public-key fingerprint.
 pub struct PeerDispatch {
     inner: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
@@ -663,7 +665,6 @@ pub struct PeerDispatch {
 
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
-    data_dir: std::path::PathBuf,
     /// Always `Some` once [`Self::connect`] has returned; only the test
     /// build's [`Self::disconnected`] holds `None`. Keeping the one type in
     /// both builds means every caller handles a missing consumer the same
@@ -1057,12 +1058,10 @@ impl ConsumerDispatchShared {
 
     pub async fn connect(
         connection_file_path: &Path,
-        data_dir: &Path,
     ) -> Result<Arc<Self>, subc_client_rs::ConsumerError> {
         let consumer =
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
-            data_dir: data_dir.to_path_buf(),
             consumer: Some(consumer),
             #[cfg(test)]
             test_hooks: DispatchTestHooks::default(),
@@ -1127,7 +1126,6 @@ impl DispatchTestHooks {
 impl ConsumerDispatchShared {
     pub(crate) fn disconnected() -> Arc<Self> {
         Arc::new(Self {
-            data_dir: std::env::temp_dir(),
             consumer: None,
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1356,9 +1354,8 @@ impl ConsumerDispatchShared {
     }
 }
 
-fn own_key_bind_identity(data_dir: &Path) -> BindIdentity {
+fn own_key_bind_identity() -> BindIdentity {
     BindIdentity::new(
-        data_dir.to_path_buf(),
         "callosum-self".to_string(),
         "callosum-own-key-record".to_string(),
     )
@@ -1375,7 +1372,7 @@ impl LocalVaultWatch for ConsumerDispatchShared {
                 RouteTarget::ManagementSurface {
                     module_id: VAULT_MODULE_ID.to_string(),
                 },
-                own_key_bind_identity(&self.data_dir),
+                own_key_bind_identity(),
                 serde_json::to_vec(&serde_json::json!({
                     "method": "auth.watch_scoped", "params": {}
                 }))
@@ -1452,7 +1449,7 @@ impl LocalManagementCall for ConsumerDispatchShared {
         };
         // The bind identity describes the calling session, not the principal;
         // see the trait for where the principal comes from.
-        let identity = own_key_bind_identity(&self.data_dir);
+        let identity = own_key_bind_identity();
         // Both bounds are the caller's deadline: an absent module must fail
         // this read quickly rather than hold it in route-open retries.
         let opts = CallOptions {
@@ -1650,6 +1647,11 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
     // local trust boundary, just as for the daemon id and endpoint in that file.
     let proven = allows_non_dispatch_proof(error.never_forwarded(), error.not_sent_cause());
     match error {
+        // The version gate refuses one route-open attempt, not necessarily the
+        // whole managed call. The SDK exposes no whole-call proof on this variant.
+        CallError::DaemonTooOld { daemon_ver } => DispatchOutcome::Ambiguous(format!(
+            "daemon_too_old: route.open requires daemon 0.39.0 or newer (connected version: {daemon_ver})"
+        )),
         CallError::Module(body)
             if matches!(
                 body.code.as_str(),
@@ -2017,7 +2019,7 @@ mod consumed_route_tests {
         ] {
             let dispatch = PeerDispatch::new(
                 Arc::clone(&inner),
-                BindIdentity::new(".", format!("fed-{class}:abc"), "test"),
+                BindIdentity::new(format!("fed-{class}:abc"), "test"),
             );
             let body = subc_protocol::framed_body::encode(
                 &serde_json::json!({"method":method,"params":{}}),
@@ -2054,7 +2056,7 @@ mod consumed_route_tests {
         });
         let dispatch = PeerDispatch::new(
             Arc::clone(&inner),
-            BindIdentity::new(".", "fed-phone:abc", "test"),
+            BindIdentity::new("fed-phone:abc", "test"),
         );
         assert!(matches!(
             dispatch
@@ -2084,7 +2086,7 @@ mod consumed_route_tests {
         for class in ["phone", "computer", "sim", "unknown"] {
             let dispatch = PeerDispatch::new(
                 Arc::clone(&inner),
-                BindIdentity::new(".", format!("fed-{class}:abc"), "test"),
+                BindIdentity::new(format!("fed-{class}:abc"), "test"),
             );
             assert!(!dispatch.permits_call("claustrum", CallSurfaceKind::Tool, "secret.deposit"));
             assert!(matches!(
@@ -2121,7 +2123,7 @@ mod consumed_route_tests {
             "fed-sim:abc",
             "fed-unknown:abc",
         ] {
-            let identity = BindIdentity::new(".", harness, "test");
+            let identity = BindIdentity::new(harness, "test");
             let dispatch = PeerDispatch::new(Arc::clone(&inner), identity.clone());
             let routes =
                 PeerWatchRoutes::new(Arc::clone(&inner), Arc::new(move || identity.clone()));
@@ -2148,7 +2150,7 @@ mod consumed_route_tests {
             assert_eq!(inner.dispatched_calls(), 0);
             assert!(dispatch.permits_module("messages"));
         }
-        let identity = BindIdentity::new(".", "fed-computer:abc", "test");
+        let identity = BindIdentity::new("fed-computer:abc", "test");
         let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
         assert!(dispatch.permits_module("claustrum"));
         assert!(matches!(
@@ -2221,14 +2223,14 @@ pub(crate) mod scripted_daemon {
     pub(crate) async fn start_with_manual_route_opens(
         label: &str,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
-        start_with_version(label, false, "test").await
+        start_with_version(label, false, "0.39.0").await
     }
 
     async fn start_with_route_opens(
         label: &str,
         accept_route_opens: bool,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
-        start_with_version(label, accept_route_opens, "test").await
+        start_with_version(label, accept_route_opens, "0.39.0").await
     }
 
     /// Select the connection-file version to exercise the SDK's trust gate.
@@ -2316,7 +2318,7 @@ pub(crate) mod scripted_daemon {
             }
         });
 
-        let dispatch = ConsumerDispatchShared::connect(&connection_path, &dir)
+        let dispatch = ConsumerDispatchShared::connect(&connection_path)
             .await
             .expect("the consumer connects to the scripted daemon");
         (
@@ -2629,7 +2631,7 @@ mod tests {
         let mut subscription = dispatch
             .subscribe_management(
                 "subc-ended-watch-test",
-                own_key_bind_identity(&dispatch.data_dir),
+                own_key_bind_identity(),
                 b"{}".to_vec(),
             )
             .await
@@ -2798,6 +2800,16 @@ mod tests {
                 capability: "required-capability".to_string(),
             }),
             DispatchOutcome::NotDispatched(..)
+        ));
+    }
+
+    #[test]
+    fn daemon_too_old_without_whole_call_proof_is_ambiguous() {
+        assert!(matches!(
+            classify_call_error(CallError::DaemonTooOld {
+                daemon_ver: "0.38.0".to_string(),
+            }),
+            DispatchOutcome::Ambiguous(message) if message.contains("daemon_too_old")
         ));
     }
 
@@ -3049,7 +3061,7 @@ mod tests {
                 key: vec![7; connection_file::MIN_KEY_LEN],
                 daemon_id: [0; connection_file::DAEMON_ID_LEN],
                 pid: std::process::id(),
-                daemon_ver: "test".to_string(),
+                daemon_ver: "0.39.0".to_string(),
             },
         )
         .unwrap();
@@ -3192,7 +3204,7 @@ mod tests {
                 key: vec![7; connection_file::MIN_KEY_LEN],
                 daemon_id: [0; connection_file::DAEMON_ID_LEN],
                 pid: std::process::id(),
-                daemon_ver: "test".to_string(),
+                daemon_ver: "0.39.0".to_string(),
             },
         )
         .unwrap();

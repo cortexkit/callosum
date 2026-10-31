@@ -230,7 +230,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     let target = RouteTarget::ManagementSurface {
         module_id: "callosum".into(),
     };
-    let identity = BindIdentity::new(keys.clone(), "qr-management-e2e", "session");
+    let identity = BindIdentity::new("qr-management-e2e", "session");
     let options = CallOptions {
         timeout: Duration::from_secs(300),
         ..CallOptions::default()

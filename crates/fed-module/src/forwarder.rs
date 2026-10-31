@@ -8167,7 +8167,6 @@ mod tests {
             crate::subc::scripted_daemon::start("route-close-callsite").await;
         consumer.spawn_control_push_logger();
         let identity = subc_protocol::BindIdentity::new(
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             "fed".to_string(),
             "route-close-callsite-test".to_string(),
         );
@@ -9686,7 +9685,6 @@ mod tests {
                 Arc::clone(&inner),
                 Arc::new(move || {
                     subc_protocol::BindIdentity::new(
-                        ".",
                         if provider.load(Ordering::SeqCst) {
                             "fed-computer:abc"
                         } else {

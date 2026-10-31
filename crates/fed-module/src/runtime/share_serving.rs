@@ -316,7 +316,7 @@ async fn call(
     // A share call runs on its own route, apart from the app session's: the
     // suffix keeps their SDK managed-route keys distinct, and the share bind
     // never stamps a release claim (see `share_bind_identity`).
-    let identity = share_bind_identity(&peer, Arc::clone(&admission), shared.store.data_dir());
+    let identity = share_bind_identity(&peer, Arc::clone(&admission));
     if !crate::subc::peer_route_permits_module(&module, &identity()) {
         return Ok(ShareReply::error("fed_not_exposed", true));
     }

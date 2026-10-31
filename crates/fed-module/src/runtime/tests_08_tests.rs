@@ -371,16 +371,16 @@
         let calls = peer_bind_identity(
             peer,
             Arc::clone(&session.link.admission),
-            session.shared.store.data_dir(),
             Arc::clone(&session.release_build),
         )();
         let watches = watch_bind_identity(
             peer,
             Arc::clone(&session.link.admission),
-            session.shared.store.data_dir(),
             Arc::clone(&session.release_build),
         )();
-        assert_eq!(watches.project_root, calls.project_root);
+        for identity in [&watches, &calls] {
+            assert!(serde_json::to_value(identity).unwrap().get("project_root").is_none());
+        }
         assert_eq!(watches.harness, calls.harness);
         assert!(watches.harness.starts_with("fed-"));
         assert_ne!(

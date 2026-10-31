@@ -543,7 +543,6 @@ async fn the_module_receives_the_framed_body_with_flag_binary_on_the_request() {
 
     let (consumer, mut daemon) = crate::subc::scripted_daemon::start("framed-flag").await;
     let identity = subc_protocol::BindIdentity::new(
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         "fed".to_string(),
         "framed-flag-test".to_string(),
     );

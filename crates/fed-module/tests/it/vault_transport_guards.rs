@@ -82,7 +82,9 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
     );
     let subc =
         production_text(&std::fs::read_to_string(root.join("fed-module/src/subc.rs")).unwrap());
-    assert!(compact(&function(&subc, "own_key_bind_identity")).contains("BindIdentity::new(data_dir.to_path_buf(),\"callosum-self\".to_string(),\"callosum-own-key-record\".to_string(),)"));
+    assert!(compact(&function(&subc, "own_key_bind_identity")).contains(
+        "BindIdentity::new(\"callosum-self\".to_string(),\"callosum-own-key-record\".to_string(),)"
+    ));
     let reads = function(
         &subc[subc
             .find("impl LocalManagementCall for ConsumerDispatchShared")
@@ -95,8 +97,8 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
             .unwrap()..],
         "subscribe_own_key_watch",
     );
-    assert!(compact(&reads).contains("letidentity=own_key_bind_identity(&self.data_dir);"));
-    assert!(compact(&watch).contains("own_key_bind_identity(&self.data_dir),"));
+    assert!(compact(&reads).contains("letidentity=own_key_bind_identity();"));
+    assert!(compact(&watch).contains("own_key_bind_identity(),"));
     for body in [&reads, &watch] {
         assert!(
             !body.contains("\"fed\"")

@@ -250,11 +250,11 @@ operations and all vault tools remain unexposable;
 `share_operations` must not contain vault operations. This exception requires a
 vault version that accepts the phone operations before it is usable.
 
-Callosum uses the absolute directory of its opened store as every route's
-`project_root`, including its own vault and key-read routes. Legacy peer
+Callosum's routes carry no project, including peer call, watch and share routes
+and its own vault and key-read routes. It declares `bind-no-project/v1` in its
+registration manifest. Legacy peer
 `bind_identity.project_root` values are ignored. CLI-created peers write only
-session `fed-peer-<name>`, with no project root. The store directory is a temporary
-placeholder, not a peer-selected project. Profiles must not contain `harness`:
+session `fed-peer-<name>`, with no project root. Profiles must not contain `harness`:
 callosum now stamps `fed-phone:<fingerprint>`, `fed-sim:<fingerprint>`,
 `fed-computer:<fingerprint>` or `fed-unknown:<fingerprint>` from the live roster.
 Only `fed-phone:` denotes an operator-declared phone; a simulator's device key

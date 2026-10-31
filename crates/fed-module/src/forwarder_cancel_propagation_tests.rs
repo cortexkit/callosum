@@ -366,7 +366,6 @@ async fn real_wire_forwarder(
 ) {
     let (consumer, daemon) = crate::subc::scripted_daemon::start(label).await;
     let identity = subc_protocol::BindIdentity::new(
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         "fed".to_string(),
         format!("{label}-test"),
     );

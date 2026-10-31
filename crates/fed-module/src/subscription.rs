@@ -4574,7 +4574,6 @@ mod tests {
                 Arc::clone(&dispatch),
                 Arc::new(|| {
                     BindIdentity::new(
-                        PathBuf::from("/a"),
                         "fed-phone:peer".to_string(),
                         format!("s{WATCH_ROUTE_SESSION_SUFFIX}"),
                     )

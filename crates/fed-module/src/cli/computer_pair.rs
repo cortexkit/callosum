@@ -303,7 +303,6 @@ impl DaemonOps {
 
     fn identity() -> subc_protocol::BindIdentity {
         subc_protocol::BindIdentity::new(
-            std::env::current_dir().unwrap_or_default(),
             "ck-callosum",
             format!("pair-computer-{}", std::process::id()),
         )

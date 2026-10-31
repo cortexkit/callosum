@@ -47,7 +47,6 @@ impl VaultPeer {
             peer_bind_identity(
                 &session.peer,
                 Arc::clone(&harness.admission),
-                harness.store.data_dir(),
                 Arc::clone(&release_build),
             ),
         ));
@@ -263,7 +262,6 @@ async fn release_build_stamp_needs_a_verified_phone() {
             let identity = peer_bind_identity(
                 &peer.session.peer,
                 Arc::clone(&peer.harness.admission),
-                peer.harness.store.data_dir(),
                 Arc::clone(&flag),
             )();
             assert_eq!(identity.build_class, expected, "{class:?} verified={verified}");
@@ -315,7 +313,6 @@ async fn release_build_stamp_applies_to_watch_binds() {
         let watch = watch_bind_identity(
             &session.peer,
             Arc::clone(&harness.admission),
-            harness.store.data_dir(),
             flag,
         )();
         assert_eq!(
@@ -348,7 +345,6 @@ async fn watch_route_close_releases_both_build_class_binds() {
         watch_bind_identity(
             &session.peer,
             Arc::clone(&harness.admission),
-            harness.store.data_dir(),
             Arc::clone(&flag),
         ),
     );
@@ -425,7 +421,6 @@ async fn verified_phone_call_rebinds_its_route_on_the_wire() {
         peer_bind_identity(
             &session.peer,
             Arc::clone(&harness.admission),
-            harness.store.data_dir(),
             Arc::clone(&release_build),
         ),
     ));
@@ -581,7 +576,6 @@ async fn share_call_leaves_the_verified_app_route_alone() {
         peer_bind_identity(
             &session.peer,
             Arc::clone(&harness.admission),
-            harness.store.data_dir(),
             Arc::new(AtomicBool::new(true)),
         ),
     ));
@@ -590,13 +584,11 @@ async fn share_call_leaves_the_verified_app_route_alone() {
         share_bind_identity(
             &session.peer,
             Arc::clone(&harness.admission),
-            harness.store.data_dir(),
         ),
     ));
     let app_session = peer_bind_identity(
         &session.peer,
         Arc::clone(&harness.admission),
-        harness.store.data_dir(),
         Arc::new(AtomicBool::new(true)),
     )()
     .session;

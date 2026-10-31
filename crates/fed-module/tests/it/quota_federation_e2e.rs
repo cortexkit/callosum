@@ -226,13 +226,7 @@ async fn route_open_management(stream: &mut TcpStream, module_id: &str, corr: u6
     let target = RouteTarget::ManagementSurface {
         module_id: module_id.to_string(),
     };
-    let project_root = unique_temp_dir("fed-quota-consumer");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let identity = BindIdentity::new(
-        project_root,
-        "fed-quota-e2e".to_string(),
-        "session-1".to_string(),
-    );
+    let identity = BindIdentity::new("fed-quota-e2e".to_string(), "session-1".to_string());
     let frame = control_rpc(
         stream,
         corr,

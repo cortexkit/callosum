@@ -384,7 +384,7 @@ async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
                     RouteTarget::ManagementSurface {
                         module_id: "callosum".into(),
                     },
-                    BindIdentity::new("/tmp", "test", "test"),
+                    BindIdentity::new("test", "test"),
                 )
                 .with_principal(Principal::Direct),
             )

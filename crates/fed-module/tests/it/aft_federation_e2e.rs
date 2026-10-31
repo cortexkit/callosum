@@ -86,13 +86,7 @@ async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> (u16,
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
-    let project_root = unique_temp_dir("fed-aft-consumer");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let identity = BindIdentity::new(
-        project_root,
-        "fed-aft-e2e".to_string(),
-        "session-1".to_string(),
-    );
+    let identity = BindIdentity::new("fed-aft-e2e".to_string(), "session-1".to_string());
     let frame = control_rpc(
         stream,
         corr,

@@ -179,11 +179,7 @@ async fn accepting_watch_keeps_its_bound_device_class() {
 #[tokio::test]
 async fn idle_watch_route_closes_every_bound_identity_once() {
     let dispatch = ConsumerDispatchShared::disconnected();
-    let identity = Arc::new(StdMutex::new(BindIdentity::new(
-        PathBuf::from("/a"),
-        "fed-phone:peer".to_string(),
-        "s:watch".to_string(),
-    )));
+    let identity = Arc::new(StdMutex::new(BindIdentity::new("fed-phone:peer".to_string(), "s:watch".to_string())));
     let routes = PeerWatchRoutes::new(Arc::clone(&dispatch), {
         let identity = Arc::clone(&identity);
         Arc::new(move || identity.lock().unwrap().clone())
@@ -218,11 +214,7 @@ async fn production_watch_reports_the_class_in_its_bind_identity() {
     let routes = PeerWatchRoutes::new(
         dispatch,
         Arc::new(|| {
-            BindIdentity::new(
-                PathBuf::from("/a"),
-                "fed-sim:peer".to_string(),
-                "s:watch".to_string(),
-            )
+            BindIdentity::new("fed-sim:peer".to_string(), "s:watch".to_string())
         }),
     );
     let (mut watch, class) = routes.subscribe(MODULE, BODY.to_vec(), None).await.unwrap();

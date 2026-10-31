@@ -48,7 +48,6 @@ async fn management_queries_complete_after_restart(resend: bool) {
         scripted_daemon::start_with_manual_route_opens("management-restart").await;
     consumer.spawn_control_push_logger();
     let identity = subc_protocol::BindIdentity::new(
-        std::env::current_dir().unwrap(),
         "fed".to_string(),
         "management-restart-test".to_string(),
     );
@@ -263,7 +262,7 @@ async fn proof_forwarder(
     let (consumer, daemon) =
         scripted_daemon::start_with_version("non-dispatch", false, version).await;
     let identity =
-        subc_protocol::BindIdentity::new(std::env::current_dir().unwrap(), "fed", "proof-test");
+        subc_protocol::BindIdentity::new("fed", "proof-test");
     let dispatch = Arc::new(crate::subc::PeerDispatch::new(consumer, identity));
     let (store, dir) = temp_store("non-dispatch");
     let (fwd, rx) = ledger_forwarder(
@@ -300,7 +299,7 @@ fn proof_profile() -> Profile {
 
 #[tokio::test]
 async fn route_open_refusal_extracts_the_sdk_whole_call_proof() {
-    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.37.14").await;
+    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.39.0").await;
     let profile = proof_profile();
     fwd.on_call(&profile.peers[0], proof_call(1, true)).await;
     let open = next_route_open(&mut daemon).await;
@@ -324,7 +323,7 @@ async fn route_open_refusal_extracts_the_sdk_whole_call_proof() {
 
 #[tokio::test]
 async fn route_open_abandon_records_non_dispatch_and_fences_both_call_classes() {
-    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.37.14").await;
+    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.39.0").await;
     let profile = proof_profile();
     fwd.on_call(&profile.peers[0], proof_call(1, true)).await;
     let open = next_route_open(&mut daemon).await;
@@ -378,7 +377,7 @@ async fn route_open_cancelled_shared_opener_records_the_lost_answer_proof() {
         scripted_daemon::start_with_manual_route_opens("opening-guard-drop").await;
     let dispatch = crate::subc::PeerDispatch::new(
         consumer,
-        subc_protocol::BindIdentity::new(".", "fed", "opening-guard-drop-test"),
+        subc_protocol::BindIdentity::new("fed", "opening-guard-drop-test"),
     );
     let first_effect = effect(99);
     let second_effect = effect(1);
@@ -498,16 +497,33 @@ async fn data_plane_proof(
 #[tokio::test]
 async fn data_plane_refusals_after_resend_are_ambiguous_not_module_outcomes() {
     for code in ["module_reloading", "unknown_channel", "stale_route_epoch"] {
-        data_plane_proof(code, "0.37.15", false, false, false, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, "0.39.0", false, false, false, FED_DISPATCH_AMBIGUOUS).await;
     }
 }
 
 #[tokio::test]
-async fn marked_refusals_require_a_trusted_daemon_and_every_attempt_unforwarded() {
+async fn marked_refusals_require_every_attempt_unforwarded() {
     for code in ["module_reloading", "unknown_channel", "stale_route_epoch"] {
-        data_plane_proof(code, "0.37.15", true, true, false, "fed_target_unavailable").await;
-        data_plane_proof(code, "0.37.14", true, true, false, FED_DISPATCH_AMBIGUOUS).await;
-        data_plane_proof(code, "0.37.15", false, true, false, FED_DISPATCH_AMBIGUOUS).await;
-        data_plane_proof(code, "0.37.15", false, false, true, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, "0.39.0", true, true, false, "fed_target_unavailable").await;
+        data_plane_proof(code, "0.39.0", false, true, false, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, "0.39.0", false, false, true, FED_DISPATCH_AMBIGUOUS).await;
+    }
+}
+
+#[tokio::test]
+async fn unsupported_daemon_versions_are_refused_before_route_open() {
+    for version in ["0.37.14", "0.38.0", "test", "0.39.0-rc.1", "0.39.0+build"] {
+        let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(version).await;
+        fwd.on_call(&proof_profile().peers[0], proof_call(1, true)).await;
+        // The SDK's compatibility error has no whole-call non-dispatch proof.
+        assert_eq!(error_code(&proof_terminal(&mut rx).await), FED_DISPATCH_AMBIGUOUS);
+        assert_eq!(store.ledger_orphans("fp", INC).unwrap(), [1].into_iter().collect());
+        daemon.send(reply(FrameType::Ping, 0, 0, 998, Vec::new()));
+        assert_eq!(
+            daemon.next_of_any(&[FrameType::Request, FrameType::Pong]).await.header.ty,
+            FrameType::Pong,
+            "unsupported daemon {version} must receive no route.open or data request"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

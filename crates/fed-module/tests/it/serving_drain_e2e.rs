@@ -149,9 +149,7 @@ impl Supervisor {
 /// hears it.
 async fn watch_callosum_routes(daemon: &DaemonRig) -> TcpStream {
     let mut stream = connect_consumer(&daemon.connection_file).await;
-    let project_root = crate::common::unique_temp_dir("fed-e2e-drain-watch");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let identity = BindIdentity::new(project_root, "fed-e2e".to_string(), "drain-watch");
+    let identity = BindIdentity::new("fed-e2e".to_string(), "drain-watch");
     let target = RouteTarget::ManagementSurface {
         module_id: "callosum".to_string(),
     };

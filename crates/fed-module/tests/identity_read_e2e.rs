@@ -138,8 +138,6 @@ async fn identity_read_returns_producer_real_vector() {
     let consumer = SubcConsumer::connect(&rig.daemon.connection_file, ConsumerOptions::default())
         .await
         .expect("connect local subc consumer");
-    let project_root = unique_temp_dir("identity-read-consumer");
-    std::fs::create_dir_all(&project_root).unwrap();
     let request = serde_json::to_vec(&json!({
         "method": "callosum.identity_read",
         "params": {}
@@ -154,11 +152,7 @@ async fn identity_read_returns_producer_real_vector() {
                 RouteTarget::ManagementSurface {
                     module_id: "callosum".to_string(),
                 },
-                BindIdentity::new(
-                    project_root.clone(),
-                    "identity-read-e2e".to_string(),
-                    "session-1".to_string(),
-                ),
+                BindIdentity::new("identity-read-e2e".to_string(), "session-1".to_string()),
                 request.clone(),
                 CallOptions {
                     timeout: READ_TIMEOUT,
