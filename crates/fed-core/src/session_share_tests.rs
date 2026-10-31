@@ -650,7 +650,7 @@ mod share {
     fn decoded_json(frame: &FedFrame) -> Value {
         let mut decoded = match &frame.header {
             FedHeader::ShareReady => json!({"type": "share_ready"}),
-            FedHeader::ShareCall { share_id, module } => {
+            FedHeader::ShareCall { share_id, module, .. } => {
                 json!({"type": "share_call", "share_id": share_id, "module": module})
             }
             FedHeader::ShareResult {
@@ -1079,21 +1079,18 @@ mod share {
             body: CALL_BODY.to_vec(),
         };
         assert!(
-            matches!(
-                driver.dispatch(frame(), None),
-                Dispatch::Close(CloseReason::Violation { .. })
-            ),
+            !driver.admit_share_body(CALL_BODY.len(), false),
             "share call before ready must close"
         );
         driver.share_ready_sent = true;
-        assert!(matches!(driver.dispatch(frame(), None), Dispatch::Event(_)));
+        assert!(driver.admit_share_body(CALL_BODY.len(), false));
+        let credit = driver.share_credits.acquire(&driver.peer_catalog_slot, CALL_BODY.len()).await;
+        assert!(matches!(driver.dispatch(frame(), Some(credit)), Dispatch::Event(_)));
         assert!(
-            matches!(
-                driver.dispatch(frame(), None),
-                Dispatch::Close(CloseReason::Violation { .. })
-            ),
+            !driver.admit_share_body(CALL_BODY.len(), false),
             "overlapping share calls must close at the driver"
         );
+        assert_eq!(driver.share_calls, 1);
         driver.share_outstanding = false;
         let unknown = FedFrame {
             header: FedHeader::Unknown {
@@ -1230,10 +1227,10 @@ mod share {
         assert!(
             matches!(
                 &event,
-                SessionEvent::Frame(FedFrame {
+                SessionEvent::ShareFrame { frame: FedFrame {
                     header: FedHeader::ShareCall { .. },
                     ..
-                })
+                }, .. }
             ),
             "a share call answering a fully written frame must be dispatched: {event:?}"
         );
@@ -1350,5 +1347,74 @@ mod share {
             choose_session_winner(&candidate, &candidate).unwrap(),
             SessionWinner::First
         );
+    }
+}
+
+mod share_v2 {
+    use super::*;
+    use crate::share::*;
+    use serde_json::{json, Value};
+    const ID: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
+
+    fn declaration(header: &[u8], len: usize) -> Vec<u8> {
+        [(header.len() as u32).to_le_bytes().as_slice(), header, (len as u32).to_le_bytes().as_slice()].concat()
+    }
+
+    fn wire_cases() -> Value {
+        let header = share_framed_call_header(ID, "alfonso-core").unwrap();
+        let plain = share_call_header(ID, "alfonso-core").unwrap();
+        let mut cases = Vec::new();
+        for ours in [false, true] {
+            for theirs in [false, true] {
+                let ours = if ours { vec![FEATURE_SHARE_V2.to_string()] } else { Vec::new() };
+                let theirs = if theirs { vec![FEATURE_SHARE_V2.to_string()] } else { Vec::new() };
+                let mode = share_v2_negotiated(&ours, &theirs);
+                let result = crate::frame::parse_header_for_session(&header, mode);
+                assert_eq!(result.is_ok(), mode);
+                cases.push(json!({"name":"bilateral_mode","sent_features":ours,"received_features":theirs,"share_v2":mode,"framed_header_accepted":result.is_ok()}));
+            }
+        }
+        for (name, value) in [("false", json!(false)), ("string", json!("true")), ("number",json!(1)), ("null",Value::Null)] {
+            let mut doc: Value = serde_json::from_slice(&header).unwrap();
+            doc["framed"] = value;
+            let raw = serde_json::to_vec(&doc).unwrap();
+            for mode in [false, true] {
+                assert!(crate::frame::parse_header_for_session(&raw, mode).is_err());
+            }
+            cases.push(json!({"name":format!("framed_{name}"),"header_hex":hex::encode(raw),"violation":"header_schema"}));
+        }
+        for (name, raw, mode, cap, len, accepted) in [
+            ("framed_exact_cap", &header, true, 16_777_216, SHARE_FRAMED_BODY_MAX, true),
+            ("framed_over_cap", &header, true, 16_777_216, SHARE_FRAMED_BODY_MAX + 1, false),
+            ("framed_negotiated_cap", &header, true, 4096, 4096, true),
+            ("framed_over_negotiated_cap", &header, true, 4096, 4097, false),
+            ("unframed_exact_cap", &plain, true, 16_777_216, SHARE_CALL_BODY_MAX, true),
+            ("unframed_over_cap", &plain, true, 16_777_216, SHARE_CALL_BODY_MAX + 1, false),
+            ("framed_on_v1", &header, false, 16_777_216, 0, false),
+        ] {
+            let bytes = declaration(raw, len);
+            let mut assembler = FrameAssembler::new(cap).with_share_v2(mode);
+            let result = assembler.feed(&bytes);
+            assert_eq!(result.is_ok(), accepted, "{name}");
+            assert_eq!(assembler.buffered_len(), 0, "no body bytes buffered at a declaration");
+            cases.push(json!({"name":name,"share_v2":mode,"max_body_bytes":cap,"declaration_hex":hex::encode(bytes),"accepted":accepted}));
+        }
+        let mut hello = params("vector-phone", INC_A);
+        hello.features = vec![FEATURE_MGMT_V1.into(), FEATURE_SHARE_V1.into(), FEATURE_SHARE_V2.into()];
+        let hello = encode_share_hello(&hello, &HelloAnnouncement::default());
+        let FedHeader::Hello(parsed) = parse_header(&hello).unwrap() else { unreachable!() };
+        assert_eq!(parsed.session_kind().unwrap(), SessionKind::Share);
+        json!({"release":"share-v2-vectors-v1.0","hello_hex":hex::encode(hello),"framed_share_call_header_hex":hex::encode(header),
+            "limits":{"framed_body":SHARE_FRAMED_BODY_MAX,"calls":SHARE_V2_CALLS_MAX,"bytes":SHARE_V2_BYTES_MAX,"lifetime_seconds":SHARE_V2_LIFETIME.as_secs(),"peer_bytes":SHARE_PEER_BYTES_MAX},"cases":cases})
+    }
+
+    #[test]
+    fn share_v2_wire_vectors_match_production() {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&wire_cases()).unwrap());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2");
+        if std::env::var_os("SHARE_V2_GENERATE").is_some() {
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("wire.json"), bytes).unwrap();
+        } else { assert_eq!(std::fs::read_to_string(root.join("wire.json")).unwrap(), bytes); }
     }
 }

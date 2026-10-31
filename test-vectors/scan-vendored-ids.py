@@ -142,6 +142,41 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/share-v2/README.md": {
+        "sha256": "2a204ef5a941ed17f127205830aaa9659fc96b0b060a42e347cf31266fbc3eed",
+        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "source_path": "test-vectors/share-v2/README.md",
+    },
+    "test-vectors/share-v2/SHA256SUMS": {
+        "sha256": "889b9ce70aa08d28a360d0dd86aa054562d6b8c0b32cf7752da4b49fc232b6d2",
+        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "source_path": "test-vectors/share-v2/SHA256SUMS",
+    },
+    "test-vectors/share-v2/wire.json": {
+        "sha256": "95472c4bf4faed0be7af975cf83aded6b3199c3912726cd640484cecafcab574",
+        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "source_path": "crates/fed-core/src/session_share_tests.rs",
+    },
+    "test-vectors/share-v2/admission.json": {
+        "sha256": "342dbc02cf805d5bdded989dd2de4abd914b4015a55881e08ee360b6cc532b10",
+        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
+    "test-vectors/share-v2/budgets.json": {
+        "sha256": "d41fd1f59d2db3755d621b04f53f0e97482b0f3337a5474829dddd89796405ac",
+        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
+    "test-vectors/share-v2/negotiation.json": {
+        "sha256": "4b5520b05c3072dafe6cbef3d362dce056f88f4e0ff777e07fce82f64882edbf",
+        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
+    "test-vectors/share-v2/lifecycle.json": {
+        "sha256": "10f2d07f29be5dda9a71bb2f5a299603343842c9e61c32cf6103c39b684af150",
+        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
     "test-vectors/app-attest-v1/sample-323.json": {
         "sha256": "2558729131a7f21ecf9153e7903cb2ae82811c934177368128282c02dc838197",
         "source_repo": "CKIOS capture from TestFlight 323 on a production iPhone build, 2026-10-27",

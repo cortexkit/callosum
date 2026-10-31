@@ -1254,6 +1254,7 @@
                     }
                     Some(SessionEvent::Frame(_))
                     | Some(SessionEvent::CatalogFrame { .. })
+                    | Some(SessionEvent::ShareFrame { .. })
                     | Some(SessionEvent::Keepalive { .. })
                     | Some(SessionEvent::RekeyDue { .. })
                     | Some(SessionEvent::SessionAssertion { .. }) => {}

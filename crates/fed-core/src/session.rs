@@ -30,6 +30,8 @@ use tokio::{
     time::{sleep_until, Instant},
 };
 
+#[cfg(test)]
+use crate::transport::write_outer_record;
 use crate::{
     frame::{
         checked_frame_lengths, encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef,
@@ -43,13 +45,6 @@ use crate::{
         TransportError, MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
     },
 };
-// Only the debug-assert header check and the tests parse headers; gating the
-// import to those builds keeps a --release build (debug_assertions off, tests
-// not compiled) from warning on an otherwise-unused import.
-#[cfg(any(debug_assertions, test))]
-use crate::frame::parse_header;
-#[cfg(test)]
-use crate::transport::write_outer_record;
 
 /// Inner protocol versions this build speaks (fed-wire §6).
 pub const SUPPORTED_VERSIONS: &[u64] = &[1];
@@ -59,9 +54,16 @@ pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
 pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
 /// Share sessions (fed-wire §3.7). Not in [`SUPPORTED_FEATURES`]: a side lists
-/// it only while it can serve share sessions, and this build has no share
-/// serving yet.
+/// it only while the share serving startup gates are open.
 pub const FEATURE_SHARE_V1: &str = "share-v1";
+pub const FEATURE_SHARE_V2: &str = "share-v2";
+
+/// Share framing is independent of ordinary framed-call negotiation.
+pub fn share_v2_negotiated(ours: &[String], theirs: &[String]) -> bool {
+    [ours, theirs]
+        .iter()
+        .all(|features| features.iter().any(|f| f == FEATURE_SHARE_V2))
+}
 /// Framed management calls (fed-wire §8.1): a `call` may carry `framed: true`
 /// and a body of a 4-byte big-endian head length, a JSON head and raw payload
 /// bytes. Negotiated only
@@ -376,9 +378,14 @@ impl CatalogCredit {
 /// Inbound events surfaced to the composition layer.
 #[derive(Debug)]
 pub enum SessionEvent {
-    /// A complete, schema-valid non-catalog fed-frame (never `hello`, never a
+    /// A complete, schema-valid non-catalog, non-share-call fed-frame (never `hello`, never a
     /// bodyless `keepalive` — the engine consumes those).
     Frame(FedFrame),
+    /// Share body reservation follows the call even after its session is replaced.
+    ShareFrame {
+        frame: FedFrame,
+        credit: CatalogCredit,
+    },
     /// A complete catalog carrying both its per-peer and process byte credits.
     CatalogFrame {
         frame: FedFrame,
@@ -1069,6 +1076,8 @@ pub struct SessionDriver<S> {
     share_serving: bool,
     share_outstanding: bool,
     share_calls: u32,
+    share_bytes: usize,
+    share_credits: CatalogCreditPool,
     share_ready_sent: bool,
     /// Whether any frame has arrived since `hello`. Only the first one may
     /// carry the session assertion (fed-wire §3.6.1).
@@ -1278,6 +1287,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_serving: false,
                 share_outstanding: false,
                 share_calls: 0,
+                share_bytes: 0,
+                share_credits: CatalogCreditPool::new(crate::share::SHARE_PEER_BYTES_MAX),
                 share_ready_sent: false,
                 inbound_frame_seen: false,
                 rekey_request: Arc::new(Notify::new()),
@@ -1297,6 +1308,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// The composition layer still owns durable admission and the share lifetime.
     pub fn serving_shares(mut self) -> Self {
         self.share_serving = true;
+        self
+    }
+
+    /// All sessions of a phone key must use the same reservation pool.
+    pub fn with_share_credits(mut self, credits: CatalogCreditPool) -> Self {
+        self.share_credits = credits;
         self
     }
 
@@ -1335,7 +1352,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     async fn pump(&mut self) -> CloseReason {
         let stream = self.stream.take().expect("driver stream already consumed");
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let mut assembler = FrameAssembler::new(self.ours.max_body_bytes as usize);
+        let share_v2 = share_v2_negotiated(&self.ours.features, &self.negotiated.peer_features);
+        let mut assembler =
+            FrameAssembler::new(self.ours.max_body_bytes as usize).with_share_v2(share_v2);
+        if self.share_serving {
+            assembler.pause_share_bodies();
+        }
         let window =
             Duration::from_millis(self.negotiated.peer_keepalive_interval_ms.saturating_mul(3));
         let keepalive_every = Duration::from_millis(self.ours.keepalive_interval_ms);
@@ -1494,7 +1516,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 assembly_at = None;
                             }
                             for frame in frames {
-                                let held = if matches!(frame.header, FedHeader::Catalog { .. }) {
+                                let held = if matches!(
+                                    frame.header,
+                                    FedHeader::Catalog { .. } | FedHeader::ShareCall { .. }
+                                ) {
                                     credit.take()
                                 } else {
                                     None
@@ -1510,6 +1535,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             }
                             if closing.is_none() {
                                 credit_needed = assembler.pending_catalog_body_len();
+                                if let Some(len) = assembler.pending_share_body_len() {
+                                    if !self.admit_share_body(len, share_v2) {
+                                        close!(CloseReason::Violation { what: "share declaration exceeds session budget or overlaps a call".into() });
+                                    } else {
+                                        credit_needed = Some(len);
+                                    }
+                                }
                                 if credit_needed.is_none()
                                     && offset + consumed == self.plaintext_scratch.len()
                                 {
@@ -1545,7 +1577,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         });
                     } else {
                         acquisition = Some(CreditWait::new(
-                            self.catalog_credits.clone(),
+                            if assembler.pending_share_body_len().is_some() {
+                                self.share_credits.clone()
+                            } else {
+                                self.catalog_credits.clone()
+                            },
                             Arc::clone(&self.peer_catalog_slot),
                             body_len,
                             stale_at - now,
@@ -1857,17 +1893,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         }
     }
 
+    /// Charge at the declaration, so rejected or replayed calls cannot bypass the budget.
+    fn admit_share_body(&mut self, len: usize, v2: bool) -> bool {
+        let calls_max = if v2 {
+            crate::share::SHARE_V2_CALLS_MAX
+        } else {
+            crate::share::SHARE_CALLS_MAX
+        };
+        if !self.share_ready_sent
+            || self.share_outstanding
+            || self.share_calls >= calls_max
+            || v2 && len > crate::share::SHARE_V2_BYTES_MAX.saturating_sub(self.share_bytes)
+        {
+            return false;
+        }
+        self.share_outstanding = true;
+        self.share_calls += 1;
+        self.share_bytes += len;
+        true
+    }
+
     fn dispatch(&mut self, frame: FedFrame, catalog_credit: Option<CatalogCredit>) -> Dispatch {
         if self.share_serving {
             return match &frame.header {
-                FedHeader::ShareCall { .. }
-                    if self.share_ready_sent
-                        && !self.share_outstanding
-                        && self.share_calls < crate::share::SHARE_CALLS_MAX =>
-                {
-                    self.share_outstanding = true;
-                    self.share_calls += 1;
-                    Dispatch::Event(Box::new(SessionEvent::Frame(frame)))
+                FedHeader::ShareCall { .. } if catalog_credit.is_some() => {
+                    Dispatch::Event(Box::new(SessionEvent::ShareFrame {
+                        frame,
+                        credit: catalog_credit.unwrap(),
+                    }))
                 }
                 FedHeader::Keepalive { .. } => Dispatch::Continue,
                 // fed-wire §3.6.1: a share session never carries a build proof,
@@ -2521,7 +2574,8 @@ fn effect_json(incarnation: &str, seq: u64) -> serde_json::Value {
 /// checked continuously).
 #[cfg(debug_assertions)]
 pub fn debug_assert_header_valid(header_json: &[u8]) {
-    parse_header(header_json).expect("outbound header must satisfy the inbound schema");
+    crate::frame::parse_header_for_session(header_json, true)
+        .expect("outbound header must satisfy the inbound schema");
 }
 
 #[cfg(test)]

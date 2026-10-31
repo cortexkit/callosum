@@ -263,6 +263,7 @@ pub enum FedHeader {
     ShareCall {
         share_id: String,
         module: String,
+        framed: bool,
     },
     /// The single answer to one `share_call`. `never_ran` is true only when
     /// the header carried `never_ran: true`, which only an `error` may carry.
@@ -932,6 +933,11 @@ pub fn valid_uuid(s: &str) -> bool {
 /// schemas — a known type missing a required field or failing a type/range
 /// check is a protocol violation, never a guess).
 pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
+    parse_header_for_session(bytes, false)
+}
+
+/// Share headers remain closed; only a mutually negotiated v2 session adds `framed`.
+pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeader, HeaderError> {
     let doc = strict_json::parse(bytes).map_err(HeaderError::Json)?;
     let obj = doc.as_object().expect("strict parse guarantees an object");
 
@@ -957,7 +963,9 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             key_record_seen: obj.get("key_record_seen").cloned(),
             session_kind: obj.get("session_kind").cloned(),
         }),
-        "share_ready" | "share_call" | "share_result" => parse_share_header(type_name, obj)?,
+        "share_ready" | "share_call" | "share_result" => {
+            parse_share_header(type_name, obj, share_v2)?
+        }
         "session_assertion" => FedHeader::SessionAssertion {
             assertion: parse_session_assertion(bytes.len(), obj),
         },
@@ -1150,9 +1158,14 @@ fn parse_session_assertion(header_len: usize, obj: &Obj) -> Option<Vec<u8>> {
 /// The three share headers are closed (fed-wire §3.7): a missing member, an
 /// extra member, a non-canonical `share_id`, or a `never_ran` other than an
 /// `error`'s `true` is a header-schema violation, never ignored.
-fn parse_share_header(type_name: &str, obj: &Obj) -> Result<FedHeader, HeaderError> {
+fn parse_share_header(
+    type_name: &str,
+    obj: &Obj,
+    share_v2: bool,
+) -> Result<FedHeader, HeaderError> {
     let (required, optional): (&[&str], &[&str]) = match type_name {
         "share_ready" => (&["type"], &[]),
+        "share_call" if share_v2 => (&["type", "share_id", "module"], &["framed"]),
         "share_call" => (&["type", "share_id", "module"], &[]),
         _ => (&["type", "share_id", "k"], &["never_ran"]),
     };
@@ -1180,6 +1193,11 @@ fn parse_share_header(type_name: &str, obj: &Obj) -> Result<FedHeader, HeaderErr
         return Ok(FedHeader::ShareCall {
             share_id,
             module: module.to_string(),
+            framed: match obj.get("framed") {
+                None => false,
+                Some(Value::Bool(true)) => true,
+                Some(_) => return Err(HeaderError::FieldRange { field: "framed" }),
+            },
         });
     }
     let kind = ShareResultKind::from_str(require_str(obj, "k")?)
@@ -1631,6 +1649,8 @@ pub fn encode_frame(header_json: &[u8], body: &[u8]) -> Result<Vec<u8>, FrameEnc
 /// bytes completed. IO and timers live with the caller.
 pub struct FrameAssembler {
     hello_only: bool,
+    share_v2: bool,
+    pause_share: bool,
     max_body_bytes: usize,
     state: AssemblerState,
     length_buf: [u8; 4],
@@ -1658,12 +1678,35 @@ impl FrameAssembler {
     pub fn new(max_body_bytes: usize) -> Self {
         Self {
             hello_only: false,
+            share_v2: false,
+            pause_share: false,
             max_body_bytes,
             state: AssemblerState::HeaderLen,
             length_buf: [0; 4],
             length_filled: 0,
             header_buf: Vec::new(),
             body_buf: Vec::new(),
+        }
+    }
+
+    /// Set the mode from the two hellos, never from the incoming call header.
+    pub fn with_share_v2(mut self, enabled: bool) -> Self {
+        self.share_v2 = enabled;
+        self
+    }
+
+    pub(crate) fn pause_share_bodies(&mut self) {
+        self.pause_share = true;
+    }
+
+    /// A validated declaration, before any body byte is buffered.
+    pub fn pending_share_body_len(&self) -> Option<usize> {
+        match &self.state {
+            AssemblerState::BodyPending {
+                header: FedHeader::ShareCall { .. },
+                body_len,
+            } => Some(*body_len),
+            _ => None,
         }
     }
 
@@ -1715,7 +1758,7 @@ impl FrameAssembler {
         Ok(frames)
     }
 
-    /// Consume bytes only until a catalog body is ready to start.
+    /// Consume bytes until a catalog body, or an enabled share body, is ready to start.
     ///
     /// The returned byte count identifies the consumed prefix; the caller must
     /// retain the suffix and call [`resume_catalog_body`](Self::resume_catalog_body)
@@ -1739,7 +1782,7 @@ impl FrameAssembler {
         }
     }
 
-    /// Resume a catalog body after the caller has acquired its scheduling credit.
+    /// Resume a pending catalog or share body after acquiring its scheduling credit.
     /// Empty bodies complete immediately and are returned from this call.
     pub fn resume_catalog_body(&mut self) -> Option<FedFrame> {
         let AssemblerState::BodyPending { header, body_len } =
@@ -1747,7 +1790,10 @@ impl FrameAssembler {
         else {
             panic!("resume_catalog_body called without a pending body");
         };
-        assert!(matches!(&header, FedHeader::Catalog { .. }));
+        assert!(matches!(
+            &header,
+            FedHeader::Catalog { .. } | FedHeader::ShareCall { .. }
+        ));
         self.start_body(header, body_len)
     }
 
@@ -1761,7 +1807,10 @@ impl FrameAssembler {
 
         loop {
             if let AssemblerState::BodyPending { header, .. } = &self.state {
-                if pause_before_catalog_body && matches!(header, FedHeader::Catalog { .. }) {
+                if pause_before_catalog_body
+                    && (matches!(header, FedHeader::Catalog { .. })
+                        || self.pause_share && matches!(header, FedHeader::ShareCall { .. }))
+                {
                     break;
                 }
                 let AssemblerState::BodyPending { header, body_len } =
@@ -1825,7 +1874,8 @@ impl FrameAssembler {
                     self.state = AssemblerState::Header { header_len };
                 }
                 AssemblerState::Header { .. } => {
-                    let parsed = parse_header(&self.header_buf).map_err(FrameError::Header);
+                    let parsed = parse_header_for_session(&self.header_buf, self.share_v2)
+                        .map_err(FrameError::Header);
                     self.header_buf.clear();
                     let header = parsed?;
                     if self.hello_only && !matches!(header, FedHeader::Hello(_)) {
@@ -1843,6 +1893,9 @@ impl FrameAssembler {
                     let effective_body_cap = match &header {
                         FedHeader::Catalog { .. } => {
                             self.max_body_bytes.min(MAX_CATALOG_BODY_BYTES as usize)
+                        }
+                        FedHeader::ShareCall { framed: true, .. } => {
+                            self.max_body_bytes.min(crate::share::SHARE_FRAMED_BODY_MAX)
                         }
                         FedHeader::ShareCall { .. } => self.max_body_bytes.min(SHARE_CALL_BODY_MAX),
                         FedHeader::ShareResult { .. } => {

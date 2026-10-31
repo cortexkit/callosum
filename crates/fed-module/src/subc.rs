@@ -1091,6 +1091,7 @@ struct DispatchTestHooks {
     dispatched_calls: std::sync::atomic::AtomicUsize,
     cancel_calls: std::sync::atomic::AtomicUsize,
     dispatched_identities: std::sync::Mutex<Vec<BindIdentity>>,
+    dispatched_bodies: std::sync::Mutex<Vec<(Vec<u8>, bool)>>,
     scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
     dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
@@ -1099,7 +1100,16 @@ struct DispatchTestHooks {
 impl DispatchTestHooks {
     /// Record one dispatch, wait at the gate if one is set, and return the
     /// scripted outcome if one is set.
-    async fn before_dispatch(&self, identity: &BindIdentity) -> Option<DispatchOutcome> {
+    async fn before_dispatch(
+        &self,
+        identity: &BindIdentity,
+        body: &[u8],
+        framed: bool,
+    ) -> Option<DispatchOutcome> {
+        self.dispatched_bodies
+            .lock()
+            .unwrap()
+            .push((body.to_vec(), framed));
         self.dispatched_identities
             .lock()
             .unwrap()
@@ -1155,6 +1165,10 @@ impl ConsumerDispatchShared {
         self.test_hooks
             .dispatched_calls
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dispatched_bodies(&self) -> Vec<(Vec<u8>, bool)> {
+        self.test_hooks.dispatched_bodies.lock().unwrap().clone()
     }
 
     pub(crate) fn cancel_calls(&self) -> usize {
@@ -1894,7 +1908,12 @@ impl LocalDispatch for PeerDispatch {
             ..CallOptions::default()
         };
         #[cfg(test)]
-        if let Some(outcome) = self.inner.test_hooks.before_dispatch(&identity).await {
+        if let Some(outcome) = self
+            .inner
+            .test_hooks
+            .before_dispatch(&identity, &body, framed)
+            .await
+        {
             return outcome;
         }
         let Some(consumer) = self.inner.consumer() else {
