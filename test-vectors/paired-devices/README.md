@@ -7,10 +7,8 @@ handler. Requests require empty object params and the daemon-stamped
 refuses if the serving identity is unavailable. See `docs/push-wire.md` for device
 eligibility and the opaque, equality-only `pairing_id` contract.
 
-The caller-policy update uses `reserved:claustrum` for successful reads and adds
-an `occipital_caller` refusal case for `reserved:occipital`. A case's `caller`,
-when present, overrides the top-level caller. Publish these regenerated vectors
-under a new tag; existing published tags remain unchanged.
+A case's `caller`, when present, overrides the top-level caller.
+`occipital_caller` pins that `reserved:occipital` is refused.
 
 The fixture's serving X25519 Noise static public key is:
 
