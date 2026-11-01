@@ -280,3 +280,43 @@ fn every_captured_setting_change_requires_restart_and_exposure_does_not() {
         );
     }
 }
+
+struct DroppingGaugeApplier {
+    gauge: Mutex<Option<ProfileHealthGauge>>,
+    dropped: mpsc::Sender<()>,
+}
+
+impl ExposureApplier for DroppingGaugeApplier {
+    fn apply(&self, _profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+        drop(self.gauge.lock().unwrap().take());
+        self.dropped.send(()).unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn dropping_gauge_from_its_apply_worker_does_not_join_itself() {
+    let path = temp_profile("drop-on-worker", BOOT);
+    let gauge = ProfileHealthGauge::new(
+        path.clone(),
+        BOOT,
+        PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+    );
+    let control = Arc::clone(&gauge.stop);
+    let (dropped, observed) = mpsc::channel();
+    let applier = Arc::new(DroppingGaugeApplier {
+        gauge: Mutex::new(None),
+        dropped,
+    });
+    gauge.install_applier(applier.clone());
+    *applier.gauge.lock().unwrap() = Some(gauge);
+    std::fs::write(&path, EXPOSURE_EDIT).unwrap();
+    let (state, wake) = &*control;
+    state.lock().unwrap().requested += 1;
+    wake.notify_all();
+    observed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("dropping the gauge on its worker must finish without panicking");
+    assert!(state.lock().unwrap().stopped);
+    std::fs::remove_file(path).unwrap();
+}

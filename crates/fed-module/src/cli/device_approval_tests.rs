@@ -145,6 +145,9 @@ impl Server {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                // Windows inherits the listener's nonblocking mode on accept;
+                // the scripted HTTP reader below uses blocking std I/O.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();

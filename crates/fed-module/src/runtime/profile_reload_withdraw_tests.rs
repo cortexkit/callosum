@@ -57,6 +57,7 @@ async fn failed_withdrawal_leaves_unprocessed_peers_available() {
     drop(peers);
     assert_eq!(runtime.peer_count(), 1);
     runtime.shared.shutdown.cancel();
+    drop((configured, discovered, runtime));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -93,6 +94,7 @@ async fn failed_withdrawal_restores_accept_sender() {
         // out; keep the peer marked as withdrawing so its task can retire it.
         assert!(runtime.peers.lock().unwrap()[&key].withdrawing);
         runtime.shared.shutdown.cancel();
+        drop((peer, runtime));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -113,6 +115,7 @@ async fn full_control_queue_is_bounded_by_withdrawal_deadline() {
     assert_eq!(started.elapsed(), PROFILE_WITHDRAW_ACK_TIMEOUT);
     assert!(runtime.peer_lifecycle.try_lock().is_ok());
     runtime.shared.shutdown.cancel();
+    drop((peer, runtime));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -140,5 +143,6 @@ async fn control_enqueue_time_counts_toward_ack_deadline() {
         "control enqueue must not grant a fresh acknowledgement budget"
     );
     runtime.shared.shutdown.cancel();
+    drop((peer, runtime));
     std::fs::remove_dir_all(root).unwrap();
 }

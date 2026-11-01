@@ -20,7 +20,9 @@ async fn sweep_hello_read_panic_returns_error() {
     assert_eq!(fault::pending("hello identity read"), 0);
     assert!(!fixture.shared.shutdown.is_cancelled());
     fixture.shared.shutdown.cancel();
-    std::fs::remove_dir_all(fixture.root).unwrap();
+    let root = fixture.root.clone();
+    drop((preparation, fixture));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

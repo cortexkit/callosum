@@ -257,5 +257,6 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     drop(inventory);
     drop(manager);
     drop(shared);
+    drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }

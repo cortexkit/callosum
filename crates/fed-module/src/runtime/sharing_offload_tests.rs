@@ -115,9 +115,10 @@ async fn sharing_registration_stays_on_the_peer_creation_blocking_worker() {
     }).to_string(), shared.keypair.public()).unwrap();
     let (park, progress) = async_progress_probe::probe();
     shared.sharing.set_work_hook("register", park);
+    let worker_runtime = Arc::clone(&runtime);
     let create = tokio::spawn(async move {
-        runtime.reconcile_profile_peers(&profile).await.unwrap();
-        assert_eq!(runtime.peer_count(), 1);
+        worker_runtime.reconcile_profile_peers(&profile).await.unwrap();
+        assert_eq!(worker_runtime.peer_count(), 1);
     });
     assert!(
         progress.await.unwrap(),
@@ -125,6 +126,8 @@ async fn sharing_registration_stays_on_the_peer_creation_blocking_worker() {
     );
     create.await.unwrap();
     shared.shutdown.cancel();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop(runtime);
     drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }

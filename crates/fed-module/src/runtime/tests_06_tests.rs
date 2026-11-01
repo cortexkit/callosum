@@ -1046,6 +1046,33 @@
             "transient tombstone is visible before durability"
         );
         shared.shutdown.cancel();
+        drop((inventory, manager, _store, shared));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(test)]
+    #[tokio::test]
+    async fn profile_reload_health_does_not_keep_runtime_and_store_alive() {
+        let (root, shared) = catalog_test_shared("profile-reload-ownership", vec![]);
+        let boot = br#"{"device_key_path":"key","peers":[]}"#;
+        let path = root.join("profile.json");
+        std::fs::write(&path, boot).unwrap();
+        let health = Arc::clone(&shared.health);
+        health.set_profile(path, boot, shared.keypair.public());
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        let runtime_lifetime = Arc::downgrade(&runtime);
+        let store_lifetime = Arc::downgrade(&shared.store);
+        health.install_exposure_applier(Arc::clone(&runtime));
+        shared.shutdown.cancel();
+        drop((runtime, shared));
+        assert!(
+            runtime_lifetime.upgrade().is_none(),
+            "the health profile worker must not retain its owning runtime"
+        );
+        assert!(
+            store_lifetime.upgrade().is_none(),
+            "dropping runtime owners must close the store even while health is retained"
+        );
+        drop(health);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
@@ -1108,6 +1135,7 @@
         drop(health);
         drop(manager);
         drop(shared);
+        drop(_store);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]
@@ -1150,6 +1178,7 @@
         );
         shared.shutdown.cancel();
         manager.close_active_for_shutdown(Some(active), None).await;
+        drop((inventory, _store, shared));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(test)]

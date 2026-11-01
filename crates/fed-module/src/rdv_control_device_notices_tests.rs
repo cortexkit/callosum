@@ -62,6 +62,7 @@ async fn all_six_device_notices_participate_in_the_signed_cursor() {
         .collect();
     assert_eq!(acks.len(), 6);
     assert_eq!(shared.store.rdv_ack_outbox().unwrap().len(), 0);
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -104,7 +105,7 @@ fn notice_state() -> SessionState {
 
 #[tokio::test]
 async fn receipt_follows_durable_notice_processing() {
-    let (root, shared, _runtime) = test_runtime("notice-order");
+    let (root, shared, runtime) = test_runtime("notice-order");
     let mut sink = NoticeSink {
         root: root.clone(),
         fail: false,
@@ -144,13 +145,14 @@ async fn receipt_follows_durable_notice_processing() {
     );
     assert!(sink.observed_seen.is_empty());
     drop(conn);
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn commit_failure_after_warning_sends_no_ack_and_replay_warns_again() {
     let mark = install_test_logger();
-    let (root, shared, _runtime) = test_runtime("notice-log-commit");
+    let (root, shared, runtime) = test_runtime("notice-log-commit");
     let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
     conn.execute_batch(
         "CREATE TABLE notice_commit_parent(id INTEGER PRIMARY KEY);
@@ -212,13 +214,14 @@ async fn commit_failure_after_warning_sends_no_ack_and_replay_warns_again() {
         "a failed commit may duplicate a warning, but must not lose it"
     );
     drop(conn);
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn replay_after_record_before_ack_is_reacked_but_logged_once() {
     let mark = install_test_logger();
-    let (root, shared, _runtime) = test_runtime("notice-reconnect");
+    let (root, shared, runtime) = test_runtime("notice-reconnect");
     let mut value = notice_payloads()[0].clone();
     value["enrollment"]["device_name"] = serde_json::json!("notice-reconnect\n\u{1b} computer");
     let payload = parse_signed_payload_value(value).unwrap();
@@ -262,6 +265,7 @@ async fn replay_after_record_before_ack_is_reacked_but_logged_once() {
     assert_eq!(logs.len(), 1);
     assert!(logs[0].contains("A new device is waiting for approval: notice-reconnect computer, code 8770-3785-4794. Review it with `ck callosum devices list`."));
     assert!(!logs[0].contains('\n'));
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -310,13 +314,14 @@ async fn active_then_cancelled_logs_each_higher_version_and_acks_stale_state() {
         seen_rows(&root),
         vec![("2".into(), true), ("10".into(), true)]
     );
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn removal_and_merge_logs_use_utc_times_without_implying_an_action() {
     let mark = install_test_logger();
-    let (root, shared, _runtime) = test_runtime("notice-operation-text");
+    let (root, shared, runtime) = test_runtime("notice-operation-text");
     let mut removal = notice_payloads()[2].clone();
     removal["removal"]["device_name"] = serde_json::json!("notice-removal\ncomputer");
     let mut merge = notice_payloads()[4].clone();
@@ -338,6 +343,7 @@ async fn removal_and_merge_logs_use_utc_times_without_implying_an_action() {
     assert!(logs.iter().any(|line| line.contains(
         "An account merge is waiting: 01ARZ3NDEKTSV4RRFFQ69G5FB5, at 1970-01-03 00:00 UTC."
     )));
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -353,7 +359,7 @@ fn mark_context(version: &str, resolved: bool) -> NoticeContext<'_> {
 
 #[test]
 fn resolved_drops_pending_marks_atomically_and_keeps_resolved_replay_mark() {
-    let (root, shared, _runtime) = test_runtime("notice-resolved-marks");
+    let (root, shared, runtime) = test_runtime("notice-resolved-marks");
     let store = &shared.store;
     assert!(store
         .rdv_record_device_notice("binding", mark_context("1", false), 1000)
@@ -386,12 +392,13 @@ fn resolved_drops_pending_marks_atomically_and_keeps_resolved_replay_mark() {
         "another account's receipt state is independent"
     );
     drop(conn);
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn local_seven_day_pruning_is_strict_at_the_receipt_time_boundary() {
-    let (root, shared, _runtime) = test_runtime("notice-mark-age");
+    let (root, shared, runtime) = test_runtime("notice-mark-age");
     let store = &shared.store;
     const WEEK: u64 = 7 * 24 * 60 * 60 * 1000;
     assert!(store
@@ -417,6 +424,7 @@ fn local_seven_day_pruning_is_strict_at_the_receipt_time_boundary() {
             .unwrap(),
         "a backwards clock doesn't change operation state"
     );
+    drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }
 

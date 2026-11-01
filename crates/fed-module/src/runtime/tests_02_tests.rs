@@ -1454,6 +1454,8 @@
         peer_pending: VecDeque<FedFrame>,
         catalog_credit_pool: CatalogCreditPool,
         driver_task: tokio::task::JoinHandle<()>,
+        // Fields drop in declaration order: release every store owner first.
+        _directory_cleanup: StoreDirectoryCleanup,
     }
     #[cfg(test)]
     impl Harness {
@@ -1557,6 +1559,7 @@
                 DEFAULT_MAX_IN_FLIGHT as usize,
             ));
 
+            let directory_cleanup = StoreDirectoryCleanup(root.clone());
             Self {
                 root,
                 store,
@@ -1578,6 +1581,7 @@
                 peer_pending: VecDeque::new(),
                 catalog_credit_pool,
                 driver_task,
+                _directory_cleanup: directory_cleanup,
             }
         }
 

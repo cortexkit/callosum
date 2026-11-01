@@ -7,8 +7,16 @@
     impl Drop for Harness {
         fn drop(&mut self) {
             self.driver_task.abort();
+        }
+    }
+    // This guard is the last harness field so SQLite closes before deletion.
+    #[cfg(test)]
+    struct StoreDirectoryCleanup(PathBuf);
+    #[cfg(test)]
+    impl Drop for StoreDirectoryCleanup {
+        fn drop(&mut self) {
             if !std::thread::panicking() {
-                std::fs::remove_dir_all(&self.root).ok();
+                std::fs::remove_dir_all(&self.0).ok();
             }
         }
     }

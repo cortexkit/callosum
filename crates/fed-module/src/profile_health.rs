@@ -446,7 +446,12 @@ impl Drop for ProfileHealthGauge {
         // check interval while this join waits.
         wake.notify_all();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            // An apply can release the last runtime owner, which also drops
+            // its health gauge on this worker. The stop flag ends that worker
+            // after apply returns; joining the current thread can deadlock or panic.
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = worker.join();
+            }
         }
     }
 }

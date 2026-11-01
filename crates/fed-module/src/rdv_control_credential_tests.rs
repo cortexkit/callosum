@@ -182,6 +182,7 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
     shared.shutdown.cancel();
     task.abort();
     let _ = task.await;
+    drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -261,6 +262,7 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
             .device_token,
         active.device_token
     );
+    drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }
 

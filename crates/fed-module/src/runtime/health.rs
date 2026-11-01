@@ -1,5 +1,14 @@
 use super::*;
 
+impl ExposureApplier for std::sync::Weak<RendezvousRuntime> {
+    fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+        let runtime = self
+            .upgrade()
+            .ok_or_else(|| (vec!["peer runtime unavailable".into()], false))?;
+        runtime.apply(profile)
+    }
+}
+
 impl Default for HealthState {
     fn default() -> Self {
         Self {
@@ -588,7 +597,9 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            gauge.install_applier(applier);
+            // Shared owns health and the runtime owns Shared. Retaining the
+            // runtime here would keep both the store and profile worker alive.
+            gauge.install_applier(Arc::new(Arc::downgrade(&applier)));
         }
     }
 

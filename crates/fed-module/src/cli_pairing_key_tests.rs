@@ -19,10 +19,15 @@ fn profile_with_peer_key(
     let profile = dir.join("profile.json");
     fs::write(
         &profile,
-        format!(
-            r#"{{"device_key_path":"{}","peers":[{{"name":"phone","public_key_hex":"{public_key_hex}","bind_identity":{{"session":"fed-peer-phone"}}}}]}}"#,
-            device.display()
-        ),
+        serde_json::json!({
+            "device_key_path": device,
+            "peers": [{
+                "name": "phone",
+                "public_key_hex": public_key_hex,
+                "bind_identity": {"session": "fed-peer-phone"}
+            }]
+        })
+        .to_string(),
     )
     .unwrap();
     (dir, profile)
