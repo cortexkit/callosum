@@ -5,28 +5,31 @@ needs no question. Everything under "Ask first" does.
 
 ## Where things run
 
-- **Every cargo command runs on the Linux build server:** `runon: "linux,16c"` for
-  whole-suite runs, `linux,8c` for one crate. Set `workdir` to your checkout and
+- **Every cargo command runs on the Linux build server:** `runon: "linux,4c"` for
+  filtered test runs, lint and formatting. Set `workdir` to your checkout and
   never `cd` inside the remote command, since an absolute Mac path doesn't exist
   there.
 - **Never run cargo on the Mac.** The only exception is macOS-only code
   (`cfg(target_os = "macos")`), and that needs asking first.
 - **If the build server refuses a job before it starts, retry it.** A refusal
   means the job never ran.
-- If a 16c job is refused before start for capacity, drop to 8c without asking.
-- **The daemon end-to-end suites need the subconscious sibling.**
-  `scripts/quick-check.sh <base>` submits them with it. If your sandbox can't
-  run that, say so in your report and the head runs it.
+- Don't set your own `CARGO_TARGET_DIR`; a fresh target forces a cold build.
+- **The daemon end-to-end suites need the subconscious sibling,** and the head runs
+  them. Don't run them yourself unless the brief asks you to.
 
 ## Gate before you deliver
 
 1. **After your last edit:** run `cargo fmt --check` and
    `cargo clippy --locked --workspace --all-targets -- -D warnings`.
-2. **Run each crate you touched once:** the whole `fed-core` and/or `fed-module`
-   suite (`cargo test --locked -p <crate>`). Don't repeat full runs. If one fails
-   for a reason you then fix, rerun only the affected tests and say so.
-3. **For a bug fix, show the new test failing once without the fix.** Say how.
-4. **Commit, and deliver with an item → test list.** Name anything you didn't run.
+2. **Run only the tests for what you changed:** filter by module or test name
+   (`cargo test --locked -p fed-module --lib <filter>`). Never run a whole crate
+   suite, `scripts/quick-check.sh` or `scripts/local-gates.sh`: the head runs the
+   full suite once over a merged batch. If a filtered run takes longer than about
+   15 minutes, the filter is too broad.
+3. **A failure that looks unrelated:** rerun that one test by name, and on the base
+   commit if you need to show it predates you. Never rerun a suite to check.
+4. **For a bug fix, show the new test failing once without the fix.** Say how.
+5. **Commit, and deliver with an item → test list.** Name anything you didn't run.
 
 ## Pre-approved, don't ask
 
