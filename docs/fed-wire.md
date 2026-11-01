@@ -1163,7 +1163,7 @@ A refusal at steps 4 or 5 carries `never_ran: true` exactly when the lookup foun
 **Retention.**
 - A row that is not `running` is kept at least `SHARE_ROW_RETENTION` after it was created. A `running` row is never pruned.
 - Pruning runs in bounded batches. Each batch, in one transaction, deletes rows past retention and raises the peer's prune boundary to the largest UUIDv7 time among them, so a pruned id is still refused even if the serving clock later steps back.
-- A recorded body is dropped `SHARE_BODY_RETENTION` after settlement, past the phone's resend horizon. The row keeps its state, and a later replay of a `recorded` row without its body answers `error fed_share_outcome_withheld`.
+- A recorded body is dropped `SHARE_BODY_RETENTION` after settlement, past the phone's `SHARE_RESEND_HORIZON`. The row keeps its state, and a later replay of a `recorded` row without its body answers `error fed_share_outcome_withheld`.
 - Removing a peer and re-pairing it under the same key keeps its rows and boundary.
 
 **Drain.** A process drain stops new share admissions the moment it starts. A share call between admission and settlement counts in the process drain. Share calls never count in an ordinary session's rotation drain (§3.5).
@@ -1257,6 +1257,7 @@ A refusal at steps 4 or 5 carries `never_ran: true` exactly when the lookup foun
 | `SHARE_PERMITS_MAX` | 2 live permits per peer, and never the peer's last free §8.7 permit | concurrent share calls per peer | serving (§8.10) |
 | `SHARE_ROWS_MAX` | 16 384 rows per peer, every state counted | the once-only record | serving (§8.10) |
 | `SHARE_ROW_RETENTION` | at least 50 h after creation | how long a settled row is kept | serving (§8.10) |
+| `SHARE_RESEND_HORIZON` | 24 h after marking the share id | the phone never resends the id or keeps its payload beyond this horizon; 1 h shorter than `SHARE_BODY_RETENTION` (25 h) to cover clock skew | phone (§8.10) |
 | `SHARE_BODY_RETENTION` | 25 h after settlement | how long a recorded body is kept | serving (§8.10) |
 | `SHARE_SWEEP_RETRY` | 60 s | retry interval of a failed boot sweep | serving (§8.10) |
 | `SHARE_ACCEPT_QUEUE` | 4 authenticated connections per peer (SHOULD, at least) | room for a share dial beside an app redial and a rotation successor | serving (§3.7) |

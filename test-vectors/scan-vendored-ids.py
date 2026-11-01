@@ -78,7 +78,7 @@ ALLOWED_MODULE_IDS = {
     # machine's module list. Peers register under these ids and this daemon's
     # audit rows record them, so a rename would have to reach the vectors that
     # name them -- which is exactly what filing them as synthetic would prevent.
-    "alfonso-core",
+    "alfonso-core",  # Legacy corpora only; excluded from share-v2 below.
     "prefrontal-core",
     # Synthetic placeholder used by the producer's bounds and malformed vectors.
     # It deliberately tracks nothing real and must not be renamed with the fleet.
@@ -143,38 +143,38 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/share-v2/README.md": {
-        "sha256": "d635f7c814145cf571ea4595e2f9e9181232b0086da89c625a205fbbb4482853",
-        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "sha256": "eaf6663104ce2ff78de4b235cdac87508ffc43d7eae41635c1be4709de844992",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
         "source_path": "test-vectors/share-v2/README.md",
     },
     "test-vectors/share-v2/SHA256SUMS": {
-        "sha256": "339a060c4da0ed4730e20b0c5165120ff9c9cf63549ef966e7939ddbf8815e6a",
-        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "sha256": "b30f6054d0d0772d84b3e283f2b9c3b633603ecb74330082382eb5f514bf109b",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
         "source_path": "test-vectors/share-v2/SHA256SUMS",
     },
     "test-vectors/share-v2/wire.json": {
-        "sha256": "b24387018dce75b304b0c795ddb6c784d207c6a86be64940c6c4b30cbd623851",
-        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "sha256": "cc36e9f47a810d658a52b776e871cf540062ecb321949f92a51678b2c41f93da",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
         "source_path": "crates/fed-core/src/session_share_tests.rs",
     },
     "test-vectors/share-v2/admission.json": {
-        "sha256": "342dbc02cf805d5bdded989dd2de4abd914b4015a55881e08ee360b6cc532b10",
-        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "sha256": "7ac1786898d33600847598770b5b941b38a2cc5c944a78a139b020a40a1390b6",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
         "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/budgets.json": {
-        "sha256": "d41fd1f59d2db3755d621b04f53f0e97482b0f3337a5474829dddd89796405ac",
-        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "sha256": "b07c091042cdbc131fa4ae44673078fb1a7a7f8c847ad87df99601301af37a43",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
         "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/negotiation.json": {
-        "sha256": "656acbacf132400a2b15951678a9d0d0d9041744f5797be0500d10ac73efa9f9",
-        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "sha256": "a8e7cc820ecd664be63f718e4071b33ded1facdae707bb4afff40158efac00a0",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
         "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/lifecycle.json": {
-        "sha256": "7339b8fe4ae7ca3aa26e7c6c002da468d41d8c999601efdd90855862ed9e5c4c",
-        "source_repo": "callosum (share-v2-vectors-v1.0)",
+        "sha256": "1190b4965a5ed23ee04f9348bba04a9679aed6605122d5cd79a36a3d273eb086",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
         "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/app-attest-v1/sample-323.json": {
@@ -440,6 +440,8 @@ TOKEN_SHAPE = re.compile(
     r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
 BASE64_SEGMENT = re.compile(r"[A-Za-z0-9_-]{16,}")
+HEX_SEGMENT = re.compile(r"\b(?:[0-9a-fA-F]{2})+\b")
+SHARE_V2_PREFIX = "test-vectors/share-v2/"
 
 # Keys whose values are module ids. Kept explicit: scanning every string for
 # anything resembling an id would flag prose and produce the mass-failure mode
@@ -472,8 +474,47 @@ SCOPED_SCENARIO_IDS = {
 
 def unrecognized_module_ids(relative: str, found: list[str]) -> list[str]:
     scoped = SCOPED_SCENARIO_IDS.get(relative, set())
-    return [i for i in found if i not in ALLOWED_MODULE_IDS
+    allowed = ALLOWED_MODULE_IDS
+    if relative.startswith(SHARE_V2_PREFIX):
+        allowed = allowed - {"alfonso-core"}
+    return [i for i in found if i not in allowed
             and i not in SYNTHETIC_SCENARIO_IDS and i not in scoped]
+
+
+def share_v2_private_names(relative: str, raw: str) -> list[str]:
+    """Keep public share-v2 exports free of private names, even in wire bytes."""
+    if not relative.startswith(SHARE_V2_PREFIX):
+        return []
+    failures: list[str] = []
+    if "alfonso" in raw.lower():
+        failures.append(f"{relative}: private name 'alfonso' in plaintext")
+    # Declarations include binary length prefixes, so decoded hex need not be JSON.
+    for match in HEX_SEGMENT.finditer(raw):
+        if b"alfonso" in bytes.fromhex(match.group()).lower():
+            failures.append(f"{relative}: private name 'alfonso' in decoded hex at character {match.start()}")
+    return failures
+
+
+def share_v2_private_names_self_test() -> list[str]:
+    relative = SHARE_V2_PREFIX + "wire.json"
+    private = b'{"module":"Alfonso-core"}'
+    probes = {
+        "plaintext": private.decode(),
+        "header_hex": json.dumps({"header_hex": private.hex()}),
+        "declaration_hex": json.dumps({"declaration_hex": (len(private).to_bytes(4, "little") + private + b"\x00" * 4).hex().upper()}),
+    }
+    failures: list[str] = []
+    for name, raw in probes.items():
+        if not share_v2_private_names(relative, raw):
+            failures.append(f"self-test: share-v2 private-name scan missed {name}")
+    public = '{"module":"example-module"}'
+    if share_v2_private_names(relative, public + json.dumps({"header_hex": public.encode().hex()})):
+        failures.append("self-test: share-v2 private-name scan rejected invented names")
+    if share_v2_private_names("test-vectors/share-v1/wire.json", private.decode()):
+        failures.append("self-test: share-v2 private-name scan escaped its corpus")
+    if unrecognized_module_ids(relative, ["alfonso-core"]) != ["alfonso-core"]:
+        failures.append("self-test: share-v2 still allows the legacy private module id")
+    return failures
 
 
 def b64url_decode(segment: str) -> bytes | None:
@@ -589,7 +630,7 @@ def build_self_test_tokens() -> tuple[str, str]:
 
 def run_self_test() -> list[str]:
     """Prove each mechanism finds its own planted carrier. Returns failures."""
-    failures: list[str] = []
+    failures = share_v2_private_names_self_test()
     for corpus, probes in SCOPED_SCENARIO_IDS.items():
         for probe in probes:
             if unrecognized_module_ids(corpus, [probe]):
@@ -702,6 +743,8 @@ def main() -> int:
                 failures.append(f"{path}: unreadable ({error})")
                 continue
             files_scanned += 1
+            relative = os.path.relpath(path, REPO_ROOT).replace(os.sep, "/")
+            failures.extend(share_v2_private_names(relative, raw))
 
             walk = walk_ids(raw)
             sweep = sweep_ids(raw)
@@ -720,7 +763,7 @@ def main() -> int:
             found = sorted(set(walk) | set(sweep) | set(plain))
             total_ids += len(found)
             live_ids_seen += len([i for i in found if i in ALLOWED_MODULE_IDS])
-            unknown = unrecognized_module_ids(os.path.relpath(path, REPO_ROOT).replace(os.sep, "/"), found)
+            unknown = unrecognized_module_ids(relative, found)
             if unknown:
                 failures.append(
                     f"{path}: module id(s) not on the live allowlist: {unknown}"

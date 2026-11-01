@@ -1361,8 +1361,8 @@ mod share_v2 {
     }
 
     fn wire_cases() -> Value {
-        let header = share_framed_call_header(ID, "alfonso-core").unwrap();
-        let plain = share_call_header(ID, "alfonso-core").unwrap();
+        let header = share_framed_call_header(ID, "example-module").unwrap();
+        let plain = share_call_header(ID, "example-module").unwrap();
         let mut cases = Vec::new();
         for (ours, theirs, expected) in [(false, false, false), (false, true, false),
             (true, false, false), (true, true, true)] {
@@ -1404,7 +1404,7 @@ mod share_v2 {
         let hello = encode_share_hello(&hello, &HelloAnnouncement::default());
         let FedHeader::Hello(parsed) = parse_header(&hello).unwrap() else { unreachable!() };
         assert_eq!(parsed.session_kind().unwrap(), SessionKind::Share);
-        json!({"release":"share-v2-vectors-v1.0","hello_hex":hex::encode(hello),"framed_share_call_header_hex":hex::encode(header),
+        json!({"release":"share-v2-vectors-v1.1","hello_hex":hex::encode(hello),"framed_share_call_header_hex":hex::encode(header),
             "limits":{"framed_body":SHARE_FRAMED_BODY_MAX,"calls":SHARE_V2_CALLS_MAX,"bytes":SHARE_V2_BYTES_MAX,"lifetime_seconds":SHARE_V2_LIFETIME.as_secs(),"peer_bytes":SHARE_PEER_BYTES_MAX},"cases":cases})
     }
 
