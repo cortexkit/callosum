@@ -3076,7 +3076,8 @@ mod tests {
 #[path = "cli/project_root_tests.rs"]
 mod project_root_tests;
 
-#[cfg(test)]
+// Its only test checks Unix file permission bits.
+#[cfg(all(test, unix))]
 #[path = "cli_login_token_tests.rs"]
 mod login_token_file;
 

@@ -824,6 +824,10 @@ pub fn ensure_engram_catalog(store_dir: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
+// Windows reads the journal through the handle that holds its lock instead
+// (`read_locked_roster_retirement_journal`), because Windows byte-range locks
+// are mandatory, so outside tests only non-Windows builds call this.
+#[cfg(any(not(windows), test))]
 pub(super) fn read_roster_retirement_journal(
     store_dir: &Path,
 ) -> Result<Vec<RosterJournalEntry>, StoreError> {

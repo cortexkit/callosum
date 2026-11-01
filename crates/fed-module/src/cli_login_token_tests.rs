@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(unix)]
 #[test]
 fn login_token_file_refuses_group_or_other_readable_permissions() {
     use std::os::unix::fs::PermissionsExt;
