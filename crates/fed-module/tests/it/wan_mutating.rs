@@ -279,6 +279,7 @@ async fn wait_for_response(
             .expect("timed out waiting for raw retry terminal")
             .expect("session should stay open until the recorded replay arrives");
         match event {
+            SessionEvent::ShareFrame { .. } => panic!("share frame on ordinary test session"),
             SessionEvent::Frame(frame) => {
                 let FedFrame { header, body } = frame;
                 if let FedHeader::CallFrame {
@@ -313,6 +314,7 @@ async fn wait_for_close(events: &mut mpsc::Receiver<SessionEvent>) -> CloseReaso
             .expect("timed out waiting for session close")
             .expect("session should emit a close reason");
         match event {
+            SessionEvent::ShareFrame { .. } => panic!("share frame on ordinary test session"),
             SessionEvent::Closed(reason) => return reason,
             SessionEvent::Frame(_)
             | SessionEvent::CatalogFrame { .. }

@@ -46,6 +46,13 @@ impl SessionKind {
 /// than the receiver's negotiated `max_body_bytes` (fed-wire §5's type-dependent
 /// cap; §10 `SHARE_CALL_BODY_MAX`).
 pub const SHARE_CALL_BODY_MAX: usize = 65_536;
+/// Framed head prefix, maximum JSON head, and maximum operation payload (§10).
+pub const SHARE_FRAMED_BODY_MAX: usize = 4 + 65_536 + 8_388_608;
+pub const SHARE_V2_CALLS_MAX: u32 = 64;
+pub const SHARE_V2_BYTES_MAX: usize = 88_080_384;
+pub const SHARE_V2_LIFETIME: Duration = Duration::from_secs(300);
+/// Shared by all sessions and detached calls of one phone key.
+pub const SHARE_PEER_BYTES_MAX: usize = 4 * SHARE_FRAMED_BODY_MAX;
 /// The largest outcome body callosum records, and so the largest
 /// `share_result` body (fed-wire §10 `SHARE_RESULT_BODY_MAX`). It equals the
 /// smallest legal negotiated `max_body_bytes`, so a recorded body always fits
@@ -215,6 +222,15 @@ pub fn share_call_header(share_id: &str, module: &str) -> Result<Vec<u8>, Header
         share_id,
         module,
     })
+}
+
+/// Build the only additional header form permitted on a negotiated v2 session.
+pub fn share_framed_call_header(share_id: &str, module: &str) -> Result<Vec<u8>, HeaderError> {
+    let mut bytes = share_call_header(share_id, module)?;
+    bytes.pop();
+    bytes.extend_from_slice(br#","framed":true}"#);
+    crate::frame::parse_header_for_session(&bytes, true)?;
+    Ok(bytes)
 }
 
 /// The `share_result` header. `never_ran: true` is written only when

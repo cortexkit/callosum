@@ -219,7 +219,9 @@ impl StartupEventQueue {
 
     fn event_body_bytes(event: &SessionEvent) -> u64 {
         match event {
-            SessionEvent::Frame(frame) | SessionEvent::CatalogFrame { frame, .. } => {
+            SessionEvent::Frame(frame)
+            | SessionEvent::CatalogFrame { frame, .. }
+            | SessionEvent::ShareFrame { frame, .. } => {
                 u64::try_from(frame.body.len()).unwrap_or(u64::MAX)
             }
             SessionEvent::Keepalive { .. }
@@ -974,6 +976,7 @@ impl PeerSession {
                 biased;
                 Some(output) = outputs.recv() => self.send_forwarder_output(output).await,
                 event = events.recv() => match event {
+                    Some(SessionEvent::ShareFrame { .. }) => return Some(CloseReason::Violation { what: "share frame on ordinary session".into() }),
                     Some(SessionEvent::Closed(reason)) => return Some(reason),
                     Some(_) => {}
                     None => return None,
@@ -1007,6 +1010,7 @@ impl PeerSession {
                     Err(_) => return Some(self.startup_barrier_abandoned(&barrier.pending_status).await),
                 },
                 event = events.recv() => match event {
+                    Some(SessionEvent::ShareFrame { .. }) => return Some(CloseReason::Violation { what: "share frame on ordinary session".into() }),
                     Some(SessionEvent::Frame(frame)) => {
                         if let Some(frame) = self.route_startup_frame(frame, &barrier.pending_status).await {
                             if let Err(overflow) = buffered_events.try_push(SessionEvent::Frame(frame)) {
@@ -1277,6 +1281,9 @@ impl PeerSession {
     ) -> Option<CloseReason> {
         Self::clear_pending_on_session_end(&event, &self.link.pending_status).await;
         match event {
+            Some(SessionEvent::ShareFrame { .. }) => Some(CloseReason::Violation {
+                what: "share frame on ordinary session".into(),
+            }),
             Some(SessionEvent::Frame(_)) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::Frame(frame)) => {
                 *state = self.on_frame(frame, forwarder, retention, outputs).await;

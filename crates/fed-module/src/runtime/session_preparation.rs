@@ -222,7 +222,16 @@ impl SessionPreparation {
                     self.shared
                         .store
                         .share_ready()
-                        .then(|| fed_core::session::FEATURE_SHARE_V1.to_string()),
+                        .then_some(fed_core::session::FEATURE_SHARE_V1)
+                        .into_iter()
+                        .map(str::to_string),
+                )
+                .chain(
+                    (self.shared.store.share_ready()
+                        && matches!(&*self.shared.catalog_tx.borrow(), Some(Ok(_))))
+                    .then_some(fed_core::session::FEATURE_SHARE_V2)
+                    .into_iter()
+                    .map(str::to_string),
                 )
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),

@@ -1845,6 +1845,7 @@
                             }
                         }
                         SessionEvent::CatalogFrame { .. }
+                        | SessionEvent::ShareFrame { .. }
                         | SessionEvent::Keepalive { .. }
                         | SessionEvent::RekeyDue { .. }
                         | SessionEvent::SessionAssertion { .. } => {}

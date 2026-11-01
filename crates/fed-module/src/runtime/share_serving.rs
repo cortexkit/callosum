@@ -7,20 +7,46 @@ use fed_core::share::*;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-#[derive(Default)]
-pub(super) struct ShareSlot(StdMutex<Option<watch::Sender<&'static str>>>);
+pub(super) struct ShareSlot {
+    session: StdMutex<Option<watch::Sender<&'static str>>>,
+    credits: Arc<Semaphore>,
+}
+
+impl Default for ShareSlot {
+    fn default() -> Self {
+        Self {
+            session: StdMutex::new(None),
+            credits: Arc::new(Semaphore::new(SHARE_PEER_BYTES_MAX)),
+        }
+    }
+}
 
 impl ShareSlot {
+    #[cfg(test)]
+    pub(super) fn credit_pool(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.credits)
+    }
+
     fn replace(&self) -> watch::Receiver<&'static str> {
         let (tx, rx) = watch::channel("");
-        if let Some(previous) = self.0.lock().unwrap_or_else(|p| p.into_inner()).replace(tx) {
+        if let Some(previous) = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(tx)
+        {
             let _ = previous.send(BYE_SHARE_REPLACED);
         }
         rx
     }
 
     pub(super) fn close(&self, reason: &'static str) {
-        if let Some(previous) = self.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        if let Some(previous) = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             let _ = previous.send(reason);
         }
     }
@@ -160,9 +186,12 @@ pub(super) async fn prepare(
         return;
     }
     let replaced = context.share_slot.replace();
+    let v2 = fed_core::session::share_v2_negotiated(&ours.features, &negotiated.peer_features);
     let (driver, handle, events) =
         SessionDriver::new(raw.stream, raw.noise, negotiated, ours.clone());
-    let driver = driver.serving_shares();
+    let driver = driver
+        .serving_shares()
+        .with_share_credits(Arc::clone(&context.share_slot.credits));
     let shared = Arc::clone(&context.shared);
     let peer = Arc::clone(&context.peer);
     let admission = Arc::clone(&context.admission);
@@ -182,6 +211,7 @@ pub(super) async fn prepare(
                 peer,
                 admission,
                 budget,
+                v2,
                 ours.ledger_epoch,
                 handle.clone(),
                 events,
@@ -207,12 +237,18 @@ async fn serve(
     peer: Arc<Peer>,
     admission: Arc<PeerAdmission>,
     budget: Arc<ExecutionBudget>,
+    v2: bool,
     epoch: String,
     handle: SessionHandle,
     mut events: mpsc::Receiver<SessionEvent>,
     mut replaced: watch::Receiver<&'static str>,
 ) {
-    let lifetime = Instant::now() + SHARE_LIFETIME;
+    let lifetime = Instant::now()
+        + if v2 {
+            SHARE_V2_LIFETIME
+        } else {
+            SHARE_LIFETIME
+        };
     let mut pending: Option<tokio::task::JoinHandle<Result<ShareReply, ()>>> = None;
     let mut pending_id = String::new();
     let mut expired = false;
@@ -251,15 +287,22 @@ async fn serve(
                 }
             }
             event = events.recv() => match event {
-                Some(SessionEvent::Frame(frame)) => {
-                    let FedHeader::ShareCall { share_id, module } = frame.header else { return; };
+                Some(SessionEvent::ShareFrame { frame, ownership }) => {
+                    let FedHeader::ShareCall { share_id, module, framed } = frame.header else { return; };
                     if expired || Instant::now() >= lifetime { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return; }
                     if pending.is_some() { let _ = handle.bye("fed_protocol_violation").await; return; }
                     pending_id = share_id.clone();
-                    pending = Some(tokio::spawn(call(
+                    let shared = Arc::clone(&shared);
+                    let peer = Arc::clone(&peer);
+                    let admission = Arc::clone(&admission);
+                    let budget = Arc::clone(&budget);
+                    let epoch = epoch.clone();
+                    pending = Some(tokio::spawn(async move {
+                        let _ownership = ownership;
+                        call(
                         Arc::clone(&shared), Arc::clone(&peer), Arc::clone(&admission), Arc::clone(&budget),
-                        epoch.clone(), share_id, module, frame.body,
-                    )));
+                        epoch.clone(), share_id, module, frame.body, framed,
+                    ).await }));
                 }
                 Some(SessionEvent::Closed(_)) | None => return,
                 _ => {}
@@ -293,8 +336,13 @@ async fn call(
     id: String,
     module: String,
     body: Vec<u8>,
+    framed: bool,
 ) -> Result<ShareReply, ()> {
-    let canonical = match crate::forwarder::ManagementSurface.canonicalize(&body) {
+    let canonical = match if framed {
+        crate::forwarder::canonicalize_framed_management_body(&body)
+    } else {
+        crate::forwarder::ManagementSurface.canonicalize(&body)
+    } {
         Ok(canonical) => canonical,
         Err(_) => {
             let reply = ShareReply::error(ERR_BAD_CALL, false);
@@ -312,6 +360,8 @@ async fn call(
             return Ok(reply);
         }
     };
+    drop(body);
+    let payload_len = canonical.payload_len;
     let method = canonical.name;
     // A share call runs on its own route, apart from the app session's: the
     // suffix keeps their SDK managed-route keys distinct, and the share bind
@@ -335,6 +385,10 @@ async fn call(
         let admission = Arc::clone(&admission);
         let drain = Arc::clone(shared.health.serving_drain());
         let shutdown = shared.shutdown.clone();
+        let payload_catalog = match &*shared.catalog_tx.borrow() {
+            Some(Ok(catalog)) => Some(Arc::clone(catalog)),
+            _ => None,
+        };
         let deadline = std::time::Instant::now() + SHARE_STORE_BOUND;
         tokio::time::timeout(
             SHARE_STORE_BOUND,
@@ -353,6 +407,19 @@ async fn call(
                     },
                     || {
                         let authority = pre_authorized?;
+                        if let Some(len) = payload_len {
+                            let catalog =
+                                payload_catalog.as_ref().ok_or("fed_payload_not_accepted")?;
+                            let max = catalog
+                                .modules
+                                .iter()
+                                .find(|m| m.module_id == module)
+                                .and_then(|m| m.payload_max_bytes(&method))
+                                .ok_or("fed_payload_not_accepted")?;
+                            if len as u64 > max {
+                                return Err("fed_payload_too_large");
+                            }
+                        }
                         let gauge = drain.hold_ledgered();
                         if drain.is_draining() || shutdown.is_cancelled() {
                             return Err("fed_busy");
@@ -422,13 +489,12 @@ async fn call(
         {
             ("not_run", ShareReply::error("fed_not_exposed", true))
         } else {
-            // A share call carries a JSON body only; share-v1 has no framed form.
             let future = dispatch.call(
                 &effect,
                 &module,
                 CallSurfaceKind::Management,
                 canonical.bytes,
-                false,
+                framed,
             );
             tokio::pin!(future);
             let outcome = tokio::select! {
@@ -441,9 +507,10 @@ async fn call(
             };
             match outcome {
                 Some(crate::forwarder::DispatchOutcome::NotExposed) => {
+                    // This is the final authority fence, before any byte is sent, so it proves definitive non-dispatch.
                     ("not_run", ShareReply::error("fed_not_exposed", true))
                 }
-                // share-v1's result frame has no binary marker (fed-wire
+                // Share result frames have no binary marker (fed-wire
                 // §8.10), so a module's binary flag does not travel on a share
                 // reply. The shareable operations reply with JSON.
                 Some(crate::forwarder::DispatchOutcome::Response { body, .. }) => {
