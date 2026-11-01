@@ -52,7 +52,7 @@ pub const SHARE_V2_CALLS_MAX: u32 = 64;
 pub const SHARE_V2_BYTES_MAX: usize = 88_080_384;
 pub const SHARE_V2_LIFETIME: Duration = Duration::from_secs(300);
 /// Shared by all sessions and detached calls of one phone key.
-pub const SHARE_PEER_BYTES_MAX: usize = 2 * SHARE_FRAMED_BODY_MAX;
+pub const SHARE_PEER_BYTES_MAX: usize = 4 * SHARE_FRAMED_BODY_MAX;
 /// The largest outcome body callosum records, and so the largest
 /// `share_result` body (fed-wire §10 `SHARE_RESULT_BODY_MAX`). It equals the
 /// smallest legal negotiated `max_body_bytes`, so a recorded body always fits

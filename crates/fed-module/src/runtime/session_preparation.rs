@@ -219,14 +219,18 @@ impl SessionPreparation {
                 .iter()
                 .map(|feature| (*feature).to_string())
                 .chain(
+                    self.shared
+                        .store
+                        .share_ready()
+                        .then_some(fed_core::session::FEATURE_SHARE_V1)
+                        .into_iter()
+                        .map(str::to_string),
+                )
+                .chain(
                     (self.shared.store.share_ready()
                         && matches!(&*self.shared.catalog_tx.borrow(), Some(Ok(_))))
-                    .then_some([
-                        fed_core::session::FEATURE_SHARE_V1,
-                        fed_core::session::FEATURE_SHARE_V2,
-                    ])
+                    .then_some(fed_core::session::FEATURE_SHARE_V2)
                     .into_iter()
-                    .flatten()
                     .map(str::to_string),
                 )
                 .collect(),

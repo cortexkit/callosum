@@ -384,7 +384,7 @@ pub enum SessionEvent {
     /// Share body reservation follows the call even after its session is replaced.
     ShareFrame {
         frame: FedFrame,
-        credit: CatalogCredit,
+        ownership: ShareBodyOwnership,
     },
     /// A complete catalog carrying both its per-peer and process byte credits.
     CatalogFrame {
@@ -405,6 +405,19 @@ pub enum SessionEvent {
     SessionAssertion { assertion: Vec<u8> },
     /// The session closed. Terminal: no further events follow.
     Closed(CloseReason),
+}
+
+/// Proof that a share body passed declaration-time admission. Only framed bodies
+/// reserve memory; the permit covers raw and canonical copies until the call ends.
+#[derive(Debug)]
+pub enum ShareBodyOwnership {
+    Unframed,
+    Framed(tokio::sync::OwnedSemaphorePermit),
+}
+
+enum BodyCredit {
+    Catalog(CatalogCredit),
+    Share(ShareBodyOwnership),
 }
 
 /// Why a session ended (fed-wire §9/§12 vocabulary).
@@ -1065,6 +1078,8 @@ pub struct SessionDriver<S> {
     liveness_observer: Option<Arc<std::sync::Mutex<(Instant, bool)>>>,
     #[cfg(test)]
     parked_credit_write: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    share_wait_observer: Option<tokio::sync::oneshot::Sender<usize>>,
     catalog_credits: CatalogCreditPool,
     peer_catalog_slot: Arc<Semaphore>,
     // Inbound progress must outlive each `select!` iteration: any continuing
@@ -1077,7 +1092,7 @@ pub struct SessionDriver<S> {
     share_outstanding: bool,
     share_calls: u32,
     share_bytes: usize,
-    share_credits: CatalogCreditPool,
+    share_credits: Arc<Semaphore>,
     share_ready_sent: bool,
     /// Whether any frame has arrived since `hello`. Only the first one may
     /// carry the session assertion (fed-wire §3.6.1).
@@ -1278,6 +1293,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 liveness_observer: None,
                 #[cfg(test)]
                 parked_credit_write: None,
+                #[cfg(test)]
+                share_wait_observer: None,
                 catalog_credits,
                 peer_catalog_slot: Arc::new(Semaphore::new(1)),
                 record_reader: OuterRecordReadState::new(),
@@ -1288,7 +1305,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_outstanding: false,
                 share_calls: 0,
                 share_bytes: 0,
-                share_credits: CatalogCreditPool::new(crate::share::SHARE_PEER_BYTES_MAX),
+                share_credits: Arc::new(Semaphore::new(crate::share::SHARE_PEER_BYTES_MAX)),
                 share_ready_sent: false,
                 inbound_frame_seen: false,
                 rekey_request: Arc::new(Notify::new()),
@@ -1312,7 +1329,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     }
 
     /// All sessions of a phone key must use the same reservation pool.
-    pub fn with_share_credits(mut self, credits: CatalogCreditPool) -> Self {
+    pub fn with_share_credits(mut self, credits: Arc<Semaphore>) -> Self {
         self.share_credits = credits;
         self
     }
@@ -1538,8 +1555,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 if let Some(len) = assembler.pending_share_body_len() {
                                     if !self.admit_share_body(len, share_v2) {
                                         close!(CloseReason::Violation { what: "share declaration exceeds session budget or overlaps a call".into() });
-                                    } else {
+                                    } else if assembler.pending_share_is_framed() {
                                         credit_needed = Some(len);
+                                    } else {
+                                        credit =
+                                            Some(BodyCredit::Share(ShareBodyOwnership::Unframed));
+                                        if let Some(frame) = assembler.resume_catalog_body() {
+                                            match self.dispatch(frame, credit.take()) {
+                                                Dispatch::Continue => {}
+                                                Dispatch::Event(event) => {
+                                                    staged_events.push_back(*event)
+                                                }
+                                                Dispatch::Close(reason) => close!(reason),
+                                            }
+                                        }
                                     }
                                 }
                                 if credit_needed.is_none()
@@ -1563,6 +1592,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             if pending_event.is_none() {
                 pending_event = staged_events.pop_front();
             }
+            // Unframed shares have no credit future to wake the pump. Drain
+            // their already-decrypted body bytes before waiting for more I/O.
+            if input_offset.is_some()
+                && credit_needed.is_none()
+                && acquisition.is_none()
+                && pending_event.is_none()
+                && closing.is_none()
+            {
+                continue;
+            }
             if pending_event.is_none() && closing.is_none() && acquisition.is_none() {
                 if let Some(body_len) = credit_needed.take() {
                     let now = Instant::now();
@@ -1576,17 +1615,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             what: "frame assembly exceeded 60s budget".into()
                         });
                     } else {
-                        acquisition = Some(CreditWait::new(
-                            if assembler.pending_share_body_len().is_some() {
-                                self.share_credits.clone()
-                            } else {
-                                self.catalog_credits.clone()
-                            },
-                            Arc::clone(&self.peer_catalog_slot),
-                            body_len,
-                            stale_at - now,
-                            assembly_at.map(|at| at - now),
-                        ));
+                        acquisition = Some(if assembler.pending_share_is_framed() {
+                            CreditWait::share(
+                                Arc::clone(&self.share_credits),
+                                body_len,
+                                stale_at - now,
+                                assembly_at.map(|at| at - now),
+                            )
+                        } else {
+                            CreditWait::new(
+                                self.catalog_credits.clone(),
+                                Arc::clone(&self.peer_catalog_slot),
+                                body_len,
+                                stale_at - now,
+                                assembly_at.map(|at| at - now),
+                            )
+                        });
                     }
                 }
             }
@@ -1682,6 +1726,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             // a later bye must not overtake a queued refusal. Credit-only waits
             // still admit commands so local shutdown can end their suspension.
             let credit_waiting = acquisition.is_some();
+            #[cfg(test)]
+            if credit_waiting && assembler.pending_share_is_framed() {
+                if let Some(observer) = self.share_wait_observer.take() {
+                    let _ = observer.send(assembler.buffered_len());
+                }
+            }
             let inbound_enabled = pending_event.is_none()
                 && input_offset.is_none()
                 && acquisition.is_none()
@@ -1913,14 +1963,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         true
     }
 
-    fn dispatch(&mut self, frame: FedFrame, catalog_credit: Option<CatalogCredit>) -> Dispatch {
+    fn dispatch(&mut self, frame: FedFrame, body_credit: Option<BodyCredit>) -> Dispatch {
         if self.share_serving {
             return match &frame.header {
-                FedHeader::ShareCall { .. } if catalog_credit.is_some() => {
-                    Dispatch::Event(Box::new(SessionEvent::ShareFrame {
-                        frame,
-                        credit: catalog_credit.unwrap(),
-                    }))
+                FedHeader::ShareCall { framed, .. }
+                    if matches!(
+                        (&body_credit, framed),
+                        (Some(BodyCredit::Share(ShareBodyOwnership::Unframed)), false)
+                            | (Some(BodyCredit::Share(ShareBodyOwnership::Framed(_))), true)
+                    ) =>
+                {
+                    let Some(BodyCredit::Share(ownership)) = body_credit else {
+                        unreachable!()
+                    };
+                    Dispatch::Event(Box::new(SessionEvent::ShareFrame { frame, ownership }))
                 }
                 FedHeader::Keepalive { .. } => Dispatch::Continue,
                 // fed-wire §3.6.1: a share session never carries a build proof,
@@ -2020,14 +2076,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 Dispatch::Continue
             }
             FedHeader::Catalog { .. } => {
-                let credit = catalog_credit.expect("catalog body completed without credit");
+                let Some(BodyCredit::Catalog(credit)) = body_credit else {
+                    panic!("catalog body completed without credit")
+                };
                 // Keep the credit in the event: if composition is slower than the
                 // peer, the next catalog waits at transport instead of being dropped
                 // or accumulating in this generic event queue.
                 Dispatch::Event(Box::new(SessionEvent::CatalogFrame { frame, credit }))
             }
             _ => {
-                debug_assert!(catalog_credit.is_none());
+                debug_assert!(body_credit.is_none());
                 // Deliver call, call-frame, and cancellation traffic to the composition layer.
                 Dispatch::Event(Box::new(SessionEvent::Frame(frame)))
             }
@@ -2153,7 +2211,7 @@ impl PendingOutboundFrame {
 }
 
 struct CreditWait {
-    future: Pin<Box<dyn Future<Output = CatalogCredit> + Send>>,
+    future: Pin<Box<dyn Future<Output = BodyCredit> + Send>>,
     stale_remaining: Duration,
     assembly_remaining: Option<Duration>,
 }
@@ -2167,7 +2225,29 @@ impl CreditWait {
         assembly_remaining: Option<Duration>,
     ) -> Self {
         Self {
-            future: Box::pin(async move { pool.acquire(&slot, body_len).await }),
+            future: Box::pin(
+                async move { BodyCredit::Catalog(pool.acquire(&slot, body_len).await) },
+            ),
+            stale_remaining,
+            assembly_remaining,
+        }
+    }
+
+    fn share(
+        pool: Arc<Semaphore>,
+        body_len: usize,
+        stale_remaining: Duration,
+        assembly_remaining: Option<Duration>,
+    ) -> Self {
+        Self {
+            future: Box::pin(async move {
+                let charge = u32::try_from(2 * body_len).expect("share cap fits semaphore permits");
+                let permit = pool
+                    .acquire_many_owned(charge)
+                    .await
+                    .expect("share byte pool is never closed");
+                BodyCredit::Share(ShareBodyOwnership::Framed(permit))
+            }),
             stale_remaining,
             assembly_remaining,
         }

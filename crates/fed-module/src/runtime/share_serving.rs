@@ -9,19 +9,24 @@ use tokio::time::Instant;
 
 pub(super) struct ShareSlot {
     session: StdMutex<Option<watch::Sender<&'static str>>>,
-    credits: CatalogCreditPool,
+    credits: Arc<Semaphore>,
 }
 
 impl Default for ShareSlot {
     fn default() -> Self {
         Self {
             session: StdMutex::new(None),
-            credits: CatalogCreditPool::new(SHARE_PEER_BYTES_MAX),
+            credits: Arc::new(Semaphore::new(SHARE_PEER_BYTES_MAX)),
         }
     }
 }
 
 impl ShareSlot {
+    #[cfg(test)]
+    pub(super) fn credit_pool(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.credits)
+    }
+
     fn replace(&self) -> watch::Receiver<&'static str> {
         let (tx, rx) = watch::channel("");
         if let Some(previous) = self
@@ -186,7 +191,7 @@ pub(super) async fn prepare(
         SessionDriver::new(raw.stream, raw.noise, negotiated, ours.clone());
     let driver = driver
         .serving_shares()
-        .with_share_credits(context.share_slot.credits.clone());
+        .with_share_credits(Arc::clone(&context.share_slot.credits));
     let shared = Arc::clone(&context.shared);
     let peer = Arc::clone(&context.peer);
     let admission = Arc::clone(&context.admission);
@@ -282,7 +287,7 @@ async fn serve(
                 }
             }
             event = events.recv() => match event {
-                Some(SessionEvent::ShareFrame { frame, credit }) => {
+                Some(SessionEvent::ShareFrame { frame, ownership }) => {
                     let FedHeader::ShareCall { share_id, module, framed } = frame.header else { return; };
                     if expired || Instant::now() >= lifetime { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return; }
                     if pending.is_some() { let _ = handle.bye("fed_protocol_violation").await; return; }
@@ -293,7 +298,7 @@ async fn serve(
                     let budget = Arc::clone(&budget);
                     let epoch = epoch.clone();
                     pending = Some(tokio::spawn(async move {
-                        let _credit = credit;
+                        let _ownership = ownership;
                         call(
                         Arc::clone(&shared), Arc::clone(&peer), Arc::clone(&admission), Arc::clone(&budget),
                         epoch.clone(), share_id, module, frame.body, framed,
@@ -380,7 +385,10 @@ async fn call(
         let admission = Arc::clone(&admission);
         let drain = Arc::clone(shared.health.serving_drain());
         let shutdown = shared.shutdown.clone();
-        let shared_catalog = shared.catalog_tx.clone();
+        let payload_catalog = match &*shared.catalog_tx.borrow() {
+            Some(Ok(catalog)) => Some(Arc::clone(catalog)),
+            _ => None,
+        };
         let deadline = std::time::Instant::now() + SHARE_STORE_BOUND;
         tokio::time::timeout(
             SHARE_STORE_BOUND,
@@ -400,10 +408,8 @@ async fn call(
                     || {
                         let authority = pre_authorized?;
                         if let Some(len) = payload_len {
-                            let current = shared_catalog.borrow();
-                            let Some(Ok(catalog)) = &*current else {
-                                return Err("fed_payload_not_accepted");
-                            };
+                            let catalog =
+                                payload_catalog.as_ref().ok_or("fed_payload_not_accepted")?;
                             let max = catalog
                                 .modules
                                 .iter()
@@ -501,6 +507,7 @@ async fn call(
             };
             match outcome {
                 Some(crate::forwarder::DispatchOutcome::NotExposed) => {
+                    // This is the final authority fence, before any byte is sent, so it proves definitive non-dispatch.
                     ("not_run", ShareReply::error("fed_not_exposed", true))
                 }
                 // Share result frames have no binary marker (fed-wire

@@ -142,6 +142,41 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/share-v2-v1.1/README.md": {
+        "sha256": "0a361ef7752a50cd3c0bb6782bbad6182dbc6e428fcfa19e994e855658cb7d85",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
+        "source_path": "test-vectors/share-v2-v1.1/README.md",
+    },
+    "test-vectors/share-v2-v1.1/SHA256SUMS": {
+        "sha256": "a30e4c3a4b5b656ac524f810331050ba209572e37e01713f63bb40f7f33929df",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
+        "source_path": "test-vectors/share-v2-v1.1/SHA256SUMS",
+    },
+    "test-vectors/share-v2-v1.1/wire.json": {
+        "sha256": "4d974ffab4f8357ca923eaa6daf6c1daacb0f2d0a1b2dae381c06ca69020f944",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
+        "source_path": "crates/fed-core/src/session_share_tests.rs",
+    },
+    "test-vectors/share-v2-v1.1/admission.json": {
+        "sha256": "94388c1fea8f14cdf7ba225cd48138780b5d7a597578fd0deea315d11a4e56ac",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
+    "test-vectors/share-v2-v1.1/budgets.json": {
+        "sha256": "b07c091042cdbc131fa4ae44673078fb1a7a7f8c847ad87df99601301af37a43",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
+    "test-vectors/share-v2-v1.1/negotiation.json": {
+        "sha256": "a8e7cc820ecd664be63f718e4071b33ded1facdae707bb4afff40158efac00a0",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
+    "test-vectors/share-v2-v1.1/lifecycle.json": {
+        "sha256": "1190b4965a5ed23ee04f9348bba04a9679aed6605122d5cd79a36a3d273eb086",
+        "source_repo": "callosum (share-v2-vectors-v1.1)",
+        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+    },
     "test-vectors/share-v2/README.md": {
         "sha256": "2a204ef5a941ed17f127205830aaa9659fc96b0b060a42e347cf31266fbc3eed",
         "source_repo": "callosum (share-v2-vectors-v1.0)",

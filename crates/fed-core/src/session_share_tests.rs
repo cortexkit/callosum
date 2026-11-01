@@ -1084,7 +1084,7 @@ mod share {
         );
         driver.share_ready_sent = true;
         assert!(driver.admit_share_body(CALL_BODY.len(), false));
-        let credit = driver.share_credits.acquire(&driver.peer_catalog_slot, CALL_BODY.len()).await;
+        let credit = BodyCredit::Share(ShareBodyOwnership::Unframed);
         assert!(matches!(driver.dispatch(frame(), Some(credit)), Dispatch::Event(_)));
         assert!(
             !driver.admit_share_body(CALL_BODY.len(), false),
@@ -1364,15 +1364,15 @@ mod share_v2 {
         let header = share_framed_call_header(ID, "alfonso-core").unwrap();
         let plain = share_call_header(ID, "alfonso-core").unwrap();
         let mut cases = Vec::new();
-        for ours in [false, true] {
-            for theirs in [false, true] {
+        for (ours, theirs, expected) in [(false, false, false), (false, true, false),
+            (true, false, false), (true, true, true)] {
                 let ours = if ours { vec![FEATURE_SHARE_V2.to_string()] } else { Vec::new() };
                 let theirs = if theirs { vec![FEATURE_SHARE_V2.to_string()] } else { Vec::new() };
                 let mode = share_v2_negotiated(&ours, &theirs);
+                assert_eq!(mode, expected, "both literal hello offers are required");
                 let result = crate::frame::parse_header_for_session(&header, mode);
-                assert_eq!(result.is_ok(), mode);
+                assert_eq!(result.is_ok(), expected);
                 cases.push(json!({"name":"bilateral_mode","sent_features":ours,"received_features":theirs,"share_v2":mode,"framed_header_accepted":result.is_ok()}));
-            }
         }
         for (name, value) in [("false", json!(false)), ("string", json!("true")), ("number",json!(1)), ("null",Value::Null)] {
             let mut doc: Value = serde_json::from_slice(&header).unwrap();
@@ -1404,17 +1404,98 @@ mod share_v2 {
         let hello = encode_share_hello(&hello, &HelloAnnouncement::default());
         let FedHeader::Hello(parsed) = parse_header(&hello).unwrap() else { unreachable!() };
         assert_eq!(parsed.session_kind().unwrap(), SessionKind::Share);
-        json!({"release":"share-v2-vectors-v1.0","hello_hex":hex::encode(hello),"framed_share_call_header_hex":hex::encode(header),
+        json!({"release":"share-v2-vectors-v1.1","hello_hex":hex::encode(hello),"framed_share_call_header_hex":hex::encode(header),
             "limits":{"framed_body":SHARE_FRAMED_BODY_MAX,"calls":SHARE_V2_CALLS_MAX,"bytes":SHARE_V2_BYTES_MAX,"lifetime_seconds":SHARE_V2_LIFETIME.as_secs(),"peer_bytes":SHARE_PEER_BYTES_MAX},"cases":cases})
     }
 
     #[test]
     fn share_v2_wire_vectors_match_production() {
         let bytes = format!("{}\n", serde_json::to_string_pretty(&wire_cases()).unwrap());
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1");
         if std::env::var_os("SHARE_V2_GENERATE").is_some() {
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(root.join("wire.json"), bytes).unwrap();
         } else { assert_eq!(std::fs::read_to_string(root.join("wire.json")).unwrap(), bytes); }
+    }
+}
+
+mod share_reservation {
+    use super::*;
+    use crate::share::*;
+
+    async fn read_wire_header(peer: &mut TestStream, noise: &mut NoiseSession,
+        assembler: &mut FrameAssembler, wanted: impl Fn(&FedHeader) -> bool) -> FedHeader {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let mut plaintext = Vec::new();
+                noise_recv(peer, noise, &mut plaintext).await.unwrap();
+                for frame in assembler.feed(&plaintext).unwrap() {
+                    if wanted(&frame.header) { return frame.header; }
+                    assert!(matches!(frame.header, FedHeader::Keepalive { .. }));
+                }
+            }
+        }).await.expect("server must keep writing while share reads are withheld")
+    }
+
+    async fn reservation_wait(replace: bool) {
+        let ((stream, noise, mut negotiated), (mut peer, mut peer_noise, _)) =
+            establish_pair(CarrierKind::Tcp).await;
+        let mut ours = params("server", INC_A);
+        ours.features.push(FEATURE_SHARE_V2.into());
+        ours.keepalive_interval_ms = 1000;
+        negotiated.peer_features.push(FEATURE_SHARE_V2.into());
+        assert_eq!(SHARE_PEER_BYTES_MAX, 33_816_592);
+        let pool = Arc::new(Semaphore::new(SHARE_PEER_BYTES_MAX));
+        let held = Arc::clone(&pool).acquire_many_owned((SHARE_PEER_BYTES_MAX - 1) as u32).await.unwrap();
+        let (mut driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, ours);
+        let (observer, observed) = tokio::sync::oneshot::channel();
+        driver.share_wait_observer = Some(observer);
+        let task = tokio::spawn(driver.serving_shares().with_share_credits(Arc::clone(&pool)).run());
+        handle.send(OutboundFrame {header_json:share_ready_header(),body:Vec::new()}).await.unwrap();
+        let mut assembler = FrameAssembler::new(16_777_216);
+        read_wire_header(&mut peer, &mut peer_noise, &mut assembler, |h| matches!(h, FedHeader::ShareReady)).await;
+        let head = br#"{"method":"messages.send","params":{}}"#;
+        let mut body = (head.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(head);
+        body.extend_from_slice(b"photo");
+        let header = share_framed_call_header("0192f3a4-5b6c-7d8e-9f01-23456789abcd", "alfonso-core").unwrap();
+        send_plaintext(&mut peer, &mut peer_noise, &encode_frame(&header, &body).unwrap()).await.unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(30), observed).await.unwrap().unwrap(), 0,
+            "no body bytes may be buffered before the reservation");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while pool.available_permits() != 0 { tokio::task::yield_now().await; }
+        }).await.expect("the queued acquisition must hold the one available byte");
+        read_wire_header(&mut peer, &mut peer_noise, &mut assembler, |h| matches!(h, FedHeader::Keepalive {..})).await;
+        assert!(matches!(events.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        if replace {
+            handle.bye(BYE_SHARE_REPLACED).await.unwrap();
+            let bye = read_wire_header(&mut peer, &mut peer_noise, &mut assembler, |h| matches!(h, FedHeader::Bye {..})).await;
+            assert!(matches!(bye, FedHeader::Bye {code,..} if code == BYE_SHARE_REPLACED));
+            tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
+            assert_eq!(pool.available_permits(), 1, "replacement must return a partially assigned wait");
+            drop(held);
+            let all = Arc::clone(&pool).try_acquire_many_owned(SHARE_PEER_BYTES_MAX as u32)
+                .expect("a replacement session can reserve the entire pool");
+            drop(all);
+        } else {
+            drop(held);
+            let event = tokio::time::timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap();
+            assert!(matches!(&event, SessionEvent::ShareFrame { ownership:ShareBodyOwnership::Framed(_), ..}));
+            assert_eq!(pool.available_permits(), SHARE_PEER_BYTES_MAX - 2 * body.len());
+            drop(event);
+            assert_eq!(pool.available_permits(), SHARE_PEER_BYTES_MAX);
+            handle.bye(BYE_SHARE_DONE).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn share_framed_backpressure_keeps_body_unbuffered_and_keepalives_live() {
+        reservation_wait(false).await;
+    }
+
+    #[tokio::test]
+    async fn share_framed_reservation_releases_on_replacement_during_wait() {
+        reservation_wait(true).await;
     }
 }

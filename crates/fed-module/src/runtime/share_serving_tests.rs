@@ -1749,13 +1749,13 @@ async fn share_v2_admission_cases() -> serde_json::Value {
     }
     assert_eq!(dispatch.dispatched_calls(), 2);
     drop(session); h.cleanup();
-    serde_json::json!({"release":"share-v2-vectors-v1.0","framed_body_hex":hex::encode(body),"request_digest_hex":hex::encode(digest),"cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","framed_body_hex":hex::encode(body),"request_digest_hex":hex::encode(digest),"cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_admission_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_admission_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/admission.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/admission.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes, "regenerate share-v2 vectors from production"); }
 }
@@ -1813,49 +1813,66 @@ async fn share_v2_budget_cases() -> serde_json::Value {
             "accepted_calls": calls, "declared_bytes":if byte_budget {serde_json::json!(charged)} else {serde_json::Value::Null}, "next_declaration_bytes":1,"answer":"fed_protocol_violation"}));
         drop(session); h.cleanup();
     }
-    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_budget_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_budget_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/budgets.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/budgets.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes); }
 }
 
 async fn share_v2_negotiation_cases() -> serde_json::Value {
     let mut cases = Vec::new();
-    for sweep in [false, true] {
-        for catalog in [false, true] {
-            for v2 in [false, true] {
-                let mut h = Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_FRAMED_CALLS_V1]).await;
-                let (context, session, _events, _) = context(&mut h);
-                h.store.set_share_ready_for_test(sweep);
-                if !catalog { context.shared.catalog_tx.send_replace(None); }
-                let mut phone = if v2 { Phone::open_v2(&context, &h.phone_keypair).await }
-                    else { Phone::open(&context, &h.phone_keypair, false, Some("share")).await };
-                let FedHeader::Hello(hello) = phone.next().await.header else { panic!("hello first") };
-                for feature in [fed_core::session::FEATURE_SHARE_V1, fed_core::session::FEATURE_SHARE_V2] {
-                    assert_eq!(hello.features.iter().any(|f| f == feature), sweep && catalog);
-                }
-                let ready = phone.next().await;
-                if sweep && catalog { assert_eq!(ready.header, FedHeader::ShareReady); }
-                else { assert!(matches!(&ready.header, FedHeader::Bye {code,..} if code == BYE_SHARE_UNAVAILABLE)); }
-                cases.push(serde_json::json!({"boot_sweep":sweep,"catalog_loaded":catalog,"phone_share_v2":v2,
-                    "computer_share_features":hello.features.into_iter().filter(|f| f.starts_with("share-")).collect::<Vec<_>>(),
-                    "mode":if !sweep || !catalog {"unavailable"} else if v2 {"v2"} else {"v1"}}));
-                drop(session); h.cleanup();
-            }
+    for (sweep, catalog, v2, expect_v1, expect_v2, mode, expected_answer) in [
+        (false, false, false, false, false, "unavailable", "not_sent"),
+        (false, false, true, false, false, "unavailable", "not_sent"),
+        (false, true, false, false, false, "unavailable", "not_sent"),
+        (false, true, true, false, false, "unavailable", "not_sent"),
+        (true, false, false, true, false, "v1", "fed_protocol_violation"),
+        (true, false, true, true, false, "v1", "fed_protocol_violation"),
+        (true, true, false, true, true, "v1", "fed_protocol_violation"),
+        (true, true, true, true, true, "v2", "response"),
+    ] {
+        let mut h = Harness::new(&[]).await;
+        let (context, session, _events, _) = context(&mut h);
+        h.store.set_share_ready_for_test(sweep);
+        if catalog { share_v2_catalog(&context, Some(8)); }
+        else { context.shared.catalog_tx.send_replace(None); }
+        let mut phone = if v2 { Phone::open_v2(&context, &h.phone_keypair).await }
+            else { Phone::open(&context, &h.phone_keypair, false, Some("share")).await };
+        let FedHeader::Hello(hello) = phone.next().await.header else { panic!("hello first") };
+        assert_eq!(hello.features.iter().any(|f| f == fed_core::session::FEATURE_SHARE_V1), expect_v1);
+        assert_eq!(hello.features.iter().any(|f| f == fed_core::session::FEATURE_SHARE_V2), expect_v2);
+        let ready = phone.next().await;
+        let mut answer = "not_sent";
+        if mode == "unavailable" {
+            assert!(matches!(&ready.header, FedHeader::Bye {code,..} if code == BYE_SHARE_UNAVAILABLE));
+        } else {
+            assert_eq!(ready.header, FedHeader::ShareReady);
+            phone.send(&share_framed_call_header(&share_id(9250), "messages").unwrap(), &share_v2_body(b"photo")).await;
+            let result = phone.next().await;
+            answer = match &result.header {
+                FedHeader::ShareResult {kind: ShareResultKind::Response, ..} => "response",
+                FedHeader::Bye {code, ..} if code == "fed_protocol_violation" => "fed_protocol_violation",
+                other => panic!("unexpected negotiation outcome: {other:?}"),
+            };
         }
+        assert_eq!(answer, expected_answer);
+        cases.push(serde_json::json!({"boot_sweep":sweep,"catalog_loaded":catalog,"phone_share_v2":v2,
+            "computer_share_features":hello.features.into_iter().filter(|f| f.starts_with("share-")).collect::<Vec<_>>(),
+            "mode":mode,"framed_call_answer":answer}));
+        drop(session); h.cleanup();
     }
-    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_negotiation_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_negotiation_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/negotiation.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/negotiation.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes); }
 }
@@ -1876,6 +1893,12 @@ async fn share_v2_lifecycle_cases() -> serde_json::Value {
     assert!(matches!(&first.next().await.header, FedHeader::Bye {code,..} if code == BYE_SHARE_REPLACED));
     second.send(&share_framed_call_header(&share_id(9302), "messages").unwrap(), &body).await;
     dispatched(&dispatch, 2).await;
+    let pool = context.share_slot.credit_pool();
+    let charged_per_body = 2 * body.len();
+    let available = SHARE_PEER_BYTES_MAX - 2 * charged_per_body;
+    assert_eq!(pool.available_permits(), available);
+    assert!(matches!(Arc::clone(&pool).try_acquire_many_owned(charged_per_body as u32),
+        Err(tokio::sync::TryAcquireError::NoPermits)));
     // The first two reservations leave less room than another large body needs.
     let mut third = Phone::open_v2(&context, &h.phone_keypair).await;
     third.ready().await;
@@ -1883,16 +1906,16 @@ async fn share_v2_lifecycle_cases() -> serde_json::Value {
         third.send(&share_framed_call_header(&share_id(9303), "messages").unwrap(), &body).await;
         third
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!sending.is_finished(), "reservation exhaustion must backpressure before buffering");
-    assert_eq!(dispatch.dispatched_calls(), 2);
     gate.add_permits(1);
     let mut third = timeout(Duration::from_secs(30), sending).await.unwrap().unwrap();
     dispatched(&dispatch, 3).await;
     gate.add_permits(2);
     let answer = third.next().await;
     assert!(matches!(answer.header, FedHeader::ShareResult {kind: ShareResultKind::Response,..}));
-    let mut cases = vec![share_v2_observation("newest_wins_large_detached_calls_backpressure_until_room", &answer)];
+    let mut large = share_v2_observation("newest_wins_large_detached_calls_backpressure_until_room", &answer);
+    large["charged_per_body"] = serde_json::json!(charged_per_body);
+    large["pool_available_with_two_calls"] = serde_json::json!(available);
+    let mut cases = vec![large];
     drop(session); h.cleanup();
 
     let mut h = Harness::new(&[]).await;
@@ -1915,13 +1938,13 @@ async fn share_v2_lifecycle_cases() -> serde_json::Value {
     assert_eq!(dispatch.dispatched_calls(), 1);
     gate.add_permits(1);
     drop(session); h.cleanup();
-    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_lifecycle_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_lifecycle_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/lifecycle.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/lifecycle.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes); }
 }
@@ -2022,5 +2045,92 @@ async fn share_v2_failures_without_whole_call_proof_are_ambiguous() {
         error(&share_v2_send(&mut phone, &id, &body).await, ERR_DISPATCH_AMBIGUOUS, false);
     }
     assert_eq!(dispatch.dispatched_calls(), 2);
+    drop(session); h.cleanup();
+}
+
+#[tokio::test]
+async fn share_v1_advertises_after_sweep_without_catalog() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _) = context(&mut h);
+    context.shared.catalog_tx.send_replace(None);
+    assert!(h.store.share_ready());
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    let FedHeader::Hello(hello) = phone.next().await.header else { panic!("hello first") };
+    assert!(hello.features.iter().any(|f| f == fed_core::session::FEATURE_SHARE_V1), "swept stores must advertise v1 even before the catalog loads");
+    assert!(!hello.features.iter().any(|f| f == fed_core::session::FEATURE_SHARE_V2));
+    assert_eq!(phone.next().await.header, FedHeader::ShareReady);
+    assert!(matches!(phone.call(&share_id(9801), "messages.send").await.header, FedHeader::ShareResult {kind:ShareResultKind::Response,..}));
+    drop(session); h.cleanup();
+}
+
+#[tokio::test]
+async fn share_unframed_bypasses_exhausted_share_pool_on_v1_and_v2() {
+    for v2 in [false, true] {
+        let mut h = Harness::new(&[]).await;
+        let (context, session, _events, _) = context(&mut h);
+        let pool = context.share_slot.credit_pool();
+        let held = Arc::clone(&pool).acquire_many_owned(SHARE_PEER_BYTES_MAX as u32).await.unwrap();
+        let mut phone = if v2 { Phone::open_v2(&context, &h.phone_keypair).await }
+            else { Phone::open(&context, &h.phone_keypair, false, Some("share")).await };
+        phone.ready().await;
+        assert!(matches!(phone.call(&share_id(9810), "messages.send").await.header,
+            FedHeader::ShareResult {kind: ShareResultKind::Response, ..}));
+        assert_eq!(pool.available_permits(), 0, "unframed dispatch does not need a reservation");
+        drop(held);
+        assert_eq!(pool.available_permits(), SHARE_PEER_BYTES_MAX);
+        drop(session); h.cleanup();
+    }
+}
+
+#[tokio::test]
+async fn share_framed_reservation_releases_on_call_panic() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    share_v2_catalog(&context, Some(8));
+    let gate = dispatch.gate_dispatches();
+    let pool = context.share_slot.credit_pool();
+    let body = share_v2_body(b"photo");
+    let mut phone = Phone::open_v2(&context, &h.phone_keypair).await;
+    phone.ready().await;
+    phone.send(&share_framed_call_header(&share_id(9820), "messages").unwrap(), &body).await;
+    dispatched(&dispatch, 1).await;
+    assert_eq!(pool.available_permits(), SHARE_PEER_BYTES_MAX - 2 * body.len());
+    // Closing the scripted dispatch gate panics the detached call at its await.
+    gate.close();
+    timeout(Duration::from_secs(30), async {
+        while pool.available_permits() != SHARE_PEER_BYTES_MAX { tokio::task::yield_now().await; }
+    }).await.expect("panic must release the full raw-plus-canonical reservation");
+    drop(session); h.cleanup();
+}
+
+#[tokio::test]
+async fn share_framed_newest_session_releases_old_reservation_wait() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    share_v2_catalog(&context, Some(8));
+    let pool = context.share_slot.credit_pool();
+    let held = Arc::clone(&pool).acquire_many_owned((SHARE_PEER_BYTES_MAX - 1) as u32).await.unwrap();
+    let mut first = Phone::open_v2(&context, &h.phone_keypair).await;
+    first.ready().await;
+    let id = share_id(9830);
+    let body = share_v2_body(b"photo");
+    first.send(&share_framed_call_header(&id, "messages").unwrap(), &body).await;
+    // The queued reservation takes the one free byte without buffering a body.
+    timeout(Duration::from_secs(30), async {
+        while pool.available_permits() != 0 { tokio::task::yield_now().await; }
+    }).await.expect("the old session must be waiting for the rest of its reservation");
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    let mut newest = Phone::open_v2(&context, &h.phone_keypair).await;
+    newest.ready().await;
+    assert!(matches!(&first.next().await.header, FedHeader::Bye {code,..} if code == BYE_SHARE_REPLACED));
+    timeout(Duration::from_secs(30), async {
+        while pool.available_permits() != 1 { tokio::task::yield_now().await; }
+    }).await.expect("replacement must cancel the old wait and return its partial allocation");
+    drop(held);
+    assert_eq!(pool.available_permits(), SHARE_PEER_BYTES_MAX);
+    assert!(matches!(share_v2_send(&mut newest, &id, &body).await.header,
+        FedHeader::ShareResult {kind:ShareResultKind::Response,..}));
+    assert_eq!(dispatch.dispatched_calls(), 1);
+    assert_eq!(pool.available_permits(), SHARE_PEER_BYTES_MAX);
     drop(session); h.cleanup();
 }

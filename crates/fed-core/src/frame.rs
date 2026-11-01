@@ -1710,6 +1710,16 @@ impl FrameAssembler {
         }
     }
 
+    pub(crate) fn pending_share_is_framed(&self) -> bool {
+        matches!(
+            &self.state,
+            AssemblerState::BodyPending {
+                header: FedHeader::ShareCall { framed: true, .. },
+                ..
+            }
+        )
+    }
+
     /// An assembler for the hello exchange: it refuses any first frame that
     /// is not a hello, and stops after the hello so the bytes behind it are
     /// left for the session (see [`feed_hello`](Self::feed_hello)).
