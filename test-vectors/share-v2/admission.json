@@ -100,6 +100,6 @@
     }
   ],
   "framed_body_hex": "000000267b226d6574686f64223a226d657373616765732e73656e64222c22706172616d73223a7b7d7d00ff70686f746f",
-  "release": "share-v2-vectors-v1.0",
-  "request_digest_hex": "b13e28089e478667fab328fbae7d5e038dff14aa6c01d19827b21b1d20e0f4f3"
+  "release": "share-v2-vectors-v1.1",
+  "request_digest_hex": "429befaa658d97a5c4828f4f4e4cda6b8cb0b90ca8c1b25a93cf05ffa61eec00"
 }

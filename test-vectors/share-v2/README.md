@@ -1,8 +1,11 @@
-# share-v2-vectors-v1.0
+# share-v2-vectors-v1.1
 
-First share-v2 release corpus for `docs/fed-wire.md` §3.7, §5, §8.10 and
-§10. The first tag will be `share-v2-vectors-v1.0`. All files in
-`../share-v1/` remain byte-for-byte unchanged.
+Share-v2 release corpus for `docs/fed-wire.md` §3.7, §5, §8.10 and §10.
+Release `share-v2-vectors-v1.1` differs from `share-v2-vectors-v1.0` only in
+using invented names, so the vectors can be used in public repositories.
+All cases and outcomes are unchanged. The v1.0 bytes remain available at the
+`share-v2-vectors-v1.0` tag; all files in `../share-v1/` remain byte-for-byte
+unchanged.
 
 | file | coverage |
 |---|---|

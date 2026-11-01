@@ -24,14 +24,30 @@ fn context(
     mpsc::Receiver<SessionEvent>,
     Arc<ConsumerDispatchShared>,
 ) {
+    context_for_module(harness, "messages")
+}
+
+fn context_for_module(
+    harness: &mut Harness,
+    module: &str,
+) -> (
+    SessionPreparation,
+    PeerSession,
+    mpsc::Receiver<SessionEvent>,
+    Arc<ConsumerDispatchShared>,
+) {
+    let operation = ExposeEntry::Operation {
+        module: module.into(),
+        operation: "messages.send".into(),
+    };
     let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
     let (session, events, dispatch, link) = harness.peer_session_with_catalog_and_exposure(
         None,
         None,
-        &[operation("messages.send")],
+        std::slice::from_ref(&operation),
         catalog,
     );
-    harness.admission.lock_state().share_operations = vec![operation("messages.send")].into();
+    harness.admission.lock_state().share_operations = vec![operation].into();
     dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: b"answer".to_vec(), binary: false });
     let context = SessionPreparation {
         shared: Arc::clone(&session.shared),
@@ -1628,10 +1644,14 @@ async fn share_static_peer_snapshot_loss_is_not_peer_removal() {
 // Framed shares use the same canonicalizer and dispatch entry point as ordinary
 // framed calls, but durable lookup must precede all payload admission checks.
 fn share_v2_catalog(context: &SessionPreparation, limit: Option<u64>) {
+    share_v2_catalog_for_module(context, "messages", limit);
+}
+
+fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit: Option<u64>) {
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
         sharing: Default::default(), generation: 2,
         modules: vec![fed_core::catalog::LocalModule {
-            module_id: "messages".into(), module_version: "1.0.0".into(),
+            module_id: module.into(), module_version: "1.0.0".into(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: limit.map(|n| [("messages.send".into(), n)].into()).unwrap_or_default(),
             confirm_operations: Default::default(), operation_delivery: Default::default(),
@@ -1649,7 +1669,11 @@ fn share_v2_body(payload: &[u8]) -> Vec<u8> {
 }
 
 async fn share_v2_send(phone: &mut Phone, id: &str, body: &[u8]) -> FedFrame {
-    phone.send(&share_framed_call_header(id, "messages").unwrap(), body).await;
+    share_v2_send_to_module(phone, id, "messages", body).await
+}
+
+async fn share_v2_send_to_module(phone: &mut Phone, id: &str, module: &str, body: &[u8]) -> FedFrame {
+    phone.send(&share_framed_call_header(id, module).unwrap(), body).await;
     let reply = phone.next().await;
     assert!(matches!(&reply.header, FedHeader::ShareResult { share_id, .. } if share_id == id));
     reply
@@ -1666,15 +1690,15 @@ async fn share_v2_admission_cases() -> serde_json::Value {
     let mut h = Harness::new_with_phone_hello(&app_features, false,
         PhoneHello::Params(params("peer", INC_B, &app_features, 60_000))).await;
     assert!(h.negotiated.peer_supports_framed_calls(), "the app negotiated ordinary framed calls");
-    let (context, session, _events, dispatch) = context(&mut h);
-    share_v2_catalog(&context, Some(8));
+    let (context, session, _events, dispatch) = context_for_module(&mut h, "example-module");
+    share_v2_catalog_for_module(&context, "example-module", Some(8));
     let mut phone = Phone::open_v2(&context, &h.phone_keypair).await;
     phone.ready().await;
     let mut cases = Vec::new();
     let id = share_id(9001);
     let body = share_v2_body(b"\x00\xffphoto");
     dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: br#"{"upload_id":"u-41"}"#.to_vec(), binary: false });
-    let first = share_v2_send(&mut phone, &id, &body).await;
+    let first = share_v2_send_to_module(&mut phone, &id, "example-module", &body).await;
     assert!(matches!(first.header, FedHeader::ShareResult { kind: ShareResultKind::Response, .. }));
     cases.push(share_v2_observation("framed_without_framed_calls_on_share_session", &first));
     assert_eq!(dispatch.dispatched_bodies(), vec![(body.clone(), true)]);
@@ -1682,51 +1706,53 @@ async fn share_v2_admission_cases() -> serde_json::Value {
     let digest: Vec<u8> = conn.query_row("SELECT digest FROM share_calls WHERE share_id=?1", [&id], |r| r.get(0)).unwrap();
     use sha2::{Digest, Sha256};
     let mut expected = Sha256::new();
-    expected.update(8u64.to_be_bytes());
-    expected.update(b"messages");
+    expected.update(14u64.to_be_bytes());
+    expected.update(b"example-module");
     expected.update((body.len() as u64).to_be_bytes());
     expected.update(&body);
     assert_eq!(digest, expected.finalize().to_vec());
     let mut second = Phone::open_v2(&context, &h.phone_keypair).await;
     second.ready().await;
-    share_v2_catalog(&context, None);
-    let replay = share_v2_send(&mut second, &id, &body).await;
+    share_v2_catalog_for_module(&context, "example-module", None);
+    let replay = share_v2_send_to_module(&mut second, &id, "example-module", &body).await;
     assert_eq!(first, replay, "recorded replay ignores a later catalog withdrawal");
     cases.push(share_v2_observation("recorded_replay_second_session_after_catalog_change", &replay));
     let head = br#"{ "params": {}, "method": "messages.send" }"#;
     let mut equal = (head.len() as u32).to_be_bytes().to_vec();
     equal.extend_from_slice(head);
     equal.extend_from_slice(b"\x00\xffphoto");
-    let replay = share_v2_send(&mut second, &id, &equal).await;
+    let replay = share_v2_send_to_module(&mut second, &id, "example-module", &equal).await;
     assert_eq!(first, replay);
     cases.push(share_v2_observation("canonically_equal_head_replays", &replay));
-    let conflict = share_v2_send(&mut second, &id, &share_v2_body(b"changed")).await;
+    let conflict = share_v2_send_to_module(&mut second, &id, "example-module", &share_v2_body(b"changed")).await;
     error(&conflict, ERR_SHARE_ID_CONFLICT, false);
     cases.push(share_v2_observation("different_payload_conflicts", &conflict));
-    let no_decl = share_v2_send(&mut second, &share_id(9002), &body).await;
+    let no_decl = share_v2_send_to_module(&mut second, &share_id(9002), "example-module", &body).await;
     error(&no_decl, "fed_payload_not_accepted", true);
     cases.push(share_v2_observation("payload_declaration_missing", &no_decl));
-    share_v2_catalog(&context, Some(1));
-    let large = share_v2_send(&mut second, &share_id(9003), &body).await;
+    share_v2_catalog_for_module(&context, "example-module", Some(1));
+    let large = share_v2_send_to_module(&mut second, &share_id(9003), "example-module", &body).await;
     error(&large, "fed_payload_too_large", true);
     cases.push(share_v2_observation("payload_over_operation_limit", &large));
     context.admission.lock_state().share_operations = Vec::new().into();
-    let hidden = share_v2_send(&mut second, &share_id(9004), &body).await;
+    let hidden = share_v2_send_to_module(&mut second, &share_id(9004), "example-module", &body).await;
     error(&hidden, "fed_not_exposed", true);
     cases.push(share_v2_observation("exposure_precedes_payload", &hidden));
     second.send(&share_framed_call_header(&share_id(9005), "absent").unwrap(), &body).await;
     let unknown = second.next().await;
     error(&unknown, "fed_unknown_module", true);
     cases.push(share_v2_observation("unknown_module_precedes_payload", &unknown));
-    context.admission.lock_state().share_operations = vec![operation("messages.send")].into();
-    share_v2_catalog(&context, Some(8));
+    context.admission.lock_state().share_operations = vec![ExposeEntry::Operation {
+        module: "example-module".into(), operation: "messages.send".into(),
+    }].into();
+    share_v2_catalog_for_module(&context, "example-module", Some(8));
     let retry_id = share_id(9006);
     dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::NotDispatched("whole-call proof".into(), None));
-    let retry = share_v2_send(&mut second, &retry_id, &body).await;
+    let retry = share_v2_send_to_module(&mut second, &retry_id, "example-module", &body).await;
     error(&retry, "fed_target_unavailable", true);
     cases.push(share_v2_observation("whole_call_proof_records_not_run", &retry));
-    share_v2_catalog(&context, None);
-    let retry = share_v2_send(&mut second, &retry_id, &body).await;
+    share_v2_catalog_for_module(&context, "example-module", None);
+    let retry = share_v2_send_to_module(&mut second, &retry_id, "example-module", &body).await;
     error(&retry, "fed_payload_not_accepted", true);
     cases.push(share_v2_observation("not_run_rechecks_current_catalog", &retry));
     assert_eq!(dispatch.dispatched_calls(), 2);
@@ -1741,7 +1767,7 @@ async fn share_v2_admission_cases() -> serde_json::Value {
         ("duplicate_head_key", { let head = br#"{"method":"a","method":"b","params":{}}"#; [(head.len() as u32).to_be_bytes().as_slice(), head].concat() }),
     ];
     for (name, raw) in malformed {
-        let bad = share_v2_send(&mut second, &id, &raw).await;
+        let bad = share_v2_send_to_module(&mut second, &id, "example-module", &raw).await;
         error(&bad, ERR_BAD_CALL, false);
         let mut case = share_v2_observation(name, &bad);
         case["request_body_hex"] = serde_json::json!(hex::encode(raw));
@@ -1749,7 +1775,7 @@ async fn share_v2_admission_cases() -> serde_json::Value {
     }
     assert_eq!(dispatch.dispatched_calls(), 2);
     drop(session); h.cleanup();
-    serde_json::json!({"release":"share-v2-vectors-v1.0","framed_body_hex":hex::encode(body),"request_digest_hex":hex::encode(digest),"cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","framed_body_hex":hex::encode(body),"request_digest_hex":hex::encode(digest),"cases":cases})
 }
 
 #[tokio::test]
@@ -1768,8 +1794,8 @@ async fn share_v2_budget_cases() -> serde_json::Value {
     let mut cases = Vec::new();
     for byte_budget in [false, true] {
         let mut h = Harness::new(&[]).await;
-        let (context, session, _events, dispatch) = context(&mut h);
-        share_v2_catalog(&context, Some(8_388_608));
+        let (context, session, _events, dispatch) = context_for_module(&mut h, "example-module");
+        share_v2_catalog_for_module(&context, "example-module", Some(8_388_608));
         let mut phone = Phone::open_v2(&context, &h.phone_keypair).await;
         phone.ready().await;
         let id = share_id(9100);
@@ -1784,7 +1810,7 @@ async fn share_v2_budget_cases() -> serde_json::Value {
             while charged < SHARE_V2_BYTES_MAX {
                 let len = SHARE_FRAMED_BODY_MAX.min(SHARE_V2_BYTES_MAX - charged);
                 let body = if len == SHARE_FRAMED_BODY_MAX { replay_body.clone() } else { vec![0; len] };
-                let reply = share_v2_send(&mut phone, &id, &body).await;
+                let reply = share_v2_send_to_module(&mut phone, &id, "example-module", &body).await;
                 if len == SHARE_FRAMED_BODY_MAX { assert!(matches!(reply.header, FedHeader::ShareResult {kind:ShareResultKind::Response,..})); }
                 else { error(&reply, ERR_BAD_CALL, false); }
                 charged += len; calls += 1;
@@ -1795,9 +1821,9 @@ async fn share_v2_budget_cases() -> serde_json::Value {
         } else {
             for i in 0..64 {
                 let reply = if i % 2 == 0 {
-                    share_v2_send(&mut phone, &id, &share_v2_body(b"photo")).await
+                    share_v2_send_to_module(&mut phone, &id, "example-module", &share_v2_body(b"photo")).await
                 } else {
-                    share_v2_send(&mut phone, &share_id(9200 + i), &[0,0,0,0]).await
+                    share_v2_send_to_module(&mut phone, &share_id(9200 + i), "example-module", &[0,0,0,0]).await
                 };
                 if i % 2 == 0 { assert!(matches!(reply.header, FedHeader::ShareResult { kind: ShareResultKind::Response, .. })); }
                 else { error(&reply, ERR_BAD_CALL, false); }
@@ -1805,7 +1831,7 @@ async fn share_v2_budget_cases() -> serde_json::Value {
             }
             assert_eq!(dispatch.dispatched_calls(), 1, "replays count but do not dispatch");
         }
-        let header = share_framed_call_header(&id, "messages").unwrap();
+        let header = share_framed_call_header(&id, "example-module").unwrap();
         phone.noise.send_chunk(&mut phone.stream, &share_v2_declaration(&header, 1)).await.unwrap();
         let bye = phone.next().await;
         assert!(matches!(&bye.header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation"), "{bye:?}");
@@ -1813,7 +1839,7 @@ async fn share_v2_budget_cases() -> serde_json::Value {
             "accepted_calls": calls, "declared_bytes":if byte_budget {serde_json::json!(charged)} else {serde_json::Value::Null}, "next_declaration_bytes":1,"answer":"fed_protocol_violation"}));
         drop(session); h.cleanup();
     }
-    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
 }
 
 #[tokio::test]
@@ -1837,9 +1863,9 @@ async fn share_v2_negotiation_cases() -> serde_json::Value {
         (true, true, true, true, true, "v2", "response"),
     ] {
         let mut h = Harness::new(&[]).await;
-        let (context, session, _events, _) = context(&mut h);
+        let (context, session, _events, _) = context_for_module(&mut h, "example-module");
         h.store.set_share_ready_for_test(sweep);
-        if catalog { share_v2_catalog(&context, Some(8)); }
+        if catalog { share_v2_catalog_for_module(&context, "example-module", Some(8)); }
         else { context.shared.catalog_tx.send_replace(None); }
         let mut phone = if v2 { Phone::open_v2(&context, &h.phone_keypair).await }
             else { Phone::open(&context, &h.phone_keypair, false, Some("share")).await };
@@ -1852,7 +1878,7 @@ async fn share_v2_negotiation_cases() -> serde_json::Value {
             assert!(matches!(&ready.header, FedHeader::Bye {code,..} if code == BYE_SHARE_UNAVAILABLE));
         } else {
             assert_eq!(ready.header, FedHeader::ShareReady);
-            phone.send(&share_framed_call_header(&share_id(9250), "messages").unwrap(), &share_v2_body(b"photo")).await;
+            phone.send(&share_framed_call_header(&share_id(9250), "example-module").unwrap(), &share_v2_body(b"photo")).await;
             let result = phone.next().await;
             answer = match &result.header {
                 FedHeader::ShareResult {kind: ShareResultKind::Response, ..} => "response",
@@ -1866,7 +1892,7 @@ async fn share_v2_negotiation_cases() -> serde_json::Value {
             "mode":mode,"framed_call_answer":answer}));
         drop(session); h.cleanup();
     }
-    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
 }
 
 #[tokio::test]
@@ -1879,19 +1905,19 @@ async fn share_v2_negotiation_vectors_match_production() {
 
 async fn share_v2_lifecycle_cases() -> serde_json::Value {
     let mut h = Harness::new(&[]).await;
-    let (context, session, _events, dispatch) = context(&mut h);
-    share_v2_catalog(&context, Some(8_388_608));
+    let (context, session, _events, dispatch) = context_for_module(&mut h, "example-module");
+    share_v2_catalog_for_module(&context, "example-module", Some(8_388_608));
     let gate = dispatch.gate_dispatches();
     dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: br#"{"ok":true}"#.to_vec(), binary: false });
     let body = share_v2_body(&vec![0; 8_388_608]);
     let mut first = Phone::open_v2(&context, &h.phone_keypair).await;
     first.ready().await;
-    first.send(&share_framed_call_header(&share_id(9301), "messages").unwrap(), &body).await;
+    first.send(&share_framed_call_header(&share_id(9301), "example-module").unwrap(), &body).await;
     dispatched(&dispatch, 1).await;
     let mut second = Phone::open_v2(&context, &h.phone_keypair).await;
     second.ready().await;
     assert!(matches!(&first.next().await.header, FedHeader::Bye {code,..} if code == BYE_SHARE_REPLACED));
-    second.send(&share_framed_call_header(&share_id(9302), "messages").unwrap(), &body).await;
+    second.send(&share_framed_call_header(&share_id(9302), "example-module").unwrap(), &body).await;
     dispatched(&dispatch, 2).await;
     let pool = context.share_slot.credit_pool();
     let charged_per_body = 2 * body.len();
@@ -1903,7 +1929,7 @@ async fn share_v2_lifecycle_cases() -> serde_json::Value {
     let mut third = Phone::open_v2(&context, &h.phone_keypair).await;
     third.ready().await;
     let sending = tokio::spawn(async move {
-        third.send(&share_framed_call_header(&share_id(9303), "messages").unwrap(), &body).await;
+        third.send(&share_framed_call_header(&share_id(9303), "example-module").unwrap(), &body).await;
         third
     });
     gate.add_permits(1);
@@ -1919,26 +1945,26 @@ async fn share_v2_lifecycle_cases() -> serde_json::Value {
     drop(session); h.cleanup();
 
     let mut h = Harness::new(&[]).await;
-    let (context, session, _events, dispatch) = self::context(&mut h);
-    share_v2_catalog(&context, Some(8));
+    let (context, session, _events, dispatch) = context_for_module(&mut h, "example-module");
+    share_v2_catalog_for_module(&context, "example-module", Some(8));
     let gate = dispatch.gate_dispatches();
     let id = share_id(9350);
     let body = share_v2_body(b"photo");
     let mut first = Phone::open_v2(&context, &h.phone_keypair).await;
     first.ready().await;
-    first.send(&share_framed_call_header(&id, "messages").unwrap(), &body).await;
+    first.send(&share_framed_call_header(&id, "example-module").unwrap(), &body).await;
     dispatched(&dispatch, 1).await;
     h.store.set_share_ready_for_test(false);
     h.store.share_boot_sweep().unwrap();
     let mut replay = Phone::open_v2(&context, &h.phone_keypair).await;
     replay.ready().await;
-    let answer = share_v2_send(&mut replay, &id, &body).await;
+    let answer = share_v2_send_to_module(&mut replay, &id, "example-module", &body).await;
     error(&answer, ERR_DISPATCH_AMBIGUOUS, false);
     cases.push(share_v2_observation("boot_sweep_of_framed_running_row", &answer));
     assert_eq!(dispatch.dispatched_calls(), 1);
     gate.add_permits(1);
     drop(session); h.cleanup();
-    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
 }
 
 #[tokio::test]
