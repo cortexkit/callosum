@@ -738,7 +738,10 @@ def main() -> int:
                 continue
             path = os.path.join(root, name)
             try:
-                raw = open(path, errors="ignore").read()
+                # Vector files are UTF-8. Without an explicit encoding Python
+                # uses the locale's (cp1252 on Windows), which turns "café"
+                # into "cafÃ©" and misses its exemption.
+                raw = open(path, encoding="utf-8", errors="ignore").read()
             except OSError as error:
                 failures.append(f"{path}: unreadable ({error})")
                 continue
