@@ -324,9 +324,14 @@ async fn garbage_handshake_failure_is_debug_only() {
     // The DEBUG line is the positive control: it shows the capture works.
     wait_for_record(Level::DEBUG, "inbound handshake failed").await;
     running.stop().await;
+    let captured = records();
+    let warnings: Vec<_> = captured
+        .iter()
+        .filter(|(level, _)| *level == Level::WARN)
+        .collect();
     assert!(
-        !records().iter().any(|(level, _)| *level == Level::WARN),
-        "garbage handshake must not emit a warning"
+        warnings.is_empty(),
+        "garbage handshake must not emit a warning; got {warnings:?}"
     );
 }
 
@@ -412,6 +417,7 @@ async fn probe_magic_without_armed_watch_falls_through_to_noise() {
 #[tokio::test]
 async fn pinned_noise_handshake_succeeds_through_prefixed_stream() {
     let _guard = TEST_LOCK.lock().await;
+    install_logger();
     let local_key = Arc::new(DeviceKeypair::generate().unwrap());
     let local_public = local_key.public();
     let peer_key = DeviceKeypair::generate().unwrap();
@@ -431,6 +437,11 @@ async fn pinned_noise_handshake_succeeds_through_prefixed_stream() {
         .expect("pinned Noise msg1 must survive preface inspection byte-for-byte");
     assert_eq!(session.peer_static(), local_public);
 
+    // The pinned key passes the handshake but has no roster row, so the accept
+    // router refuses it and logs a WARN from a task of its own. Wait for that
+    // line before releasing the test lock: otherwise it can land after the next
+    // test has cleared the capture, and fail that test's no-warning check.
+    wait_for_record(Level::WARN, &peer_key.public().fingerprint()).await;
     running.stop().await;
 }
 
