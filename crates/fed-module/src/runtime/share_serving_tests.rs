@@ -1749,13 +1749,13 @@ async fn share_v2_admission_cases() -> serde_json::Value {
     }
     assert_eq!(dispatch.dispatched_calls(), 2);
     drop(session); h.cleanup();
-    serde_json::json!({"release":"share-v2-vectors-v1.1","framed_body_hex":hex::encode(body),"request_digest_hex":hex::encode(digest),"cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.0","framed_body_hex":hex::encode(body),"request_digest_hex":hex::encode(digest),"cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_admission_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_admission_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/admission.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/admission.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes, "regenerate share-v2 vectors from production"); }
 }
@@ -1813,13 +1813,13 @@ async fn share_v2_budget_cases() -> serde_json::Value {
             "accepted_calls": calls, "declared_bytes":if byte_budget {serde_json::json!(charged)} else {serde_json::Value::Null}, "next_declaration_bytes":1,"answer":"fed_protocol_violation"}));
         drop(session); h.cleanup();
     }
-    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_budget_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_budget_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/budgets.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/budgets.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes); }
 }
@@ -1866,13 +1866,13 @@ async fn share_v2_negotiation_cases() -> serde_json::Value {
             "mode":mode,"framed_call_answer":answer}));
         drop(session); h.cleanup();
     }
-    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_negotiation_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_negotiation_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/negotiation.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/negotiation.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes); }
 }
@@ -1938,13 +1938,13 @@ async fn share_v2_lifecycle_cases() -> serde_json::Value {
     assert_eq!(dispatch.dispatched_calls(), 1);
     gate.add_permits(1);
     drop(session); h.cleanup();
-    serde_json::json!({"release":"share-v2-vectors-v1.1","cases":cases})
+    serde_json::json!({"release":"share-v2-vectors-v1.0","cases":cases})
 }
 
 #[tokio::test]
 async fn share_v2_lifecycle_vectors_match_production() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&share_v2_lifecycle_cases().await).unwrap());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1/lifecycle.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2/lifecycle.json");
     if std::env::var_os("SHARE_V2_GENERATE").is_some() { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); }
     else { assert_eq!(std::fs::read_to_string(path).unwrap(), bytes); }
 }

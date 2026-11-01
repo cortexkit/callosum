@@ -142,53 +142,18 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
-    "test-vectors/share-v2-v1.1/README.md": {
-        "sha256": "0a361ef7752a50cd3c0bb6782bbad6182dbc6e428fcfa19e994e855658cb7d85",
-        "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "test-vectors/share-v2-v1.1/README.md",
-    },
-    "test-vectors/share-v2-v1.1/SHA256SUMS": {
-        "sha256": "a30e4c3a4b5b656ac524f810331050ba209572e37e01713f63bb40f7f33929df",
-        "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "test-vectors/share-v2-v1.1/SHA256SUMS",
-    },
-    "test-vectors/share-v2-v1.1/wire.json": {
-        "sha256": "4d974ffab4f8357ca923eaa6daf6c1daacb0f2d0a1b2dae381c06ca69020f944",
-        "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-core/src/session_share_tests.rs",
-    },
-    "test-vectors/share-v2-v1.1/admission.json": {
-        "sha256": "94388c1fea8f14cdf7ba225cd48138780b5d7a597578fd0deea315d11a4e56ac",
-        "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
-    },
-    "test-vectors/share-v2-v1.1/budgets.json": {
-        "sha256": "b07c091042cdbc131fa4ae44673078fb1a7a7f8c847ad87df99601301af37a43",
-        "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
-    },
-    "test-vectors/share-v2-v1.1/negotiation.json": {
-        "sha256": "a8e7cc820ecd664be63f718e4071b33ded1facdae707bb4afff40158efac00a0",
-        "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
-    },
-    "test-vectors/share-v2-v1.1/lifecycle.json": {
-        "sha256": "1190b4965a5ed23ee04f9348bba04a9679aed6605122d5cd79a36a3d273eb086",
-        "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
-    },
     "test-vectors/share-v2/README.md": {
-        "sha256": "2a204ef5a941ed17f127205830aaa9659fc96b0b060a42e347cf31266fbc3eed",
+        "sha256": "d635f7c814145cf571ea4595e2f9e9181232b0086da89c625a205fbbb4482853",
         "source_repo": "callosum (share-v2-vectors-v1.0)",
         "source_path": "test-vectors/share-v2/README.md",
     },
     "test-vectors/share-v2/SHA256SUMS": {
-        "sha256": "889b9ce70aa08d28a360d0dd86aa054562d6b8c0b32cf7752da4b49fc232b6d2",
+        "sha256": "339a060c4da0ed4730e20b0c5165120ff9c9cf63549ef966e7939ddbf8815e6a",
         "source_repo": "callosum (share-v2-vectors-v1.0)",
         "source_path": "test-vectors/share-v2/SHA256SUMS",
     },
     "test-vectors/share-v2/wire.json": {
-        "sha256": "95472c4bf4faed0be7af975cf83aded6b3199c3912726cd640484cecafcab574",
+        "sha256": "b24387018dce75b304b0c795ddb6c784d207c6a86be64940c6c4b30cbd623851",
         "source_repo": "callosum (share-v2-vectors-v1.0)",
         "source_path": "crates/fed-core/src/session_share_tests.rs",
     },
@@ -203,12 +168,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/negotiation.json": {
-        "sha256": "4b5520b05c3072dafe6cbef3d362dce056f88f4e0ff777e07fce82f64882edbf",
+        "sha256": "656acbacf132400a2b15951678a9d0d0d9041744f5797be0500d10ac73efa9f9",
         "source_repo": "callosum (share-v2-vectors-v1.0)",
         "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/lifecycle.json": {
-        "sha256": "10f2d07f29be5dda9a71bb2f5a299603343842c9e61c32cf6103c39b684af150",
+        "sha256": "7339b8fe4ae7ca3aa26e7c6c002da468d41d8c999601efdd90855862ed9e5c4c",
         "source_repo": "callosum (share-v2-vectors-v1.0)",
         "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
     },

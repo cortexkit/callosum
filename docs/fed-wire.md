@@ -130,7 +130,7 @@ On an ordinary session with a computer that recorded an attested key at pairing,
 
 A share session is a short-lived second session from a phone to a paired computer, opened by a process that is not the phone's app (on iOS, the share extension) while the app may hold its own ordinary session to the same computer. It exists to run a few management calls, each at most once, without disturbing the app's session. It carries no catalog, no `call` and no subscription. The serving side is the computer; the phone only dials.
 
-Its limits are named in §10 and their values appear only there. The share-v1 vectors (`test-vectors/share-v1/`) remain normative for v1. The `share-v2-vectors-v1.1` vectors (`test-vectors/share-v2-v1.1/`) add v2 framing, negotiation, budgets and record cases.
+Its limits are named in §10 and their values appear only there. The share-v1 vectors (`test-vectors/share-v1/`) remain normative for v1. The `share-v2-vectors-v1.0` vectors (`test-vectors/share-v2/`) add v2 framing, negotiation, budgets and record cases.
 
 **Discovery.**
 - A computer lists `share-v1` in **every** hello it sends (§6) once the boot sweep succeeds (§8.10 Restart), even before its local catalog loads. A computer implementing share-v2 also lists `share-v2` once that catalog has loaded. Before the sweep succeeds it omits both.
@@ -1474,7 +1474,7 @@ The `fed-pairing-v1` vectors drive these, through each implementation's real res
 - Recorded replay on a second v2 session survives catalog changes. A `not_run` row rechecks current exposure and payload limits, in step-4 order. Payload refusals always carry `never_ran`.
 - Framed dispatch reaches the ordinary framed path with `FLAG_BINARY`. Only whole-call non-dispatch proof permits a dispatch failure to record `not_run`. A boot sweep makes a framed running row ambiguous before advertising.
 - The phone pins rule-T framing and payload references, per-upload ordered slots and visible-call gates, atomic claim/abandon fences, outbox exclusion, and version-1 ledger decoding (§3.7).
-- The committed `share-v2-vectors-v1.1` files equal the production builders and observed serving outcomes, and their SHA-256 checksums match. The published share-v1 set remains byte-identical.
+- The committed `share-v2-vectors-v1.0` files equal the production builders and observed serving outcomes, and their SHA-256 checksums match. The published share-v1 set remains byte-identical.
 
 ## 15. Wire examples (non-normative)
 

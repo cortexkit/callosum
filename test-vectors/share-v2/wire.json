@@ -113,7 +113,7 @@
     "calls": 64,
     "framed_body": 8454148,
     "lifetime_seconds": 300,
-    "peer_bytes": 16908296
+    "peer_bytes": 33816592
   },
   "release": "share-v2-vectors-v1.0"
 }

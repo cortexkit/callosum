@@ -1404,14 +1404,14 @@ mod share_v2 {
         let hello = encode_share_hello(&hello, &HelloAnnouncement::default());
         let FedHeader::Hello(parsed) = parse_header(&hello).unwrap() else { unreachable!() };
         assert_eq!(parsed.session_kind().unwrap(), SessionKind::Share);
-        json!({"release":"share-v2-vectors-v1.1","hello_hex":hex::encode(hello),"framed_share_call_header_hex":hex::encode(header),
+        json!({"release":"share-v2-vectors-v1.0","hello_hex":hex::encode(hello),"framed_share_call_header_hex":hex::encode(header),
             "limits":{"framed_body":SHARE_FRAMED_BODY_MAX,"calls":SHARE_V2_CALLS_MAX,"bytes":SHARE_V2_BYTES_MAX,"lifetime_seconds":SHARE_V2_LIFETIME.as_secs(),"peer_bytes":SHARE_PEER_BYTES_MAX},"cases":cases})
     }
 
     #[test]
     fn share_v2_wire_vectors_match_production() {
         let bytes = format!("{}\n", serde_json::to_string_pretty(&wire_cases()).unwrap());
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2-v1.1");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/share-v2");
         if std::env::var_os("SHARE_V2_GENERATE").is_some() {
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(root.join("wire.json"), bytes).unwrap();
