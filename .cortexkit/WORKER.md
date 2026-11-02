@@ -14,6 +14,9 @@ needs no question. Everything under "Ask first" does.
 - **If the build server refuses a job before it starts, retry it.** A refusal
   means the job never ran.
 - Don't set your own `CARGO_TARGET_DIR`; a fresh target forces a cold build.
+- **Linux jobs can't change tracked files** ("Operation not permitted"). Run
+  cargo with `--locked` and `cargo fmt --check`, and name regenerated vector
+  files in `return_paths` instead of writing them in the job.
 - **The daemon end-to-end suites need the subconscious sibling,** and the head runs
   them. Don't run them yourself unless the brief asks you to.
 
@@ -29,6 +32,9 @@ needs no question. Everything under "Ask first" does.
 3. **A failure that looks unrelated:** rerun that one test by name, and on the base
    commit if you need to show it predates you. Never rerun a suite to check.
 4. **For a bug fix, show the new test failing once without the fix.** Say how.
+   Make that edit in your checkout before you submit the job, never inside the
+   remote command: Linux jobs can't write tracked files, so an edit there fails
+   and the test runs against the fix, which looks like a pass.
 5. **Commit, and deliver with an item → test list.** Name anything you didn't run.
 
 ## Pre-approved, don't ask
