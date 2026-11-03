@@ -1787,6 +1787,13 @@
             vec![FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, subscribe]
         );
         assert_eq!(with(&[subscribe]), Vec::<&str>::new());
+        // So is a negotiated framed-calls-v1, which also needs mgmt-v1.
+        let framed = fed_core::session::FEATURE_FRAMED_CALLS_V1;
+        assert_eq!(
+            with(&[FEATURE_MGMT_V1, subscribe, framed]),
+            vec![FEATURE_MGMT_V1, subscribe, framed]
+        );
+        assert_eq!(with(&[framed]), Vec::<&str>::new());
     }
     #[cfg(test)]
     fn outbound_catalog(generation: u64) -> OutboundFrame {
