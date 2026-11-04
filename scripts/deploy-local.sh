@@ -33,6 +33,10 @@ candidate=""
 staged=""
 debug_output=""
 changed=false
+# Set only on the last line. macOS's /bin/bash 3.2 exits with status 0, even
+# inside the EXIT trap, when `set -u` trips on an unbound name, so cleanup
+# treats a 0 without this flag as a failure and rolls back.
+finished=false
 
 verified_binary() {
   codesign --verify --strict "$1" >/dev/null 2>&1 || return 1
@@ -89,6 +93,10 @@ PY
 cleanup() {
   local status=$?
   trap - EXIT
+  if [ "$status" = 0 ] && ! "$finished"; then
+    echo 'deploy-local: stopped before finishing; treating it as a failure' >&2
+    status=1
+  fi
   if [ "$status" != 0 ] && "$changed"; then
     rollback || echo 'deploy-local: rollback could not complete; store untouched' >&2
   elif [ "$status" != 0 ] && [ -n "$candidate" ]; then
@@ -259,3 +267,4 @@ if [ -n "$candidate" ]; then
   candidate=""
 fi
 echo "deploy-local: done"
+finished=true

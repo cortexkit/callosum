@@ -42,7 +42,20 @@ fi
 
 tmp=$(mktemp -d)
 chmod 700 "$tmp"
-trap 'rm -rf "$tmp"' EXIT
+# Set only after the final check passes. macOS's /bin/bash 3.2 exits with status
+# 0, even inside the EXIT trap, when `set -u` trips on an unbound name, so a 0
+# without this flag is turned into a failure instead of a silent pass.
+finished=0
+on_exit() {
+    local status=$?
+    rm -rf "$tmp"
+    if [[ $status -eq 0 && $finished -ne 1 ]]; then
+        echo "remote-gate: stopped before reaching a verdict; treating it as a failure" >&2
+        status=1
+    fi
+    exit "$status"
+}
+trap on_exit EXIT
 
 source scripts/lib/motor_submit.sh
 
@@ -93,3 +106,4 @@ if t.get("tree_hash") != tree:
 PY
 [[ "$(git -C "$gate" rev-parse HEAD)" == "$commit" ]] || die "gate checkout moved during the run"
 echo "remote-gate: $commit passed build-server job $job_id (tree $tree)"
+finished=1
