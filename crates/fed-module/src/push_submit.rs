@@ -20,6 +20,20 @@ const SEALED_PAYLOAD_V2_KEY_ID_BYTES: usize = 8;
 /// layout and forwards the frame unchanged; it never opens it.
 const SEALED_PAYLOAD_V2_MIN_BYTES: usize = 1 + SEALED_PAYLOAD_V2_KEY_ID_BYTES + 1;
 const COLLAPSE_ID_MAX_BYTES: usize = 64;
+/// Every push kind the hosted worker builds an APNs payload for. The set is
+/// closed because the worker, not the producer, writes each kind's alert text;
+/// a new kind ships here only after the worker knows it (docs/push-wire.md
+/// §4.3a). `retraction` and `resolved` are silent; the rest alert. New kinds go
+/// at the end so the generated vectors only gain entries.
+const PUSH_KINDS: [&str; 7] = [
+    "delivery",
+    "thread_update",
+    "room_mention",
+    "retraction",
+    "resolved",
+    "notice",
+    "notice_summary",
+];
 
 fn validate_sealed_payload_len(decoded_len: usize, limit: usize) -> Result<(), String> {
     if decoded_len > limit {
@@ -107,10 +121,7 @@ fn request_value(value: &Value) -> Result<Value, String> {
         _ => return Err("params.sealed_payload_base64 has unknown version".into()),
     };
     validate_sealed_payload_len(decoded.len(), limit)?;
-    if !matches!(
-        string("kind"),
-        "delivery" | "thread_update" | "room_mention" | "retraction" | "resolved"
-    ) {
+    if !PUSH_KINDS.contains(&string("kind")) {
         return Err("params.kind is unknown".into());
     }
     let collapse = string("collapse_id");
@@ -246,12 +257,7 @@ pub(super) async fn handle_value(
     };
     let kind = value["params"]["kind"]
         .as_str()
-        .filter(|kind| {
-            matches!(
-                *kind,
-                "delivery" | "thread_update" | "room_mention" | "retraction" | "resolved"
-            )
-        })
+        .filter(|kind| PUSH_KINDS.contains(kind))
         .unwrap_or("unknown");
     tracing::info!(target: "callosum", kind, outcome = code, target_fingerprint = target_fingerprint(value), "push submit");
     result
@@ -780,13 +786,7 @@ mod tests {
         // What a producer sends to the local op, paired with the worker body
         // the op builds from it, so a producer can pin its own request bytes.
         let mut accepted = Vec::new();
-        for kind in [
-            "delivery",
-            "thread_update",
-            "room_mention",
-            "retraction",
-            "resolved",
-        ] {
+        for kind in PUSH_KINDS {
             let mut p = params();
             p["kind"] = json!(kind);
             let op_body = body(p);

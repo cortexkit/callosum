@@ -787,7 +787,7 @@ keys; unknown or missing keys are bad requests (HTTP 400). There is no legacy
 | `x25519_pubkey_hex` | Target device: 64 lowercase hex characters, in the authenticated account. |
 | `environment` | Selects the target's enrolled route, unchanged. |
 | `sealed_payload_base64` | Sealed blob, validated against its version-derived cap. |
-| `kind` | `delivery`, `thread_update`, `room_mention`, `retraction`, or `resolved`. |
+| `kind` | `delivery`, `thread_update`, `room_mention`, `notice`, `notice_summary`, `retraction`, or `resolved`. |
 | `collapse_id` | 1..64 bytes of printable ASCII (space through tilde), sent as `apns-collapse-id`; producers use the ask id allocated for this specific request for a decision. Asking the same question again allocates a new ask id, so stale retractions cannot replace the new notification (see §4.3). |
 | `interruption_level` | `active` or `time-sensitive`; required even for silent kinds, which only accept `active`. |
 
@@ -799,6 +799,13 @@ the fixed string `Alfonso`. The body is fixed:
 | `delivery` | `A decision needs you` |
 | `thread_update` | `An ask has an update` |
 | `room_mention` | `You were mentioned in a room` |
+| `notice` | Set by the hosted worker (pending CLOUD) |
+| `notice_summary` | Set by the hosted worker (pending CLOUD) |
+
+`notice` carries one user notice and `notice_summary` the hourly attention
+summary. Their real title and text travel only inside the sealed payload, for the
+phone to show after opening it; the fixed body above is what APNs displays when
+the phone cannot open the payload. Both accept either interruption level.
 
 Alert JSON is `{"aps":{"alert":{"title":"Alfonso","body":"<fixed body>"},...}}`.
 It uses `apns-push-type: alert` and priority 10. Retractions and resolutions use
@@ -1923,7 +1930,8 @@ Params are exactly `target_x25519_pubkey_hex` (64 lowercase hex), `environment`
 optional padding; decoded, version 2 only,
 at least 10 and at most 2,105 bytes — the version byte, an 8-byte sender key
 id, then the encapsulated key and ciphertext; see §4.1), `kind` (`delivery`,
-`thread_update`, `room_mention`, `retraction`, `resolved`), `collapse_id` (1–64 printable ASCII
+`thread_update`, `room_mention`, `notice`, `notice_summary`, `retraction`,
+`resolved`), `collapse_id` (1–64 printable ASCII
 bytes), and `interruption_level` (`active` or `time-sensitive`). Silent kinds
 `retraction` and `resolved` cannot use `time-sensitive`. Invalid params return
 `fed_bad_request`, naming the field, before any HTTP request. Sealed-payload

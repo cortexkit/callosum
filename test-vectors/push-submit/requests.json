@@ -38,5 +38,21 @@
     "kind": "resolved",
     "sealed_payload_base64": "AgICAgICAgICAg==",
     "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+  },
+  {
+    "collapse_id": "thread:1",
+    "environment": "sandbox",
+    "interruption_level": "active",
+    "kind": "notice",
+    "sealed_payload_base64": "AgICAgICAgICAg==",
+    "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+  },
+  {
+    "collapse_id": "thread:1",
+    "environment": "sandbox",
+    "interruption_level": "active",
+    "kind": "notice_summary",
+    "sealed_payload_base64": "AgICAgICAgICAg==",
+    "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
   }
 ]
