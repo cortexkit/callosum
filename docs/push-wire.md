@@ -799,8 +799,8 @@ the fixed string `Alfonso`. The body is fixed:
 | `delivery` | `A decision needs you` |
 | `thread_update` | `An ask has an update` |
 | `room_mention` | `You were mentioned in a room` |
-| `notice` | Set by the hosted worker (pending CLOUD) |
-| `notice_summary` | Set by the hosted worker (pending CLOUD) |
+| `notice` | `You have a new notice` |
+| `notice_summary` | `You have new notices` |
 
 `notice` carries one user notice and `notice_summary` the hourly attention
 summary. Their real title and text travel only inside the sealed payload, for the
@@ -1573,7 +1573,7 @@ Notices are current state followed by changes, not a replay log:
 ```json
 {"state":"open"}
 {"state":"foreign_attempt","source_addr":"192.168.1.9"}
-{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"a6d3b1040123456789abcdef01234567"}
+{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"474456dd0123456789abcdef01234567"}
 {"state":"granted"}
 ```
 
