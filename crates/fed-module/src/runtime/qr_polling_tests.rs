@@ -272,67 +272,106 @@ async fn deadline_answers_with_a_grant_the_store_reports_late() {
     task.await.unwrap();
 }
 
-/// One refused trial through `accept`, timed from the call (message 1 is
-/// already buffered) to the refusal.
+/// Exercise admission with a buffered message, including the refusal's code
+/// and bytes, without using executor or store latency as evidence of work.
 async fn refused_trial(
     fixture: &Fixture,
     limits: &TrialLimits,
     message: &[u8],
     source: &str,
-) -> Duration {
+) -> Vec<crate::qr_pairing::TrialWork> {
     let (mut phone, mut responder) = tokio::io::duplex(4096);
     send_record(&mut phone, message).await;
-    let started = std::time::Instant::now();
-    let outcome = crate::qr_pairing::accept(
-        &mut responder,
-        &fixture.local,
-        &[],
-        fixture.store.clone(),
-        source.parse().unwrap(),
-        limits,
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::qr_pairing::accept(
+            &mut responder,
+            &fixture.local,
+            &[],
+            fixture.store.clone(),
+            source.parse().unwrap(),
+            limits,
+        ),
     )
-    .await;
-    let elapsed = started.elapsed();
+    .await
+    .expect("QR admission must finish");
     assert!(matches!(
         outcome,
-        Err(crate::qr_pairing::AcceptError::Refused { .. })
+        Err(crate::qr_pairing::AcceptError::Refused { counter: None })
     ));
-    elapsed
-}
-
-fn median(mut samples: Vec<Duration>) -> Duration {
-    samples.sort();
-    samples[samples.len() / 2]
+    drop(responder);
+    let mut bytes = Vec::new();
+    phone.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes.is_empty(), "a refusal must send zero bytes");
+    limits.take_work_trace()
 }
 
 #[tokio::test]
-async fn first_failed_trial_from_a_64_costs_what_a_later_one_costs() {
-    // No window is open, so every trial does the same dummy-PSK work and the
-    // only difference between the two series is whether the limiter is
-    // recording a /64's first failure or a later one.
+async fn first_failed_trial_from_a_64_does_the_same_expensive_work_as_a_later_one() {
+    use crate::qr_pairing::TrialWork;
+    use rusqlite::hooks::{AuthAction, Authorization};
+
     let fixture = Fixture::new();
-    let limits = TrialLimits::default();
+    let limits = TrialLimits::with_work_trace();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (observed_reads, observed_writes) = (reads.clone(), writes.clone());
+    fixture
+        .store
+        .observe_sql_for_test(move |context| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "qr_pairing_windows",
+                    ..
+                }
+            ) {
+                observed_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if !matches!(
+                context.action,
+                AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. }
+            ) {
+                observed_writes.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        })
+        .unwrap();
+    // SQLite reports one read authorization per column, not per query. A
+    // single lookup calibrates that count independently of admission's trace.
+    assert!(fixture.store.qr_trial_window(now_ms()).unwrap().is_none());
+    let reads_per_lookup = reads.swap(0, Ordering::SeqCst);
+    assert!(reads_per_lookup > 0);
+
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../test-vectors/fed-pairing-v1/responder.json"
     ))
     .unwrap();
     let wrong = hex::decode(corpus["cases"][0]["message1"].as_str().unwrap()).unwrap();
-    let repeat = "[2001:db8:ffff::1]:3";
-    for _ in 0..5 {
-        refused_trial(&fixture, &limits, &wrong, repeat).await;
+    // No window is open: first, later, and source-limited failures must all
+    // perform one window read and both Noise trials, without any store write.
+    // Rotate hosts within each /64 to exercise the shared limiter count too.
+    for prefix in 0..3 {
+        for host in 1..=8 {
+            let source = format!("[2001:db8:{prefix:x}::{host:x}]:3");
+            let work = refused_trial(&fixture, &limits, &wrong, &source).await;
+            assert_eq!(
+                work,
+                [
+                    TrialWork::PlainIkTrial,
+                    TrialWork::WindowRead,
+                    TrialWork::PairingTrial { dummy_psk: true },
+                ],
+                "expensive work for {source}"
+            );
+            assert_eq!(
+                reads.swap(0, Ordering::SeqCst),
+                reads_per_lookup,
+                "exactly one window lookup for {source}"
+            );
+            assert_eq!(writes.load(Ordering::SeqCst), 0, "no writes for {source}");
+        }
     }
-    let (mut first_failures, mut later_failures) = (Vec::new(), Vec::new());
-    // Interleaved, so drift in machine load lands on both series alike.
-    for prefix in 0..61 {
-        let fresh = format!("[2001:db8:{prefix:x}::1]:3");
-        first_failures.push(refused_trial(&fixture, &limits, &wrong, &fresh).await);
-        later_failures.push(refused_trial(&fixture, &limits, &wrong, repeat).await);
-    }
-    let (first, later) = (median(first_failures), median(later_failures));
-    assert!(
-        first < later + later / 4,
-        "a /64's first failed trial took {first:?} against {later:?} for a later one"
-    );
 }
 
 #[test]

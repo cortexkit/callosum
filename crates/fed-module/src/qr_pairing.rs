@@ -31,6 +31,17 @@ pub(crate) struct TrialLimits {
     failures: Mutex<FailedTrials>,
     #[cfg(test)]
     pub before_claim: Option<Arc<tokio::sync::Barrier>>,
+    #[cfg(test)]
+    trial_work: Mutex<Option<Vec<TrialWork>>>,
+}
+
+/// Expensive admission work, excluding allocation-free limiter bookkeeping.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrialWork {
+    PlainIkTrial,
+    WindowRead,
+    PairingTrial { dummy_psk: bool },
 }
 
 /// How long a failed-trial count lives. A source's count starts at its first
@@ -54,9 +65,10 @@ struct FailedTrials {
 impl Default for FailedTrials {
     fn default() -> Self {
         Self {
-            // Room for every tracked source up front: recording a source's
-            // first failure is then never the insert that grows the table,
-            // so it costs what recording a later failure costs.
+            // Allocate up front so a first failure never grows the table.
+            // Inserting a bucket instead of incrementing one is intentional:
+            // that allocation-free bookkeeping is negligible beside the
+            // dummy-PSK Noise trial, not a network-observable work difference.
             sources: HashMap::with_capacity(TRACKED_TRIAL_SOURCES),
             global: None,
             window: None,
@@ -65,6 +77,26 @@ impl Default for FailedTrials {
 }
 
 impl TrialLimits {
+    #[cfg(test)]
+    pub(crate) fn with_work_trace() -> Self {
+        Self {
+            trial_work: Mutex::new(Some(Vec::new())),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn record_work(&self, work: TrialWork) {
+        if let Some(trace) = self.trial_work.lock().unwrap().as_mut() {
+            trace.push(work);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_work_trace(&self) -> Vec<TrialWork> {
+        std::mem::take(self.trial_work.lock().unwrap().as_mut().unwrap())
+    }
+
     fn reserve_window_trial(&self, row: &QrWindow) -> Option<i64> {
         let mut limits = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         if limits.window.as_ref().is_none_or(|(id, _)| *id < row.id) {
@@ -232,6 +264,8 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
     let message1 = read_handshake_record::<96>(stream)
         .await
         .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    limits.record_work(TrialWork::PlainIkTrial);
     match plain_ik_trial(&message1, local, pins).map_err(|e| e.to_string())? {
         PlainIkTrial::Pinned(handshake) => {
             let noise = handshake
@@ -250,6 +284,8 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
         PlainIkTrial::Failed => {}
     }
     let lookup = store.clone();
+    #[cfg(test)]
+    limits.record_work(TrialWork::WindowRead);
     let window = blocking(move || lookup.qr_trial_window(now_ms())).await?;
     let allowed = limits.allowed(source.ip(), false);
     let previous_trials = window
@@ -258,6 +294,10 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
         .and_then(|row| limits.reserve_window_trial(row));
     let usable = previous_trials.is_some();
     let psk = window.as_ref().filter(|_| usable).map(|row| &row.psk);
+    #[cfg(test)]
+    limits.record_work(TrialWork::PairingTrial {
+        dummy_psk: psk.is_none(),
+    });
     match pairing_trial(&message1, local, psk).map_err(|e| e.to_string())? {
         Some(handshake) => {
             #[cfg(test)]
