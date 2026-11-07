@@ -35,6 +35,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              DROP TABLE cpair_windows;
              DROP TABLE peer_sharing;
              DROP TABLE rdv_own_registry_name;
+             DROP TABLE cpair_peer_evidence;
              DELETE FROM sqlite_sequence WHERE name = 'cpair_windows';
              DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 52;"
         )?;
