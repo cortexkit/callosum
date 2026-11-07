@@ -136,6 +136,9 @@ pub(crate) const OPEN_RATE_PER_SECOND: f64 = 0.5;
 /// the number of requests in flight it accepts on one route, and every held
 /// subscription takes one credit until it ends.
 pub(crate) const WATCH_ROUTE_HEADROOM: u64 = 4;
+/// Mirrors subc-client-rs 0.34's module-managed watch lane. Admission runs
+/// before route.open, so its advertised watch window is not available here.
+pub(crate) const MODULE_MANAGED_WATCH_WINDOW: u64 = 24;
 /// Appended to the peer's configured bind-identity session to name its watch
 /// route. The SDK keys a route on its bind identity, so this keeps held
 /// subscriptions off the route the peer's forwarded calls use: held watches
@@ -163,7 +166,13 @@ pub(crate) fn route_credit_window(concurrency: WireConcurrency) -> u64 {
 
 /// Most live subscriptions one (peer, module) watch route may hold.
 pub(crate) fn watch_route_cap(max_subscriptions: u64, concurrency: WireConcurrency) -> u64 {
-    max_subscriptions.min(route_credit_window(concurrency).saturating_sub(WATCH_ROUTE_HEADROOM))
+    let cap = route_credit_window(concurrency).saturating_sub(WATCH_ROUTE_HEADROOM);
+    let cap = if concurrency == WireConcurrency::ModuleManaged {
+        cap.min(MODULE_MANAGED_WATCH_WINDOW)
+    } else {
+        cap
+    };
+    max_subscriptions.min(cap)
 }
 
 fn open_rate_burst(max_subscriptions: u64) -> u64 {
@@ -2690,17 +2699,17 @@ mod tests {
     }
 
     #[test]
-    fn route_cap_is_max_subscriptions_within_the_window_less_headroom() {
+    fn route_cap_respects_the_sdk_watch_lane_and_window_headroom() {
         assert_eq!(route_credit_window(WireConcurrency::Serial), 1);
         assert_eq!(route_credit_window(WireConcurrency::ModuleManaged), 32);
         assert_eq!(
             route_credit_window(WireConcurrency::StatelessParallel),
             1024
         );
-        for max in [1, 16, 28, 30, 64] {
+        for max in [1, 16, 24, 25, 28, 30, 64] {
             assert_eq!(
                 watch_route_cap(max, WireConcurrency::ModuleManaged),
-                max.min(28)
+                max.min(24)
             );
             assert_eq!(
                 watch_route_cap(max, WireConcurrency::StatelessParallel),
@@ -3091,11 +3100,11 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Admission check 10: the watch route cap is min(max_subscriptions, window - 4).
+    // Admission also respects the SDK's module-managed watch lane before dispatch.
     #[tokio::test]
-    async fn module_managed_route_is_capped_at_window_less_headroom() {
-        for max in [16_u64, 30, 64] {
-            let cap = max.min(28);
+    async fn module_managed_route_refuses_the_25th_watch_before_dispatch() {
+        for max in [16_u64, 25, 30, 64] {
+            let cap = max.min(24);
             let mut fixture = Fixture::new(max);
             for id in 0..cap {
                 fixture.subscribe(id).await;

@@ -1084,7 +1084,7 @@ const CONSUMER_NOT_CONNECTED: &str = "the subc consumer is not connected";
 /// Test-only controls over [`PeerDispatch::call`]: a record of each dispatch
 /// and its identity, an optional gate that holds dispatches until the test
 /// releases them, and an optional scripted outcome returned in place of a
-/// real call.
+/// real call or a shorter deadline for the SDK call.
 #[cfg(test)]
 #[derive(Default)]
 struct DispatchTestHooks {
@@ -1094,6 +1094,7 @@ struct DispatchTestHooks {
     dispatched_bodies: std::sync::Mutex<Vec<(Vec<u8>, bool)>>,
     scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
     dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    call_timeout: std::sync::Mutex<Option<Duration>>,
 }
 
 #[cfg(test)]
@@ -1190,6 +1191,12 @@ impl PeerDispatch {
     #[cfg(test)]
     pub fn new(inner: Arc<ConsumerDispatchShared>, identity: BindIdentity) -> Self {
         Self::with_identity_provider(inner, Arc::new(move || identity.clone()))
+    }
+
+    /// Exercise SDK retry exhaustion before the forwarder's dispatch time limit.
+    #[cfg(test)]
+    pub(crate) fn set_call_timeout(&self, timeout: Duration) {
+        *self.inner.test_hooks.call_timeout.lock().unwrap() = Some(timeout);
     }
 
     pub(crate) fn with_identity_provider(
@@ -1908,6 +1915,17 @@ impl LocalDispatch for PeerDispatch {
             ..CallOptions::default()
         };
         #[cfg(test)]
+        let opts = CallOptions {
+            timeout: self
+                .inner
+                .test_hooks
+                .call_timeout
+                .lock()
+                .unwrap()
+                .unwrap_or(opts.timeout),
+            ..opts
+        };
+        #[cfg(test)]
         if let Some(outcome) = self
             .inner
             .test_hooks
@@ -2326,6 +2344,8 @@ pub(crate) mod scripted_daemon {
                         let body = serde_json::to_vec(&ClientControlResponse::RouteOpen {
                             route_channel: next_channel,
                             route_epoch: ROUTE_EPOCH,
+                            request_window: None,
+                            watch_window: None,
                         })
                         .unwrap();
                         next_channel += 1;

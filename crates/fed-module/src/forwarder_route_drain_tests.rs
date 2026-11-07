@@ -22,6 +22,8 @@ fn accept_route(daemon: &ScriptedDaemon, open: &Frame, channel: u16, epoch: u32)
         serde_json::to_vec(&ClientControlResponse::RouteOpen {
             route_channel: channel,
             route_epoch: epoch,
+            request_window: None,
+            watch_window: None,
         })
         .unwrap(),
     ));
@@ -318,6 +320,75 @@ async fn route_open_refusal_extracts_the_sdk_whole_call_proof() {
         store.ledger_lookup("fp", &effect(1)).unwrap(),
         LedgerAnswer::NotDispatched
     );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn route_busy_exhaustion_records_mutation_as_not_dispatched() {
+    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.39.0").await;
+    fwd.dispatch.set_call_timeout(Duration::from_secs(5));
+    let profile = proof_profile();
+    fwd.on_call(&profile.peers[0], proof_call(1, true)).await;
+    let open = next_route_open(&mut daemon).await;
+    let control: ClientControlRequest = serde_json::from_slice(&open.body).unwrap();
+    assert!(matches!(
+        control,
+        ClientControlRequest::RouteOpen {
+            busy_refusals: Some(true),
+            ..
+        }
+    ));
+    daemon.send(reply(
+        FrameType::Response,
+        0,
+        0,
+        open.header.corr,
+        serde_json::to_vec(&ClientControlResponse::RouteOpen {
+            route_channel: FIRST_ROUTE_CHANNEL,
+            route_epoch: ROUTE_EPOCH,
+            request_window: Some(32),
+            watch_window: Some(24),
+        })
+        .unwrap(),
+    ));
+
+    let mut attempts = 0;
+    let terminal = tokio::time::timeout(TERMINAL_HANG_GUARD, async {
+        loop {
+            tokio::select! {
+                request = daemon.next_of(FrameType::Request) => {
+                    assert_eq!(request.header.channel, FIRST_ROUTE_CHANNEL);
+                    attempts += 1;
+                    let mut refusal = reply(
+                        FrameType::Error,
+                        request.header.channel,
+                        request.header.epoch,
+                        request.header.corr,
+                        serde_json::to_vec(&json!({
+                            "code": "route_busy",
+                            "message": "private route credit detail",
+                        })).unwrap(),
+                    );
+                    refusal.header.flags = refusal.header.flags.with_daemon_origin();
+                    daemon.send(refusal);
+                }
+                terminal = rx.recv() => break terminal.expect("the call produces a terminal"),
+            }
+        }
+    })
+    .await
+    .expect("route_busy retries exhaust within the hang guard");
+
+    assert!(attempts > 1, "the SDK retried the daemon's busy refusal");
+    assert_eq!(
+        store.ledger_lookup("fp", &effect(1)).unwrap(),
+        LedgerAnswer::NotDispatched,
+        "a busy route never forwarded the mutation, so its refusal is not a module answer",
+    );
+    assert_eq!(store.ledger_quota_usage("fp").unwrap(), (1, 0));
+    assert!(store.ledger_orphans("fp", INC).unwrap().is_empty());
+    assert_eq!(error_code(&terminal), "fed_target_unavailable");
+    assert!(!String::from_utf8_lossy(&terminal.body).contains("private route credit detail"));
     std::fs::remove_dir_all(dir).ok();
 }
 

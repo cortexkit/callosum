@@ -403,6 +403,8 @@ async fn verified_phone_call_rebinds_its_route_on_the_wire() {
             serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
                 route_channel: channel,
                 route_epoch: ROUTE_EPOCH,
+                request_window: None,
+                watch_window: None,
             })
             .expect("route.open acceptance serializes"),
         ));
@@ -559,6 +561,8 @@ async fn share_call_leaves_the_verified_app_route_alone() {
             serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
                 route_channel: channel,
                 route_epoch: ROUTE_EPOCH,
+                request_window: None,
+                watch_window: None,
             })
             .expect("route.open acceptance serializes"),
         ));
