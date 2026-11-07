@@ -1547,7 +1547,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         tokio::select! {
             () = shutdown.cancelled() => {}
             () = tokio::time::sleep_until(exchange.deadline) => {}
-            _ = self.frames.next(&mut self.noise, &mut self.stream) => {}
+            frame = self.frames.next(&mut self.noise, &mut self.stream) => {
+                if matches!(frame, Ok(CpairFrame::Granted)) {
+                    let (peer, id, generation, attempt) = (
+                        self.window.target, self.id, self.window.generation, self.attempt.clone(),
+                    );
+                    let _ = self.blocking(move |store| {
+                        store.cpair_record_peer_granted(peer, id, generation, &attempt)
+                    }).await;
+                }
+            }
         }
     }
 

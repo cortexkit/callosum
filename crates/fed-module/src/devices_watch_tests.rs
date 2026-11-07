@@ -222,6 +222,35 @@ impl FakeInventory {
 }
 
 #[tokio::test(start_paused = true)]
+async fn platform_and_pairing_changes_send_fresh_notices() {
+    let inventory = FakeInventory::default();
+    *inventory.current.lock().unwrap() = json!({
+        "devices": [{"fingerprint": "aa", "shares": [], "since_unix_ms": 17}],
+        "self": {},
+    });
+    let ended = CancellationToken::new();
+    let task = inventory.spawn(ended.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(inventory.sent().len(), 1);
+    for (index, field, value) in [
+        (2, "platform", "linux"),
+        (3, "pairing", "granted_here"),
+        (4, "pairing", "confirmed_both"),
+    ] {
+        inventory.set(&["devices", "0", field], json!(value));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let sent = inventory.sent();
+        assert_eq!(sent.len(), index);
+        let row = &sent.last().unwrap().1["devices"][0];
+        assert_eq!(row[field], value);
+        assert_eq!(row["shares"], json!([]));
+        assert_eq!(row["since_unix_ms"], 17);
+    }
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+#[tokio::test(start_paused = true)]
 async fn changes_inside_one_interval_send_one_coalesced_notice() {
     let inventory = FakeInventory::default();
     *inventory.current.lock().unwrap() = json!({

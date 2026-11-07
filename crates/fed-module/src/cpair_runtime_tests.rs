@@ -13,6 +13,7 @@ use crate::{reachability::ProbeWatch, runtime::AcceptRouter, store::CpairState};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::cpair::{commitment, CpairFrame, MESSAGE_2_LEN};
+use rusqlite::OptionalExtension;
 use std::{net::SocketAddr, path::Path, sync::atomic::Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1076,6 +1077,39 @@ async fn to_code(a: &Computer, b: &Computer) -> (i64, i64) {
     a.wait_status(id_a, is_code).await;
     b.wait_status(id_b, is_code).await;
     (id_a, id_b)
+}
+
+#[tokio::test]
+async fn peer_granted_receipt_is_durable_for_both_roles() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    confirm(&b, id_b, true).await;
+    confirm(&a, id_a, true).await;
+    let recorded =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let mut confirmed = true;
+                for (computer, peer) in [(&a, b.key()), (&b, a.key())] {
+                    // A separate connection observes committed disk state, not a
+                    // watch's terminal state or an in-memory session flag.
+                    let conn = rusqlite::Connection::open(&computer.store_path).unwrap();
+                    let result: Option<bool> = conn.query_row(
+                    "SELECT peer_granted FROM cpair_peer_evidence WHERE peer_pubkey_hex = ?1",
+                    [peer.to_hex()], |row| row.get(0),
+                ).optional().unwrap();
+                    confirmed &= result == Some(true);
+                }
+                if confirmed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    assert!(
+        recorded.is_ok(),
+        "both roles must durably record the peer pairing_result on receipt"
+    );
 }
 
 /// An operator who answers "They don't match" ends both sides with nothing

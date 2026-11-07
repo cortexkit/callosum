@@ -664,6 +664,15 @@ impl FedStore {
                 "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
                 [&hex],
             )?;
+            // Replacing the local grant also replaces its evidence. A result
+            // from an older session must never confirm a later pairing.
+            tx.execute(
+                "INSERT OR REPLACE INTO cpair_peer_evidence
+                    (peer_pubkey_hex, window_id, generation, attempt, roster_version, peer_granted)
+                 SELECT peer_pubkey_hex, ?2, ?3, ?4, roster_version, 0
+                 FROM roster WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![hex, id, generation, attempt],
+            )?;
             tx.execute(
                 "UPDATE cpair_windows SET state = 'granted', own_machine_id = ?2,
                      peer_machine_id = ?3, end_detail = ?4, ended_at_ms = ?5
@@ -699,5 +708,26 @@ impl FedStore {
                 }
             }
         }
+    }
+
+    /// Record an authenticated peer result only for the local grant from the
+    /// same session. A late result after retirement or a new grant does nothing.
+    pub fn cpair_record_peer_granted(
+        &self,
+        peer: PublicKey,
+        id: i64,
+        generation: i64,
+        attempt: &str,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            tx.execute(
+                "UPDATE cpair_peer_evidence SET peer_granted = 1
+                 WHERE peer_pubkey_hex = ?1 AND window_id = ?2 AND generation = ?3
+                   AND attempt = ?4 AND roster_version =
+                       (SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1)",
+                rusqlite::params![peer.to_hex(), id, generation, attempt],
+            )
+            .map(|changed| changed != 0)
+        })
     }
 }

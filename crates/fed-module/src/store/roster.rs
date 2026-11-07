@@ -1113,6 +1113,7 @@ pub(super) fn delete_peer_projections_conn(
     for table in [
         "fed_exposure",
         "peer_sharing",
+        "cpair_peer_evidence",
         "rdv_registry_platform",
         "rdv_registry_approval_keys",
     ] {

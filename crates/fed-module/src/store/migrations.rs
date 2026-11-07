@@ -1111,4 +1111,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                     COALESCE(recorded_reachable_ms, admitted_reachable_ms), seq, state);
         ",
     },
+    Migration {
+        version: 61,
+        statements: "
+            CREATE TABLE cpair_peer_evidence (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                window_id INTEGER NOT NULL,
+                generation INTEGER NOT NULL,
+                attempt TEXT NOT NULL,
+                roster_version INTEGER NOT NULL,
+                peer_granted INTEGER NOT NULL DEFAULT 0 CHECK (peer_granted IN (0, 1))
+            );
+        ",
+    },
 ];

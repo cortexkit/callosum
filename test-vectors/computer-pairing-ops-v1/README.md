@@ -151,6 +151,18 @@ Named sharing slice (the preceding 34 cases remain byte-identical):
 - `sharing_reapprove`: approval of the new live set returns `{}`.
 - `sharing_off`: disabling without a prompt returns `{}`.
 
+Paired computer details slice (all 43 preceding cases remain byte-identical):
+
+- `devices_pairing_granted_here`: a ceremony grant with display-safe advisory
+  `platform:"linux"` and `pairing:"granted_here"`. The stored platform contains
+  U+200B, which is removed from the display value.
+- `devices_pairing_confirmed_both`: the same computer after recording its peer's
+  `pairing_result`, now `pairing:"confirmed_both"`. `shares` and `since_unix_ms`
+  are unchanged.
+- `devices_pairing_legacy_unknown`: includes a legacy computer with neither a
+  registry platform nor ceremony evidence. Both optional fields are absent,
+  not null and not a claim that both computers finished pairing.
+
 The keys are public test fixtures, not production identities: each computer key
 is one byte repeated 32 times (`11`, `22`, `33`, `44`, `55`, `66`), the watched
 phone's key is `77` repeated and the watch sample's profile peer is `88`
@@ -167,6 +179,9 @@ repository root:
 ```sh
 UPDATE_COMPUTER_PAIRING_VECTORS=1 cargo test --locked -p fed-module --lib computer_pairing::tests::vectors_match_production -- --exact
 ```
+
+On a read-only build checkout, set `COMPUTER_PAIRING_VECTOR_OUTPUT_DIR` to an
+untracked output directory and return its `cases.json` and `SHA256SUMS` files.
 
 Run the same command without the environment variable to check for drift. The
 update also rewrites `SHA256SUMS`, which covers this README and `cases.json`;

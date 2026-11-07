@@ -1475,6 +1475,14 @@ impl RendezvousRuntime {
         for (key, result) in self.shared.store.rdv_tombstoned_many(&durable_keys)? {
             durable_tombstones.insert(key, result?);
         }
+        let listed_keys: Vec<_> = entries.iter().map(|(key, _)| *key).collect();
+        let metadata: HashMap<_, _> = self
+            .shared
+            .store
+            .devices_metadata_many(&listed_keys)?
+            .into_iter()
+            .map(|row| (row.key, (row.platform, row.pairing)))
+            .collect();
         let mut devices = Vec::new();
         for (key, entry) in entries {
             if key == self.shared.keypair.public() {
@@ -1529,6 +1537,15 @@ impl RendezvousRuntime {
             });
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
+            }
+            if let Some((platform, pairing)) = metadata.get(&key) {
+                if let Some(platform) = platform {
+                    device["platform"] =
+                        serde_json::json!(fed_core::pairing::display_safe(platform));
+                }
+                if let Some(pairing) = pairing {
+                    device["pairing"] = serde_json::json!(pairing);
+                }
             }
             devices.push(device);
         }

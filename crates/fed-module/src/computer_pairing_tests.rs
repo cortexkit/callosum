@@ -344,6 +344,295 @@ fn ceremony_hub(f: &Fixture) -> Arc<CpairHub> {
     hub
 }
 
+fn grant_inventory_peer(f: &Fixture, peer: PublicKey) -> crate::store::CpairWindow {
+    use fed_core::cpair::Role;
+    let now = SAMPLE_NOW_MS;
+    let window = f
+        .store
+        .cpair_open(f.local.public(), peer, now)
+        .unwrap()
+        .unwrap();
+    let hold = if window.role == Role::Acceptor {
+        f.store
+            .cpair_hold(f.local.public(), peer, "hold", now, 10_000)
+            .unwrap()
+            .unwrap();
+        Some("hold")
+    } else {
+        None
+    };
+    assert!(f
+        .store
+        .cpair_take_ownership(window.id, window.generation, "inventory", hold, now)
+        .unwrap());
+    assert!(f
+        .store
+        .cpair_consume(window.id, window.generation, "inventory")
+        .unwrap());
+    assert_eq!(
+        f.store
+            .cpair_grant(
+                window.id,
+                window.generation,
+                "inventory",
+                peer,
+                &subc_protocol::MachineId::from_bytes([0xcc; 16]),
+                &subc_protocol::MachineId::from_bytes([0xdd; 16]),
+                "prompt",
+                now,
+            )
+            .unwrap(),
+        crate::store::CpairGrantOutcome::Granted
+    );
+    window
+}
+
+async fn inventory_pairing_cases() -> Vec<Case> {
+    let source = Fixture::new();
+    synced_registry(&source);
+    let f = InventoryFixture::with_store(
+        "inventory-pairing-vectors",
+        profile_only_peer(),
+        source.store.clone(),
+        source.local.clone(),
+    );
+    let peer = available();
+    let window = grant_inventory_peer(&source, peer);
+    let entry = source.store.roster_entry(peer).unwrap().unwrap();
+    f.runtime.publish_roster_entry_startup(peer, entry);
+    source
+        .store
+        .rdv_upsert_registry_platform(peer, "li\u{200b}nux")
+        .unwrap();
+    let request = || json!({"method": DEVICES_WATCH_OPERATION, "params": {}});
+    let mut cases = vec![
+        run_devices_watch(
+            "devices_pairing_granted_here",
+            &f.runtime,
+            &direct(),
+            request(),
+        )
+        .await,
+    ];
+    assert!(source
+        .store
+        .cpair_record_peer_granted(peer, window.id, window.generation, "inventory")
+        .unwrap());
+    cases.push(
+        run_devices_watch(
+            "devices_pairing_confirmed_both",
+            &f.runtime,
+            &direct(),
+            request(),
+        )
+        .await,
+    );
+    let legacy = key(0x97);
+    roster_row(&source, legacy, "local_verified");
+    f.runtime
+        .publish_roster_entry_startup(legacy, source.store.roster_entry(legacy).unwrap().unwrap());
+    cases.push(
+        run_devices_watch(
+            "devices_pairing_legacy_unknown",
+            &f.runtime,
+            &direct(),
+            request(),
+        )
+        .await,
+    );
+    cases
+}
+
+#[tokio::test]
+async fn devices_pairing_fields_preserve_shares_and_tunnel_time() {
+    let cases = inventory_pairing_cases().await;
+    let granted = &cases[0].notices.as_ref().unwrap()[0]["devices"][0];
+    let confirmed = &cases[1].notices.as_ref().unwrap()[0]["devices"][0];
+    assert_eq!(granted["platform"], "linux");
+    assert_eq!(granted["pairing"], "granted_here");
+    assert_eq!(confirmed["pairing"], "confirmed_both");
+    assert_eq!(granted["shares"], json!([]));
+    assert_eq!(granted["since_unix_ms"], 0);
+    let mut normalized = confirmed.clone();
+    normalized["pairing"] = json!("granted_here");
+    assert_eq!(
+        *granted, normalized,
+        "only evidence changes, not shares or tunnel time"
+    );
+    let legacy = cases[2].notices.as_ref().unwrap()[0]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["fingerprint"] == key(0x97).fingerprint())
+        .unwrap();
+    assert!(legacy.get("platform").is_none());
+    assert!(legacy.get("pairing").is_none());
+}
+
+#[test]
+fn devices_pairing_repair_resets_evidence_and_rejects_old_results() {
+    let source = Fixture::new();
+    synced_registry(&source);
+    let peer = available();
+    let first = grant_inventory_peer(&source, peer);
+    assert!(source
+        .store
+        .cpair_record_peer_granted(peer, first.id, first.generation, "inventory")
+        .unwrap());
+    assert_eq!(
+        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        Some("confirmed_both")
+    );
+    // A pending roster transition permits another ceremony without changing
+    // the key; its new grant must not inherit the earlier peer's result.
+    let entry = RosterEntry::local(LocalTrust::Pending, 1);
+    source.store.roster_upsert(peer, entry).unwrap();
+    let second = grant_inventory_peer(&source, peer);
+    assert_ne!(first.id, second.id);
+    assert!(!source
+        .store
+        .cpair_record_peer_granted(peer, first.id, first.generation, "inventory")
+        .unwrap());
+    assert_eq!(
+        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        Some("granted_here")
+    );
+    assert!(!source
+        .store
+        .cpair_record_peer_granted(peer, second.id, second.generation, "wrong-attempt")
+        .unwrap());
+}
+
+#[tokio::test]
+async fn devices_pairing_retire_then_repair_clears_confirmation() {
+    let source = Fixture::new();
+    let pairing = synced_registry(&source);
+    ceremony_hub(&source);
+    let peer = available();
+    let refresh_registry = |version| {
+        let binding = crate::rdv_control::selected_qr_credential_binding(&source.credential)
+            .unwrap()
+            .unwrap();
+        source
+            .store
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &[(peer, &[][..], None, None, false)],
+                version,
+                &[(peer, "linux")],
+                &[(peer, "Build box")],
+                Some(&binding),
+                &[],
+            )
+            .unwrap();
+    };
+    let first = grant_inventory_peer(&source, peer);
+    assert!(source
+        .store
+        .cpair_record_peer_granted(peer, first.id, first.generation, "inventory")
+        .unwrap());
+    let version = source
+        .store
+        .roster_entry(peer)
+        .unwrap()
+        .unwrap()
+        .roster_version;
+    assert!(matches!(
+        crate::store::rdv_cli_retire_roster_entry(&source.path, &peer.to_hex(), version, false,)
+            .unwrap(),
+        crate::store::RosterRetirementOutcome::Retired
+    ));
+    let conn = rusqlite::Connection::open(&source.path).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM cpair_peer_evidence", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(!source
+        .store
+        .cpair_record_peer_granted(peer, first.id, first.generation, "inventory")
+        .unwrap());
+    refresh_registry(3);
+    let second = grant_inventory_peer(&source, peer);
+    assert_eq!(
+        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        Some("granted_here")
+    );
+    assert!(source
+        .store
+        .cpair_record_peer_granted(peer, second.id, second.generation, "inventory")
+        .unwrap());
+    let unpaired = run("unpair_ceremony", &pairing, &direct(), unpair_request(peer)).await;
+    assert_eq!(unpaired.reply.unwrap(), json!({}));
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM cpair_peer_evidence", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    refresh_registry(4);
+    grant_inventory_peer(&source, peer);
+    assert_eq!(
+        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        Some("granted_here")
+    );
+    source.store.roster_delete(peer).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM cpair_peer_evidence", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn devices_pairing_trust_restore_leaves_evidence_absent() {
+    let source = Fixture::new();
+    synced_registry(&source);
+    let peer = available();
+    let window = grant_inventory_peer(&source, peer);
+    assert!(source
+        .store
+        .cpair_record_peer_granted(peer, window.id, window.generation, "inventory")
+        .unwrap());
+    let backup = source.dir.join("backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    rusqlite::Connection::open(&source.path)
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [backup.join("store.db").to_str().unwrap()],
+        )
+        .unwrap();
+    let artifact = crate::store::export_trust_document(&backup.join("store.db")).unwrap();
+    let document: Value = serde_json::from_slice(&artifact.bytes).unwrap();
+    assert!(document["tables"].get("cpair_peer_evidence").is_none());
+    let target = source.dir.join("restored");
+    crate::store::import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let store = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
+        module_id: "restore-pairing-test".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: target.join("store.db").to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    assert!(store
+        .roster_entry(peer)
+        .unwrap()
+        .unwrap()
+        .effective_verified());
+    assert!(store.devices_metadata_many(&[peer]).unwrap()[0]
+        .pairing
+        .is_none());
+    // A restored store cannot recreate pairing evidence from a late result
+    // belonging to the earlier window.
+    assert!(!store
+        .cpair_record_peer_granted(peer, window.id, window.generation, "inventory")
+        .unwrap());
+}
+
 fn open_request(peer: PublicKey) -> Value {
     json!({"method": PAIRING_COMPUTER_OPEN_OPERATION, "params": {"fingerprint": peer.fingerprint()}})
 }
@@ -850,6 +1139,7 @@ async fn generated_cases() -> String {
 
     cases.extend(ceremony_cases().await);
     cases.extend(sharing_cases().await);
+    cases.extend(inventory_pairing_cases().await);
 
     #[derive(Serialize)]
     struct Document {
@@ -880,15 +1170,30 @@ fn vector_path(name: &str) -> std::path::PathBuf {
 async fn vectors_match_production() {
     let generated = generated_cases().await;
     if std::env::var_os(UPDATE_ENV).is_some() {
-        std::fs::write(vector_path("cases.json"), &generated).unwrap();
+        // Build servers keep tracked paths read-only; allow returning generated
+        // files from an untracked output directory instead.
+        let output = std::env::var_os("COMPUTER_PAIRING_VECTOR_OUTPUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| vector_path("cases.json").parent().unwrap().to_path_buf());
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &generated).unwrap();
         let mut sums = String::new();
         for name in ["README.md", "cases.json"] {
-            let digest = Sha256::digest(std::fs::read(vector_path(name)).unwrap());
+            let bytes = if name == "cases.json" {
+                generated.as_bytes().to_vec()
+            } else {
+                std::fs::read(vector_path(name)).unwrap()
+            };
+            let digest = Sha256::digest(bytes);
             sums.push_str(&format!("{}  {name}\n", hex::encode(digest)));
         }
-        std::fs::write(vector_path("SHA256SUMS"), sums).unwrap();
+        std::fs::write(output.join("SHA256SUMS"), sums).unwrap();
     }
-    let committed = std::fs::read_to_string(vector_path("cases.json")).unwrap();
+    let committed = if std::env::var_os(UPDATE_ENV).is_some() {
+        generated.clone()
+    } else {
+        std::fs::read_to_string(vector_path("cases.json")).unwrap()
+    };
     assert_eq!(
         committed, generated,
         "regenerate with {UPDATE_ENV}=1 cargo test -p fed-module --lib computer_pairing::tests::vectors_match_production"
@@ -902,7 +1207,7 @@ async fn vectors_match_production() {
         hex::encode(Sha256::digest(serde_json::to_vec(&cases[..34]).unwrap())),
         "98a4f20c00b6f47283f8e3482b7229b0b408f5cffdaa1131d7068d4f19150035"
     );
-    assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9);
+    assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9 + 3);
     // Published cases never change: the ten published through
     // computer-pairing-ops-v1.1 come first, in their published order.
     let first: Vec<&str> = cases[..10]

@@ -338,6 +338,8 @@ const DERIVED_TABLES: &[&str] = &[
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
+    // Ceremony evidence is local observation, never restored trust authority.
+    "cpair_peer_evidence",
     "qr_foreign_attempts",
     "qr_pairing_windows",
     "qr_account_devices",

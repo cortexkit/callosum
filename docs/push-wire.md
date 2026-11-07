@@ -1426,6 +1426,21 @@ is true only for an enabled switch whose live set includes operations absent
 from its approval. An unavailable/malformed declaration contributes no switches
 and no grant. `devices_watch` emits when these fields change.
 
+Rows may also include `platform`, the advisory string from the account's signed
+device list, passed through `display_safe`. It is absent without a registry
+entry; it is neither attested platform evidence nor an admission input.
+
+For computers granted through the computer-pairing ceremony, optional `pairing`
+is `granted_here` once this computer commits its roster grant, and
+`confirmed_both` only after it durably records the other computer's authenticated
+`pairing_result {outcome:"granted"}` for that same ceremony. Silence never proves
+the peer committed. A new pairing starts at `granted_here` again; unpair and
+roster retirement clear the evidence. Trust export/import does not carry this
+local observation, so restored peers have no `pairing` field. Legacy CLI/QR
+pairings and phones also omit it: absence means unknown, not `confirmed_both`.
+These fields do not change `shares` or `since_unix_ms` (the tunnel transition
+time, not a pairing date).
+
 Approvals are Trust state (`peer_sharing` in `TRUST_TABLES`), and the one-way
 built-in retirement is a trust-exported migration marker. Unpair removes approval
 rows with the other peer projections; journal replay also removes them, so an
@@ -1449,7 +1464,8 @@ Each notice is a complete inventory snapshot, byte for byte the reply body
 `devices_read` would send at that moment. The first notice is sent at once.
 After that callosum re-reads the inventory once a second and sends a fresh
 snapshot when a device appears or leaves, or when any device's `trust`,
-`tunnel`, `carrier`, `release_build`, `name`, `device_class` or `shares`, or anything
+`tunnel`, `carrier`, `release_build`, `name`, `device_class`, `shares`, `platform`
+or `pairing`, or anything
 in `self`, has changed since the last notice. Changes to only
 `since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
 their own, but every notice carries their current values. Notices are at
@@ -1573,7 +1589,7 @@ Notices are current state followed by changes, not a replay log:
 ```json
 {"state":"open"}
 {"state":"foreign_attempt","source_addr":"192.168.1.9"}
-{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"474456dd0123456789abcdef01234567"}
+{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"a6d3b1040123456789abcdef01234567"}
 {"state":"granted"}
 ```
 

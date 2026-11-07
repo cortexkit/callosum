@@ -1,4 +1,11 @@
 use super::*;
+
+pub(crate) struct DeviceMetadata {
+    pub key: PublicKey,
+    pub platform: Option<String>,
+    pub pairing: Option<&'static str>,
+}
+
 impl FedStore {
     /// Seen-marks affect presentation only. Local time can cause a duplicate log,
     /// but cannot grant access or decide an approval's state.
@@ -111,6 +118,49 @@ impl FedStore {
                 |row| row.get::<_, String>(0),
             )
             .optional()
+        })
+    }
+
+    /// Advisory registry labels and local ceremony evidence for one inventory
+    /// snapshot. Batch the reads so large rosters need only one store checkout.
+    pub(crate) fn devices_metadata_many(
+        &self,
+        peers: &[PublicKey],
+    ) -> Result<Vec<DeviceMetadata>, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let mut platform = snapshot.prepare_cached(
+                "SELECT platform FROM rdv_registry_platform
+                 WHERE peer_pubkey_hex = ?1 AND platform <> ''",
+            )?;
+            let mut pairing = snapshot.prepare_cached(
+                "SELECT e.peer_granted FROM cpair_peer_evidence e
+                 JOIN roster r USING (peer_pubkey_hex)
+                 WHERE e.peer_pubkey_hex = ?1 AND e.roster_version = r.roster_version
+                   AND r.device_class = 'computer'",
+            )?;
+            peers
+                .iter()
+                .map(|peer| {
+                    let hex = peer.to_hex();
+                    let platform = platform.query_row([&hex], |row| row.get(0)).optional()?;
+                    let pairing = pairing
+                        .query_row([&hex], |row| row.get::<_, bool>(0))
+                        .optional()?
+                        .map(|confirmed| {
+                            if confirmed {
+                                "confirmed_both"
+                            } else {
+                                "granted_here"
+                            }
+                        });
+                    Ok(DeviceMetadata {
+                        key: *peer,
+                        platform,
+                        pairing,
+                    })
+                })
+                .collect()
         })
     }
 
