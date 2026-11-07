@@ -275,6 +275,25 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
     }
 }
 
+/// The routing consumer a phone names when it asks the routing provider to
+/// pick a speech or media engine (`route.select_engine`). A phone's calls
+/// reach routing under this module's attested principal, so declaring the
+/// name here is what lets routing admit it (routing contract 1.1), and the
+/// spend shows as phone media rather than as any agent's.
+const PHONE_MEDIA_ROUTING_CONSUMER: &str = "phone.media";
+
+fn routing_role_declarations() -> std::collections::BTreeMap<String, serde_json::Map<String, Value>>
+{
+    let declaration = serde_json::json!({"consumers": [{"name": PHONE_MEDIA_ROUTING_CONSUMER}]});
+    std::collections::BTreeMap::from([(
+        "routing/v1".to_string(),
+        declaration
+            .as_object()
+            .expect("a JSON object literal")
+            .clone(),
+    )])
+}
+
 /// The manifest this daemon registers under. Trust tier and bindings are
 /// optional on the wire and the daemon reads neither today, so each is present
 /// or absent by whether it is TRUE of this module, and a test pins each
@@ -350,6 +369,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         }))
         .provenance(Some(provenance))
         .self_signals(Some(self_signals))
+        .role_declarations(routing_role_declarations())
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
     .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
@@ -2598,6 +2618,16 @@ mod tests {
     /// the only storage scope the enum can express (`Project`) is false of a
     /// per-machine store. Deleting the tier setter reddens; reinstating a
     /// bindings block reddens. Nowhere else in the suite does either.
+    #[test]
+    fn local_manifest_declares_the_phone_media_routing_consumer() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        assert_eq!(
+            wire["role_declarations"],
+            json!({"routing/v1": {"consumers": [{"name": PHONE_MEDIA_ROUTING_CONSUMER}]}})
+        );
+        assert_eq!(PHONE_MEDIA_ROUTING_CONSUMER, "phone.media");
+    }
+
     #[test]
     fn local_manifest_declares_first_party_and_no_false_storage_scope() {
         let manifest = local_manifest("callosum");
