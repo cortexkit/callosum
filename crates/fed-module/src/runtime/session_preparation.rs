@@ -220,6 +220,13 @@ impl SessionPreparation {
                 .map(|feature| (*feature).to_string())
                 .chain(
                     self.shared
+                        .dispatch
+                        .federated_scopes
+                        .get()
+                        .map(|_| fed_core::session::FEATURE_ON_BEHALF_V1.to_string()),
+                )
+                .chain(
+                    self.shared
                         .store
                         .share_ready()
                         .then_some(fed_core::session::FEATURE_SHARE_V1)

@@ -13,7 +13,7 @@
 //! no semantics.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         Arc, Mutex as StdMutex,
@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+use std::collections::HashSet;
 #[cfg(test)]
 use std::time::Instant;
 
@@ -31,6 +33,7 @@ use fed_core::{
     profile::{valid_operation_name, ExposeEntry, Peer},
 };
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -378,6 +381,29 @@ impl serde::Serialize for HostRefusalReason {
 /// them on a separate watch route, and callosum originates none (§8.1).
 #[async_trait::async_trait]
 pub trait LocalDispatch: Send + Sync + 'static {
+    async fn prepare_claim(
+        &self,
+        _module: &str,
+        _surface: CallSurfaceKind,
+        _claim: Option<&Value>,
+        _max_claims: usize,
+        _module_window: usize,
+    ) -> Result<PreparedDispatch, &'static str> {
+        Ok(PreparedDispatch::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_prepared(
+        &self,
+        effect: &EffectRef,
+        module: &str,
+        surface: CallSurfaceKind,
+        body: Vec<u8>,
+        framed: bool,
+        _prepared: PreparedDispatch,
+    ) -> DispatchOutcome {
+        self.call(effect, module, surface, body, framed).await
+    }
     fn permits_module(&self, module: &str) -> bool {
         !fed_core::profile::CONSUMED_SERVICES.contains(&module)
     }
@@ -416,6 +442,14 @@ pub trait LocalDispatch: Send + Sync + 'static {
     async fn cancel(&self, effect: &EffectRef);
 }
 
+/// Placement is held through dispatch and settlement, including route binding.
+#[derive(Default, Clone)]
+pub struct PreparedDispatch {
+    pub(crate) selector: Option<subc_protocol::scope::ScopeSelector>,
+    pub(crate) _lease: Option<Arc<dyn Send + Sync>>,
+    pub(crate) _scope_guard: Option<Arc<InboundDispatchGuard>>,
+}
+
 /// Ledger admission decision for one inbound call (fed-wire §8.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionDecision {
@@ -441,6 +475,7 @@ pub struct TypedAdmissionResult {
 #[derive(Debug, Clone)]
 pub struct CallMeta {
     pub effect: EffectRef,
+    pub on_behalf_of: Option<Value>,
     pub mutating: Option<bool>,
     pub confirmed_watermark: Option<EffectRef>,
 }
@@ -449,6 +484,7 @@ impl From<&InboundCall> for CallMeta {
     fn from(call: &InboundCall) -> Self {
         Self {
             effect: call.effect.clone(),
+            on_behalf_of: crate::claims::identity(&call.on_behalf_of),
             mutating: call.mutating,
             confirmed_watermark: call.confirmed_watermark.clone(),
         }
@@ -457,6 +493,12 @@ impl From<&InboundCall> for CallMeta {
 
 /// Admission policy for ring-backed pure calls and transactional ledgered calls.
 pub trait EffectAdmission: Send + Sync + 'static {
+    /// Read the ledger and fences without admitting or reserving execution.
+    /// Ledger and ring policies override this read-only preflight. Calling
+    /// `admit` here would duplicate its synchronization or reservation work.
+    fn lookup(&self, _peer_fp: &str, _call: &CallMeta, _ledgered: bool) -> AdmissionDecision {
+        AdmissionDecision::Admit
+    }
     /// Atomically record non-dispatch and its audit. An unsupported policy
     /// fails closed rather than letting a caller retry an unrecorded proof.
     fn not_dispatched_audited(
@@ -592,6 +634,7 @@ impl Drop for PureReservationGuard {
 
 struct PureInFlight {
     token: u64,
+    claim: Option<Value>,
     owner: PureOwner,
     cancel: CancellationToken,
 }
@@ -601,7 +644,7 @@ struct PureDedupState {
     next_owner: u64,
     in_flight: HashMap<EffectRef, PureInFlight>,
     settled: VecDeque<EffectRef>,
-    settled_members: HashSet<EffectRef>,
+    settled_members: HashMap<EffectRef, Option<Value>>,
 }
 
 /// Peer-scoped authority for pure-effect reservations and settled effects.
@@ -621,7 +664,7 @@ impl PureDedupTracker {
                 next_owner: 0,
                 in_flight: HashMap::new(),
                 settled: VecDeque::with_capacity(SETTLED_RING),
-                settled_members: HashSet::with_capacity(SETTLED_RING),
+                settled_members: HashMap::with_capacity(SETTLED_RING),
             }),
         })
     }
@@ -636,14 +679,25 @@ impl PureDedupTracker {
         owner
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve(
         &self,
         effect: &EffectRef,
         owner: PureOwner,
         cancel: CancellationToken,
     ) -> Option<PureReservation> {
+        self.reserve_claim(effect, owner, cancel, None)
+    }
+
+    pub(crate) fn reserve_claim(
+        &self,
+        effect: &EffectRef,
+        owner: PureOwner,
+        cancel: CancellationToken,
+        claim: Option<Value>,
+    ) -> Option<PureReservation> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.in_flight.contains_key(effect) || state.settled_members.contains(effect) {
+        if state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect) {
             return None;
         }
         let token = state.next_token;
@@ -655,6 +709,7 @@ impl PureDedupTracker {
             effect.clone(),
             PureInFlight {
                 token,
+                claim,
                 owner,
                 cancel,
             },
@@ -667,15 +722,26 @@ impl PureDedupTracker {
 
     pub(crate) fn contains(&self, effect: &EffectRef) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.in_flight.contains_key(effect) || state.settled_members.contains(effect)
+        state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect)
     }
 
+    pub(crate) fn claim_mismatch(&self, call: &CallMeta) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .in_flight
+            .get(&call.effect)
+            .map(|entry| &entry.claim)
+            .or_else(|| state.settled_members.get(&call.effect))
+            .is_some_and(|claim| claim != &call.on_behalf_of)
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_settled(&self, effect: &EffectRef) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .settled_members
-            .contains(effect)
+            .contains_key(effect)
     }
 
     pub(crate) fn cancellation(
@@ -694,10 +760,14 @@ impl PureDedupTracker {
 
     pub(crate) fn settle_and_release(&self, reservation: &PureReservation) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let claim = state
+            .in_flight
+            .get(&reservation.effect)
+            .and_then(|entry| entry.claim.clone());
         if !Self::remove_matching(&mut state, reservation) {
             return false;
         }
-        Self::remember_settled(&mut state, &reservation.effect);
+        Self::remember_settled(&mut state, &reservation.effect, claim);
         true
     }
 
@@ -731,11 +801,11 @@ impl PureDedupTracker {
 
     pub(crate) fn settle_without_reservation(&self, effect: &EffectRef) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        Self::remember_settled(&mut state, effect);
+        Self::remember_settled(&mut state, effect, None);
     }
 
-    fn remember_settled(state: &mut PureDedupState, effect: &EffectRef) {
-        if !state.settled_members.insert(effect.clone()) {
+    fn remember_settled(state: &mut PureDedupState, effect: &EffectRef, claim: Option<Value>) {
+        if state.settled_members.contains_key(effect) {
             return;
         }
         if state.settled.len() == SETTLED_RING {
@@ -745,11 +815,12 @@ impl PureDedupTracker {
                 .expect("full settled-effect ring must have an oldest entry");
             let removed = state.settled_members.remove(&evicted);
             debug_assert!(
-                removed,
+                removed.is_some(),
                 "settled-effect membership must track FIFO eviction"
             );
         }
         state.settled.push_back(effect.clone());
+        state.settled_members.insert(effect.clone(), claim);
         debug_assert_eq!(state.settled_members.len(), state.settled.len());
     }
 }
@@ -772,6 +843,7 @@ impl RingAdmission {
     }
 
     /// Whether `effect` is in the settled ring. No I/O.
+    #[cfg(test)]
     pub(crate) fn pure_is_settled(&self, effect: &EffectRef) -> bool {
         self.pure_dedup.is_settled(effect)
     }
@@ -788,7 +860,12 @@ impl EffectAdmission for RingAdmission {
     }
 
     fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        if self.pure_is_settled(&call.effect) {
+        if self.pure_dedup.claim_mismatch(call) {
+            AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                message: "effect claim differs from the original call".into(),
+            }
+        } else if self.pure_dedup.contains(&call.effect) {
             AdmissionDecision::Refuse {
                 code: "fed_duplicate_effect",
                 message: "effect id already used".to_string(),
@@ -1273,6 +1350,7 @@ impl PreAdmissionRefusal {
 /// What an admitted call's dispatch task takes from its session.
 struct DispatchTask<D> {
     dispatch: Arc<D>,
+    prepared: PreparedDispatch,
     admission: Arc<dyn EffectAdmission>,
     state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
@@ -1307,6 +1385,7 @@ struct DispatchTask<D> {
 #[derive(Debug, Clone)]
 pub struct InboundCall {
     pub effect: EffectRef,
+    pub on_behalf_of: Option<Value>,
     pub module: String,
     pub surface: CallSurface,
     pub mutating: Option<bool>,
@@ -1584,6 +1663,64 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         let effect = call.effect.clone();
 
+        let call_meta = CallMeta::from(&call);
+        let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
+        let admission = Arc::clone(&self.admission);
+        let peer_fp = self.peer_fingerprint.clone();
+        let metadata = call_meta.clone();
+        let decision =
+            ledger_completion_unit(move || admission.lookup(&peer_fp, &metadata, ledgered))
+                .await
+                .unwrap_or_else(|error| AdmissionDecision::Refuse {
+                    code: "fed_internal",
+                    message: error.to_string(),
+                });
+        match decision {
+            AdmissionDecision::Refuse { code, message } => {
+                return Some(self.refuse(&effect, &call, "", code, &message).await)
+            }
+            AdmissionDecision::ReplayRecorded { kind, body, binary } => {
+                return Some(
+                    self.replay_recorded(&effect, &call, kind, body, binary)
+                        .await,
+                )
+            }
+            AdmissionDecision::Admit => {}
+        }
+        if self.pure_dedup.claim_mismatch(&call_meta) {
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    "",
+                    "fed_claim_mismatch",
+                    "effect claim differs from the original call",
+                )
+                .await,
+            );
+        }
+        if let Some(value) = &call.on_behalf_of {
+            if call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Computer)
+                || crate::claims::Claim::parse(value).is_err()
+            {
+                return Some(
+                    self.refuse(
+                        &effect,
+                        &call,
+                        "",
+                        "fed_bad_call",
+                        "invalid claim or non-computer claimant",
+                    )
+                    .await,
+                );
+            }
+            call.on_behalf_of = Some(
+                crate::claims::Claim::parse(value)
+                    .expect("validated claim")
+                    .wire(),
+            );
+        }
+
         let (surface_kind, canonical) = match self.check_call(peer, &call) {
             Ok(checked) => checked,
             Err(refusal) => {
@@ -1601,8 +1738,76 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
 
-        let call_meta = CallMeta::from(&call);
-        let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
+        let module_window = self
+            .local_catalog_rx
+            .borrow()
+            .as_ref()
+            .and_then(|catalog| catalog.as_ref().ok())
+            .and_then(|catalog| {
+                catalog
+                    .modules
+                    .iter()
+                    .find(|module| module.module_id == call.module)
+            })
+            .map(|module| {
+                if surface_kind == CallSurfaceKind::Management {
+                    module.management_concurrency
+                } else {
+                    module
+                        .concurrency
+                        .unwrap_or(fed_core::catalog::WireConcurrency::Serial)
+                }
+            })
+            .map_or(1, |concurrency| match concurrency {
+                fed_core::catalog::WireConcurrency::Serial => 1,
+                fed_core::catalog::WireConcurrency::ModuleManaged => 32,
+                fed_core::catalog::WireConcurrency::StatelessParallel => 1024,
+            });
+        let scope_guard = if let Some(authority) = &self.authority {
+            match authority.begin_scope_dispatch() {
+                Some(guard) => Some(Arc::new(guard)),
+                None => {
+                    return Some(
+                        self.refuse(
+                            &effect,
+                            &call,
+                            &canonical.name,
+                            "fed_busy",
+                            "scope rename is pending",
+                        )
+                        .await,
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        let mut prepared = match self
+            .dispatch
+            .prepare_claim(
+                &call.module,
+                surface_kind,
+                call.on_behalf_of.as_ref(),
+                peer.max_in_flight.min(64) as usize,
+                module_window,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(code) => {
+                return Some(
+                    self.refuse(
+                        &effect,
+                        &call,
+                        &canonical.name,
+                        code,
+                        "claim placement unavailable",
+                    )
+                    .await,
+                )
+            }
+        };
+        prepared._scope_guard = scope_guard;
 
         #[cfg(test)]
         if let Some(authority) = &self.authority {
@@ -1610,11 +1815,27 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
 
         if ledgered {
-            self.start_ledgered(peer, call, surface_kind, canonical, call_meta, received_at)
-                .await
+            self.start_ledgered(
+                peer,
+                call,
+                surface_kind,
+                canonical,
+                call_meta,
+                received_at,
+                prepared,
+            )
+            .await
         } else {
-            self.start_pure(peer, call, surface_kind, canonical, call_meta, received_at)
-                .await
+            self.start_pure(
+                peer,
+                call,
+                surface_kind,
+                canonical,
+                call_meta,
+                received_at,
+                prepared,
+            )
+            .await
         }
     }
 
@@ -1815,6 +2036,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// Admit a ledgered call durably, then start its dispatch. Returns the
     /// terminal to send at once, or `None` once the dispatch task owns the
     /// call.
+    #[allow(clippy::too_many_arguments)]
     async fn start_ledgered(
         &self,
         peer: &Peer,
@@ -1823,6 +2045,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         canonical: CanonicalCall,
         call_meta: CallMeta,
         received_at: tokio::time::Instant,
+        prepared: PreparedDispatch,
     ) -> Option<OutboundCallFrame> {
         let effect = call.effect.clone();
         let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1873,7 +2096,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                     &effect,
                     &call,
                     &canonical.name,
-                    "fed_duplicate_effect",
+                    if self.pure_dedup.claim_mismatch(&call_meta) {
+                        "fed_claim_mismatch"
+                    } else {
+                        "fed_duplicate_effect"
+                    },
                     "effect id already used",
                 )
                 .await,
@@ -2165,6 +2392,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             cancel,
             received_at,
             ledger_final_start_guard,
+            prepared,
         );
         tokio::spawn(Self::run_ledgered(
             task,
@@ -2179,6 +2407,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// Admit a pure call against the peer's in-memory dedup authority, then
     /// start its dispatch. Returns the terminal to send at once, or `None`
     /// once the dispatch task owns the call.
+    #[allow(clippy::too_many_arguments)]
     async fn start_pure(
         &self,
         peer: &Peer,
@@ -2187,6 +2416,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         canonical: CanonicalCall,
         call_meta: CallMeta,
         received_at: tokio::time::Instant,
+        prepared: PreparedDispatch,
     ) -> Option<OutboundCallFrame> {
         let effect = call.effect.clone();
         // Pure admission can read the serving ledger (effects sessions use
@@ -2253,13 +2483,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                 });
             };
             let cancel = CancellationToken::new();
-            let Some(reservation) =
-                self.pure_dedup
-                    .reserve(&effect, self.pure_owner, cancel.clone())
-            else {
+            let Some(reservation) = self.pure_dedup.reserve_claim(
+                &effect,
+                self.pure_owner,
+                cancel.clone(),
+                call_meta.on_behalf_of.clone(),
+            ) else {
                 drop(permit);
                 break 'admission Err(AdmissionDecision::Refuse {
-                    code: "fed_duplicate_effect",
+                    code: if self.pure_dedup.claim_mismatch(&call_meta) {
+                        "fed_claim_mismatch"
+                    } else {
+                        "fed_duplicate_effect"
+                    },
                     message: "effect id already used".to_string(),
                 });
             };
@@ -2353,12 +2589,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             cancel,
             received_at,
             final_start_guard,
+            prepared,
         );
         tokio::spawn(Self::run_pure(task, permit, reservation));
         None
     }
 
     /// Gather what an admitted call's dispatch task takes from this session.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_task(
         &self,
         call: &InboundCall,
@@ -2367,9 +2605,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         cancel: CancellationToken,
         received_at: tokio::time::Instant,
         final_start_guard: Option<InboundDispatchGuard>,
+        prepared: PreparedDispatch,
     ) -> DispatchTask<D> {
         let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         DispatchTask {
+            prepared,
             dispatch: Arc::clone(&self.dispatch),
             admission: Arc::clone(&self.admission),
             state: Arc::clone(&self.state),
@@ -2404,6 +2644,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     ) {
         let DispatchTask {
             dispatch,
+            prepared,
             out,
             #[cfg(test)]
             output_attempt_order,
@@ -2434,12 +2675,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             let module = module.clone();
             async move {
                 dispatch
-                    .call(
+                    .call_prepared(
                         &effect,
                         &module,
                         surface_kind,
                         dispatch_body,
                         payload_len.is_some(),
+                        prepared,
                     )
                     .await
             }
@@ -2595,6 +2837,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     ) {
         let DispatchTask {
             dispatch,
+            prepared,
             admission,
             state,
             out,
@@ -2627,12 +2870,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             let module = module.clone();
             async move {
                 dispatch
-                    .call(
+                    .call_prepared(
                         &effect,
                         &module,
                         surface_kind,
                         dispatch_body,
                         payload_len.is_some(),
+                        prepared,
                     )
                     .await
             }
@@ -5236,6 +5480,7 @@ mod tests {
 
     fn call(seq: u64, module: &str, tool: &str) -> InboundCall {
         InboundCall {
+            on_behalf_of: None,
             effect: effect(seq),
             module: module.to_string(),
             surface: CallSurface::Tool,
@@ -5251,6 +5496,7 @@ mod tests {
 
     fn management_call(seq: u64, module: &str, method: &str) -> InboundCall {
         InboundCall {
+            on_behalf_of: None,
             effect: effect(seq),
             module: module.to_string(),
             surface: CallSurface::Management,
@@ -5266,6 +5512,7 @@ mod tests {
 
     fn effects_call(seq: u64, module: &str, tool: &str, mutating: bool) -> InboundCall {
         InboundCall {
+            on_behalf_of: None,
             effect: effect(seq),
             module: module.to_string(),
             surface: CallSurface::Tool,
@@ -5629,6 +5876,7 @@ mod tests {
             admission.admit(
                 "fp",
                 &CallMeta {
+                    on_behalf_of: None,
                     effect: effect(0),
                     mutating: Some(false),
                     confirmed_watermark: None,
@@ -5641,6 +5889,7 @@ mod tests {
             admission.admit(
                 "fp",
                 &CallMeta {
+                    on_behalf_of: None,
                     effect: effect((total - 1) as u64),
                     mutating: Some(false),
                     confirmed_watermark: None,
@@ -8565,6 +8814,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claims_new_malformed_computer_claim_is_bad_call_and_next_call_runs() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("claim-schema-admission");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            100,
+            100_000,
+            Duration::from_secs(30),
+        );
+        let mut bad = effects_call(1, "stub", "stub_echo", true);
+        bad.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+        bad.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage","unexpected":true}));
+        fwd.on_call(peer, bad.clone()).await;
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "invalid claim refusal").await),
+            "fed_bad_call"
+        );
+        assert_eq!(
+            store.ledger_lookup("fp", &bad.effect).unwrap(),
+            crate::store::LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        let mut good = bad;
+        good.effect.seq = 2;
+        good.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+        fwd.on_call(peer, good).await;
+        assert_eq!(
+            recv_frame(&mut rx, "valid claim response").await.kind,
+            "response"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claims_recorded_replay_precedes_changed_claim_schema_body_and_exposure_checks() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"executed".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("claim-replay-order");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            100,
+            100_000,
+            Duration::from_secs(30),
+        );
+        let mut call = effects_call(1, "stub", "stub_echo", true);
+        call.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+        call.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"}));
+        fwd.on_call(peer, call.clone()).await;
+        assert_eq!(
+            recv_frame(&mut rx, "executed mutation").await.body,
+            b"executed"
+        );
+        for incoming in [
+            None,
+            Some(json!({"kind":"unknown","malformed":true})),
+            Some(json!({"kind":"agent","agent_id":"other"})),
+        ] {
+            let mut replay = call.clone();
+            replay.on_behalf_of = incoming;
+            replay.body = b"not JSON".to_vec();
+            replay.module = "not-exposed".into();
+            replay.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Phone);
+            fwd.on_call(peer, replay).await;
+            assert_eq!(
+                error_code(&recv_frame(&mut rx, "claim mismatch replay").await),
+                "fed_claim_mismatch"
+            );
+        }
+        call.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage","agent_name":"Renamed"}));
+        call.body = b"not JSON".to_vec();
+        fwd.on_call(peer, call).await;
+        assert_eq!(
+            recv_frame(&mut rx, "name-only changed replay").await.body,
+            b"executed"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn unknown_surface_is_refused_and_the_next_call_still_dispatches() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -10766,5 +11111,97 @@ mod tests {
             "failed late commit must not claim a recorded outcome"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod claim_vectors {
+    use super::*;
+    use fed_core::{
+        frame::encode_frame,
+        session::{call_frame_header, call_header, call_header_with_claim},
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn claims_vectors_match_production_builders() {
+        let incarnation = "00112233-4455-6677-8899-aabbccddeeff";
+        let claims = [
+            (
+                "agent",
+                json!({"kind":"agent","agent_id":"a".repeat(256),"agent_name":"Sage"}),
+            ),
+            (
+                "worker",
+                json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64),"on_behalf_of":"sage","agent_name":"Sage"}),
+            ),
+            ("run", json!({"kind":"run","agent_id":"sage"})),
+            (
+                "flow",
+                json!({"kind":"flow","flow_id":"digest","flow_version":9_007_199_254_740_991_u64,"flow_install_id":"install","flow_code_hash":"a".repeat(64),"flow_name":"Morning digest"}),
+            ),
+        ];
+        let mut rows = Vec::new();
+        for (name, claim) in claims {
+            let claim = crate::claims::Claim::parse(&claim).unwrap().wire();
+            let header = call_header_with_claim(
+                &call_header(
+                    incarnation,
+                    1,
+                    "stub",
+                    Some(&CallSurface::Tool),
+                    Some(true),
+                    None,
+                    30_000,
+                ),
+                Some(&claim),
+            );
+            let body = br#"{"name":"mutate","arguments":{}}"#;
+            rows.push(json!({"name":name,"header":serde_json::from_slice::<Value>(&header).unwrap(),"body":serde_json::from_slice::<Value>(body).unwrap(),"frame_hex":hex::encode(encode_frame(&header,body).unwrap())}));
+        }
+        for code in ["fed_claim_unsupported", "fed_claim_mismatch"] {
+            let frame = OutboundCallFrame::error(
+                &EffectRef {
+                    incarnation: incarnation.into(),
+                    seq: 1,
+                },
+                code,
+                "claim refused",
+            );
+            let header = call_frame_header(
+                incarnation,
+                1,
+                frame.kind,
+                frame.binary,
+                true,
+                frame.body_omitted,
+            );
+            rows.push(json!({"name":code,"header":serde_json::from_slice::<Value>(&header).unwrap(),"body":serde_json::from_slice::<Value>(&frame.body).unwrap(),"frame_hex":hex::encode(encode_frame(&header,&frame.body).unwrap())}));
+        }
+        assert_eq!(rows.len(), 6);
+        let text = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        let sums = format!(
+            "{}  claims.jsonl\n",
+            hex::encode(Sha256::digest(text.as_bytes()))
+        );
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/fed-agent-claims-v1");
+        if std::env::var_os("CALLOSUM_GENERATE_CLAIM_VECTORS").is_some() {
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("claims.jsonl"), &text).unwrap();
+            std::fs::write(directory.join("SHA256SUMS"), &sums).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(directory.join("claims.jsonl")).unwrap(),
+            text
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
+            sums
+        );
     }
 }

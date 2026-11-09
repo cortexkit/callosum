@@ -179,6 +179,7 @@
     #[cfg(test)]
     fn pure_inbound(effect: EffectRef, peer: &Peer) -> InboundCall {
         InboundCall {
+            on_behalf_of: None,
             effect,
             module: "remote".to_string(),
             surface: CallSurface::Tool,
@@ -379,6 +380,7 @@
     ) -> FedFrame {
         FedFrame {
             header: FedHeader::Call {
+                on_behalf_of: None,
                 effect,
                 module: module.to_string(),
                 surface: CallSurface::Tool,
@@ -1565,6 +1567,7 @@
     fn startup_call_event(seq: u64, body_len: usize) -> SessionEvent {
         SessionEvent::Frame(FedFrame {
             header: FedHeader::Call {
+                on_behalf_of: None,
                 effect: EffectRef {
                     incarnation: INC_B.to_string(),
                     seq,
@@ -1584,7 +1587,7 @@
     fn startup_event_seq(event: SessionEvent) -> u64 {
         match event {
             SessionEvent::Frame(FedFrame {
-                header: FedHeader::Call { effect, .. },
+                header: FedHeader::Call { on_behalf_of: None, effect, .. },
                 ..
             }) => effect.seq,
             other => panic!("expected buffered call, got {other:?}"),

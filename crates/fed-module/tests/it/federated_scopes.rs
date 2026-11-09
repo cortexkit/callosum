@@ -62,7 +62,7 @@ fn manifest(id: &str, declares: bool) -> ModuleManifest {
         .build()
 }
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let target = root.join("target/federated-scope-fixture");
     let status = Command::new(env!("CARGO"))
@@ -115,7 +115,7 @@ async fn rig() -> (ServingPeerRig, PathBuf) {
     (rig, journal)
 }
 
-fn locate_store(root: &Path) -> Option<PathBuf> {
+pub(super) fn locate_store(root: &Path) -> Option<PathBuf> {
     if root.is_dir() {
         return std::fs::read_dir(root)
             .ok()?
@@ -206,7 +206,13 @@ async fn wait_scope(
 async fn dial(rig: &ServingPeerRig) -> ConformancePeer {
     let mut params = common::conformance::serving::hello_params(
         &uuid::Uuid::new_v4().to_string(),
-        &["effects-v1", "mgmt-v1", "framed-calls-v1", "subscribe-v1"],
+        &[
+            "effects-v1",
+            "mgmt-v1",
+            "framed-calls-v1",
+            "subscribe-v1",
+            "on-behalf-v1",
+        ],
         "scope-test",
     );
     params.device_name = "Untrusted hello name".into();
@@ -557,4 +563,220 @@ async fn first_dispatch_installs_only_cingulate_carrier_target() {
     observer.abort();
     drop(rig);
     std::fs::remove_dir_all(journal).unwrap();
+}
+
+async fn send_claim(
+    peer: &mut ConformancePeer,
+    seq: u64,
+    module: &str,
+    mutating: bool,
+    claim: Value,
+    body: Value,
+) {
+    let header = fed_core::session::call_header(
+        &peer.ours.incarnation,
+        seq,
+        module,
+        None,
+        Some(mutating),
+        None,
+        30_000,
+    );
+    let header = fed_core::session::call_header_with_claim(&header, Some(&claim));
+    peer.send_frame(&header, &serde_json::to_vec(&body).unwrap())
+        .await;
+}
+
+async fn claim_error(peer: &mut ConformancePeer, seq: u64, code: &str) {
+    loop {
+        match peer.read(WAIT).await {
+            ReadOutcome::Frame(frame) => {
+                if let FedHeader::CallFrame { effect, kind, .. } = &frame.header {
+                    if effect.seq == seq {
+                        assert_eq!(*kind, CallFrameKind::Error);
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&frame.body).unwrap()["code"],
+                            code
+                        );
+                        return;
+                    }
+                }
+            }
+            other => panic!("expected claim refusal: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn computer_claim_reaches_declaring_provider_and_replays_cannot_change_it() {
+    let (rig, journal) = rig().await;
+    let store = locate_store(&rig.daemon.as_ref().unwrap().rig.join("data")).unwrap();
+    change_roster(&store, &rig, "UPDATE roster SET device_class='computer', roster_version=roster_version+1 WHERE peer_pubkey_hex=?1");
+    let (handle, observer) = observer(&rig).await;
+    let base = wait_scope(&handle, &scope_ref(&rig, &store), |scope| {
+        scope.attributes.federated.as_ref().unwrap().peer_class
+            == subc_protocol::scope::FederatedPeerClass::Computer
+    })
+    .await;
+    let mut peer = dial(&rig).await;
+    let claim = json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"});
+    send_claim(
+        &mut peer,
+        1,
+        "scope-probe",
+        true,
+        claim.clone(),
+        json!({"name":"mutate","arguments":{}}),
+    )
+    .await;
+    let original = response(&mut peer, 1).await;
+    let scope: ScopeStamp = serde_json::from_value(original["scope"].clone()).unwrap();
+    assert!(!scope.owner_authorized);
+    assert_eq!(scope.parent.as_ref().unwrap().scope_ref, base.scope_ref);
+    assert_eq!(scope.parent.as_ref().unwrap().scope_epoch, base.scope_epoch);
+    assert_ne!(scope.scope_ref, base.scope_ref);
+    assert_eq!(
+        serde_json::to_value(
+            scope
+                .attributes
+                .federated
+                .as_ref()
+                .unwrap()
+                .remote_claim
+                .as_ref()
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"kind":"agent","agent_id":"sage"})
+    );
+    // A peer that resends an executed seq cannot change its claim, even when
+    // its replacement request body is invalid. Callosum origins never resend.
+    send_claim(
+        &mut peer,
+        1,
+        "scope-probe",
+        true,
+        json!({"kind":"agent","agent_id":"other"}),
+        json!({}),
+    )
+    .await;
+    claim_error(&mut peer, 1, "fed_claim_mismatch").await;
+    send_claim(
+        &mut peer,
+        1,
+        "scope-probe",
+        true,
+        json!({"kind":"agent","agent_id":"sage","agent_name":"Renamed"}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(response(&mut peer, 1).await, original);
+    let flow = json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)});
+    send_claim(
+        &mut peer,
+        2,
+        "legacy-probe",
+        true,
+        flow,
+        json!({"name":"stamp","arguments":{}}),
+    )
+    .await;
+    claim_error(&mut peer, 2, "fed_claim_unsupported").await;
+    let connection = rusqlite::Connection::open(&store).unwrap();
+    let rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM dedup_ledger WHERE incarnation=?1 AND seq=2",
+            [&peer.ours.incarnation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "unsupported flow never reaches admission");
+    send_claim(
+        &mut peer,
+        3,
+        "legacy-probe",
+        false,
+        claim.clone(),
+        json!({"name":"stamp","arguments":{}}),
+    )
+    .await;
+    assert!(response(&mut peer, 3).await["scope"].is_null());
+    let selector = ScopeSelector::new(
+        scope.owner.clone(),
+        &scope.scope_ref,
+        Some(scope.scope_epoch),
+    );
+    send_claim(
+        &mut peer,
+        4,
+        "scope-probe",
+        false,
+        claim,
+        json!({"name":"stamp","arguments":{"onward":"cingulate","selector":selector}}),
+    )
+    .await;
+    assert_eq!(response(&mut peer, 4).await["onward"]["opened"], true);
+    change_roster(&store, &rig, "DELETE FROM roster WHERE peer_pubkey_hex=?1");
+    wait_file(&journal.join(format!("scope-probe-tool-{}-gone", scope.scope_epoch))).await;
+    observer.abort();
+    drop(peer);
+    drop(rig);
+    let _ = std::fs::remove_dir_all(journal);
+}
+
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn phone_claim_is_bad_call_before_admission_and_session_survives() {
+    let (rig, journal) = rig().await;
+    let store = locate_store(&rig.daemon.as_ref().unwrap().rig.join("data")).unwrap();
+    change_roster(&store, &rig, "UPDATE roster SET device_class='phone', roster_version=roster_version+1 WHERE peer_pubkey_hex=?1");
+    let (handle, observer) = observer(&rig).await;
+    wait_scope(&handle, &scope_ref(&rig, &store), |scope| {
+        scope.attributes.federated.as_ref().unwrap().peer_class
+            == subc_protocol::scope::FederatedPeerClass::Phone
+    })
+    .await;
+    let mut peer = dial(&rig).await;
+    for (seq, claim) in [
+        (1, json!({"kind":"agent","agent_id":"sage"})),
+        (2, json!({"kind":"mystery","unexpected":{"anything":true}})),
+    ] {
+        send_claim(
+            &mut peer,
+            seq,
+            "scope-probe",
+            true,
+            claim,
+            json!({"name":"mutate","arguments":{}}),
+        )
+        .await;
+        claim_error(&mut peer, seq, "fed_bad_call").await;
+    }
+    let connection = rusqlite::Connection::open(&store).unwrap();
+    let rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM dedup_ledger WHERE incarnation=?1",
+            [&peer.ours.incarnation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    peer.call(
+        3,
+        "scope-probe",
+        None,
+        Some(false),
+        None,
+        30_000,
+        &json!({"name":"stamp","arguments":{}}),
+    )
+    .await;
+    assert!(
+        response(&mut peer, 3).await["scope"]["attributes"]["federated"]["remote_claim"].is_null()
+    );
+    observer.abort();
+    drop(peer);
+    drop(rig);
+    let _ = std::fs::remove_dir_all(journal);
 }

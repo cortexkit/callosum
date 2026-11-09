@@ -44,6 +44,7 @@ pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 pub mod admission;
 mod backoff;
 pub mod blocking;
+mod claims;
 pub mod cli;
 pub mod computer_pairing;
 pub mod cpair_runtime;
@@ -101,6 +102,7 @@ mod logger_name_tests {
     /// which the logger renders as the bare root `callosum`.
     const LOGGING_FILES: &[(&str, &str, &str)] = &[
         ("blocking.rs", include_str!("blocking.rs"), "blocking"),
+        ("claims.rs", include_str!("claims.rs"), "claims"),
         ("forwarder.rs", include_str!("forwarder.rs"), "forwarder"),
         ("ledger.rs", include_str!("ledger.rs"), "ledger"),
         ("main.rs", include_str!("main.rs"), "callosum"),

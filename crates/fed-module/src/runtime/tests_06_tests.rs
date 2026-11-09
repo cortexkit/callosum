@@ -1204,6 +1204,8 @@
             peer_fp: peer_fp.clone(),
             remote_module: "remote".to_string(),
             route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+            route_claims: StdMutex::new(HashMap::new()),
+            claim_names: None,
             vault_callers: StdMutex::new(HashSet::new()),
             tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
             ops_modes: HashMap::new(),

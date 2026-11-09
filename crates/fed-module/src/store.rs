@@ -1311,6 +1311,7 @@ struct CappedLedgerSqlRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerAdmitDecision {
     Admit,
+    ClaimMismatch,
     ReplayRecorded {
         kind: String,
         body: Vec<u8>,

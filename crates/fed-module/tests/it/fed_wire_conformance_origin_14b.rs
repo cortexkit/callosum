@@ -219,7 +219,7 @@ async fn settled_anchor(peer: &ListeningPeer, session: u64, effect: &EffectRef) 
             r.session_id == session
                 && matches!(&r.event,
         WireEvent::Received(frame) if matches!(&frame.header,
-            FedHeader::Call { effect: sent, .. } if sent == effect))
+            FedHeader::Call { on_behalf_of: None, effect: sent, .. } if sent == effect))
         })
         .expect("OW call before settlement");
     // The watermark rides a keepalive, which can be scheduled late on a loaded

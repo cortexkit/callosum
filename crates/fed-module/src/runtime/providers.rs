@@ -695,6 +695,8 @@ impl ProviderSet {
             peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
             route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+            route_claims: StdMutex::new(HashMap::new()),
+            claim_names: Some(Arc::clone(&self.shared.dispatch)),
             vault_callers: StdMutex::new(HashSet::new()),
             tool_modes: tool_modes.clone(),
             ops_modes: ops_modes.clone(),

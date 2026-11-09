@@ -1620,6 +1620,7 @@
             .on_call(
                 &peer,
                 InboundCall {
+                    on_behalf_of: None,
                     effect: EffectRef {
                         incarnation: INC_B.to_string(),
                         seq: 91_001,
@@ -1724,4 +1725,291 @@
             "NULLing a body releases logical capacity without a SQLite VACUUM"
         );
         harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn claims_origin_uses_full_route_handle_and_daemon_stamp_not_harness() {
+        use subc_client_rs::{ModuleHandler, RouteBindRequest, RouteHandle};
+        use subc_protocol::{
+            scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+            Principal, RouteTarget,
+        };
+        let mut harness = Harness::new_with_phone_hello(
+            &["mgmt-v1", "on-behalf-v1"],
+            false,
+            PhoneHello::Params(params(
+                "peer",
+                INC_B,
+                &["effects-v1", "mgmt-v1", "on-behalf-v1"],
+                60_000,
+            )),
+        )
+        .await;
+        let handler = harness.provider_handler(30_000);
+        let stamp = ScopeStamp::new(
+            Principal::Reserved {
+                module_id: "prefrontal-core".into(),
+            },
+            "head",
+            1,
+            ScopeKind::Head,
+        )
+        .with_owner_authorized(true)
+        .with_attributes(
+            ScopeAttributes::new()
+                .with_agent_id(Some("sage".into()))
+                .with_delegates(true),
+        );
+        let old = RouteHandle::detached(7, 1);
+        let new = RouteHandle::detached(7, 2);
+        let bind = |handle| {
+            RouteBindRequest::new(
+                handle,
+                RouteTarget::ToolProvider {
+                    module_id: "fed:peer:remote".into(),
+                },
+                subc_protocol::BindIdentity::new("agent:sage", "forged-session"),
+            )
+        };
+        handler.on_bind(&bind(old).with_scope(stamp)).await;
+        handler.on_bind(&bind(new)).await;
+        assert_eq!(
+            handler
+                .route_claims
+                .lock()
+                .unwrap()
+                .get(&old)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wire(),
+            serde_json::json!({"kind":"agent","agent_id":"sage"})
+        );
+        assert!(handler
+            .route_claims
+            .lock()
+            .unwrap()
+            .get(&new)
+            .unwrap()
+            .is_none());
+        let pump = harness.spawn_origin_pump();
+        let claimed_call = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_attested_request(
+                        old,
+                        CancellationToken::new(),
+                        serde_json::to_vec(&serde_json::json!({"name":"pure","arguments":{}})).unwrap(),
+                    )
+                    .await
+            }
+        });
+        let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+        let FedHeader::Call {
+            effect,
+            on_behalf_of,
+            ..
+        } = frame.header
+        else {
+            panic!("expected call")
+        };
+        assert_eq!(
+            on_behalf_of,
+            Some(serde_json::json!({"kind":"agent","agent_id":"sage"}))
+        );
+        harness
+            .send_terminal(&effect, "response", b"ok".to_vec())
+            .await;
+        assert!(matches!(
+            claimed_call.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+        // Clearing a stale route is independent of the vault-caller lock.
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = handler.vault_callers.lock().unwrap();
+                    panic!("poison vault fixture");
+                })
+                .join()
+        });
+        handler.on_route_gone(&old).await;
+        assert!(!handler.route_claims.lock().unwrap().contains_key(&old));
+        assert!(handler.route_claims.lock().unwrap().contains_key(&new));
+        // Use a non-vault request under the replacement handle. No stamp means
+        // the convincing harness cannot manufacture a remote agent claim.
+        let call = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_attested_request(
+                        new,
+                        CancellationToken::new(),
+                        serde_json::to_vec(&serde_json::json!({"name":"pure","arguments":{}})).unwrap(),
+                    )
+                    .await
+            }
+        });
+        let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+        let FedHeader::Call {
+            effect,
+            on_behalf_of,
+            ..
+        } = frame.header
+        else {
+            panic!("expected call")
+        };
+        assert!(on_behalf_of.is_none());
+        harness
+            .send_terminal(&effect, "response", b"ok".to_vec())
+            .await;
+        assert!(matches!(
+            call.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+        pump.abort();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn claims_origin_old_receiver_strips_agent_and_worker_but_refuses_flow_and_run() {
+        use subc_client_rs::{ModuleHandler, RouteBindRequest, RouteHandle};
+        use subc_protocol::{
+            scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+            Principal, RouteTarget,
+        };
+        let mut harness = Harness::new(&["effects-v1", "mgmt-v1"]).await;
+        let handler = harness.provider_handler(30_000);
+        let pump = harness.spawn_origin_pump();
+        let claims = [
+            serde_json::json!({"kind":"agent","agent_id":"sage"}),
+            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64)}),
+            serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
+            serde_json::json!({"kind":"run","agent_id":"sage"}),
+        ];
+        for (index, claim) in claims.into_iter().enumerate() {
+            let route = RouteHandle::detached(8, index as u32 + 1);
+            let kind = if index == 1 {
+                ScopeKind::Worker
+            } else {
+                ScopeKind::Head
+            };
+            let attributes = match index {
+                2 => ScopeAttributes::new()
+                    .with_flow_id(Some("digest".into()))
+                    .with_flow_version(Some(1))
+                    .with_flow_install_id(Some("install".into()))
+                    .with_flow_code_hash(Some("a".repeat(64))),
+                3 => ScopeAttributes::new()
+                    .with_agent_id(Some("sage".into()))
+                    .with_run_id(Some("run".into())),
+                _ => ScopeAttributes::new()
+                    .with_agent_id(Some("sage".into()))
+                    .with_delegates(true),
+            };
+            handler
+                .on_bind(
+                    &RouteBindRequest::new(
+                        route,
+                        RouteTarget::ToolProvider {
+                            module_id: "fed:peer:remote".into(),
+                        },
+                        subc_protocol::BindIdentity::new("stub", "stub"),
+                    )
+                    .with_scope(
+                        ScopeStamp::new(
+                            Principal::Reserved {
+                                module_id: "prefrontal-core".into(),
+                            },
+                            "head",
+                            1,
+                            kind,
+                        )
+                        .with_owner_authorized(true)
+                        .with_attributes(attributes),
+                    ),
+                )
+                .await;
+            assert_eq!(
+                handler
+                    .route_claims
+                    .lock()
+                    .unwrap()
+                    .get(&route)
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .wire()["kind"],
+                claim["kind"]
+            );
+            let call = tokio::spawn({
+                let handler = Arc::clone(&handler);
+                async move {
+                    handler
+                        .handle_attested_request(
+                            route,
+                            CancellationToken::new(),
+                            serde_json::to_vec(&serde_json::json!({"name":"mutate","arguments":{}}))
+                                .unwrap(),
+                        )
+                        .await
+                }
+            });
+            if index < 2 {
+                let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+                let FedHeader::Call {
+                    effect,
+                    on_behalf_of,
+                    ..
+                } = frame.header
+                else {
+                    panic!("expected call")
+                };
+                assert!(on_behalf_of.is_none());
+                harness
+                    .send_terminal(&effect, "response", b"ok".to_vec())
+                    .await;
+                assert!(matches!(
+                    call.await.unwrap(),
+                    subc_client_rs::HandlerOutcome::Response(_)
+                ));
+            } else {
+                let subc_client_rs::HandlerOutcome::Error { code, message } = call.await.unwrap()
+                else {
+                    panic!("expected unsupported claim")
+                };
+                assert_eq!(code, "fed_claim_unsupported");
+                assert!(!message.contains("effect:"));
+                assert!(harness.no_call_for(Duration::from_millis(40)).await);
+            }
+        }
+        pump.abort();
+        harness.cleanup();
+    }
+
+    #[test]
+    fn claims_origin_disposition_never_calls_mismatch_not_sent() {
+        let effect = EffectRef {
+            incarnation: INC_B.into(),
+            seq: 1,
+        };
+        for (code, expected) in [
+            (
+                "fed_claim_unsupported",
+                LedgeredTerminalDisposition::NotSent,
+            ),
+            ("fed_claim_mismatch", LedgeredTerminalDisposition::Ambiguous),
+        ] {
+            let terminal = OutboundTerminal {
+                kind: CallFrameKind::Error,
+                body: serde_json::to_vec(&serde_json::json!({"code":code,"message":"claim refused"}))
+                    .unwrap(),
+                body_omitted: false,
+            };
+            assert_eq!(
+                ReexportHandler::ledgered_terminal_disposition(&effect, &terminal),
+                expected
+            );
+        }
     }

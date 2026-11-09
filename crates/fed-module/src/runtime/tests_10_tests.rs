@@ -271,6 +271,7 @@
             .on_call(
                 &peer,
                 InboundCall {
+                    on_behalf_of: None,
                     effect: effect.clone(),
                     module: "remote".to_string(),
                     surface: CallSurface::Tool,
@@ -358,6 +359,7 @@
             .on_call(
                 &peer,
                 InboundCall {
+                    on_behalf_of: None,
                     effect: effect.clone(),
                     module: "remote".to_string(),
                     surface: CallSurface::Tool,
@@ -418,6 +420,7 @@
                 "a rename pause must not revoke a live subscription");
             let effect = EffectRef { incarnation: INC_B.into(), seq: 47 };
             forwarder.on_call(&peer, InboundCall {
+                on_behalf_of: None,
                 effect: effect.clone(), module: "remote".into(), surface: CallSurface::Tool, mutating: Some(mutating),
                 confirmed_watermark: None, peer_mgmt_v1: false, authority_snapshot: permit.snapshot.clone(),
                 deadline_ms: 30_000, framed: false, body: call_body("mutate"),

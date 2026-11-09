@@ -2,7 +2,7 @@ use super::*;
 use subc_protocol::{
     scope::{
         FederatedAttributes, FederatedPeerClass, ScopeAttributes, ScopeCarrier, ScopeEnd,
-        ScopeKind, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult, ScopeSelector,
+        ScopeKind, ScopeParent, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult, ScopeSelector,
     },
     Principal,
 };
@@ -14,6 +14,7 @@ pub(crate) struct FederatedScopes {
     owner: Principal,
     providers: Arc<StdRwLock<HashMap<String, Option<Principal>>>>,
     state: Mutex<ScopeState>,
+    dispatch: Weak<ConsumerDispatchShared>,
 }
 
 #[derive(Default)]
@@ -22,9 +23,94 @@ struct ScopeState {
     names: HashMap<PublicKey, String>,
     renames: HashMap<PublicKey, RenamePause>,
     failures: HashMap<PublicKey, String>,
+    claims: HashMap<(PublicKey, String), ClaimScope>,
+    claim_creations: VecDeque<(tokio::time::Instant, PublicKey)>,
+    routes: Vec<ClaimRoute>,
 }
 
 impl ScopeState {
+    fn active_calls(&self, peer: PublicKey, module: &str, surface: CallSurfaceKind) -> usize {
+        self.routes
+            .iter()
+            .filter(|route| {
+                route.peer == peer
+                    && route.module == module
+                    && route.surface == surface
+                    && !route.watch
+            })
+            .map(|route| route.activity.pins.load(Ordering::SeqCst))
+            .sum()
+    }
+    fn needs_claim_creation(
+        &mut self,
+        key: &(PublicKey, String),
+        now: tokio::time::Instant,
+    ) -> Result<bool, ()> {
+        if self.claims.contains_key(key) {
+            return Ok(false);
+        }
+        self.claim_creations.retain(|(created, _)| {
+            now.saturating_duration_since(*created) < Duration::from_secs(3600)
+        });
+        if self.claim_creations.len() >= 600
+            || self
+                .claim_creations
+                .iter()
+                .filter(|(_, peer)| *peer == key.0)
+                .count()
+                >= 60
+        {
+            return Err(());
+        }
+        Ok(true)
+    }
+    fn claim_victim(
+        &self,
+        peer: PublicKey,
+        max_claims: usize,
+    ) -> Result<Option<(PublicKey, String)>, ()> {
+        let peer_full = self.claims.keys().filter(|(p, _)| *p == peer).count() >= max_claims;
+        if !peer_full && self.bases.len() + self.claims.len() < 2048 {
+            return Ok(None);
+        }
+        self.claims
+            .iter()
+            .filter(|((p, _), scope)| {
+                (!peer_full || *p == peer)
+                    && scope.activity.pins.load(Ordering::SeqCst) == 0
+                    && !self.routes.iter().any(|route| {
+                        route.selector.scope_ref == scope.record.scope_ref
+                            && route.closed_at.is_some()
+                    })
+            })
+            .min_by_key(|(_, scope)| scope.activity.last_used())
+            .map(|(key, _)| Some(key.clone()))
+            .ok_or(())
+    }
+
+    fn route_victim(&self, peer: PublicKey) -> Result<Option<usize>, ()> {
+        let peer_full = self
+            .routes
+            .iter()
+            .filter(|route| route.peer == peer)
+            .count()
+            >= 256;
+        if !peer_full && self.routes.len() < 4096 {
+            return Ok(None);
+        }
+        self.routes
+            .iter()
+            .enumerate()
+            .filter(|(_, route)| {
+                (!peer_full || route.peer == peer)
+                    && route.closed_at.is_none()
+                    && route.activity.pins.load(Ordering::SeqCst) == 0
+            })
+            .min_by_key(|(_, route)| route.activity.last_used())
+            .map(|(index, _)| Some(index))
+            .ok_or(())
+    }
+
     fn refuse_peer(&mut self, peer: PublicKey, reason: String) {
         if self.failures.get(&peer) != Some(&reason) {
             tracing::warn!(target: "runtime", peer = %peer.fingerprint(), %reason,
@@ -66,6 +152,53 @@ struct BaseScope {
     trusted: bool,
 }
 
+struct ClaimScope {
+    record: ScopeRecord,
+    activity: Arc<ClaimActivity>,
+}
+
+struct ClaimRoute {
+    peer: PublicKey,
+    module: String,
+    surface: CallSurfaceKind,
+    watch: bool,
+    selector: ScopeSelector,
+    identity: subc_protocol::BindIdentity,
+    activity: Arc<ClaimActivity>,
+    closed_at: Option<tokio::time::Instant>,
+}
+
+struct ClaimActivity {
+    pins: std::sync::atomic::AtomicUsize,
+    used: StdMutex<tokio::time::Instant>,
+}
+
+impl ClaimActivity {
+    fn new(now: tokio::time::Instant) -> Arc<Self> {
+        Arc::new(Self {
+            pins: Default::default(),
+            used: StdMutex::new(now),
+        })
+    }
+
+    fn last_used(&self) -> tokio::time::Instant {
+        *self.used.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+struct ClaimLease(Vec<Arc<ClaimActivity>>);
+
+impl Drop for ClaimLease {
+    fn drop(&mut self) {
+        for activity in &self.0 {
+            if activity.pins.fetch_sub(1, Ordering::SeqCst) == 1 {
+                *activity.used.lock().unwrap_or_else(|p| p.into_inner()) =
+                    tokio::time::Instant::now();
+            }
+        }
+    }
+}
+
 struct ScopePeer {
     key: PublicKey,
     attributes: FederatedAttributes,
@@ -97,7 +230,7 @@ impl Drop for RenamePause {
 }
 
 impl PeerAdmission {
-    pub(super) fn begin_scope_dispatch(self: &Arc<Self>) -> Option<InboundDispatchGuard> {
+    pub(crate) fn begin_scope_dispatch(self: &Arc<Self>) -> Option<InboundDispatchGuard> {
         let mut state = self.lock_state();
         if state.scope_rename_pending {
             return None;
@@ -197,6 +330,7 @@ impl RendezvousRuntime {
                 module_id: self.shared.own_module_id.clone(),
             },
             providers: Arc::clone(&self.shared.catalog.federated_providers),
+            dispatch: Arc::downgrade(&self.shared.dispatch),
             state: Mutex::new(ScopeState {
                 names: self
                     .shared
@@ -235,6 +369,458 @@ impl RendezvousRuntime {
 }
 
 impl FederatedScopes {
+    async fn fit_base_budget(
+        &self,
+        state: &mut ScopeState,
+        bases: &mut HashMap<PublicKey, BaseScope>,
+    ) -> Result<(), String> {
+        let mut attempted = HashSet::new();
+        loop {
+            let retained = |peer: &PublicKey| {
+                state
+                    .bases
+                    .get(peer)
+                    .zip(bases.get(peer))
+                    .is_some_and(|(old, new)| {
+                        old.record.scope_ref == new.record.scope_ref
+                            && old.record.scope_epoch == new.record.scope_epoch
+                    })
+            };
+            let claims = state
+                .claims
+                .keys()
+                .filter(|(peer, _)| retained(peer))
+                .count();
+            if bases.len() + claims <= 2048 {
+                return Ok(());
+            }
+            let victim = state
+                .claims
+                .iter()
+                .filter(|((peer, _), scope)| {
+                    retained(peer)
+                        && scope.activity.pins.load(Ordering::SeqCst) == 0
+                        && !attempted.contains(&(*peer, scope.record.scope_ref.clone()))
+                        && !state.routes.iter().any(|route| {
+                            route.selector.scope_ref == scope.record.scope_ref
+                                && route.closed_at.is_some()
+                        })
+                })
+                .min_by_key(|(_, scope)| scope.activity.last_used())
+                .map(|(key, scope)| (key.clone(), scope.record.scope_ref.clone()));
+            if let Some((key, reference)) = victim {
+                attempted.insert((key.0, reference));
+                // A route still draining keeps its scope budget until a later poll.
+                let _ = self.end_claim(state, &key).await;
+                continue;
+            }
+            let peer = bases
+                .keys()
+                .filter(|peer| !state.bases.contains_key(peer))
+                .min_by_key(|peer| peer.fingerprint())
+                .copied()
+                .ok_or("existing federated scopes exceed the stack budget")?;
+            bases.remove(&peer);
+            state.refuse_peer(peer, "federated scope stack budget is full".into());
+        }
+    }
+    pub(crate) async fn note_route_rebound(
+        &self,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: &subc_protocol::BindIdentity,
+        selector: &ScopeSelector,
+    ) {
+        let mut state = self.state.lock().await;
+        for route in &mut state.routes {
+            if route.module == module
+                && route.surface == surface
+                && route.selector == *selector
+                && route.identity.harness == identity.harness
+                && route.identity.session == identity.session
+                && route.identity.build_class != identity.build_class
+                && route.closed_at.is_none()
+            {
+                route.closed_at = Some(tokio::time::Instant::now());
+            }
+        }
+    }
+    pub(crate) async fn note_route_closed(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        identity: &subc_protocol::BindIdentity,
+        selector: &ScopeSelector,
+    ) {
+        let mut state = self.state.lock().await;
+        for route in &mut state.routes {
+            if route.peer == peer
+                && route.module == module
+                && route.selector == *selector
+                && route.identity.harness == identity.harness
+                && route.identity.session == identity.session
+                && route.closed_at.is_none()
+            {
+                route.closed_at = Some(tokio::time::Instant::now());
+            }
+        }
+    }
+    pub(crate) fn declares_claims(&self, module: &str) -> bool {
+        self.providers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(module)
+    }
+
+    async fn end_claim(
+        &self,
+        state: &mut ScopeState,
+        key: &(PublicKey, String),
+    ) -> Result<(), String> {
+        let scope = state
+            .claims
+            .get(key)
+            .ok_or("claim eviction lost its scope")?;
+        let reference = scope.record.scope_ref.clone();
+        let epoch = scope.record.scope_epoch;
+        self.close_matching_routes(state, |route| route.selector.scope_ref == reference)
+            .await?;
+        if state
+            .routes
+            .iter()
+            .any(|route| route.selector.scope_ref == reference)
+        {
+            return Err("claim routes are still draining".into());
+        }
+        let reply = self
+            .handle
+            .scope_apply(
+                self.generation().await?,
+                vec![],
+                vec![ScopeEnd::new(&reference, epoch)],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if reply.end_results.len() != 1 {
+            return Err("claim eviction end was not acknowledged".into());
+        }
+        state.claims.remove(key);
+        Ok(())
+    }
+
+    async fn close_matching_routes(
+        &self,
+        state: &mut ScopeState,
+        matches: impl Fn(&ClaimRoute) -> bool,
+    ) -> Result<(), String> {
+        for route in &mut state.routes {
+            if matches(route) && route.closed_at.is_none() {
+                if route.activity.pins.load(Ordering::SeqCst) != 0 {
+                    return Err("route is still in use".into());
+                }
+                let dispatch = self.dispatch.upgrade().ok_or("local dispatch is gone")?;
+                dispatch
+                    .close_federated_route(
+                        &route.module,
+                        route.surface,
+                        &route.identity,
+                        &route.selector,
+                    )
+                    .await;
+                route.closed_at = Some(tokio::time::Instant::now());
+            }
+        }
+        state
+            .routes
+            .retain(|route| !route.closed_at.is_some_and(release_after_close));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_claim(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: subc_protocol::BindIdentity,
+        claim: Option<&serde_json::Value>,
+        max_claims: usize,
+        module_window: usize,
+    ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+        self.prepare_route(
+            peer,
+            module,
+            surface,
+            identity,
+            claim,
+            max_claims,
+            module_window,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn prepare_watch(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        identity: subc_protocol::BindIdentity,
+    ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+        self.prepare_route(
+            peer,
+            module,
+            CallSurfaceKind::Management,
+            identity,
+            None,
+            64,
+            usize::MAX,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_route(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: subc_protocol::BindIdentity,
+        claim: Option<&serde_json::Value>,
+        max_claims: usize,
+        module_window: usize,
+        watch: bool,
+    ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+        let claim = claim
+            .map(crate::claims::Claim::parse)
+            .transpose()
+            .map_err(|_| "fed_bad_call")?;
+        let declares = self.declares_claims(module);
+        if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !declares {
+            return Err("fed_claim_unsupported");
+        }
+        let selector = self
+            .selector_for_provider(peer, module)
+            .await
+            .map_err(|_| "fed_busy")?
+            .ok_or("fed_busy")?;
+        let mut state = self.state.lock().await;
+        let now = tokio::time::Instant::now();
+        if state.bases.get(&peer).is_none_or(|base| {
+            !base.trusted
+                || base.record.scope_ref != selector.scope_ref
+                || Some(base.record.scope_epoch) != selector.scope_epoch
+        }) {
+            return Err("fed_busy");
+        }
+        self.close_matching_routes(&mut state, |route| {
+            route.activity.pins.load(Ordering::SeqCst) == 0
+                && now.saturating_duration_since(route.activity.last_used())
+                    >= Duration::from_secs(60)
+        })
+        .await
+        .map_err(|_| "fed_busy")?;
+        let active = state.active_calls(peer, module, surface);
+        if !watch && active >= module_window {
+            return Err("fed_busy");
+        }
+        let mut pins = Vec::new();
+        let selector = if let Some(claim) = claim.filter(|_| declares) {
+            let key = (
+                peer,
+                crate::claims::identity(&Some(claim.wire()))
+                    .expect("claim identity")
+                    .to_string(),
+            );
+            if state
+                .needs_claim_creation(&key, now)
+                .map_err(|_| "fed_busy")?
+            {
+                if let Some(victim) = state
+                    .claim_victim(peer, max_claims)
+                    .map_err(|_| "fed_busy")?
+                {
+                    self.end_claim(&mut state, &victim)
+                        .await
+                        .map_err(|_| "fed_busy")?;
+                }
+                if max_claims == 0 || state.bases.len() + state.claims.len() >= 2048 {
+                    return Err("fed_busy");
+                }
+                let base = state.bases.get(&peer).ok_or("fed_busy")?;
+                if base.record.scope_ref != selector.scope_ref
+                    || Some(base.record.scope_epoch) != selector.scope_epoch
+                {
+                    return Err("fed_busy");
+                }
+                let attributes = base
+                    .record
+                    .attributes
+                    .federated
+                    .clone()
+                    .expect("base facts")
+                    .with_remote_claim(Some(claim.remote_claim()));
+                let record = ScopeRecord::new(
+                    format!("fed-claim:{}", uuid::Uuid::new_v4()),
+                    1,
+                    ScopeKind::Federated,
+                )
+                .with_parent(Some(ScopeParent::new(
+                    self.owner.clone(),
+                    &base.record.scope_ref,
+                    base.record.scope_epoch,
+                )))
+                .with_attributes(ScopeAttributes::new().with_federated(Some(attributes)));
+                let reply = self
+                    .handle
+                    .scope_apply(
+                        self.generation().await.map_err(|_| "fed_busy")?,
+                        vec![record.clone()],
+                        vec![],
+                    )
+                    .await
+                    .map_err(|_| "fed_busy")?;
+                if reply.results.len() != 1
+                    || reply.results[0].outcome == ScopeRecordOutcome::Refused
+                {
+                    return Err("fed_busy");
+                }
+                state.claims.insert(
+                    key.clone(),
+                    ClaimScope {
+                        record,
+                        activity: ClaimActivity::new(now),
+                    },
+                );
+                state.claim_creations.push_back((now, peer));
+            }
+            let principal = self
+                .providers
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(module)
+                .cloned()
+                .flatten()
+                .ok_or("fed_busy")?;
+            let scope = state
+                .claims
+                .get_mut(&key)
+                .expect("claim retained under state lock");
+            if !scope
+                .record
+                .carriers
+                .iter()
+                .any(|carrier| carrier.principal == principal)
+            {
+                let mut record = scope.record.clone();
+                record.carriers.push(
+                    ScopeCarrier::new(principal).with_targets(Some(vec!["cingulate".into()])),
+                );
+                let reply = self
+                    .handle
+                    .scope_apply(
+                        self.generation().await.map_err(|_| "fed_busy")?,
+                        vec![record.clone()],
+                        vec![],
+                    )
+                    .await
+                    .map_err(|_| "fed_busy")?;
+                if reply.results.len() != 1
+                    || reply.results[0].outcome == ScopeRecordOutcome::Refused
+                {
+                    return Err("fed_busy");
+                }
+                scope.record = record;
+            }
+            *scope
+                .activity
+                .used
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = now;
+            pins.push(Arc::clone(&scope.activity));
+            ScopeSelector::new(
+                self.owner.clone(),
+                &scope.record.scope_ref,
+                Some(scope.record.scope_epoch),
+            )
+        } else {
+            selector
+        };
+        let existing = state.routes.iter().position(|route| {
+            route.peer == peer
+                && route.module == module
+                && route.closed_at.is_none()
+                && route.surface == surface
+                && route.watch == watch
+                && route.selector == selector
+                && route.identity.harness == identity.harness
+                && route.identity.session == identity.session
+                && route.identity.build_class == identity.build_class
+        });
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            if let Some(victim) = state.route_victim(peer).map_err(|_| "fed_busy")? {
+                let route = &state.routes[victim];
+                let victim = (
+                    route.peer,
+                    route.selector.clone(),
+                    route.module.clone(),
+                    route.surface,
+                    route.identity.clone(),
+                    route.watch,
+                );
+                self.close_matching_routes(&mut state, |route| {
+                    route.peer == victim.0
+                        && route.selector == victim.1
+                        && route.module == victim.2
+                        && route.surface == victim.3
+                        && route.identity.harness == victim.4.harness
+                        && route.identity.session == victim.4.session
+                        && route.identity.build_class == victim.4.build_class
+                        && route.watch == victim.5
+                })
+                .await
+                .map_err(|_| "fed_busy")?;
+                if state.routes.len() >= 4096
+                    || state
+                        .routes
+                        .iter()
+                        .filter(|route| route.peer == peer)
+                        .count()
+                        >= 256
+                {
+                    return Err("fed_busy");
+                }
+            }
+            state.routes.push(ClaimRoute {
+                peer,
+                module: module.into(),
+                surface,
+                watch,
+                selector: selector.clone(),
+                identity,
+                activity: ClaimActivity::new(now),
+                closed_at: None,
+            });
+            state.routes.len() - 1
+        };
+        *state.routes[index]
+            .activity
+            .used
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = now;
+        pins.push(Arc::clone(&state.routes[index].activity));
+        for activity in &pins {
+            activity.pins.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(crate::forwarder::PreparedDispatch {
+            selector: Some(selector),
+            _lease: Some(Arc::new(ClaimLease(pins))),
+            ..Default::default()
+        })
+    }
+
     async fn generation(&self) -> Result<u64, String> {
         let store = Arc::clone(&self.store);
         crate::blocking::run_blocking("federated scope generation", move || {
@@ -252,6 +838,11 @@ impl FederatedScopes {
         full: bool,
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        self.close_matching_routes(&mut state, |route| {
+            route.activity.pins.load(Ordering::SeqCst) == 0
+                && route.activity.last_used().elapsed() >= Duration::from_secs(60)
+        })
+        .await?;
         if let Some(profile) = profile {
             state.names = profile
                 .peers
@@ -396,6 +987,7 @@ impl FederatedScopes {
                 },
             );
         }
+        self.fit_base_budget(&mut state, &mut bases).await?;
         let upsert: Vec<_> = bases
             .iter()
             .filter(|(key, base)| {
@@ -406,7 +998,7 @@ impl FederatedScopes {
             })
             .map(|(_, base)| base.record.clone())
             .collect();
-        let end: Vec<_> = state
+        let mut end: Vec<_> = state
             .bases
             .iter()
             .filter(|(key, base)| {
@@ -416,6 +1008,26 @@ impl FederatedScopes {
             })
             .map(|(_, base)| ScopeEnd::new(&base.record.scope_ref, base.record.scope_epoch))
             .collect();
+        let mut retired: HashSet<_> = state
+            .bases
+            .iter()
+            .filter_map(|(peer, base)| {
+                bases
+                    .get(peer)
+                    .is_none_or(|next| {
+                        next.record.scope_ref != base.record.scope_ref
+                            || next.record.scope_epoch != base.record.scope_epoch
+                    })
+                    .then_some(*peer)
+            })
+            .collect();
+        end.extend(
+            state
+                .claims
+                .iter()
+                .filter(|((peer, _), _)| retired.contains(peer))
+                .map(|(_, scope)| ScopeEnd::new(&scope.record.scope_ref, scope.record.scope_epoch)),
+        );
         let results = if full {
             let reply = self
                 .handle
@@ -436,8 +1048,28 @@ impl FederatedScopes {
         } else {
             vec![]
         };
-        let refused_ends = isolate_refused_records(&mut state, &mut bases, &upsert, &results)?;
+        let mut refused_ends = isolate_refused_records(&mut state, &mut bases, &upsert, &results)?;
         if !refused_ends.is_empty() {
+            let refused: HashSet<_> = state
+                .bases
+                .iter()
+                .filter(|(_, base)| {
+                    refused_ends
+                        .iter()
+                        .any(|end| end.scope_ref == base.record.scope_ref)
+                })
+                .map(|(peer, _)| *peer)
+                .collect();
+            refused_ends.extend(
+                state
+                    .claims
+                    .iter()
+                    .filter(|((peer, _), _)| refused.contains(peer))
+                    .map(|(_, scope)| {
+                        ScopeEnd::new(&scope.record.scope_ref, scope.record.scope_epoch)
+                    }),
+            );
+            retired.extend(refused);
             let reply = self
                 .handle
                 .scope_apply(self.generation().await?, vec![], refused_ends.clone())
@@ -464,6 +1096,12 @@ impl FederatedScopes {
                 "applied federated base scope");
         }
         waiting.retain(|key| bases.contains_key(key));
+        state.claims.retain(|(peer, _), _| !retired.contains(peer));
+        for route in &mut state.routes {
+            if retired.contains(&route.peer) && route.closed_at.is_none() {
+                route.closed_at = Some(tokio::time::Instant::now());
+            }
+        }
         state.bases = bases;
         state.renames.retain(|key, _| waiting.contains(key));
         Ok(())
@@ -482,10 +1120,11 @@ impl FederatedScopes {
             .unwrap_or_else(|p| p.into_inner())
             .get(module)
             .cloned();
-        let Some(principal) = principal else {
-            return Ok(None);
+        let principal = match principal {
+            Some(Some(principal)) => Some(principal),
+            Some(None) => return Err("federated provider has no daemon-verified principal".into()),
+            None => None,
         };
-        let principal = principal.ok_or("federated provider has no daemon-verified principal")?;
         let store = Arc::clone(&self.store);
         let durable = crate::blocking::run_blocking("federated dispatch pairing", move || {
             store.paired_device_snapshot(peer)
@@ -524,12 +1163,13 @@ impl FederatedScopes {
         {
             return Err("peer pairing is awaiting federated scope reconciliation".into());
         }
-        if !base
-            .record
-            .carriers
-            .iter()
-            .any(|carrier| carrier.principal == principal)
-        {
+        if let Some(principal) = principal.filter(|principal| {
+            !base
+                .record
+                .carriers
+                .iter()
+                .any(|carrier| &carrier.principal == principal)
+        }) {
             let mut record = base.record.clone();
             record
                 .carriers
@@ -547,21 +1187,33 @@ impl FederatedScopes {
                 );
                 state.bases.remove(&peer);
                 state.refuse_peer(peer, reason.clone());
+                let mut end = vec![ScopeEnd::new(
+                    &base.record.scope_ref,
+                    base.record.scope_epoch,
+                )];
+                end.extend(
+                    state
+                        .claims
+                        .iter()
+                        .filter(|((key, _), _)| *key == peer)
+                        .map(|(_, scope)| {
+                            ScopeEnd::new(&scope.record.scope_ref, scope.record.scope_epoch)
+                        }),
+                );
                 let ended = self
                     .handle
-                    .scope_apply(
-                        self.generation().await?,
-                        vec![],
-                        vec![ScopeEnd::new(
-                            &base.record.scope_ref,
-                            base.record.scope_epoch,
-                        )],
-                    )
+                    .scope_apply(self.generation().await?, vec![], end.clone())
                     .await
                     .map_err(|error| error.to_string())?;
                 check_results(&ended.results, 0)?;
-                if ended.end_results.len() != 1 {
+                if ended.end_results.len() != end.len() {
                     return Err("scope reply did not account for refused carrier end".into());
+                }
+                state.claims.retain(|(key, _), _| *key != peer);
+                for route in &mut state.routes {
+                    if route.peer == peer && route.closed_at.is_none() {
+                        route.closed_at = Some(tokio::time::Instant::now());
+                    }
                 }
                 return Err(reason);
             }
@@ -577,6 +1229,16 @@ impl FederatedScopes {
             Some(base.record.scope_epoch),
         )))
     }
+}
+
+fn release_after_close(closed_at: tokio::time::Instant) -> bool {
+    // This bound assumes GOODBYE was queued. subc-client-rs 0.38.0 can drop it
+    // when the writer queue is full; 0.38.1's awaited send is required before
+    // these credits can safely be reused in that case.
+    // The daemon's LATE_MODULE_GOODBYE_DEADLINE (DEFAULT_DRAIN_TIMEOUT)
+    // bounds delivery of GOODBYE to a provider with a full writer queue.
+    const PROVIDER_ROUTE_CLOSE_GRACE: Duration = Duration::from_secs(30);
+    closed_at.elapsed() >= PROVIDER_ROUTE_CLOSE_GRACE
 }
 
 fn federated_class(class: Option<DeviceClass>) -> FederatedPeerClass {

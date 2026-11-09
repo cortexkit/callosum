@@ -11,7 +11,7 @@ use crate::{
         AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, RingAdmission,
         TypedAdmissionResult,
     },
-    store::{AuditEvent, FedStore, LedgerAdmitDecision, LedgerAnswer, LedgerRetentionResult},
+    store::{AuditEvent, FedStore, LedgerAdmitDecision, LedgerRetentionResult},
 };
 
 /// Per-peer accumulator for time when a serving ledger is reachable.
@@ -408,42 +408,36 @@ impl LedgerAdmission {
     }
 
     fn admit_pure(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        match self.store.ledger_lookup(peer_fp, &call.effect) {
-            Ok(LedgerAnswer::Recorded { kind, body, binary }) => match recorded_kind(&kind) {
-                Some(kind) => AdmissionDecision::ReplayRecorded { kind, body, binary },
-                None => AdmissionDecision::Refuse {
-                    code: "fed_internal",
-                    message: format!(
-                        "unknown recorded outcome kind '{kind}' in the serving ledger"
-                    ),
-                },
-            },
-            Ok(
-                LedgerAnswer::Confirmed
-                | LedgerAnswer::NotDispatched
-                | LedgerAnswer::NotFound {
-                    ledger_complete: false,
-                },
-            ) => AdmissionDecision::Refuse {
-                code: "fed_seq_fenced",
-                message: "effect id already exists in the serving ledger".to_string(),
-            },
-            Ok(LedgerAnswer::NotFound { .. }) => {
-                RingAdmission::with_tracker(Arc::clone(&self.pure_dedup)).admit(peer_fp, call)
-            }
-            Ok(LedgerAnswer::Expired) => AdmissionDecision::Refuse {
-                code: "fed_outcome_expired",
-                message: "outcome expired from the serving ledger".to_string(),
-            },
-            Err(error) => AdmissionDecision::Refuse {
-                code: "fed_internal",
-                message: format!("serving ledger lookup failed: {error}"),
-            },
-        }
+        self.lookup(peer_fp, call, false)
     }
 }
 
 impl EffectAdmission for LedgerAdmission {
+    fn lookup(&self, peer_fp: &str, call: &CallMeta, ledgered: bool) -> AdmissionDecision {
+        let result = self.store.ledger_classify_claim(
+            peer_fp,
+            &call.effect,
+            call.on_behalf_of.as_ref(),
+            ledgered,
+        );
+        if result.is_ok() && self.pure_dedup.claim_mismatch(call) {
+            return AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                message: "effect claim differs from the original call".into(),
+            };
+        }
+        match result {
+            Ok(LedgerAdmitDecision::Admit) => {
+                let ring = RingAdmission::with_tracker(Arc::clone(&self.pure_dedup));
+                ring.admit(peer_fp, call)
+            }
+            Ok(decision) => admission_decision(decision),
+            Err(error) => AdmissionDecision::Refuse {
+                code: "fed_internal",
+                message: error.to_string(),
+            },
+        }
+    }
     fn not_dispatched_audited(
         &self,
         peer_fp: &str,
@@ -475,7 +469,7 @@ impl EffectAdmission for LedgerAdmission {
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<TypedAdmissionResult, String> {
         let admit = |delta| {
-            self.store.ledger_admit_typed(
+            self.store.ledger_admit_claim(
                 peer_fp,
                 &call.effect,
                 reservation_bytes,
@@ -484,6 +478,7 @@ impl EffectAdmission for LedgerAdmission {
                 delta,
                 call.confirmed_watermark.as_ref(),
                 try_acquire,
+                call.on_behalf_of.as_ref(),
             )
         };
         let result = self
@@ -497,6 +492,10 @@ impl EffectAdmission for LedgerAdmission {
             })?;
 
         let decision = match result.decision {
+            LedgerAdmitDecision::ClaimMismatch => AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                message: "effect claim differs from the original call".into(),
+            },
             LedgerAdmitDecision::Admit => AdmissionDecision::Admit,
             LedgerAdmitDecision::ReplayRecorded { kind, body, binary } => {
                 match recorded_kind(&kind) {
@@ -606,6 +605,37 @@ impl EffectAdmission for LedgerAdmission {
     }
 }
 
+fn admission_decision(decision: LedgerAdmitDecision) -> AdmissionDecision {
+    match decision {
+        LedgerAdmitDecision::Admit => AdmissionDecision::Admit,
+        LedgerAdmitDecision::ClaimMismatch => AdmissionDecision::Refuse {
+            code: "fed_claim_mismatch",
+            message: "effect claim differs from the original call".into(),
+        },
+        LedgerAdmitDecision::ReplayRecorded { kind, body, binary } => match recorded_kind(&kind) {
+            Some(kind) => AdmissionDecision::ReplayRecorded { kind, body, binary },
+            None => AdmissionDecision::Refuse {
+                code: "fed_internal",
+                message: "unknown recorded outcome".into(),
+            },
+        },
+        LedgerAdmitDecision::Expired => AdmissionDecision::Refuse {
+            code: "fed_outcome_expired",
+            message: "outcome expired from the serving ledger".into(),
+        },
+        LedgerAdmitDecision::Fenced => AdmissionDecision::Refuse {
+            code: "fed_seq_fenced",
+            message: "effect sequence is fenced by the serving ledger".into(),
+        },
+        LedgerAdmitDecision::LedgerFull { .. } | LedgerAdmitDecision::Busy => {
+            AdmissionDecision::Refuse {
+                code: "fed_internal",
+                message: "read-only classification returned a quota decision".into(),
+            }
+        }
+    }
+}
+
 fn recorded_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "response" => Some("response"),
@@ -617,6 +647,7 @@ fn recorded_kind(kind: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::LedgerAnswer;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn retention_store_wait_keeps_async_peer_tasks_running() {
@@ -746,7 +777,7 @@ mod tests {
         }
     }
 
-    fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
+    pub(super) fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "fed-ledger-{tag}-{}-{}",
             std::process::id(),
@@ -761,6 +792,7 @@ mod tests {
 
     fn pure_call(effect: EffectRef) -> InboundCall {
         InboundCall {
+            on_behalf_of: None,
             effect,
             module: "stub".to_string(),
             surface: CallSurface::Tool,
@@ -789,7 +821,7 @@ mod tests {
         }
     }
 
-    fn effect(incarnation: &str, seq: u64) -> EffectRef {
+    pub(super) fn effect(incarnation: &str, seq: u64) -> EffectRef {
         EffectRef {
             incarnation: incarnation.to_string(),
             seq,
@@ -1202,6 +1234,7 @@ mod tests {
             PureDedupTracker::new(),
         );
         let call = CallMeta {
+            on_behalf_of: None,
             effect: effect.clone(),
             mutating: Some(true),
             confirmed_watermark: None,
@@ -1650,5 +1683,182 @@ mod tests {
         drop(forwarder);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod claims_tests {
+    use super::tests::{effect, temp_store};
+    use super::*;
+    use fed_core::frame::EffectRef;
+    use serde_json::json;
+
+    #[test]
+    fn claims_ledger_replays_compare_before_schema_floor_and_fence_and_never_rewrite_rows() {
+        let (store, root) = temp_store("claims-ledger");
+        let peer = "claims-peer";
+        let incarnation = "00112233-4455-6677-8899-aabbccddeeff";
+        let claim = json!({"kind":"agent","agent_id":"sage"});
+        let changed = json!({"kind":"agent","agent_id":"other"});
+        for seq in 1..=3 {
+            let effect = effect(incarnation, seq);
+            let admitted = store
+                .ledger_admit_claim(
+                    peer,
+                    &effect,
+                    1024,
+                    100,
+                    100_000,
+                    0,
+                    None,
+                    &mut || true,
+                    Some(&claim),
+                )
+                .unwrap();
+            assert!(admitted.committed);
+            if seq == 1 {
+                store
+                    .ledger_record(peer, &effect, "response", b"executed", false, 0)
+                    .unwrap();
+            }
+            if seq == 3 {
+                store
+                    .ledger_record_not_dispatched_audited(peer, &effect, 0, &[])
+                    .unwrap();
+            }
+            for incoming in [Some(&changed), None] {
+                assert_eq!(
+                    store
+                        .ledger_classify_claim(peer, &effect, incoming, true)
+                        .unwrap(),
+                    LedgerAdmitDecision::ClaimMismatch
+                );
+                let replay = store
+                    .ledger_admit_claim(
+                        peer,
+                        &effect,
+                        1024,
+                        100,
+                        100_000,
+                        0,
+                        None,
+                        &mut || panic!("replay acquired execution"),
+                        incoming,
+                    )
+                    .unwrap();
+                assert_eq!(replay.decision, LedgerAdmitDecision::ClaimMismatch);
+                assert!(!replay.committed);
+            }
+            let unchanged = store
+                .ledger_classify_claim(peer, &effect, Some(&claim), true)
+                .unwrap();
+            if seq == 1 {
+                assert!(
+                    matches!(unchanged,LedgerAdmitDecision::ReplayRecorded {body,..} if body==b"executed")
+                );
+            } else {
+                assert_eq!(unchanged, LedgerAdmitDecision::Fenced);
+            }
+        }
+        let mut meta = store.ledger_meta_get(peer, incarnation).unwrap().unwrap();
+        meta.high_water_seq = Some(6);
+        meta.expired_floor_seq = Some(4);
+        store.ledger_meta_set(peer, incarnation, &meta).unwrap();
+        assert_eq!(
+            store
+                .ledger_classify_claim(peer, &effect(incarnation, 4), None, true)
+                .unwrap(),
+            LedgerAdmitDecision::Expired
+        );
+        assert_eq!(
+            store
+                .ledger_classify_claim(peer, &effect(incarnation, 5), Some(&claim), false)
+                .unwrap(),
+            LedgerAdmitDecision::Admit
+        );
+        assert_eq!(
+            store
+                .ledger_classify_claim(peer, &effect(incarnation, 5), Some(&claim), true)
+                .unwrap(),
+            LedgerAdmitDecision::Fenced
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claims_pure_inflight_ring_and_mutating_collision_compare_claims() {
+        let tracker = PureDedupTracker::new();
+        let effect = EffectRef {
+            incarnation: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            seq: 1,
+        };
+        let original = CallMeta {
+            effect: effect.clone(),
+            mutating: Some(false),
+            confirmed_watermark: None,
+            on_behalf_of: Some(json!({"kind":"agent","agent_id":"sage"})),
+        };
+        let reservation = tracker
+            .reserve_claim(
+                &effect,
+                tracker.new_owner(),
+                tokio_util::sync::CancellationToken::new(),
+                original.on_behalf_of.clone(),
+            )
+            .unwrap();
+        let ring = RingAdmission::with_tracker(Arc::clone(&tracker));
+        for settled in [false, true] {
+            if settled {
+                assert!(tracker.settle_and_release(&reservation));
+            }
+            for mutating in [Some(false), Some(true)] {
+                for incoming in [None, Some(json!({"kind":"agent","agent_id":"other"}))] {
+                    let call = CallMeta {
+                        on_behalf_of: incoming,
+                        mutating,
+                        ..original.clone()
+                    };
+                    assert!(matches!(
+                        ring.admit("peer", &call),
+                        AdmissionDecision::Refuse {
+                            code: "fed_claim_mismatch",
+                            ..
+                        }
+                    ));
+                }
+            }
+            assert!(matches!(
+                ring.admit("peer", &original),
+                AdmissionDecision::Refuse {
+                    code: "fed_duplicate_effect",
+                    ..
+                }
+            ));
+        }
+        let (store, root) = temp_store("claims-pure-fence");
+        let meta = crate::store::LedgerMeta {
+            high_water_seq: Some(2),
+            ..Default::default()
+        };
+        store
+            .ledger_meta_set("peer", &effect.incarnation, &meta)
+            .unwrap();
+        let admission = LedgerAdmission::new(Arc::clone(&store), 100, 100_000, tracker);
+        let changed = CallMeta {
+            on_behalf_of: None,
+            mutating: Some(true),
+            ..original
+        };
+        assert!(matches!(
+            admission.lookup("peer", &changed, true),
+            AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                ..
+            }
+        ));
+        drop(admission);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

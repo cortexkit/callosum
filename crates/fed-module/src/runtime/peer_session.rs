@@ -1701,6 +1701,7 @@ impl PeerSession {
             }
             FedHeader::Call {
                 effect,
+                on_behalf_of,
                 module,
                 surface,
                 mutating,
@@ -1818,6 +1819,7 @@ impl PeerSession {
                         self.peer(),
                         InboundCall {
                             effect,
+                            on_behalf_of,
                             module,
                             surface,
                             mutating,

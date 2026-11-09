@@ -842,7 +842,7 @@
             .install_with_generation(successor.handle.clone(), 8);
         let frame = successor.next_peer_non_keepalive().await;
         assert!(
-            matches!(frame.header, FedHeader::Call { effect: ref seen, .. } if *seen == effect)
+            matches!(frame.header, FedHeader::Call { on_behalf_of: None, effect: ref seen, .. } if *seen == effect)
         );
         assert_eq!(stamp.get(), Some(&8));
         let entry = link.outbound.lock().await.remove(&effect).unwrap();

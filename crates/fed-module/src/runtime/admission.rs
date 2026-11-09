@@ -1344,9 +1344,11 @@ impl PeerAdmission {
             generation,
             authority,
             facts: SessionFacts {
+                session_generation: generation,
                 peer_incarnation: negotiated.peer_incarnation.clone(),
                 peer_ledger_epoch: negotiated.peer_ledger_epoch.clone(),
                 peer_effects_v1: negotiated.peer_supports_effects(),
+                peer_on_behalf_v1: negotiated.peer_supports_on_behalf(),
                 peer_max_body: negotiated.peer_max_body_bytes,
             },
             serving_admission_open: false,

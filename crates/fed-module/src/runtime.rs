@@ -1145,9 +1145,11 @@ pub(crate) enum GateCloseReason {
 
 #[derive(Clone)]
 pub(crate) struct SessionFacts {
+    pub session_generation: u64,
     pub peer_incarnation: String,
     pub peer_ledger_epoch: String,
     pub peer_effects_v1: bool,
+    pub peer_on_behalf_v1: bool,
     pub peer_max_body: u64,
 }
 
@@ -2030,6 +2032,8 @@ struct ReexportHandler {
     /// Surface kind keyed by the loopback route channel selected by the local daemon.
     route_surfaces: Arc<StdMutex<HashMap<u16, CallSurfaceKind>>>,
     vault_callers: StdMutex<HashSet<subc_client_rs::RouteHandle>>,
+    route_claims: StdMutex<HashMap<subc_client_rs::RouteHandle, Option<crate::claims::Claim>>>,
+    claim_names: Option<Arc<ConsumerDispatchShared>>,
     /// Execution modes for re-exported tool calls, copied from the peer's
     /// translated export snapshot.
     tool_modes: HashMap<String, WireExecutionMode>,

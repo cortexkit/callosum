@@ -525,6 +525,24 @@ pub(crate) struct PeerWatchRoutes {
     opened: StdMutex<HashMap<String, Vec<OpenedWatchRoute>>>,
 }
 
+struct BudgetedWatch {
+    inner: Box<dyn ModuleWatch>,
+    _prepared: crate::forwarder::PreparedDispatch,
+}
+
+#[async_trait::async_trait]
+impl ModuleWatch for BudgetedWatch {
+    fn unsubscribe(&mut self) {
+        self.inner.unsubscribe();
+    }
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        self.inner.next().await
+    }
+    async fn closed(&mut self) -> ModuleWatchEnd {
+        self.inner.closed().await
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct OpenedWatchRoute {
     identity: BindIdentity,
@@ -594,10 +612,14 @@ impl WatchRoutes for PeerWatchRoutes {
             Some("fed-computer") => Some("computer"),
             _ => None,
         };
-        let scope = self
-            .dispatch
-            .prepare_federated_scope_selector(self.federated_peer, module)
-            .await?;
+        let prepared = match (self.federated_peer, self.dispatch.federated_scopes.get()) {
+            (Some(peer), Some(scopes)) => scopes
+                .prepare_watch(peer, module, identity.clone())
+                .await
+                .map_err(str::to_owned)?,
+            _ => crate::forwarder::PreparedDispatch::default(),
+        };
+        let scope = prepared.selector.clone();
         self.remember_route(
             module,
             OpenedWatchRoute {
@@ -609,7 +631,13 @@ impl WatchRoutes for PeerWatchRoutes {
             .dispatch
             .subscribe_management(module, identity, request, scope)
             .await?;
-        Ok((watch, device_class))
+        Ok((
+            Box::new(BudgetedWatch {
+                inner: watch,
+                _prepared: prepared,
+            }),
+            device_class,
+        ))
     }
 
     async fn close_route(&self, module: &str) {
@@ -621,8 +649,17 @@ impl WatchRoutes for PeerWatchRoutes {
             .unwrap_or_default();
         for route in routes {
             self.dispatch
-                .close_management_route(module, route.identity, route.scope)
+                .close_management_route(module, route.identity.clone(), route.scope.clone())
                 .await;
+            if let (Some(peer), Some(scopes), Some(selector)) = (
+                self.federated_peer,
+                self.dispatch.federated_scopes.get(),
+                route.scope,
+            ) {
+                scopes
+                    .note_route_closed(peer, module, &route.identity, &selector)
+                    .await;
+            }
         }
     }
 }

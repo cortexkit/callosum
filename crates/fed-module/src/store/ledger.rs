@@ -197,6 +197,32 @@ impl FedStore {
         confirmed_watermark: Option<&EffectRef>,
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<LedgerAdmitResult, StoreError> {
+        self.ledger_admit_claim(
+            peer_fp,
+            effect,
+            reservation_bytes,
+            max_rows_per_peer,
+            max_bytes_per_peer,
+            reachable_delta_ms,
+            confirmed_watermark,
+            try_acquire,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ledger_admit_claim(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        reservation_bytes: u64,
+        max_rows_per_peer: u64,
+        max_bytes_per_peer: u64,
+        reachable_delta_ms: u64,
+        confirmed_watermark: Option<&EffectRef>,
+        try_acquire: &mut dyn FnMut() -> bool,
+        claim: Option<&serde_json::Value>,
+    ) -> Result<LedgerAdmitResult, StoreError> {
         let admitted_ms = now_unix_ms();
         let release_keys = self.pending_release_keys(peer_fp)?;
         let result = self.store.with_conn(|conn| {
@@ -205,6 +231,13 @@ impl FedStore {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
+
+            if !ledger_claim_matches(&transaction, peer_fp, effect, claim)? {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::ClaimMismatch,
+                    committed: false,
+                });
+            }
 
             let exact: Option<LedgerRowState> = transaction
                 .query_row(
@@ -339,8 +372,8 @@ impl FedStore {
             transaction.execute(
                 "INSERT INTO dedup_ledger
                  (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
-                  recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes)
-                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6)",
+                   recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes, remote_claim)
+                  VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6, ?7)",
                 rusqlite::params![
                     peer_fp,
                     effect.incarnation,
@@ -349,6 +382,7 @@ impl FedStore {
                     i64::try_from(meta.reachable_time_ms)
                         .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
                     reservation_i64,
+                    claim.map(serde_json::Value::to_string),
                 ],
             )?;
             #[cfg(feature = "fault-hooks")]
@@ -695,6 +729,56 @@ impl FedStore {
             self.notify_audit_append(audit.len() as u64);
         }
         Ok(result)
+    }
+
+    /// Read replay metadata before validating a new claim or spending placement budget.
+    pub(crate) fn ledger_classify_claim(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        claim: Option<&serde_json::Value>,
+        ledgered: bool,
+    ) -> Result<LedgerAdmitDecision, StoreError> {
+        self.store.with_read(|conn| {
+            if !ledger_claim_matches(conn, peer_fp, effect, claim)? {
+                return Ok(LedgerAdmitDecision::ClaimMismatch);
+            }
+            let row: Option<LedgerOutcomeRow> = conn
+                .query_row(
+                    "SELECT state, outcome_kind, outcome_body, outcome_binary FROM dedup_ledger
+                 WHERE peer_fp=?1 AND incarnation=?2 AND seq=?3",
+                    rusqlite::params![
+                        peer_fp,
+                        effect.incarnation,
+                        sql_seq(effect.seq, "effect seq")?
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((state, kind, body, binary)) = &row {
+                if state == "recorded" {
+                    return Ok(LedgerAdmitDecision::ReplayRecorded {
+                        kind: recorded_ledger_column(kind.clone(), 1, "outcome_kind")?,
+                        body: recorded_ledger_column(body.clone(), 2, "outcome_body")?,
+                        binary: *binary,
+                    });
+                }
+            }
+            let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
+            if meta
+                .expired_floor_seq
+                .is_some_and(|floor| effect.seq <= floor)
+            {
+                return Ok(LedgerAdmitDecision::Expired);
+            }
+            if row.is_some()
+                || (ledgered && meta.high_water_seq.is_some_and(|high| effect.seq <= high))
+                || confirmed_range_contains(conn, peer_fp, &effect.incarnation, effect.seq)?
+            {
+                return Ok(LedgerAdmitDecision::Fenced);
+            }
+            Ok(LedgerAdmitDecision::Admit)
+        })
     }
 
     /// Query one serving-side ledger effect answer.
@@ -2088,6 +2172,26 @@ fn accrue_ledger_reachable_time(
          WHERE peer_fp = ?1",
         rusqlite::params![peer_fp, delta],
     )
+}
+
+fn ledger_claim_matches(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    effect: &EffectRef,
+    claim: Option<&serde_json::Value>,
+) -> rusqlite::Result<bool> {
+    let stored: Option<Option<String>> = conn
+        .query_row(
+            "SELECT remote_claim FROM dedup_ledger WHERE peer_fp=?1 AND incarnation=?2 AND seq=?3",
+            rusqlite::params![
+                peer_fp,
+                effect.incarnation,
+                sql_seq(effect.seq, "effect seq")?
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored.is_none_or(|stored| stored == claim.map(serde_json::Value::to_string)))
 }
 
 fn lookup_unrecorded_ledger_answer(

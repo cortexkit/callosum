@@ -878,6 +878,8 @@
                         peer_incarnation: "probe".into(),
                         peer_ledger_epoch: "probe".into(),
                         peer_effects_v1: true,
+                        peer_on_behalf_v1: false,
+                        session_generation: 1,
                         peer_max_body: 1024,
                     },
                 }),
@@ -1694,6 +1696,8 @@
                 peer_incarnation: "probe".into(),
                 peer_ledger_epoch: "probe".into(),
                 peer_effects_v1: true,
+                peer_on_behalf_v1: false,
+                session_generation: 1,
                 peer_max_body: 1024,
             },
         };

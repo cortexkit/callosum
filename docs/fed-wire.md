@@ -462,7 +462,8 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 ```
 
 - **Version:** effective inner version = highest common entry of both `versions`. No common version → `bye {code:"fed_version_unsupported"}` + close (post-auth, so a typed error is safe — no oracle concern).
-- **Features:** capability-gated evolution, like subc's `control_ops`. A sender MUST NOT emit a non-v1-baseline type or field unless the peer advertised the governing feature. Unknown feature strings are ignored. Six features are defined:
+- **Features:** capability-gated evolution, like subc's `control_ops`. A sender MUST NOT emit a non-v1-baseline type or field unless the peer advertised the governing feature. Unknown feature strings are ignored. The following features are defined:
+  - **`on-behalf-v1`** — `call` headers may carry `on_behalf_of` (§8.11). Negotiated only when both hellos list it and `mgmt-v1`. A daemon-backed receiver lists it only when its daemon advertises `scope-federated/v1`.
   - **`mgmt-v1`** — the peer understands ManagementSurface catalog entries (§7.1) and `surface:"management"` calls (§8.1). A sender never includes `management` entries in snapshots toward, or emits management calls toward, a peer without it.
   - **`effects-v1`** — the peer implements the §8.8 effect ledger: the `mutating` call marker, `effect_status`/`effect_status_result`, and the `confirmed_watermark` field. A MUTATING call toward a peer without `effects-v1` is refused at the origin with `fed_effects_unsupported` — never sent unprotected. Pure calls interop with phase-1 peers unchanged.
   - **`effects-v2`** — the peer understands §8.8 list queries and confirmed ranges. `effect_status_list`, `effect_status_list_result`, `confirmed_effects`, the `confirmed` status and `body_deferred` are legal only when BOTH hellos listed `effects-v1` and `effects-v2`; receiving one from a peer whose hello lacked either is a §12 protocol violation. Readers ship first: an origin sends these types and fields only when the other side advertises `effects-v2` (and both hellos listed `effects-v1`).
@@ -960,8 +961,8 @@ live hello and answer epochs agree, and must settle `ambiguous` otherwise.
 
 **Ledgered terminal disposition (exhaustive).** Before consumer delivery, the origin durably classifies a ledgered effect's terminal as exactly ONE of:
 - **`recorded`** — a body-present `response`, a module-originated `error`, a recorded replay, or the serving-recorded `fed_body_too_large` cap substitution (the cap-compliant terminal IS the recorded outcome, stored==transmitted).
-- **`not_sent`** — a refusal that PROVES non-execution: `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (r6.9, §8.3), `fed_busy` (§8.7 step 5 — no admitted row exists), `fed_ledger_full` (quota refusal precedes permit, admitted row, and dispatch), `fed_duplicate_effect` (cross-class collision below — refused before any admitted row or dispatch), and `fed_target_unavailable`/`fed_internal` ONLY when emitted under the §8.5 provably-before-dispatch rule.
-- **`ambiguous`** — `fed_seq_fenced` (a fenced seq may be an admitted orphan whose outcome is unknown) or `fed_outcome_expired` (the effect may have been executed and pruned). Neither proves non-execution; neither is retried.
+- **`not_sent`** — a refusal that PROVES non-execution: `fed_claim_unsupported` (always before admission), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (r6.9, §8.3), `fed_busy` (§8.7 step 5 — no admitted row exists), `fed_ledger_full` (quota refusal precedes permit, admitted row, and dispatch), `fed_duplicate_effect` (cross-class collision below — refused before any admitted row or dispatch), and `fed_target_unavailable`/`fed_internal` ONLY when emitted under the §8.5 provably-before-dispatch rule.
+- **`ambiguous`** — `fed_claim_mismatch` (the effect belongs to a different claim), `fed_seq_fenced` (a fenced seq may be an admitted orphan whose outcome is unknown) or `fed_outcome_expired` (the effect may have been executed and pruned). Neither proves non-execution; neither is retried.
 - **UNSETTLED, pending reconciliation** — the four NON-SETTLING control advisories `fed_deadline`, `fed_cancelled`, `fed_shutdown`, `fed_dispatch_ambiguous`, and any `body_omitted:true` replay: receipt MUST NOT settle the send-log or advance the confirmed watermark; §8.8 recovery reconciliation is the settler. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
 
 `fed_duplicate_effect` is the NON-ledgered duplicate-ring refusal, with ONE
@@ -1185,6 +1186,102 @@ A refusal at steps 4 or 5 carries `never_ran: true` exactly when the lookup foun
 | `fed_share_id_conflict` | the id already names a different request | never |
 | `fed_dispatch_ambiguous` | the outcome cannot be proven | never |
 | `fed_share_outcome_withheld` | the module ran; its answer isn't available | never |
+
+### 8.11 Agent claims (`on-behalf-v1` amendment)
+
+On a negotiated session only, a `call` header MAY carry `on_behalf_of`.
+Its decode-time schema is a strict JSON object with **any members**: strict
+JSON still applies, but unknown kinds, unknown members and malformed claim
+contents are admission errors, not session-closing decode errors. A non-object
+is a header-schema violation. `subscribe` and share headers remain closed and
+carry no claims. A claim on a session without `on-behalf-v1` is a §12 violation.
+
+| `kind` | Identity fields | Types |
+|---|---|---|
+| `agent` | `agent_id` | 1–256 printable non-space ASCII bytes |
+| `worker` | `owner_module_id`, `worker_ref`, optional `on_behalf_of` | subc module id; exactly 64 lowercase hex; opaque token as above |
+| `run` | `agent_id` | opaque token as above |
+| `flow` | `flow_id`, `flow_version`, `flow_install_id`, `flow_code_hash` | opaque token; JSON integer 1..2^53−1; opaque token; exactly 64 lowercase hex |
+
+A claim has no other identity fields. Equality is field by field on these
+canonical forms, including absent versus present claims. Optional `agent_name`
+(agent, run, or a worker with `on_behalf_of`) and `flow_name` (flow) are display
+only: 1–80 characters, with the same plain-text rule as a federated peer name.
+An invalid display name is dropped, never the call. Names are not equality,
+ledger metadata, grant keys, or consent subjects. Consent subject identity is
+(peer fingerprint, pairing id, peer class, claim identity); a worker subject is
+its owner module plus worker ref, not its display-only `on_behalf_of`.
+Run claims never exercise delegated agent authority or match standing grants.
+
+The origin derives claims only from the daemon's fixed route scope stamp, in
+this order: no scope or unauthorized owner means no claim; a flow id requires
+all four flow fields; a run id requires agent id or on-behalf-of agent; a worker
+uses its reserved owner module and the lowercase SHA-256 of owner module, a
+zero byte, and the full scope ref; a delegating head requires agent id. Every
+other authorized stamp is refused locally with `fed_claim_unsupported`, before
+admission or effect-id minting. Worker attribution is optional and never lends
+the named agent's authority. Scope claims are keyed by full route handle, not
+reusable channel. Display names are looked up from local records, filtered with
+`display_safe`, cut to 80 characters, and omitted if unknown or lookup fails.
+Every re-export declares exactly `scope-on-behalf-of/v1`, `flow-scopes/v1`,
+`flow-identity-scopes/v1`, and `agent-run-scopes/v1`; worker runs remain unsupported.
+
+A negotiated sender transmits the derived claim. Toward an older receiver,
+agent and worker calls are sent claimless, unchanged; flow and run calls are
+refused locally with `fed_claim_unsupported`. An unrepresentable claim is never
+truncated or silently stripped on a negotiated session.
+
+Receiver order is normative:
+
+1. Enforce the negotiated-feature rule above.
+2. Read the ledger, floor and fence in §8.8 order, before checking the claim.
+   Claim identity is immutable metadata on every durable row, never part of its
+   effect key. For an existing admitted, recorded or not-dispatched row, compare
+   the incoming claim before any replay: mismatch answers `fed_claim_mismatch`
+   without changing the row; match keeps ordinary replay/fence behavior. A miss
+   still obeys the expired floor and mutating high-water fence, and is not proof
+   of non-execution. Both pure in-flight entries and the settled ring retain
+   claim identity: mismatches answer `fed_claim_mismatch`, including a mutating
+   collision with a pure entry. A fresh pure call remains exempt from the
+   mutating high-water fence, so pure seq N may follow mutating seq N+1.
+3. For a new call only, refuse malformed/unknown claims, or **any claim from a
+   non-`computer` peer**, with `fed_bad_call` before admission. The session lives.
+4. Apply §8.3 body and exposure checks.
+5. A flow/run claim to a provider not declaring `scope-federated/v1` is refused
+   `fed_claim_unsupported`, with no ledger row or claim-budget spend. Agent and
+   worker claims to such a provider use legacy claimless provider behavior.
+   Declarations come from local `catalog.list` `capabilities.provides`. The daemon
+   also refuses a flow/run bind if the target loses the declaration meanwhile.
+6. Find/create the claim scope and install a carrier naming the provider's
+   daemon-verified principal, permitting it to open onward routes under this
+   scope to Cingulate only, before dispatch. Any placement failure answers `fed_busy`, never falling back
+   to the base scope. Claim scopes are children of the pairing's base, use fresh
+   random refs, persist while idle, and end in the same apply whenever that base
+   ends or re-epochs. Routes close after 60 seconds idle; scopes do not.
+7. Only now apply quota, acquire the §8.7 permit, write the admitted row for a
+   mutation, and dispatch. No execution permit is held across placement.
+
+Claim scopes per peer are capped at min(`max_in_flight`,64), with idle LRU
+scope eviction; creation is capped at 60 per peer/hour and 600 per stack/hour.
+The stack cap is 2,048 live federated scopes, with stack-wide idle LRU eviction.
+Route credits count idle, binding and draining routes on both surfaces: 256 per
+peer and 4,096 per stack; an idle LRU route is closed at capacity, and a credit
+is released only after closure. Call windows remain separate per (peer, module,
+surface): each sums over base and claim routes and retains that surface's
+single-route window. Management watches keep their separate §8.9 route and
+subscription caps, not the management call window. Exhaustion refuses
+`fed_busy` before admission. A claim slot with calls, pending binds or draining
+routes is not evictable.
+
+`fed_claim_unsupported` is not-sent-class; `fed_claim_mismatch` is ambiguous-class
+(§8.8). Older origins classify either unknown `fed_` code as ambiguous. Origins
+need no claim column in `send_log`: they never resend a call frame, and recovery
+asks only `effect_status`.
+
+The mismatch conformance case is a peer resending an executed seq with a
+different claim: it answers `fed_claim_mismatch`, keeps the recorded outcome,
+and never reports not sent. It is not an origin lost-reply recovery path,
+because callosum origins do not resend call frames.
 
 ## 9. Keepalive and partition
 

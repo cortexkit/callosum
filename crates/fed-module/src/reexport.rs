@@ -7,7 +7,7 @@
 use fed_core::catalog::RemoteModule;
 use fed_core::catalog::WireOpKind;
 use subc_protocol::manifest::{
-    Concurrency, ManagementOperation, ModuleManifest, ProviderRole, Tool,
+    CapabilityDeclarations, Concurrency, ManagementOperation, ModuleManifest, ProviderRole, Tool,
 };
 
 use crate::subc::{to_subc_concurrency, to_subc_execution_mode, to_subc_operation_kind};
@@ -249,7 +249,7 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     let module_id = format!("fed:{fp}:{}", module.module_id);
     let provides = provider_roles(fp, module);
 
-    // Trust tier, bindings, capabilities, provenance, and self_signals stay at
+    // Trust tier, bindings, provenance, and self_signals stay at
     // the builder's None defaults, deliberately and permanently: this manifest
     // describes a module on another machine. The daemon reads none of them on
     // a production path, and each would be a fabrication about a remote this
@@ -261,6 +261,18 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     // module-id prefix (aft's harness_forces_untrusted), never on a tier claim.
     ModuleManifest::builder(module_id, module.module_version.clone())
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+        // These are the local re-export's scope contracts, not claims about
+        // capabilities of the module on the other computer.
+        .capabilities(Some(CapabilityDeclarations {
+            provides: vec![
+                "scope-on-behalf-of/v1".into(),
+                "flow-scopes/v1".into(),
+                "flow-identity-scopes/v1".into(),
+                "agent-run-scopes/v1".into(),
+            ],
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
         .provides(provides)
         .build()
 }
@@ -455,29 +467,20 @@ mod tests {
         );
     }
 
-    /// A self-signal attests a runtime behavior of the process that registers
-    /// it. A re-export is served by this process on behalf of a remote module,
-    /// so declaring the local `Busy` signal (or any other) here would claim a
-    /// behavior of the remote. The local manifest declares `Busy`; this one
-    /// must stay without self-signals.
-    /// A re-export must never advertise capabilities, in particular
-    /// `flow-scopes/v1` and `call-modes/v1`. The daemon routes flow-scoped and
-    /// run- or flow-mode calls (which carry a `call_mode` on the route bind)
-    /// only to a module that declares the matching capability. A call through a
-    /// re-export runs on the other machine as plain `reserved:callosum`, so the
-    /// flow or run identity would not cross, and the remote module could not
-    /// attribute the call. Copying the remote's capabilities onto this manifest
-    /// would open exactly that path; this stays until the federation wire
-    /// carries run and flow identity.
+    /// Re-exports accept only the scope contracts represented by fed-wire
+    /// claims. Worker runs and other call modes remain outside this surface.
     #[test]
-    fn reexport_manifest_declares_no_capabilities() {
+    fn reexport_manifest_declares_claim_capabilities() {
         for module in [tool_module(), management_only_module()] {
             let manifest = reexport_manifest("aabbccdd", &module);
-            assert!(manifest.capabilities.is_none());
             let wire = serde_json::to_value(&manifest).unwrap();
-            assert!(
-                wire.get("capabilities").is_none_or(|value| value.is_null()),
-                "capabilities must be absent on the wire: {wire}"
+            assert_eq!(
+                wire["capabilities"],
+                json!({
+                    "provides": ["scope-on-behalf-of/v1", "flow-scopes/v1",
+                        "flow-identity-scopes/v1", "agent-run-scopes/v1"],
+                    "requires": [], "must_never_reach": []
+                })
             );
         }
     }

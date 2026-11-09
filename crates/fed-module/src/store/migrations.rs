@@ -1134,4 +1134,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 63,
+        statements: "
+            ALTER TABLE dedup_ledger ADD COLUMN remote_claim TEXT NULL;
+        ",
+    },
 ];

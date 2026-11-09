@@ -230,3 +230,215 @@ fn unsafe_registry_name_and_refused_record_are_isolated_to_their_peers() {
         "a malformed reply is still fatal"
     );
 }
+
+fn budget_claim(reference: &str, now: tokio::time::Instant, pinned: bool) -> ClaimScope {
+    let activity = ClaimActivity::new(now);
+    if pinned {
+        activity.pins.store(1, Ordering::SeqCst);
+    }
+    ClaimScope {
+        record: ScopeRecord::new(reference, 1, ScopeKind::Federated),
+        activity,
+    }
+}
+
+#[test]
+fn claims_budget_pinned_peer_has_no_fallback_and_idle_scope_is_lru() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let mut state = ScopeState::default();
+    let now = tokio::time::Instant::now();
+    for index in 0..64 {
+        state.claims.insert(
+            (peer, index.to_string()),
+            budget_claim(&index.to_string(), now, true),
+        );
+    }
+    assert_eq!(state.claim_victim(peer, 64), Err(()));
+    assert_eq!(state.claims.len(), 64);
+    state
+        .claims
+        .get(&(peer, "0".into()))
+        .unwrap()
+        .activity
+        .pins
+        .store(0, Ordering::SeqCst);
+    assert_eq!(state.claim_victim(peer, 64), Ok(Some((peer, "0".into()))));
+    assert_eq!(state.claim_victim(peer, 1), Ok(Some((peer, "0".into()))));
+}
+
+#[test]
+fn claims_stack_cap_evicts_another_peers_idle_scope_for_a_quiet_peer() {
+    let mut state = ScopeState::default();
+    let now = tokio::time::Instant::now();
+    let mut oldest = None;
+    for peer_index in 0..32 {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        state.bases.insert(
+            peer,
+            BaseScope {
+                record: base_record(attributes(), 1),
+                trusted: true,
+            },
+        );
+        for claim_index in 0..63 {
+            let key = (peer, claim_index.to_string());
+            let scope = budget_claim(
+                &format!("{peer_index}:{claim_index}"),
+                now + Duration::from_secs(peer_index * 63 + claim_index),
+                false,
+            );
+            if oldest.is_none() {
+                oldest = Some(key.clone());
+            }
+            state.claims.insert(key, scope);
+        }
+    }
+    assert_eq!(state.bases.len() + state.claims.len(), 2048);
+    let quiet = DeviceKeypair::generate().unwrap().public();
+    assert_eq!(state.claim_victim(quiet, 64), Ok(oldest));
+}
+
+#[tokio::test(start_paused = true)]
+async fn claims_route_credit_counts_binding_and_draining_until_provider_close_bound() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let mut state = ScopeState::default();
+    let now = tokio::time::Instant::now();
+    for index in 0..256 {
+        let activity = ClaimActivity::new(now);
+        activity.pins.store(1, Ordering::SeqCst);
+        state.routes.push(ClaimRoute {
+            peer,
+            module: format!("module-{index}"),
+            surface: CallSurfaceKind::Tool,
+            watch: false,
+            selector: ScopeSelector::new(
+                Principal::Reserved {
+                    module_id: "callosum".into(),
+                },
+                "base",
+                Some(1),
+            ),
+            identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            activity,
+            closed_at: None,
+        });
+    }
+    assert_eq!(
+        state.route_victim(peer),
+        Err(()),
+        "the 257th bind has no credit"
+    );
+    state.routes[0].activity.pins.store(0, Ordering::SeqCst);
+    assert_eq!(state.route_victim(peer), Ok(Some(0)));
+    state.routes[0].closed_at = Some(now);
+    assert_eq!(
+        state.route_victim(peer),
+        Err(()),
+        "draining routes keep their credit"
+    );
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(!release_after_close(now));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(release_after_close(now));
+}
+
+#[tokio::test(start_paused = true)]
+async fn claims_idle_activity_starts_when_the_last_inflight_call_finishes() {
+    let activity = ClaimActivity::new(tokio::time::Instant::now());
+    activity.pins.store(2, Ordering::SeqCst);
+    let first = ClaimLease(vec![Arc::clone(&activity)]);
+    let last = ClaimLease(vec![Arc::clone(&activity)]);
+    let created = activity.last_used();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    drop(first);
+    assert_eq!(activity.last_used(), created);
+    drop(last);
+    assert_eq!(activity.last_used(), tokio::time::Instant::now());
+    assert_eq!(activity.pins.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn claims_creation_rate_limits_only_new_scopes_not_repeated_polling() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let other = DeviceKeypair::generate().unwrap().public();
+    let mut state = ScopeState::default();
+    let now = tokio::time::Instant::now();
+    let key = (peer, "sage".into());
+    state
+        .claims
+        .insert(key.clone(), budget_claim("stable-claim-ref", now, false));
+    for _ in 0..60 {
+        state.claim_creations.push_back((now, peer));
+    }
+    assert_eq!(
+        state.needs_claim_creation(&(peer, "new".into()), now),
+        Err(())
+    );
+    assert_eq!(
+        state.needs_claim_creation(&(other, "new".into()), now),
+        Ok(true)
+    );
+    for _ in 0..540 {
+        state.claim_creations.push_back((now, other));
+    }
+    assert_eq!(
+        state.needs_claim_creation(&(other, "new".into()), now),
+        Err(())
+    );
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(
+            state.needs_claim_creation(&key, tokio::time::Instant::now()),
+            Ok(false)
+        );
+        assert_eq!(state.claims[&key].record.scope_ref, "stable-claim-ref");
+        assert_eq!(state.claim_creations.len(), 600);
+    }
+    tokio::time::advance(Duration::from_secs(600)).await;
+    assert_eq!(
+        state.needs_claim_creation(&(peer, "new".into()), tokio::time::Instant::now()),
+        Ok(true)
+    );
+}
+
+#[test]
+fn claims_module_windows_sum_scopes_but_keep_surfaces_and_watch_caps_separate() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let owner = Principal::Reserved {
+        module_id: "callosum".into(),
+    };
+    let mut state = ScopeState::default();
+    for (reference, surface, watch, pins) in [
+        ("base", CallSurfaceKind::Tool, false, 1),
+        ("claim", CallSurfaceKind::Tool, false, 2),
+        ("base", CallSurfaceKind::Management, false, 3),
+        ("claim", CallSurfaceKind::Management, false, 4),
+        ("base", CallSurfaceKind::Management, true, 24),
+    ] {
+        let activity = ClaimActivity::new(tokio::time::Instant::now());
+        activity.pins.store(pins, Ordering::SeqCst);
+        state.routes.push(ClaimRoute {
+            peer,
+            module: "stub".into(),
+            surface,
+            watch,
+            selector: ScopeSelector::new(owner.clone(), reference, Some(1)),
+            identity: subc_protocol::BindIdentity::new(
+                if watch { "watch" } else { "calls" },
+                "fed",
+            ),
+            activity,
+            closed_at: None,
+        });
+    }
+    assert_eq!(state.active_calls(peer, "stub", CallSurfaceKind::Tool), 3);
+    assert_eq!(
+        state.active_calls(peer, "stub", CallSurfaceKind::Management),
+        7
+    );
+    assert_eq!(
+        state.routes.len(),
+        5,
+        "watch and call routes share the route-credit budget"
+    );
+}

@@ -213,6 +213,8 @@ pub enum FedHeader {
     },
     Call {
         effect: EffectRef,
+        /// Object contents are validated at admission, after the ledger read.
+        on_behalf_of: Option<Value>,
         module: String,
         surface: CallSurface,
         mutating: Option<bool>,
@@ -1024,6 +1026,15 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
         },
         "call" => FedHeader::Call {
             effect: require_effect(obj, "effect")?,
+            on_behalf_of: match obj.get("on_behalf_of") {
+                None => None,
+                Some(value) if value.is_object() => Some(value.clone()),
+                Some(_) => {
+                    return Err(HeaderError::FieldType {
+                        field: "on_behalf_of",
+                    })
+                }
+            },
             module: require_str(obj, "module")?.to_string(),
             surface: CallSurface::from_optional_str(optional_str(obj, "surface")?),
             mutating: optional_bool(obj, "mutating")?,
@@ -2211,6 +2222,7 @@ mod tests {
         match &frames[0].header {
             FedHeader::Call {
                 effect,
+                on_behalf_of,
                 module,
                 surface,
                 mutating,
@@ -2219,6 +2231,7 @@ mod tests {
                 deadline_ms,
                 framed,
             } => {
+                assert!(on_behalf_of.is_none());
                 assert_eq!(effect.incarnation, "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42");
                 assert_eq!(effect.seq, 1);
                 assert_eq!(module, "stub");

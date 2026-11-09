@@ -195,6 +195,7 @@ async fn fed_call_vector_is_admitted_and_forwarded_byte_exact_with_the_framed_fl
     assert_eq!(frames.len(), 1);
     let frame = frames.remove(0);
     let fed_core::frame::FedHeader::Call {
+        on_behalf_of: None,
         effect: wire_effect,
         module,
         surface,
@@ -208,6 +209,7 @@ async fn fed_call_vector_is_admitted_and_forwarded_byte_exact_with_the_framed_fl
     };
     assert!(framed);
     let call = InboundCall {
+        on_behalf_of: None,
         effect: wire_effect,
         module,
         surface,

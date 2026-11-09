@@ -117,10 +117,41 @@ impl Drop for FedRig {
     }
 }
 
+fn scope_test_config(
+    mut config: Value,
+    fixture: Option<&std::path::Path>,
+    keys: &std::path::Path,
+    origin: bool,
+) -> Value {
+    if let Some(fixture) = fixture {
+        let journal = keys.join("claim-journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        let id = if origin {
+            "scope-origin"
+        } else {
+            "scope-probe"
+        };
+        config["modules"][id] = json!({"program":fixture,"reserved":true,
+            "env":{"FED_SCOPE_MODULE_ID":id,"FED_SCOPE_JOURNAL":journal}});
+        if origin {
+            config["scope_authority_owners"] = json!(["scope-origin"]);
+        }
+    }
+    config
+}
+
 async fn start_fed_rig() -> FedRig {
+    start_fed_rig_with_claims(false).await
+}
+
+async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
     let subc_core = ckdev_subc();
     let stub = ckdev_binary(build_subc_binary("fake-aft-stub"));
     let fed_module = ckdev_callosum();
+    #[cfg(unix)]
+    let scope_fixture = claims.then(super::federated_scopes::fixture);
+    #[cfg(not(unix))]
+    let scope_fixture: Option<PathBuf> = None;
 
     // Device identities for both sides.
     let keys_dir = unique_temp_dir("fed-e2e-keys");
@@ -139,6 +170,13 @@ async fn start_fed_rig() -> FedRig {
 
     let stub_events = keys_dir.join("stub-events.jsonl");
 
+    let mut expose = vec![
+        json!({"module":"stub","tool":"stub_echo"}),
+        json!({"module":"modeflip","tool":"write"}),
+    ];
+    if claims {
+        expose.push(json!({"module":"scope-probe","tool":"stamp"}));
+    }
     // The serving peer can call stub_echo and modeflip:write.
     let serving_profile = keys_dir.join("serving-profile.json");
     std::fs::write(
@@ -146,10 +184,7 @@ async fn start_fed_rig() -> FedRig {
         serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": "127.0.0.1:0",
-            "expose_profiles": {"serving": {"expose": [
-                { "module": "stub", "tool": "stub_echo" },
-                { "module": "modeflip", "tool": "write" }
-            ]}},
+            "expose_profiles": {"serving": {"expose": expose}},
             "peers": [{
                 "name": "origin",
                 "public_key_hex": origin_pub,
@@ -172,27 +207,32 @@ async fn start_fed_rig() -> FedRig {
     let serving = start_daemon(
         &subc_core,
         "fed-e2e-serving",
-        json!({
-            "version": 1,
-            "storage": { "backend": "sqlite" },
-            "modules": {
-                "stub": {
-                    "program": stub,
-                    "env": {
-                        "FAKE_AFT_MODULE_ID": "stub",
-                        "FAKE_AFT_TOOLS": "stub_echo,stub_hidden",
-                        "FAKE_AFT_EVENTS_PATH": stub_events,
-                        "FAKE_AFT_TOOLCALL_RESULT": "serving-stub-answered"
+        scope_test_config(
+            json!({
+                "version": 1,
+                "storage": { "backend": "sqlite" },
+                "modules": {
+                    "stub": {
+                        "program": stub,
+                        "env": {
+                            "FAKE_AFT_MODULE_ID": "stub",
+                            "FAKE_AFT_TOOLS": "stub_echo,stub_hidden",
+                            "FAKE_AFT_EVENTS_PATH": stub_events,
+                            "FAKE_AFT_TOOLCALL_RESULT": "serving-stub-answered"
+                        }
+                    },
+                    "callosum": {
+                        "program": fed_module,
+                        "env": { "FED_PROFILE": serving_profile },
+                        "reserved": true,
+                        "reserved_prefixes": ["fed:"]
                     }
-                },
-                "callosum": {
-                    "program": fed_module,
-                    "env": { "FED_PROFILE": serving_profile },
-                    "reserved": true,
-                    "reserved_prefixes": ["fed:"]
                 }
-            }
-        }),
+            }),
+            scope_fixture.as_deref(),
+            &keys_dir,
+            false,
+        ),
         SETUP_TIMEOUT,
     )
     .await;
@@ -225,18 +265,23 @@ async fn start_fed_rig() -> FedRig {
     let origin = start_daemon(
         &subc_core,
         "fed-e2e-origin",
-        json!({
-            "version": 1,
-            "storage": { "backend": "sqlite" },
-            "modules": {
-                "callosum": {
-                    "program": fed_module,
-                    "env": { "FED_PROFILE": origin_profile },
-                    "reserved": true,
-                    "reserved_prefixes": ["fed:"]
+        scope_test_config(
+            json!({
+                "version": 1,
+                "storage": { "backend": "sqlite" },
+                "modules": {
+                    "callosum": {
+                        "program": fed_module,
+                        "env": { "FED_PROFILE": origin_profile },
+                        "reserved": true,
+                        "reserved_prefixes": ["fed:"]
+                    }
                 }
-            }
-        }),
+            }),
+            scope_fixture.as_deref(),
+            &keys_dir,
+            true,
+        ),
         SETUP_TIMEOUT,
     )
     .await;
@@ -847,4 +892,122 @@ async fn scripted_origin_store_recreation_remigrates_peer() {
     std::fs::remove_dir_all(second_path).unwrap();
     std::fs::remove_dir_all(origin.key_dir).unwrap();
     std::fs::remove_dir_all(keys).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() {
+    use subc_protocol::{
+        scope::{ScopeKind, ScopeStamp},
+        Flags, Priority,
+    };
+    let rig = start_fed_rig_with_claims(true).await;
+    let store = super::federated_scopes::locate_store(&rig.serving.rig.join("data")).unwrap();
+    let key = fed_core::identity::DeviceKeypair::load(&rig.keys_dir.join("origin.key"))
+        .unwrap()
+        .public();
+    assert_eq!(rusqlite::Connection::open(store).unwrap().execute(
+        "UPDATE roster SET device_class='computer',roster_version=roster_version+1 WHERE peer_pubkey_hex=?1",[key.to_hex()]).unwrap(),1);
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    while !rig.keys_dir.join("claim-journal/head-ready").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "supervised reserved scope owner did not sync its head"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let fed_id = format!("fed:{}:scope-probe", rig.serving_fp);
+    let mut consumer = connect_consumer(&rig.origin.connection_file).await;
+    wait_for_module(&mut consumer, &fed_id, SETUP_TIMEOUT).await;
+    wait_for_module(&mut consumer, "scope-origin", SETUP_TIMEOUT).await;
+    let route = route_open(&mut consumer, "scope-origin", 91_000, SETUP_TIMEOUT).await;
+    async fn invoke(
+        consumer: &mut TcpStream,
+        route: (u16, u32),
+        corr: u64,
+        module: &str,
+        scoped: bool,
+    ) -> Value {
+        let request = subc_protocol::frame::Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            route.0,
+            route.1,
+            corr,
+            serde_json::to_vec(
+                &json!({"name":"stamp","arguments":{"module":module,"scoped":scoped}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        subc_transport::write_frame(consumer, &request)
+            .await
+            .unwrap();
+        loop {
+            let frame = crate::common::read_frame_timeout(consumer, SETUP_TIMEOUT).await;
+            if frame.header.corr == corr
+                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+            {
+                assert_eq!(
+                    frame.header.ty,
+                    FrameType::Response,
+                    "local scope stub refused: {}",
+                    String::from_utf8_lossy(&frame.body)
+                );
+                return serde_json::from_slice(&frame.body).unwrap();
+            }
+        }
+    }
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut corr = 91_001;
+    let base = loop {
+        let observed = invoke(&mut consumer, route, corr, &fed_id, false).await;
+        corr += 1;
+        let stamp: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
+        if stamp.attributes.federated.as_ref().unwrap().peer_class
+            == subc_protocol::scope::FederatedPeerClass::Computer
+        {
+            break stamp;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "receiver did not reclassify its base scope"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(base.kind, ScopeKind::Federated);
+    assert!(base.scope_ref.starts_with("fed-base:"));
+    assert!(base.parent.is_none());
+    assert!(base
+        .attributes
+        .federated
+        .as_ref()
+        .unwrap()
+        .remote_claim
+        .is_none());
+    let observed = invoke(&mut consumer, route, corr, &fed_id, true).await;
+    let claimed: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
+    assert_eq!(claimed.kind, ScopeKind::Federated);
+    assert!(!claimed.owner_authorized);
+    assert_eq!(claimed.parent.as_ref().unwrap().scope_ref, base.scope_ref);
+    assert_eq!(
+        claimed.parent.as_ref().unwrap().scope_epoch,
+        base.scope_epoch
+    );
+    assert_ne!(claimed.scope_ref, base.scope_ref);
+    assert_eq!(
+        serde_json::to_value(
+            claimed
+                .attributes
+                .federated
+                .as_ref()
+                .unwrap()
+                .remote_claim
+                .as_ref()
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"kind":"agent","agent_id":"sage"})
+    );
 }

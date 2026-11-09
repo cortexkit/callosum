@@ -979,6 +979,37 @@ fn route_target_label(target: &RouteTarget) -> String {
 }
 
 impl ConsumerDispatchShared {
+    pub(crate) async fn close_federated_route(
+        &self,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: &BindIdentity,
+        scope: &subc_protocol::scope::ScopeSelector,
+    ) {
+        // In subc-client-rs 0.38.0 close_route can drop GOODBYE when its
+        // writer queue is full. Credit release requires GOODBYE to be queued,
+        // so the daemon removes the old route before any later route.open.
+        if let Some(consumer) = self.consumer() {
+            let target = match surface {
+                CallSurfaceKind::Tool => RouteTarget::ToolProvider {
+                    module_id: module.into(),
+                },
+                CallSurfaceKind::Management => RouteTarget::ManagementSurface {
+                    module_id: module.into(),
+                },
+            };
+            consumer
+                .close_route(
+                    target,
+                    identity.clone(),
+                    CloseRouteOptions {
+                        scope: Some(scope.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+    }
     pub(crate) async fn prepare_federated_scope_selector(
         &self,
         peer: Option<fed_core::identity::PublicKey>,
@@ -1048,6 +1079,22 @@ impl ConsumerDispatchShared {
                         },
                     )
                     .await;
+            }
+            if let (Some(scopes), Some(selector)) = (self.federated_scopes.get(), scope) {
+                let target = match target {
+                    RouteTarget::ToolProvider { module_id } => {
+                        Some((module_id, CallSurfaceKind::Tool))
+                    }
+                    RouteTarget::ManagementSurface { module_id } => {
+                        Some((module_id, CallSurfaceKind::Management))
+                    }
+                    _ => None,
+                };
+                if let Some((module, surface)) = target {
+                    scopes
+                        .note_route_rebound(module, surface, identity, selector)
+                        .await;
+                }
             }
         }
     }
@@ -1972,6 +2019,37 @@ impl Drop for PendingCancelGuard {
 
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
+    async fn prepare_claim(
+        &self,
+        module: &str,
+        surface: CallSurfaceKind,
+        claim: Option<&serde_json::Value>,
+        max_claims: usize,
+        module_window: usize,
+    ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+        match (self.federated_peer, self.inner.federated_scopes.get()) {
+            (Some(peer), Some(scopes)) => {
+                scopes
+                    .prepare_claim(
+                        peer,
+                        module,
+                        surface,
+                        (self.identity)(),
+                        claim,
+                        max_claims,
+                        module_window,
+                    )
+                    .await
+            }
+            _ if claim.is_some_and(|claim| {
+                crate::claims::Claim::parse(claim).is_ok_and(|claim| claim.requires_support())
+            }) =>
+            {
+                Err("fed_claim_unsupported")
+            }
+            _ => Ok(crate::forwarder::PreparedDispatch::default()),
+        }
+    }
     fn permits_module(&self, module: &str) -> bool {
         peer_route_permits_module(module, &(self.identity)())
     }
@@ -1987,6 +2065,34 @@ impl LocalDispatch for PeerDispatch {
         surface: CallSurfaceKind,
         body: Vec<u8>,
         framed: bool,
+    ) -> DispatchOutcome {
+        let selector = match self.prepare_federated_scope_selector(module).await {
+            Ok(selector) => selector,
+            Err(error) => return DispatchOutcome::NotDispatched(error, None),
+        };
+        self.call_prepared(
+            effect,
+            module,
+            surface,
+            body,
+            framed,
+            crate::forwarder::PreparedDispatch {
+                selector,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_prepared(
+        &self,
+        effect: &fed_core::frame::EffectRef,
+        module: &str,
+        surface: CallSurfaceKind,
+        body: Vec<u8>,
+        framed: bool,
+        prepared: crate::forwarder::PreparedDispatch,
     ) -> DispatchOutcome {
         let identity = (self.identity)();
         let name = if module == "claustrum" {
@@ -2015,10 +2121,8 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        let scope_selector = match self.prepare_federated_scope_selector(module).await {
-            Ok(selector) => selector,
-            Err(error) => return DispatchOutcome::NotDispatched(error, None),
-        };
+        let scope_selector = prepared.selector.clone();
+        let _placement = prepared;
         // A verified session must not travel on a route bound without its
         // class, nor an unverified one on a verified route: close the cached
         // route when the class changed so the SDK reopens with this bind.

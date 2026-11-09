@@ -212,7 +212,20 @@ impl ReexportHandler {
                 };
             }
         }
-        self.handle_bound_request(handle.channel, cancellation, body)
+        let claim = self
+            .route_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&handle)
+            .cloned()
+            .flatten();
+        let Some(surface) = self.surface_for_channel(handle.channel) else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_bad_route".into(),
+                message: "route has no bound surface".into(),
+            };
+        };
+        self.handle_provider_request_claim(cancellation, surface, body, claim)
             .await
     }
 
@@ -254,10 +267,11 @@ impl ReexportHandler {
         } else {
             CallSurfaceKind::Tool
         };
-        self.handle_request_with_provider(cancellation, surface_kind, body, None, None, None)
+        self.handle_request_with_provider(cancellation, surface_kind, body, None, None, None, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_request_with_provider(
         &self,
         cancellation: CancellationToken,
@@ -266,6 +280,7 @@ impl ReexportHandler {
         provider_generation: Option<u64>,
         provider_facts: Option<SessionFacts>,
         provider_effects: Option<Arc<ProviderCallEffects>>,
+        claim: Option<crate::claims::Claim>,
     ) -> subc_client_rs::HandlerOutcome {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
@@ -326,6 +341,16 @@ impl ReexportHandler {
                 message: "session to peer is down".to_string(),
             };
         };
+        if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !facts.peer_on_behalf_v1
+        {
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.commit_failed();
+            }
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_claim_unsupported".into(),
+                message: "peer cannot receive flow or run claims".into(),
+            };
+        }
         if body.len() as u64 > facts.peer_max_body {
             if let Some(admission) = mutation.as_mut() {
                 admission.guard.commit_failed();
@@ -484,6 +509,11 @@ impl ReexportHandler {
             watermark.as_ref(),
             self.deadline_ms,
         );
+        let wire_claim = facts
+            .peer_on_behalf_v1
+            .then(|| claim.as_ref().map(crate::claims::Claim::wire))
+            .flatten();
+        let header = fed_core::session::call_header_with_claim(&header, wire_claim.as_ref());
         let transmit_token = if let Some(admission) = mutation.as_mut() {
             #[cfg(any(test, feature = "fault-hooks"))]
             self.store
@@ -498,6 +528,25 @@ impl ReexportHandler {
                     return self.ambiguous_error(true, &effect, "fed_partition", message);
                 }
             }
+        } else if wire_claim.is_some() {
+            // A claimed pure call cannot ride a replacement session that may
+            // not have negotiated claims. Use the session that supplied its facts.
+            let Some(session) = self
+                .admission
+                .current_exact_session(facts.session_generation)
+            else {
+                self.outbound.lock().await.remove(&effect);
+                return self.ambiguous_error(
+                    false,
+                    &effect,
+                    "fed_partition",
+                    "claim session was replaced before send",
+                );
+            };
+            Some(TransmitToken {
+                handle: session.handle,
+                generation: session.generation,
+            })
         } else {
             None
         };
@@ -616,6 +665,7 @@ impl ReexportHandler {
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_bound_request(
         &self,
         channel: u16,
@@ -632,11 +682,23 @@ impl ReexportHandler {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_provider_request(
         &self,
         cancellation: CancellationToken,
         surface_kind: CallSurfaceKind,
         body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        self.handle_provider_request_claim(cancellation, surface_kind, body, None)
+            .await
+    }
+
+    async fn handle_provider_request_claim(
+        &self,
+        cancellation: CancellationToken,
+        surface_kind: CallSurfaceKind,
+        body: Vec<u8>,
+        claim: Option<crate::claims::Claim>,
     ) -> subc_client_rs::HandlerOutcome {
         let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
             return subc_client_rs::HandlerOutcome::Error {
@@ -646,6 +708,13 @@ impl ReexportHandler {
         };
         let force_cancel = permit.force_cancel.clone();
         let facts = permit.facts.clone();
+        if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !facts.peer_on_behalf_v1
+        {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_claim_unsupported".into(),
+                message: "peer cannot receive flow or run claims".into(),
+            };
+        }
         // Durable intents must be named even before transmission; dropping the
         // request hands them to recovery. Pure calls have no durable outcome,
         // so name them only after the session queue accepted the call, using
@@ -674,6 +743,7 @@ impl ReexportHandler {
                     Some(permit.provider_generation),
                     Some(facts),
                     Some(Arc::clone(&provider_effects)),
+                    claim,
                 ).await
             } => outcome,
         }
@@ -909,12 +979,15 @@ impl ReexportHandler {
             "fed_not_exposed"
             | "fed_unknown_module"
             | "fed_bad_call"
+            | "fed_claim_unsupported"
             | "fed_busy"
             | "fed_duplicate_effect"
             | "fed_ledger_full"
             | "fed_target_unavailable"
             | "fed_internal" => LedgeredTerminalDisposition::NotSent,
-            "fed_seq_fenced" | "fed_outcome_expired" => LedgeredTerminalDisposition::Ambiguous,
+            "fed_seq_fenced" | "fed_outcome_expired" | "fed_claim_mismatch" => {
+                LedgeredTerminalDisposition::Ambiguous
+            }
             code if !code.starts_with("fed_") => LedgeredTerminalDisposition::Recorded,
             code => {
                 tracing::warn!(target: "runtime",
@@ -1072,6 +1145,26 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         &self,
         request: &subc_client_rs::RouteBindRequest,
     ) -> subc_client_rs::BindDecision {
+        self.route_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request.handle, None);
+        let claim = match crate::claims::derive(request.scope.as_ref()) {
+            Ok(claim) => claim,
+            Err(message) => {
+                return subc_client_rs::BindDecision::reject("fed_claim_unsupported", message)
+            }
+        };
+        let claim = match (claim, self.claim_names.as_ref()) {
+            (Some(claim), Some(names)) => {
+                Some(crate::claims::with_local_name(claim, names.as_ref()).await)
+            }
+            (claim, _) => claim,
+        };
+        self.route_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request.handle, claim);
         if !self.admission.local_membership.allows_new() {
             return subc_client_rs::BindDecision::reject(
                 FED_SUSPENDED_BYE,
@@ -1098,6 +1191,10 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        self.route_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(handle);
         match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
             Ok(mut callers) => {
                 callers.remove(handle);

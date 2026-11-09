@@ -50,6 +50,16 @@ use crate::{
 pub const SUPPORTED_VERSIONS: &[u64] = &[1];
 
 pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
+/// Advertised only when the local daemon can place federated claim scopes.
+pub const FEATURE_ON_BEHALF_V1: &str = "on-behalf-v1";
+
+pub fn on_behalf_negotiated(ours: &[String], theirs: &[String]) -> bool {
+    [ours, theirs].iter().all(|features| {
+        [FEATURE_MGMT_V1, FEATURE_ON_BEHALF_V1]
+            .iter()
+            .all(|required| features.iter().any(|feature| feature == required))
+    })
+}
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
 pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
@@ -127,6 +137,13 @@ pub struct NegotiatedSession {
 }
 
 impl NegotiatedSession {
+    pub fn peer_supports_on_behalf(&self) -> bool {
+        self.peer_supports_mgmt()
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == FEATURE_ON_BEHALF_V1)
+    }
     pub fn peer_supports_subscriptions(&self) -> bool {
         self.peer_supports_mgmt()
             && self
@@ -869,6 +886,8 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
                         || subscriptions_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_FRAMED_CALLS_V1
                             || framed_calls_negotiated(&ours.features, &theirs.features))
+                        && (*feature != FEATURE_ON_BEHALF_V1
+                            || on_behalf_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_EFFECTS_V2
                             || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
                                 && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
@@ -1992,6 +2011,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         }
         let first_frame = !std::mem::replace(&mut self.inbound_frame_seen, true);
         match &frame.header {
+            FedHeader::Call {
+                on_behalf_of: Some(_),
+                ..
+            } if !self.negotiated.peer_supports_on_behalf() => {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "on_behalf_of without on-behalf-v1".into(),
+                })
+            }
             FedHeader::Subscribe { .. }
             | FedHeader::Open { .. }
             | FedHeader::SubscriptionRefused { .. }
@@ -2457,6 +2484,16 @@ pub fn call_header_with_confirmations(
     );
     serde_json::to_vec(&serde_json::Value::Object(obj))
         .expect("call header serialization cannot fail")
+}
+
+/// Build the additive claim header with the same effect and confirmation fields.
+pub fn call_header_with_claim(header: &[u8], claim: Option<&serde_json::Value>) -> Vec<u8> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(header).expect("production call header is JSON");
+    if let Some(claim) = claim {
+        value["on_behalf_of"] = claim.clone();
+    }
+    serde_json::to_vec(&value).expect("call header serialization cannot fail")
 }
 
 fn insert_confirmed_effects(
@@ -7784,5 +7821,82 @@ mod tests {
             consumed += 1;
         }
         assert_eq!(consumed, committed.len(), "every row is consumed");
+    }
+
+    #[tokio::test]
+    async fn claims_negotiation_requires_mgmt_and_on_behalf_in_both_hellos() {
+        let sets = [
+            vec![],
+            vec![FEATURE_ON_BEHALF_V1],
+            vec![FEATURE_MGMT_V1],
+            vec![FEATURE_MGMT_V1, FEATURE_ON_BEHALF_V1],
+        ];
+        for ours in &sets {
+            for theirs in &sets {
+                let ((_, _, a), (_, _, b)) = establish_pair_with_params(
+                    CarrierKind::Tcp,
+                    params_with_features("alice", INC_A, ours),
+                    params_with_features("bob", INC_B, theirs),
+                )
+                .await;
+                let expected = ours.len() == 2 && theirs.len() == 2;
+                assert_eq!(a.peer_supports_on_behalf(), expected, "{ours:?}/{theirs:?}");
+                assert_eq!(b.peer_supports_on_behalf(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn claims_frame_decode_defers_object_contents_to_admission() {
+        let header = call_header(INC_A, 1, "stub", None, Some(true), None, 30_000);
+        let claim = serde_json::json!({"kind":"future","unexpected":[1,{"nested":true}]});
+        let bytes = call_header_with_claim(&header, Some(&claim));
+        assert!(
+            matches!(crate::frame::parse_header(&bytes).unwrap(),FedHeader::Call {on_behalf_of:Some(value),..} if value==claim)
+        );
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("sage"),
+            serde_json::json!([]),
+        ] {
+            let bytes = call_header_with_claim(&header, Some(&invalid));
+            assert_eq!(
+                crate::frame::parse_header(&bytes),
+                Err(crate::frame::HeaderError::FieldType {
+                    field: "on_behalf_of"
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_unnegotiated_header_closes_before_a_call_is_delivered() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((mut sender, mut noise, _), (stream, session, negotiated)) =
+                establish_pair(carrier).await;
+            let (driver, _handle, mut events) =
+                SessionDriver::new(stream, session, negotiated, params("bob", INC_B));
+            let task = tokio::spawn(driver.run());
+            let header = call_header_with_claim(
+                &call_header(INC_A, 1, "stub", None, None, None, 30_000),
+                Some(&serde_json::json!({"kind":"agent","agent_id":"sage"})),
+            );
+            send_plaintext(
+                &mut sender,
+                &mut noise,
+                &encode_frame(&header, b"{}").unwrap(),
+            )
+            .await
+            .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(event, SessionEvent::Closed(CloseReason::Violation { .. })),
+                "unnegotiated claim reached application: {event:?}"
+            );
+            task.await.unwrap();
+        }
     }
 }

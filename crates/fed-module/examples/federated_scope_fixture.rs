@@ -170,6 +170,75 @@ fn manifest(id: &str) -> ModuleManifest {
     manifest
 }
 
+struct ScopedCaller {
+    consumer: SubcConsumer,
+    scope: ScopeSelector,
+}
+
+#[async_trait::async_trait]
+impl ModuleHandler for ScopedCaller {
+    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let module = request["arguments"]["module"].as_str().unwrap();
+        let scope = (request["arguments"]["scoped"] == true).then(|| self.scope.clone());
+        match self
+            .consumer
+            .call(
+                RouteTarget::ToolProvider {
+                    module_id: module.into(),
+                },
+                BindIdentity::new("local-claim-stub", "local-claim-stub"),
+                br#"{"name":"stamp","arguments":{}}"#.to_vec(),
+                subc_client_rs::CallOptions {
+                    scope,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(body) => HandlerOutcome::Response(body),
+            Err(error) => HandlerOutcome::Error {
+                code: "fixture_call_failed".into(),
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+async fn serve_scope_caller(connection: &std::path::Path, id: &str, consumer: SubcConsumer) {
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeRecord, ScopeRecordOutcome};
+    let scope = ScopeSelector::new(
+        subc_protocol::Principal::Reserved {
+            module_id: id.into(),
+        },
+        "stub-head",
+        Some(1),
+    );
+    let (handle, serve) = subc_client_rs::serve_with_handle(
+        connection,
+        manifest(id),
+        ScopedCaller { consumer, scope },
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(serve);
+    let record = ScopeRecord::new("stub-head", 1, ScopeKind::Head).with_attributes(
+        ScopeAttributes::new()
+            .with_agent_id(Some("sage".into()))
+            .with_delegates(true),
+    );
+    let reply = handle.scope_sync(1, vec![record]).await.unwrap();
+    assert_eq!(reply.results.len(), 1);
+    assert_ne!(
+        reply.results[0].outcome,
+        ScopeRecordOutcome::Refused,
+        "origin stub must be a configured scope authority"
+    );
+    let journal = PathBuf::from(std::env::var_os("FED_SCOPE_JOURNAL").unwrap());
+    std::fs::write(journal.join("head-ready"), b"ready").unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().collect();
@@ -185,6 +254,10 @@ async fn main() {
     let consumer = SubcConsumer::connect(&connection, ConsumerOptions::default())
         .await
         .unwrap();
+    if id == "scope-origin" {
+        serve_scope_caller(&connection, &id, consumer).await;
+        return;
+    }
     let (_, serve) = subc_client_rs::serve_with_handle(
         &connection,
         manifest(&id),
