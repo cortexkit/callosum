@@ -140,6 +140,11 @@ if name in ("cargo", "rustc"):
     if os.environ.get("CALLOSUM_IN_JOB") != "1" and os.environ.get("CALLOSUM_LOCAL") != "1":
         sys.exit("compiler invoked on submitting machine")
     print(name + " mock-version")
+if name == "cargo" and "--ignored" in args:
+    if os.environ.get("EMPTY_SUITE_MATCH", "NEVER MATCH") in " ".join(args):
+        print("running 0 tests")
+    else:
+        print("running 1 test")
 ''')
         shim.chmod(0o755)
         for name in ("cargo", "rustc", "python3", "bash", "ck"):
@@ -185,13 +190,22 @@ if name in ("cargo", "rustc"):
         result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
-        self.assertEqual(len(calls), 17)
+        self.assertEqual(len(calls), 18)
+        self.assertIn("federated_scopes::", [call[-1] for call in calls])
         self.assertIn("share_coexistence::", [call[-1] for call in calls])
         self.assertIn("qr_pairing::", [call[-1] for call in calls])
         # The suites run concurrently, so their start order is not fixed.
         self.assertTrue({"fed_wire_conformance_origin_" + suffix + "::"
                          for suffix in ("smoke", "14", "14b", "14c")}
                         <= {call[-1] for call in calls})
+
+    def test_e2e_empty_suite_fails_and_names_suite(self):
+        self.env["CALLOSUM_IN_JOB"] = "1"
+        self.env["EMPTY_SUITE_MATCH"] = "federated_scopes::"
+        result = self.run_gate("e2e-gates.sh")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("suite federated_scopes selected zero tests (running 0 tests)", result.stdout)
+        self.assertIn("gates FAILED: federated_scopes", result.stdout)
 
     def test_local_e2e_submits_remote_wrapper_and_fails_closed(self):
         self.env["CALLOSUM_LOCAL"] = "1"

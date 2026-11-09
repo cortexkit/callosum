@@ -327,6 +327,7 @@ fn change_roster(store: &Path, rig: &ServingPeerRig, sql: &str) {
 }
 
 #[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
 async fn base_scope_sync_class_verification_rename_and_unpair() {
     let (rig, journal) = rig().await;
     let store = locate_store(&rig.daemon.as_ref().unwrap().rig.join("data")).unwrap();
@@ -456,6 +457,7 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
 }
 
 #[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
 async fn first_dispatch_installs_only_cingulate_carrier_target() {
     let (rig, journal) = rig().await;
     let store = locate_store(&rig.daemon.as_ref().unwrap().rig.join("data")).unwrap();

@@ -40,9 +40,24 @@ fi
 parallel="${CALLOSUM_E2E_PARALLEL:-8}"
 run_gate it-build cargo test --locked -p fed-module --test it --test identity_read_e2e --no-run || :
 running=0
+run_nonempty_suite() {
+    local name="$1" status=0
+    shift
+    local output="$log_dir/$name.output"
+    "$@" >"$output" 2>&1 || status=$?
+    cat "$output" || return 1
+    # A misspelled filter succeeds in cargo while exercising no daemon test.
+    if grep -Eq '^running 0 tests[[:space:]]*$' "$output"; then
+        echo "suite $name selected zero tests (running 0 tests)" >&2
+        return 1
+    fi
+    return "$status"
+}
 spawn() {
+    local name="$1"
+    shift
     if ((running >= parallel)); then wait -n; running=$((running - 1)); fi
-    ( run_gate "$@" ) &
+    ( run_gate "$name" run_nonempty_suite "$name" "$@" ) &
     running=$((running + 1))
 }
 spawn two-daemon cargo test --locked -p fed-module --test it -- --ignored two_daemon_e2e::
