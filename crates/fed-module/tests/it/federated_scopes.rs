@@ -657,7 +657,8 @@ async fn computer_claim_reaches_declaring_provider_and_replays_cannot_change_it(
                 .unwrap()
         )
         .unwrap(),
-        json!({"kind":"agent","agent_id":"sage"})
+        // The display name reaches the provider's stamp; identity still ignores it.
+        json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"})
     );
     // A peer that resends an executed seq cannot change its claim, even when
     // its replacement request body is invalid. Callosum origins never resend.
