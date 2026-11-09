@@ -2018,6 +2018,33 @@ struct ProviderCallEffects {
     pure: std::sync::OnceLock<(EffectRef, Arc<std::sync::OnceLock<u64>>)>,
 }
 
+/// Claims accepted for daemon route handles, plus generations of route binds
+/// that are still awaiting display-name lookup before they can be accepted.
+#[derive(Default)]
+struct RouteClaims {
+    entries: HashMap<subc_client_rs::RouteHandle, Option<crate::claims::Claim>>,
+    pending_generations: HashMap<subc_client_rs::RouteHandle, u64>,
+    next_generation: u64,
+}
+
+impl RouteClaims {
+    fn begin(&mut self, handle: subc_client_rs::RouteHandle) -> Option<u64> {
+        self.entries.remove(&handle);
+        self.pending_generations.remove(&handle);
+        self.next_generation = self.next_generation.checked_add(1)?;
+        self.pending_generations
+            .insert(handle, self.next_generation);
+        Some(self.next_generation)
+    }
+
+    fn reject(&mut self, handle: subc_client_rs::RouteHandle, generation: u64) {
+        if self.pending_generations.get(&handle) == Some(&generation) {
+            self.pending_generations.remove(&handle);
+            self.entries.remove(&handle);
+        }
+    }
+}
+
 /// The ModuleHandler for one re-export provider: a local consumer's request
 /// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1).
 struct ReexportHandler {
@@ -2032,7 +2059,7 @@ struct ReexportHandler {
     /// Surface kind keyed by the loopback route channel selected by the local daemon.
     route_surfaces: Arc<StdMutex<HashMap<u16, CallSurfaceKind>>>,
     vault_callers: StdMutex<HashSet<subc_client_rs::RouteHandle>>,
-    route_claims: StdMutex<HashMap<subc_client_rs::RouteHandle, Option<crate::claims::Claim>>>,
+    route_claims: StdMutex<RouteClaims>,
     claim_names: Option<Arc<ConsumerDispatchShared>>,
     /// Execution modes for re-exported tool calls, copied from the peer's
     /// translated export snapshot.
@@ -2067,6 +2094,7 @@ mod tests {
     include!("runtime/tests_12_tests.rs");
     include!("runtime/tests_13_tests.rs");
     include!("runtime/tests_14_tests.rs");
+    include!("runtime/federated_claim_regression_tests.rs");
 
     mod catalog_device_class_tests {
         include!("runtime/catalog_device_class_tests.rs");
@@ -2346,6 +2374,7 @@ source_files!(
         "runtime/tests_12_tests.rs",
         "runtime/tests_13_tests.rs",
         "runtime/tests_14_tests.rs",
+        "runtime/federated_claim_regression_tests.rs",
         "runtime/sharing_tests.rs",
         "runtime/sharing_offload_tests.rs",
         "runtime/tombstone_durability_tests.rs",

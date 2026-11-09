@@ -539,7 +539,9 @@ impl ModuleWatch for BudgetedWatch {
         self.inner.next().await
     }
     async fn closed(&mut self) -> ModuleWatchEnd {
-        self.inner.closed().await
+        let end = self.inner.closed().await;
+        self._prepared = crate::forwarder::PreparedDispatch::default();
+        end
     }
 }
 
@@ -648,17 +650,12 @@ impl WatchRoutes for PeerWatchRoutes {
             .remove(module)
             .unwrap_or_default();
         for route in routes {
-            self.dispatch
+            let closed = self
+                .dispatch
                 .close_management_route(module, route.identity.clone(), route.scope.clone())
                 .await;
-            if let (Some(peer), Some(scopes), Some(selector)) = (
-                self.federated_peer,
-                self.dispatch.federated_scopes.get(),
-                route.scope,
-            ) {
-                scopes
-                    .note_route_closed(peer, module, &route.identity, &selector)
-                    .await;
+            if !closed {
+                self.remember_route(module, route);
             }
         }
     }

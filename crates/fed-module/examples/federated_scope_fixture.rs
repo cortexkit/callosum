@@ -1,7 +1,12 @@
 //! Supervised daemon-e2e provider reporting daemon-authenticated scope facts,
 //! caller principal and bind identity, and probing onward route authorization.
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use subc_client_rs::{
     BindDecision, ConsumerOptions, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
     RouteHandle, SubcConsumer,
@@ -18,7 +23,7 @@ use subc_protocol::{
 
 struct Probe {
     binds: Mutex<HashMap<RouteHandle, RouteBindRequest>>,
-    consumer: SubcConsumer,
+    consumer: Arc<SubcConsumer>,
     journal: PathBuf,
     id: String,
 }
@@ -93,10 +98,13 @@ impl ModuleHandler for Probe {
                 .await;
             observed["onward"] = match onward {
                 Ok(handle) => {
-                    self.consumer
-                        .close_handle(&handle, Default::default())
-                        .await
-                        .unwrap();
+                    let consumer = self.consumer.clone();
+                    tokio::spawn(async move {
+                        consumer.close_handle(&handle, Default::default()).await
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
                     json!({"opened": true})
                 }
                 Err(error) => {
@@ -171,7 +179,7 @@ fn manifest(id: &str) -> ModuleManifest {
 }
 
 struct ScopedCaller {
-    consumer: SubcConsumer,
+    consumer: Arc<SubcConsumer>,
     scope: ScopeSelector,
 }
 
@@ -205,7 +213,7 @@ impl ModuleHandler for ScopedCaller {
     }
 }
 
-async fn serve_scope_caller(connection: &std::path::Path, id: &str, consumer: SubcConsumer) {
+async fn serve_scope_caller(connection: &std::path::Path, id: &str, consumer: Arc<SubcConsumer>) {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeRecord, ScopeRecordOutcome};
     let scope = ScopeSelector::new(
         subc_protocol::Principal::Reserved {
@@ -251,9 +259,11 @@ async fn main() {
     // A supervised provider proves its launch nonce instead of impersonating a reserved id.
     let _ = subc_client_rs::launch_nonce();
     let id = std::env::var("FED_SCOPE_MODULE_ID").unwrap();
-    let consumer = SubcConsumer::connect(&connection, ConsumerOptions::default())
-        .await
-        .unwrap();
+    let consumer = Arc::new(
+        SubcConsumer::connect(&connection, ConsumerOptions::default())
+            .await
+            .unwrap(),
+    );
     if id == "scope-origin" {
         serve_scope_caller(&connection, &id, consumer).await;
         return;

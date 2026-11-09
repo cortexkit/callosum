@@ -2654,6 +2654,22 @@ impl PeerAdmission {
         })
     }
 
+    pub(super) fn current_pure_session(&self, generation: u64) -> Option<ExactSession> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.gate();
+        let state = self.lock_state();
+        let session = state.session.as_ref()?;
+        (local.allows_new
+            && !state.tombstoned
+            && !state.membership_latched
+            && session.generation == generation
+            && (!session.fence.is_cancelled() || state.rotating))
+            .then(|| ExactSession {
+                handle: session.handle.clone(),
+                generation,
+            })
+    }
+
     pub(super) fn pure_facts(&self) -> Option<SessionFacts> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();

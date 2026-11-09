@@ -907,8 +907,18 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
     let key = fed_core::identity::DeviceKeypair::load(&rig.keys_dir.join("origin.key"))
         .unwrap()
         .public();
-    assert_eq!(rusqlite::Connection::open(store).unwrap().execute(
+    let reference = super::federated_scopes::scope_ref_for(key, &store);
+    let (observer, observer_task) =
+        super::federated_scopes::observer_at(&rig.serving.connection_file).await;
+    let initial = super::federated_scopes::wait_scope(&observer, &reference, |_| true).await;
+    assert_eq!(rusqlite::Connection::open(&store).unwrap().execute(
         "UPDATE roster SET device_class='computer',roster_version=roster_version+1 WHERE peer_pubkey_hex=?1",[key.to_hex()]).unwrap(),1);
+    super::federated_scopes::wait_scope(&observer, &reference, |scope| {
+        scope.scope_epoch > initial.scope_epoch
+            && scope.attributes.federated.as_ref().unwrap().peer_class
+                == subc_protocol::scope::FederatedPeerClass::Computer
+    })
+    .await;
     let deadline = Instant::now() + SETUP_TIMEOUT;
     while !rig.keys_dir.join("claim-journal/head-ready").exists() {
         assert!(
@@ -1010,4 +1020,5 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         .unwrap(),
         json!({"kind":"agent","agent_id":"sage"})
     );
+    observer_task.abort();
 }

@@ -432,10 +432,13 @@ impl EffectAdmission for LedgerAdmission {
                 ring.admit(peer_fp, call)
             }
             Ok(decision) => admission_decision(decision),
-            Err(error) => AdmissionDecision::Refuse {
-                code: "fed_internal",
-                message: error.to_string(),
-            },
+            Err(error) => {
+                tracing::error!(target:"runtime",%error,"ledger effect classification failed");
+                AdmissionDecision::Refuse {
+                    code: "fed_dispatch_ambiguous",
+                    message: crate::forwarder::INTERNAL_WIRE_MESSAGE.into(),
+                }
+            }
         }
     }
     fn not_dispatched_audited(
@@ -599,7 +602,8 @@ impl EffectAdmission for LedgerAdmission {
                 )
             })
         } else {
-            self.pure_dedup.settle_without_reservation(&call.effect);
+            self.pure_dedup
+                .settle_without_reservation(&call.effect, call.on_behalf_of.clone());
             Ok(false)
         }
     }
@@ -1858,6 +1862,87 @@ mod claims_tests {
             }
         ));
         drop(admission);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod canonical_claim_metadata_tests {
+    use super::tests::{effect, temp_store};
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn federated_claim_regression_canonical_metadata_ignores_names_at_store_boundary() {
+        let (store, root) = temp_store("canonical-claim-metadata");
+        let incarnation = "00112233-4455-6677-8899-aabbccddeeff";
+        for (index,mut claim) in [json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"}),
+            json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64),"on_behalf_of":"sage","agent_name":"Sage"}),
+            json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64),"flow_name":"Digest"})].into_iter().enumerate() {
+            let effect=effect(incarnation,index as u64+1);
+            assert!(store.ledger_admit_claim("peer",&effect,1024,100,100_000,0,None,&mut ||true,Some(&claim)).unwrap().committed);
+            store.ledger_record("peer",&effect,"response",b"executed",false,0).unwrap();
+            let field=if claim["kind"]=="flow" {"flow_name"} else {"agent_name"};
+            claim[field]=json!("Renamed");
+            assert!(matches!(store.ledger_classify_claim("peer",&effect,Some(&claim),true).unwrap(),
+                LedgerAdmitDecision::ReplayRecorded {body,..} if body==b"executed"));
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pure_claim_settlement_regression_tests {
+    use super::tests::{effect, temp_store};
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn federated_claim_regression_pure_settlement_keeps_the_real_claim() {
+        let (store, root) = temp_store("pure-claim-settle");
+        let policies: Vec<Arc<dyn EffectAdmission>> = vec![
+            Arc::new(RingAdmission::with_tracker(PureDedupTracker::new())),
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                100,
+                100_000,
+                PureDedupTracker::new(),
+            )),
+        ];
+        for policy in policies {
+            let original = CallMeta {
+                effect: effect("00112233-4455-6677-8899-aabbccddeeff", 1),
+                mutating: Some(false),
+                confirmed_watermark: None,
+                on_behalf_of: Some(json!({"kind":"agent","agent_id":"sage"})),
+            };
+            policy
+                .settle("peer", &original, "response", b"ok", false)
+                .unwrap();
+            let code = match policy.admit("peer", &original) {
+                AdmissionDecision::Refuse { code, .. } => code,
+                _ => "admitted",
+            };
+            assert_eq!(
+                code, "fed_duplicate_effect",
+                "settling without a reservation must retain the original claim"
+            );
+            for claim in [None, Some(json!({"kind":"agent","agent_id":"other"}))] {
+                let replay = CallMeta {
+                    on_behalf_of: claim,
+                    ..original.clone()
+                };
+                assert!(matches!(
+                    policy.admit("peer", &replay),
+                    AdmissionDecision::Refuse {
+                        code: "fed_claim_mismatch",
+                        ..
+                    }
+                ));
+            }
+        }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

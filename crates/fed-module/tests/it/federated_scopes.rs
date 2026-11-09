@@ -133,6 +133,10 @@ pub(super) fn locate_store(root: &Path) -> Option<PathBuf> {
 }
 
 fn scope_ref(rig: &ServingPeerRig, store: &Path) -> String {
+    scope_ref_for(DeviceKeypair::load(&rig.peer_key).unwrap().public(), store)
+}
+
+pub(super) fn scope_ref_for(key: fed_core::identity::PublicKey, store: &Path) -> String {
     let conn = rusqlite::Connection::open(store).unwrap();
     let incarnation: String = conn
         .query_row(
@@ -141,7 +145,6 @@ fn scope_ref(rig: &ServingPeerRig, store: &Path) -> String {
             |row| row.get(0),
         )
         .unwrap();
-    let key = DeviceKeypair::load(&rig.peer_key).unwrap().public();
     let counter: i64 = conn
         .query_row(
             "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex=?1",
@@ -166,17 +169,23 @@ async fn observer(
     subc_client_rs::ModuleHandle,
     tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
 ) {
-    let (handle, serve) = subc_client_rs::serve_with_handle(
-        &rig.daemon.as_ref().unwrap().connection_file,
-        manifest("scope-observer", true),
-        Observer,
-    )
-    .await
-    .unwrap();
+    observer_at(&rig.daemon.as_ref().unwrap().connection_file).await
+}
+
+pub(super) async fn observer_at(
+    connection: &Path,
+) -> (
+    subc_client_rs::ModuleHandle,
+    tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
+) {
+    let (handle, serve) =
+        subc_client_rs::serve_with_handle(connection, manifest("scope-observer", true), Observer)
+            .await
+            .unwrap();
     (handle, tokio::spawn(serve))
 }
 
-async fn wait_scope(
+pub(super) async fn wait_scope(
     handle: &subc_client_rs::ModuleHandle,
     reference: &str,
     predicate: impl Fn(&ScopeStamp) -> bool,

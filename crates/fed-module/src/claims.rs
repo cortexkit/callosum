@@ -9,14 +9,22 @@ use subc_protocol::{
 
 /// Names are deliberately absent from equality, ledger metadata and scope keys.
 pub(crate) fn identity(claim: &Option<Value>) -> Option<Value> {
-    claim.as_ref().map(|claim| {
-        let mut claim = claim.clone();
-        if let Some(object) = claim.as_object_mut() {
-            object.remove("agent_name");
-            object.remove("flow_name");
-        }
-        claim
+    claim.as_ref().map(|value| {
+        Claim::parse(value)
+            .map(|claim| claim.canonical_value())
+            // Keep invalid claims present so comparisons with existing claim
+            // metadata detect mismatches. Admission never stores invalid claims.
+            .unwrap_or_else(|_| without_display_names(value))
     })
+}
+
+fn without_display_names(value: &Value) -> Value {
+    let mut value = value.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("agent_name");
+        object.remove("flow_name");
+    }
+    value
 }
 
 #[derive(Debug, Clone)]
@@ -34,7 +42,7 @@ impl Claim {
         {
             return Err("worker on_behalf_of must be an opaque token".into());
         }
-        let remote: RemoteClaim = serde_json::from_value(identity(&Some(value.clone())).unwrap())
+        let remote: RemoteClaim = serde_json::from_value(without_display_names(value))
             .map_err(|error| error.to_string())?;
         remote.validate()?;
         let name = |field: &str| {
@@ -77,8 +85,12 @@ impl Claim {
         self.remote.clone()
     }
 
+    pub(crate) fn canonical_value(&self) -> Value {
+        serde_json::to_value(&self.remote).expect("claim identity serializes")
+    }
+
     pub(crate) fn wire(&self) -> Value {
-        let mut value = serde_json::to_value(&self.remote).expect("claim serializes");
+        let mut value = self.canonical_value();
         if let Some(name) = &self.agent_name {
             value["agent_name"] = name.clone().into();
         }
@@ -202,8 +214,19 @@ pub(crate) async fn with_local_name(
                 })
             })
     } else {
-        // Core exposes no read of a flow's title to callosum yet.
-        None
+        let request = serde_json::json!({"method":"flow.display","params":{
+            "flow_id":id,"flow_version":claim.canonical_value()["flow_version"],
+        }});
+        records
+            .call_management(
+                "prefrontal-core",
+                request.to_string().into_bytes(),
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+            .and_then(|value| value["result"]["title"].as_str().map(str::to_owned))
     };
     claim.with_name(name.as_deref())
 }
@@ -407,6 +430,52 @@ mod tests {
                 .wire(),
             claim.wire()
         );
+    }
+
+    struct FlowNameRecords(u8);
+
+    #[async_trait::async_trait]
+    impl crate::subc::LocalManagementCall for FlowNameRecords {
+        async fn call_management(
+            &self,
+            module: &str,
+            body: Vec<u8>,
+            timeout: std::time::Duration,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(module, "prefrontal-core");
+            assert_eq!(timeout, std::time::Duration::from_secs(2));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"method":"flow.display","params":{"flow_id":"digest","flow_version":3}})
+            );
+            match self.0 {
+                0 => Ok(json!({"result":{"title":"Morning digest"}})
+                    .to_string()
+                    .into_bytes()),
+                1 => Ok(json!({"result":{"title":null}}).to_string().into_bytes()),
+                _ => Err("flow display unavailable".into()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_flow_display_name_is_optional_and_does_not_change_identity() {
+        let claim = Claim::parse(&json!({"kind":"flow","flow_id":"digest","flow_version":3,
+            "flow_install_id":"install","flow_code_hash":"a".repeat(64)}))
+        .unwrap();
+        let named = with_local_name(claim.clone(), &FlowNameRecords(0))
+            .await
+            .wire();
+        assert_eq!(named["flow_name"], "Morning digest");
+        assert_eq!(identity(&Some(named)), Some(claim.canonical_value()));
+        for reply in [1, 2] {
+            assert_eq!(
+                with_local_name(claim.clone(), &FlowNameRecords(reply))
+                    .await
+                    .wire(),
+                claim.wire()
+            );
+        }
     }
 
     #[test]

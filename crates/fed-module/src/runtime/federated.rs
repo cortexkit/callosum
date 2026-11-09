@@ -7,14 +7,139 @@ use subc_protocol::{
     Principal,
 };
 
+// A route credit counts one daemon/provider routing channel. Keep that channel
+// counted through LATE_MODULE_GOODBYE_DEADLINE (DEFAULT_DRAIN_TIMEOUT), which
+// bounds delivery of the provider's GOODBYE to its writer queue.
+const PROVIDER_ROUTE_CLOSE_GRACE: Duration = Duration::from_secs(30);
+
+struct ScopeSyncAck {
+    results: Vec<ScopeRecordResult>,
+}
+
+struct ScopeApplyAck {
+    results: Vec<ScopeRecordResult>,
+    end_results: Vec<subc_protocol::scope::ScopeEndResult>,
+}
+
+#[async_trait::async_trait]
+trait FederatedScopeControl: Send + Sync {
+    async fn scope_sync(
+        &self,
+        generation: u64,
+        records: Vec<ScopeRecord>,
+    ) -> Result<ScopeSyncAck, subc_client_rs::ScopeCallError>;
+    async fn scope_apply(
+        &self,
+        generation: u64,
+        records: Vec<ScopeRecord>,
+        end: Vec<ScopeEnd>,
+    ) -> Result<ScopeApplyAck, subc_client_rs::ScopeCallError>;
+}
+
+#[async_trait::async_trait]
+impl FederatedScopeControl for subc_client_rs::ModuleHandle {
+    async fn scope_sync(
+        &self,
+        generation: u64,
+        records: Vec<ScopeRecord>,
+    ) -> Result<ScopeSyncAck, subc_client_rs::ScopeCallError> {
+        let reply = subc_client_rs::ModuleHandle::scope_sync(self, generation, records).await?;
+        Ok(ScopeSyncAck {
+            results: reply.results,
+        })
+    }
+
+    async fn scope_apply(
+        &self,
+        generation: u64,
+        records: Vec<ScopeRecord>,
+        end: Vec<ScopeEnd>,
+    ) -> Result<ScopeApplyAck, subc_client_rs::ScopeCallError> {
+        let reply =
+            subc_client_rs::ModuleHandle::scope_apply(self, generation, records, end).await?;
+        Ok(ScopeApplyAck {
+            results: reply.results,
+            end_results: reply.end_results,
+        })
+    }
+}
+
 pub(crate) struct FederatedScopes {
-    handle: subc_client_rs::ModuleHandle,
+    handle: Arc<dyn FederatedScopeControl>,
     store: Arc<FedStore>,
     roster: Arc<RosterAuthority>,
     owner: Principal,
     providers: Arc<StdRwLock<HashMap<String, Option<Principal>>>>,
     state: Mutex<ScopeState>,
     dispatch: Weak<ConsumerDispatchShared>,
+    windows: Arc<ModuleWindows>,
+    route_changed: Arc<tokio::sync::Notify>,
+    catalog: tokio::sync::watch::Receiver<CatalogWatchValue>,
+}
+
+type ModuleWindowKey = (PublicKey, String, bool);
+
+#[derive(Default)]
+struct ModuleWindows {
+    active: StdMutex<HashMap<ModuleWindowKey, usize>>,
+    changed: tokio::sync::Notify,
+}
+
+impl ModuleWindows {
+    async fn acquire(
+        self: &Arc<Self>,
+        peer: PublicKey,
+        module: &str,
+        surface: CallSurfaceKind,
+        limit: usize,
+    ) -> ModuleWindowLease {
+        let key = (
+            peer,
+            module.to_owned(),
+            surface == CallSurfaceKind::Management,
+        );
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+                let used = active.entry(key.clone()).or_default();
+                if *used < limit.max(1) {
+                    *used += 1;
+                    return ModuleWindowLease {
+                        windows: Arc::clone(self),
+                        key,
+                    };
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+pub(crate) struct ModuleWindowLease {
+    windows: Arc<ModuleWindows>,
+    key: ModuleWindowKey,
+}
+
+impl Drop for ModuleWindowLease {
+    fn drop(&mut self) {
+        let mut active = self
+            .windows
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let used = active
+            .get_mut(&self.key)
+            .expect("a held module window is registered");
+        *used -= 1;
+        if *used == 0 {
+            active.remove(&self.key);
+        }
+        drop(active);
+        self.windows.changed.notify_waiters();
+    }
 }
 
 #[derive(Default)]
@@ -24,11 +149,24 @@ struct ScopeState {
     renames: HashMap<PublicKey, RenamePause>,
     failures: HashMap<PublicKey, String>,
     claims: HashMap<(PublicKey, String), ClaimScope>,
+    uncertain_claims: HashMap<(PublicKey, String), ScopeRecord>,
     claim_creations: VecDeque<(tokio::time::Instant, PublicKey)>,
     routes: Vec<ClaimRoute>,
 }
 
 impl ScopeState {
+    fn live_claim_count(&self) -> usize {
+        self.claims.len() + self.uncertain_claims.len()
+    }
+
+    fn peer_claim_count(&self, peer: PublicKey) -> usize {
+        self.claims
+            .keys()
+            .chain(self.uncertain_claims.keys())
+            .filter(|(key, _)| *key == peer)
+            .count()
+    }
+    #[cfg(test)]
     fn active_calls(&self, peer: PublicKey, module: &str, surface: CallSurfaceKind) -> usize {
         self.routes
             .iter()
@@ -46,6 +184,9 @@ impl ScopeState {
         key: &(PublicKey, String),
         now: tokio::time::Instant,
     ) -> Result<bool, ()> {
+        if self.uncertain_claims.contains_key(key) {
+            return Err(());
+        }
         if self.claims.contains_key(key) {
             return Ok(false);
         }
@@ -69,8 +210,8 @@ impl ScopeState {
         peer: PublicKey,
         max_claims: usize,
     ) -> Result<Option<(PublicKey, String)>, ()> {
-        let peer_full = self.claims.keys().filter(|(p, _)| *p == peer).count() >= max_claims;
-        if !peer_full && self.bases.len() + self.claims.len() < 2048 {
+        let peer_full = self.peer_claim_count(peer) >= max_claims;
+        if !peer_full && self.bases.len() + self.live_claim_count() < 2048 {
             return Ok(None);
         }
         self.claims
@@ -79,8 +220,8 @@ impl ScopeState {
                 (!peer_full || *p == peer)
                     && scope.activity.pins.load(Ordering::SeqCst) == 0
                     && !self.routes.iter().any(|route| {
-                        route.selector.scope_ref == scope.record.scope_ref
-                            && route.closed_at.is_some()
+                        route.scope_ref() == Some(scope.record.scope_ref.as_str())
+                            && !route.is_open()
                     })
             })
             .min_by_key(|(_, scope)| scope.activity.last_used())
@@ -103,7 +244,7 @@ impl ScopeState {
             .enumerate()
             .filter(|(_, route)| {
                 (!peer_full || route.peer == peer)
-                    && route.closed_at.is_none()
+                    && route.is_open()
                     && route.activity.pins.load(Ordering::SeqCst) == 0
             })
             .min_by_key(|(_, route)| route.activity.last_used())
@@ -162,10 +303,31 @@ struct ClaimRoute {
     module: String,
     surface: CallSurfaceKind,
     watch: bool,
-    selector: ScopeSelector,
+    selector: Option<ScopeSelector>,
     identity: subc_protocol::BindIdentity,
     activity: Arc<ClaimActivity>,
     closed_at: Option<tokio::time::Instant>,
+    close_task: Option<Arc<crate::subc::RouteCloseTask>>,
+}
+
+impl ClaimRoute {
+    fn is_open(&self) -> bool {
+        self.closed_at.is_none() && self.close_task.is_none()
+    }
+
+    fn close_time(&self) -> Option<tokio::time::Instant> {
+        match &self.close_task {
+            Some(task) => task
+                .finished_at()
+                .map(|at| self.closed_at.map_or(at, |closed| closed.max(at))),
+            None => self.closed_at,
+        }
+    }
+    fn scope_ref(&self) -> Option<&str> {
+        self.selector
+            .as_ref()
+            .map(|selector| selector.scope_ref.as_str())
+    }
 }
 
 struct ClaimActivity {
@@ -186,7 +348,12 @@ impl ClaimActivity {
     }
 }
 
-struct ClaimLease(Vec<Arc<ClaimActivity>>);
+struct ClaimLease(Vec<Arc<ClaimActivity>>, Arc<tokio::sync::Notify>);
+
+pub(crate) struct FederatedRouteLease {
+    activity: Arc<ClaimActivity>,
+    _lease: ClaimLease,
+}
 
 impl Drop for ClaimLease {
     fn drop(&mut self) {
@@ -196,6 +363,7 @@ impl Drop for ClaimLease {
                     tokio::time::Instant::now();
             }
         }
+        self.1.notify_waiters();
     }
 }
 
@@ -323,7 +491,7 @@ impl RendezvousRuntime {
             return Ok(());
         }
         let scopes = Arc::new(FederatedScopes {
-            handle,
+            handle: Arc::new(handle),
             store: Arc::clone(&self.shared.store),
             roster: Arc::clone(&self.shared.roster),
             owner: Principal::Reserved {
@@ -331,6 +499,9 @@ impl RendezvousRuntime {
             },
             providers: Arc::clone(&self.shared.catalog.federated_providers),
             dispatch: Arc::downgrade(&self.shared.dispatch),
+            windows: Arc::default(),
+            route_changed: Arc::default(),
+            catalog: self.shared.catalog_tx.subscribe(),
             state: Mutex::new(ScopeState {
                 names: self
                     .shared
@@ -369,6 +540,182 @@ impl RendezvousRuntime {
 }
 
 impl FederatedScopes {
+    pub(crate) fn close_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.route_changed)
+    }
+
+    fn start_owned_route_close(
+        &self,
+        route: &mut ClaimRoute,
+    ) -> Result<Arc<crate::subc::RouteCloseTask>, String> {
+        let dispatch = self.dispatch.upgrade().ok_or("local dispatch is gone")?;
+        let task = crate::subc::RouteCloseTask::new(Some(Arc::clone(&self.route_changed)));
+        route.close_task = Some(Arc::clone(&task));
+        dispatch.start_route_close(
+            Arc::clone(&task),
+            &route.module,
+            route.surface,
+            &route.identity,
+            route.selector.as_ref(),
+        );
+        Ok(task)
+    }
+    async fn cleanup_uncertain_claims(&self, state: &mut ScopeState) {
+        if state.uncertain_claims.is_empty() {
+            return;
+        }
+        let ends: Vec<_> = state
+            .uncertain_claims
+            .values()
+            .map(|record| ScopeEnd::new(&record.scope_ref, record.scope_epoch))
+            .collect();
+        let generation = match self.generation().await {
+            Ok(generation) => generation,
+            Err(error) => {
+                tracing::warn!(target:"runtime",%error,"unconfirmed scope cleanup could not allocate a generation");
+                return;
+            }
+        };
+        match self
+            .handle
+            .scope_apply(generation, vec![], ends.clone())
+            .await
+        {
+            Ok(reply)
+                if reply.results.is_empty()
+                    && reply.end_results.len() == ends.len()
+                    && reply.end_results.iter().zip(&ends).all(|(result, end)| {
+                        result.scope_ref == end.scope_ref && result.scope_epoch == end.scope_epoch
+                    }) =>
+            {
+                state.uncertain_claims.clear();
+            }
+            Ok(_) => {
+                tracing::warn!(target:"runtime","unconfirmed scope cleanup returned an incomplete acknowledgement")
+            }
+            Err(error) => {
+                tracing::warn!(target:"runtime",%error,"unconfirmed scope cleanup will be retried")
+            }
+        }
+    }
+    pub(crate) async fn acquire_module_window(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        surface: CallSurfaceKind,
+    ) -> ModuleWindowLease {
+        let limit = self
+            .catalog
+            .borrow()
+            .as_ref()
+            .and_then(|catalog| catalog.as_ref().ok())
+            .and_then(|catalog| {
+                catalog
+                    .modules
+                    .iter()
+                    .find(|entry| entry.module_id == module)
+            })
+            .map(|entry| {
+                if surface == CallSurfaceKind::Management {
+                    entry.management_concurrency
+                } else {
+                    entry
+                        .concurrency
+                        .unwrap_or(fed_core::catalog::WireConcurrency::Serial)
+                }
+            })
+            .map_or(1, |concurrency| match concurrency {
+                fed_core::catalog::WireConcurrency::Serial => 1,
+                fed_core::catalog::WireConcurrency::ModuleManaged => 32,
+                fed_core::catalog::WireConcurrency::StatelessParallel => 1024,
+            });
+        self.windows.acquire(peer, module, surface, limit).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bind_route(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: subc_protocol::BindIdentity,
+        selector: Option<ScopeSelector>,
+        watch: bool,
+    ) -> Result<Arc<FederatedRouteLease>, String> {
+        loop {
+            let changed = self.route_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let next_release = {
+                let mut state = self.state.lock().await;
+                if let Some(selector) = &selector {
+                    let base = state
+                        .bases
+                        .get(&peer)
+                        .ok_or("peer has no federated base scope")?;
+                    let current = base.trusted
+                        && ((base.record.scope_ref == selector.scope_ref
+                            && Some(base.record.scope_epoch) == selector.scope_epoch)
+                            || state.claims.iter().any(|((key, _), claim)| {
+                                *key == peer
+                                    && claim.record.scope_ref == selector.scope_ref
+                                    && Some(claim.record.scope_epoch) == selector.scope_epoch
+                            }));
+                    if !current {
+                        return Err("federated scope ended while the call waited".into());
+                    }
+                }
+                self.close_matching_routes(&mut state, |route| {
+                    route.activity.pins.load(Ordering::SeqCst) == 0
+                        && route.activity.last_used().elapsed() >= Duration::from_secs(60)
+                })
+                .await?;
+                if let Ok(activity) = self
+                    .reserve_route_locked(
+                        &mut state,
+                        peer,
+                        module,
+                        surface,
+                        identity.clone(),
+                        selector.clone(),
+                        watch,
+                    )
+                    .await
+                {
+                    activity.pins.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Arc::new(FederatedRouteLease {
+                        activity: Arc::clone(&activity),
+                        _lease: ClaimLease(vec![activity], Arc::clone(&self.route_changed)),
+                    }));
+                }
+                state
+                    .routes
+                    .iter()
+                    .filter_map(|route| {
+                        route.close_time().map(|at| at + PROVIDER_ROUTE_CLOSE_GRACE)
+                    })
+                    .min()
+            };
+            // The forwarder drops reads on deadline or cancellation and
+            // mutations on their execution bound, cancelling this wait too.
+            tokio::select! {
+                ()=changed=>{},
+                ()=async {match next_release {
+                    Some(at)=>tokio::time::sleep_until(at).await,
+                    None=>std::future::pending::<()>().await,
+                }}=>{},
+            }
+        }
+    }
+
+    pub(crate) async fn route_lease_is_open(&self, lease: &FederatedRouteLease) -> bool {
+        self.state
+            .lock()
+            .await
+            .routes
+            .iter()
+            .any(|route| Arc::ptr_eq(&route.activity, &lease.activity) && route.is_open())
+    }
     async fn fit_base_budget(
         &self,
         state: &mut ScopeState,
@@ -389,6 +736,7 @@ impl FederatedScopes {
             let claims = state
                 .claims
                 .keys()
+                .chain(state.uncertain_claims.keys())
                 .filter(|(peer, _)| retained(peer))
                 .count();
             if bases.len() + claims <= 2048 {
@@ -402,8 +750,8 @@ impl FederatedScopes {
                         && scope.activity.pins.load(Ordering::SeqCst) == 0
                         && !attempted.contains(&(*peer, scope.record.scope_ref.clone()))
                         && !state.routes.iter().any(|route| {
-                            route.selector.scope_ref == scope.record.scope_ref
-                                && route.closed_at.is_some()
+                            route.scope_ref() == Some(scope.record.scope_ref.as_str())
+                                && !route.is_open()
                         })
                 })
                 .min_by_key(|(_, scope)| scope.activity.last_used())
@@ -429,41 +777,56 @@ impl FederatedScopes {
         module: &str,
         surface: CallSurfaceKind,
         identity: &subc_protocol::BindIdentity,
-        selector: &ScopeSelector,
+        selector: Option<&ScopeSelector>,
+        task: Arc<crate::subc::RouteCloseTask>,
     ) {
         let mut state = self.state.lock().await;
         for route in &mut state.routes {
             if route.module == module
                 && route.surface == surface
-                && route.selector == *selector
+                && route.selector.as_ref() == selector
                 && route.identity.harness == identity.harness
                 && route.identity.session == identity.session
                 && route.identity.build_class != identity.build_class
-                && route.closed_at.is_none()
+                && route.close_task.is_none()
             {
-                route.closed_at = Some(tokio::time::Instant::now());
+                route.close_task = Some(Arc::clone(&task));
             }
         }
+        self.route_changed.notify_waiters();
     }
-    pub(crate) async fn note_route_closed(
+    pub(crate) async fn begin_watch_close(
         &self,
-        peer: PublicKey,
         module: &str,
+        surface: CallSurfaceKind,
         identity: &subc_protocol::BindIdentity,
-        selector: &ScopeSelector,
-    ) {
+        selector: Option<&ScopeSelector>,
+        task: Arc<crate::subc::RouteCloseTask>,
+    ) -> bool {
         let mut state = self.state.lock().await;
-        for route in &mut state.routes {
-            if route.peer == peer
-                && route.module == module
-                && route.selector == *selector
+        let matches = |route: &ClaimRoute| {
+            route.module == module
+                && route.surface == surface
+                && route.selector.as_ref() == selector
                 && route.identity.harness == identity.harness
                 && route.identity.session == identity.session
-                && route.closed_at.is_none()
-            {
-                route.closed_at = Some(tokio::time::Instant::now());
+                && route.is_open()
+        };
+        // A new subscription may have reused the route since its idle close was scheduled.
+        if state
+            .routes
+            .iter()
+            .any(|route| matches(route) && route.activity.pins.load(Ordering::SeqCst) != 0)
+        {
+            return false;
+        }
+        for route in &mut state.routes {
+            if matches(route) {
+                route.close_task = Some(Arc::clone(&task));
             }
         }
+        self.route_changed.notify_waiters();
+        true
     }
     pub(crate) fn declares_claims(&self, module: &str) -> bool {
         self.providers
@@ -483,14 +846,21 @@ impl FederatedScopes {
             .ok_or("claim eviction lost its scope")?;
         let reference = scope.record.scope_ref.clone();
         let epoch = scope.record.scope_epoch;
-        self.close_matching_routes(state, |route| route.selector.scope_ref == reference)
+        loop {
+            self.close_matching_routes(state, |route| {
+                route.scope_ref() == Some(reference.as_str())
+            })
             .await?;
-        if state
-            .routes
-            .iter()
-            .any(|route| route.selector.scope_ref == reference)
-        {
-            return Err("claim routes are still draining".into());
+            let last_close = state
+                .routes
+                .iter()
+                .filter(|route| route.scope_ref() == Some(reference.as_str()))
+                .filter_map(|route| route.close_time())
+                .max();
+            let Some(closed_at) = last_close else {
+                break;
+            };
+            tokio::time::sleep_until(closed_at + PROVIDER_ROUTE_CLOSE_GRACE).await;
         }
         let reply = self
             .handle
@@ -513,26 +883,29 @@ impl FederatedScopes {
         state: &mut ScopeState,
         matches: impl Fn(&ClaimRoute) -> bool,
     ) -> Result<(), String> {
+        let before = state.routes.len();
+        let mut closed = false;
         for route in &mut state.routes {
-            if matches(route) && route.closed_at.is_none() {
+            if !matches(route) {
+                continue;
+            }
+            if route.is_open() {
                 if route.activity.pins.load(Ordering::SeqCst) != 0 {
                     return Err("route is still in use".into());
                 }
-                let dispatch = self.dispatch.upgrade().ok_or("local dispatch is gone")?;
-                dispatch
-                    .close_federated_route(
-                        &route.module,
-                        route.surface,
-                        &route.identity,
-                        &route.selector,
-                    )
-                    .await;
-                route.closed_at = Some(tokio::time::Instant::now());
+                self.start_owned_route_close(route)?;
+                closed = true;
+            }
+            if let Some(task) = &route.close_task {
+                task.wait().await;
             }
         }
         state
             .routes
-            .retain(|route| !route.closed_at.is_some_and(release_after_close));
+            .retain(|route| !route.close_time().is_some_and(release_after_close));
+        if closed || state.routes.len() != before {
+            self.route_changed.notify_waiters();
+        }
         Ok(())
     }
 
@@ -566,17 +939,26 @@ impl FederatedScopes {
         module: &str,
         identity: subc_protocol::BindIdentity,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
-        self.prepare_route(
-            peer,
-            module,
-            CallSurfaceKind::Management,
-            identity,
-            None,
-            64,
-            usize::MAX,
-            true,
-        )
-        .await
+        let selector = self
+            .selector_for_provider(peer, module)
+            .await
+            .map_err(|_| "fed_busy")?;
+        let lease = self
+            .bind_route(
+                peer,
+                module,
+                CallSurfaceKind::Management,
+                identity,
+                selector.clone(),
+                true,
+            )
+            .await
+            .map_err(|_| "fed_busy")?;
+        Ok(crate::forwarder::PreparedDispatch {
+            selector,
+            _lease: Some(lease),
+            ..Default::default()
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -588,7 +970,7 @@ impl FederatedScopes {
         identity: subc_protocol::BindIdentity,
         claim: Option<&serde_json::Value>,
         max_claims: usize,
-        module_window: usize,
+        _module_window: usize,
         watch: bool,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
         let claim = claim
@@ -605,12 +987,13 @@ impl FederatedScopes {
             return Ok(crate::forwarder::PreparedDispatch::default());
         }
         let selector = self
-            .selector_for_provider(peer, module)
+            .base_selector(peer, module, false)
             .await
             .map_err(|_| "fed_busy")?
             .ok_or("fed_busy")?;
         let mut state = self.state.lock().await;
         let now = tokio::time::Instant::now();
+        self.cleanup_uncertain_claims(&mut state).await;
         if state.bases.get(&peer).is_none_or(|base| {
             !base.trusted
                 || base.record.scope_ref != selector.scope_ref
@@ -625,10 +1008,6 @@ impl FederatedScopes {
         })
         .await
         .map_err(|_| "fed_busy")?;
-        let active = state.active_calls(peer, module, surface);
-        if !watch && active >= module_window {
-            return Err("fed_busy");
-        }
         let mut pins = Vec::new();
         let selector = if let Some(claim) = claim.filter(|_| declares) {
             let key = (
@@ -641,7 +1020,10 @@ impl FederatedScopes {
                 .needs_claim_creation(&key, now)
                 .map_err(|_| "fed_busy")?
             {
-                if let Some(victim) = state
+                if max_claims == 0 {
+                    return Err("fed_busy");
+                }
+                while let Some(victim) = state
                     .claim_victim(peer, max_claims)
                     .map_err(|_| "fed_busy")?
                 {
@@ -649,7 +1031,7 @@ impl FederatedScopes {
                         .await
                         .map_err(|_| "fed_busy")?;
                 }
-                if max_claims == 0 || state.bases.len() + state.claims.len() >= 2048 {
+                if state.bases.len() + state.live_claim_count() >= 2048 {
                     return Err("fed_busy");
                 }
                 let base = state.bases.get(&peer).ok_or("fed_busy")?;
@@ -676,18 +1058,34 @@ impl FederatedScopes {
                     base.record.scope_epoch,
                 )))
                 .with_attributes(ScopeAttributes::new().with_federated(Some(attributes)));
-                let reply = self
+                let generation = self.generation().await.map_err(|_| "fed_busy")?;
+                // The daemon may commit before its reply is lost or this future
+                // is cancelled. Keep the ref budgeted until an end is confirmed.
+                state.uncertain_claims.insert(key.clone(), record.clone());
+                state
+                    .claim_creations
+                    .push_back((tokio::time::Instant::now(), peer));
+                let reply = match self
                     .handle
-                    .scope_apply(
-                        self.generation().await.map_err(|_| "fed_busy")?,
-                        vec![record.clone()],
-                        vec![],
-                    )
+                    .scope_apply(generation, vec![record.clone()], vec![])
                     .await
-                    .map_err(|_| "fed_busy")?;
-                if reply.results.len() != 1
-                    || reply.results[0].outcome == ScopeRecordOutcome::Refused
                 {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        tracing::warn!(target:"runtime",%error,"claim creation was not acknowledged");
+                        self.cleanup_uncertain_claims(&mut state).await;
+                        return Err("fed_busy");
+                    }
+                };
+                if reply.results.len() != 1
+                    || reply.results[0].scope_ref != record.scope_ref
+                    || reply.results[0].scope_epoch != record.scope_epoch
+                {
+                    self.cleanup_uncertain_claims(&mut state).await;
+                    return Err("fed_busy");
+                }
+                state.uncertain_claims.remove(&key);
+                if reply.results[0].outcome == ScopeRecordOutcome::Refused {
                     return Err("fed_busy");
                 }
                 state.claims.insert(
@@ -697,7 +1095,6 @@ impl FederatedScopes {
                         activity: ClaimActivity::new(now),
                     },
                 );
-                state.claim_creations.push_back((now, peer));
             }
             let principal = self
                 .providers
@@ -751,79 +1148,148 @@ impl FederatedScopes {
         } else {
             selector
         };
-        let existing = state.routes.iter().position(|route| {
-            route.peer == peer
-                && route.module == module
-                && route.closed_at.is_none()
-                && route.surface == surface
-                && route.watch == watch
-                && route.selector == selector
-                && route.identity.harness == identity.harness
-                && route.identity.session == identity.session
-                && route.identity.build_class == identity.build_class
-        });
-        let index = if let Some(index) = existing {
-            index
-        } else {
-            if let Some(victim) = state.route_victim(peer).map_err(|_| "fed_busy")? {
-                let route = &state.routes[victim];
-                let victim = (
-                    route.peer,
-                    route.selector.clone(),
-                    route.module.clone(),
-                    route.surface,
-                    route.identity.clone(),
-                    route.watch,
-                );
-                self.close_matching_routes(&mut state, |route| {
-                    route.peer == victim.0
-                        && route.selector == victim.1
-                        && route.module == victim.2
-                        && route.surface == victim.3
-                        && route.identity.harness == victim.4.harness
-                        && route.identity.session == victim.4.session
-                        && route.identity.build_class == victim.4.build_class
-                        && route.watch == victim.5
-                })
-                .await
-                .map_err(|_| "fed_busy")?;
-                if state.routes.len() >= 4096
-                    || state
-                        .routes
-                        .iter()
-                        .filter(|route| route.peer == peer)
-                        .count()
-                        >= 256
-                {
-                    return Err("fed_busy");
-                }
-            }
-            state.routes.push(ClaimRoute {
+        pins.push(
+            self.reserve_route_locked(
+                &mut state,
                 peer,
-                module: module.into(),
+                module,
                 surface,
-                watch,
-                selector: selector.clone(),
                 identity,
-                activity: ClaimActivity::new(now),
-                closed_at: None,
-            });
-            state.routes.len() - 1
-        };
-        *state.routes[index]
-            .activity
-            .used
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = now;
-        pins.push(Arc::clone(&state.routes[index].activity));
+                Some(selector.clone()),
+                watch,
+            )
+            .await?,
+        );
         for activity in &pins {
             activity.pins.fetch_add(1, Ordering::SeqCst);
         }
         Ok(crate::forwarder::PreparedDispatch {
             selector: Some(selector),
-            _lease: Some(Arc::new(ClaimLease(pins))),
+            _lease: Some(Arc::new(ClaimLease(pins, Arc::clone(&self.route_changed)))),
             ..Default::default()
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_route_locked(
+        &self,
+        state: &mut ScopeState,
+        peer: PublicKey,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: subc_protocol::BindIdentity,
+        selector: Option<ScopeSelector>,
+        watch: bool,
+    ) -> Result<Arc<ClaimActivity>, &'static str> {
+        loop {
+            // Finish a previous close before the SDK reuses this managed key.
+            // The closing route remains counted against peer and stack limits
+            // throughout the provider's GOODBYE delivery grace.
+            let closing: Vec<_> = state
+                .routes
+                .iter()
+                .filter(|route| {
+                    route.peer == peer
+                        && route.module == module
+                        && route.surface == surface
+                        && route.selector == selector
+                        && route.identity.harness == identity.harness
+                        && route.identity.session == identity.session
+                })
+                .filter_map(|route| route.close_task.as_ref())
+                .filter(|task| task.finished_at().is_none())
+                .cloned()
+                .collect();
+            for task in closing {
+                task.wait().await;
+            }
+            let existing = state.routes.iter().position(|route| {
+                route.peer == peer
+                    && route.module == module
+                    && route.is_open()
+                    && route.surface == surface
+                    && route.watch == watch
+                    && route.selector == selector
+                    && route.identity.harness == identity.harness
+                    && route.identity.session == identity.session
+                    && route.identity.build_class == identity.build_class
+            });
+            let index = if let Some(index) = existing {
+                index
+            } else {
+                let peer_full = state
+                    .routes
+                    .iter()
+                    .filter(|route| route.peer == peer)
+                    .count()
+                    >= 256;
+                if peer_full || state.routes.len() >= 4096 {
+                    if let Ok(Some(index)) = state.route_victim(peer) {
+                        let route = &state.routes[index];
+                        let victim = (
+                            route.peer,
+                            route.selector.clone(),
+                            route.module.clone(),
+                            route.surface,
+                            route.identity.clone(),
+                            route.watch,
+                        );
+                        self.close_matching_routes(state, |route| {
+                            route.peer == victim.0
+                                && route.selector == victim.1
+                                && route.module == victim.2
+                                && route.surface == victim.3
+                                && route.identity.harness == victim.4.harness
+                                && route.identity.session == victim.4.session
+                                && route.identity.build_class == victim.4.build_class
+                                && route.watch == victim.5
+                        })
+                        .await
+                        .map_err(|_| "fed_busy")?;
+                    }
+                    if state.routes.len() >= 4096
+                        || state
+                            .routes
+                            .iter()
+                            .filter(|route| route.peer == peer)
+                            .count()
+                            >= 256
+                    {
+                        let next = state
+                            .routes
+                            .iter()
+                            .filter(|route| !peer_full || route.peer == peer)
+                            .filter_map(|route| {
+                                route.close_time().map(|at| at + PROVIDER_ROUTE_CLOSE_GRACE)
+                            })
+                            .min();
+                        let Some(next) = next else {
+                            return Err("fed_busy");
+                        };
+                        tokio::time::sleep_until(next).await;
+                        self.close_matching_routes(state, |_| false)
+                            .await
+                            .map_err(|_| "fed_busy")?;
+                        continue;
+                    }
+                }
+                state.routes.push(ClaimRoute {
+                    peer,
+                    module: module.into(),
+                    surface,
+                    watch,
+                    selector: selector.clone(),
+                    identity: identity.clone(),
+                    activity: ClaimActivity::new(tokio::time::Instant::now()),
+                    closed_at: None,
+                    close_task: None,
+                });
+                state.routes.len() - 1
+            };
+            let activity = Arc::clone(&state.routes[index].activity);
+            *activity.used.lock().unwrap_or_else(|p| p.into_inner()) = tokio::time::Instant::now();
+            return Ok(activity);
+        }
     }
 
     async fn generation(&self) -> Result<u64, String> {
@@ -843,6 +1309,7 @@ impl FederatedScopes {
         full: bool,
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        self.cleanup_uncertain_claims(&mut state).await;
         self.close_matching_routes(&mut state, |route| {
             route.activity.pins.load(Ordering::SeqCst) == 0
                 && route.activity.last_used().elapsed() >= Duration::from_secs(60)
@@ -1033,6 +1500,13 @@ impl FederatedScopes {
                 .filter(|((peer, _), _)| retired.contains(peer))
                 .map(|(_, scope)| ScopeEnd::new(&scope.record.scope_ref, scope.record.scope_epoch)),
         );
+        end.extend(
+            state
+                .uncertain_claims
+                .iter()
+                .filter(|((peer, _), _)| retired.contains(peer))
+                .map(|(_, record)| ScopeEnd::new(&record.scope_ref, record.scope_epoch)),
+        );
         let results = if full {
             let reply = self
                 .handle
@@ -1074,6 +1548,13 @@ impl FederatedScopes {
                         ScopeEnd::new(&scope.record.scope_ref, scope.record.scope_epoch)
                     }),
             );
+            refused_ends.extend(
+                state
+                    .uncertain_claims
+                    .iter()
+                    .filter(|((peer, _), _)| refused.contains(peer))
+                    .map(|(_, record)| ScopeEnd::new(&record.scope_ref, record.scope_epoch)),
+            );
             retired.extend(refused);
             let reply = self
                 .handle
@@ -1102,13 +1583,20 @@ impl FederatedScopes {
         }
         waiting.retain(|key| bases.contains_key(key));
         state.claims.retain(|(peer, _), _| !retired.contains(peer));
+        state
+            .uncertain_claims
+            .retain(|(peer, _), _| !retired.contains(peer));
         for route in &mut state.routes {
-            if retired.contains(&route.peer) && route.closed_at.is_none() {
+            if retired.contains(&route.peer) && route.is_open() {
+                if route.selector.is_none() {
+                    self.start_owned_route_close(route)?.wait().await;
+                }
                 route.closed_at = Some(tokio::time::Instant::now());
             }
         }
         state.bases = bases;
         state.renames.retain(|key, _| waiting.contains(key));
+        self.route_changed.notify_waiters();
         Ok(())
     }
 
@@ -1119,6 +1607,15 @@ impl FederatedScopes {
         peer: PublicKey,
         module: &str,
     ) -> Result<Option<ScopeSelector>, String> {
+        self.base_selector(peer, module, true).await
+    }
+
+    async fn base_selector(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        install_carrier: bool,
+    ) -> Result<Option<ScopeSelector>, String> {
         let principal = self
             .providers
             .read()
@@ -1128,7 +1625,7 @@ impl FederatedScopes {
         let principal = match principal {
             Some(Some(principal)) => Some(principal),
             Some(None) => return Err("federated provider has no daemon-verified principal".into()),
-            None => None,
+            None => return Ok(None),
         };
         let store = Arc::clone(&self.store);
         let durable = crate::blocking::run_blocking("federated dispatch pairing", move || {
@@ -1169,11 +1666,12 @@ impl FederatedScopes {
             return Err("peer pairing is awaiting federated scope reconciliation".into());
         }
         if let Some(principal) = principal.filter(|principal| {
-            !base
-                .record
-                .carriers
-                .iter()
-                .any(|carrier| &carrier.principal == principal)
+            install_carrier
+                && !base
+                    .record
+                    .carriers
+                    .iter()
+                    .any(|carrier| &carrier.principal == principal)
         }) {
             let mut record = base.record.clone();
             record
@@ -1205,6 +1703,13 @@ impl FederatedScopes {
                             ScopeEnd::new(&scope.record.scope_ref, scope.record.scope_epoch)
                         }),
                 );
+                end.extend(
+                    state
+                        .uncertain_claims
+                        .iter()
+                        .filter(|((key, _), _)| *key == peer)
+                        .map(|(_, record)| ScopeEnd::new(&record.scope_ref, record.scope_epoch)),
+                );
                 let ended = self
                     .handle
                     .scope_apply(self.generation().await?, vec![], end.clone())
@@ -1215,8 +1720,12 @@ impl FederatedScopes {
                     return Err("scope reply did not account for refused carrier end".into());
                 }
                 state.claims.retain(|(key, _), _| *key != peer);
+                state.uncertain_claims.retain(|(key, _), _| *key != peer);
                 for route in &mut state.routes {
-                    if route.peer == peer && route.closed_at.is_none() {
+                    if route.peer == peer && route.is_open() {
+                        if route.selector.is_none() {
+                            self.start_owned_route_close(route)?.wait().await;
+                        }
                         route.closed_at = Some(tokio::time::Instant::now());
                     }
                 }
@@ -1242,7 +1751,6 @@ fn release_after_close(closed_at: tokio::time::Instant) -> bool {
     // these credits can safely be reused in that case.
     // The daemon's LATE_MODULE_GOODBYE_DEADLINE (DEFAULT_DRAIN_TIMEOUT)
     // bounds delivery of GOODBYE to a provider with a full writer queue.
-    const PROVIDER_ROUTE_CLOSE_GRACE: Duration = Duration::from_secs(30);
     closed_at.elapsed() >= PROVIDER_ROUTE_CLOSE_GRACE
 }
 

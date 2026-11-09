@@ -1653,6 +1653,54 @@ impl PeerSession {
         PeerSessionState::Closing
     }
 
+    async fn handle_rotating_call(
+        &self,
+        forwarder: &Arc<Forwarder<PeerDispatch>>,
+        call: &InboundCall,
+        guard: InboundDispatchGuard,
+        already_authorized: bool,
+    ) {
+        use crate::forwarder::AdmissionDecision;
+        let decision = forwarder.classify_existing_call(call).await;
+        if matches!(decision, AdmissionDecision::Admit) {
+            self.refuse_inbound_call(&call.effect, "fed_busy", "session is rotating")
+                .await;
+            return;
+        }
+        let mismatch = matches!(
+            &decision,
+            AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                ..
+            }
+        );
+        let authority_guard = if already_authorized || mismatch {
+            None
+        } else {
+            let permit = self.link.admission.inbound_permit_with_local_generation(
+                self.admission_generation,
+                self.authority_generation,
+                self.local_membership_generation,
+            );
+            let Some(authority_guard) = permit.and_then(|permit| permit.admit_dispatch()) else {
+                self.refuse_inbound_call(
+                    &call.effect,
+                    "fed_dispatch_ambiguous",
+                    "effect replay is unavailable under current authority",
+                )
+                .await;
+                return;
+            };
+            Some(authority_guard)
+        };
+        if let Some(output) = forwarder.existing_call_frame(call, decision).await {
+            self.send_forwarder_output(
+                output.with_wire_handoff(Some(authority_guard.unwrap_or(guard))),
+            )
+            .await;
+        }
+    }
+
     pub(super) async fn on_frame(
         &self,
         frame: FedFrame,
@@ -1728,8 +1776,21 @@ impl PeerSession {
                 }
                 debug_assert!(catalog_credit.is_none());
                 drop(catalog_credit);
-                if let Some(_hold) = self.link.admission.hold_rotating_inbound_dispatch() {
-                    self.refuse_inbound_call(&effect, "fed_busy", "session is rotating")
+                let mut call = InboundCall {
+                    effect: effect.clone(),
+                    on_behalf_of,
+                    module,
+                    surface,
+                    mutating,
+                    confirmed_watermark: confirmed_watermark.clone(),
+                    peer_mgmt_v1: self.negotiated.peer_supports_mgmt(),
+                    authority_snapshot: self.link.admission.authority_snapshot(),
+                    deadline_ms,
+                    framed,
+                    body: frame.body,
+                };
+                if let Some(hold) = self.link.admission.hold_rotating_inbound_dispatch() {
+                    self.handle_rotating_call(forwarder, &call, hold, false)
                         .await;
                     return PeerSessionState::Active;
                 }
@@ -1773,8 +1834,13 @@ impl PeerSession {
                     }
                     return PeerSessionState::Active;
                 };
+                #[cfg(test)]
+                self.shared
+                    .store
+                    .fault_hooks()
+                    .check(FaultPoint::AfterInboundDispatchPermit);
                 if self.link.admission.is_rotating() {
-                    self.refuse_inbound_call(&effect, "fed_busy", "session is rotating")
+                    self.handle_rotating_call(forwarder, &call, dispatch_guard, true)
                         .await;
                     return PeerSessionState::Active;
                 }
@@ -1814,24 +1880,9 @@ impl PeerSession {
                     }
                 }
                 let authority_snapshot = permit.snapshot.clone();
+                call.authority_snapshot = authority_snapshot;
                 let inline_output = forwarder
-                    .on_session_call_at(
-                        self.peer(),
-                        InboundCall {
-                            effect,
-                            on_behalf_of,
-                            module,
-                            surface,
-                            mutating,
-                            confirmed_watermark,
-                            peer_mgmt_v1: self.negotiated.peer_supports_mgmt(),
-                            authority_snapshot,
-                            deadline_ms,
-                            framed,
-                            body: frame.body,
-                        },
-                        received_at,
-                    )
+                    .on_session_call_at(self.peer(), call, received_at)
                     .await;
                 if ledgered {
                     // Admission normally folds the watermark into its durable row. A

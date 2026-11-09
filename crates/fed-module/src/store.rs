@@ -1734,6 +1734,10 @@ pub enum FaultPoint {
     AfterLedgerAbandonRowsBeforeCounter,
     BeforeLedgerCommit,
     #[cfg(test)]
+    BeforeLedgerClaimLookup,
+    #[cfg(test)]
+    AfterInboundDispatchPermit,
+    #[cfg(test)]
     BeforeLedgerRetentionTransaction,
     BeforeAuditBatchCommit,
     BeforeAuditPruneCheckpointUpsert,

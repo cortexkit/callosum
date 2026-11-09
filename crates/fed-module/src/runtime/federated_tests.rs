@@ -311,16 +311,17 @@ async fn claims_route_credit_counts_binding_and_draining_until_provider_close_bo
             module: format!("module-{index}"),
             surface: CallSurfaceKind::Tool,
             watch: false,
-            selector: ScopeSelector::new(
+            selector: Some(ScopeSelector::new(
                 Principal::Reserved {
                     module_id: "callosum".into(),
                 },
                 "base",
                 Some(1),
-            ),
+            )),
             identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
             activity,
             closed_at: None,
+            close_task: None,
         });
     }
     assert_eq!(
@@ -346,8 +347,9 @@ async fn claims_route_credit_counts_binding_and_draining_until_provider_close_bo
 async fn claims_idle_activity_starts_when_the_last_inflight_call_finishes() {
     let activity = ClaimActivity::new(tokio::time::Instant::now());
     activity.pins.store(2, Ordering::SeqCst);
-    let first = ClaimLease(vec![Arc::clone(&activity)]);
-    let last = ClaimLease(vec![Arc::clone(&activity)]);
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let first = ClaimLease(vec![Arc::clone(&activity)], Arc::clone(&changed));
+    let last = ClaimLease(vec![Arc::clone(&activity)], changed);
     let created = activity.last_used();
     tokio::time::advance(Duration::from_secs(120)).await;
     drop(first);
@@ -422,13 +424,14 @@ fn claims_module_windows_sum_scopes_but_keep_surfaces_and_watch_caps_separate() 
             module: "stub".into(),
             surface,
             watch,
-            selector: ScopeSelector::new(owner.clone(), reference, Some(1)),
+            selector: Some(ScopeSelector::new(owner.clone(), reference, Some(1))),
             identity: subc_protocol::BindIdentity::new(
                 if watch { "watch" } else { "calls" },
                 "fed",
             ),
             activity,
             closed_at: None,
+            close_task: None,
         });
     }
     assert_eq!(state.active_calls(peer, "stub", CallSurfaceKind::Tool), 3);
@@ -441,4 +444,861 @@ fn claims_module_windows_sum_scopes_but_keep_surfaces_and_watch_caps_separate() 
         5,
         "watch and call routes share the route-credit budget"
     );
+}
+
+struct ScopeTestHandler;
+
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for ScopeTestHandler {
+    async fn handle(
+        &self,
+        _ctx: subc_client_rs::RequestCtx,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        subc_client_rs::HandlerOutcome::Response(body)
+    }
+}
+
+async fn scope_test_manager(
+    tag: &str,
+) -> (
+    Arc<FederatedScopes>,
+    subc_client_rs::test_support::ModuleHarness,
+    PathBuf,
+) {
+    let captured = Arc::new(StdMutex::new(None));
+    let handle_slot = Arc::clone(&captured);
+    let harness = subc_client_rs::test_support::ModuleHarness::start(
+        move |handle| {
+            *handle_slot.lock().unwrap() = Some(handle);
+            ScopeTestHandler
+        },
+        [],
+    )
+    .await;
+    let directory = std::env::temp_dir().join(format!("fed-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let store = Arc::new(
+        FedStore::open(&StorageDescriptor {
+            module_id: "federated-scope-test".into(),
+            storage_namespace: "default".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: directory.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap(),
+    );
+    let (_, catalog) = tokio::sync::watch::channel(None);
+    let scopes = Arc::new(FederatedScopes {
+        handle: Arc::new(captured.lock().unwrap().take().unwrap()),
+        store,
+        roster: RosterAuthority::new(),
+        owner: Principal::Reserved {
+            module_id: "callosum".into(),
+        },
+        providers: Arc::default(),
+        dispatch: Weak::new(),
+        windows: Arc::default(),
+        route_changed: Arc::default(),
+        catalog,
+        state: Mutex::new(ScopeState::default()),
+    });
+    (scopes, harness, directory)
+}
+
+#[tokio::test]
+async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
+    let (scopes, mut harness, directory) = scope_test_manager("legacy-selector").await;
+    let unpaired = DeviceKeypair::generate().unwrap().public();
+    assert!(scopes.state.lock().await.bases.is_empty());
+    assert!(scopes.roster.entry(unpaired).is_none());
+    assert!(scopes
+        .selector_for_provider(unpaired, "legacy-probe")
+        .await
+        .unwrap()
+        .is_none());
+    scopes.providers.write().unwrap().insert(
+        "declaring-probe".into(),
+        Some(Principal::Reserved {
+            module_id: "declaring-probe".into(),
+        }),
+    );
+    assert!(
+        scopes
+            .selector_for_provider(unpaired, "declaring-probe")
+            .await
+            .is_err(),
+        "declaring providers still require a current pairing and base"
+    );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
+    let (scopes, mut harness, directory) = scope_test_manager("shared-window").await;
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let claim_selector = ScopeSelector::new(scopes.owner.clone(), "claim", Some(1));
+    {
+        let mut state = scopes.state.lock().await;
+        state.bases.insert(
+            peer,
+            BaseScope {
+                record: base_record(attributes(), 1),
+                trusted: true,
+            },
+        );
+        state.claims.insert(
+            (peer, "sage".into()),
+            budget_claim("claim", tokio::time::Instant::now(), false),
+        );
+    }
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    let base_slot = scopes
+        .windows
+        .acquire(peer, "stub", CallSurfaceKind::Tool, 2)
+        .await;
+    let base_route = scopes
+        .bind_route(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            identity.clone(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let claim_slot = scopes
+        .windows
+        .acquire(peer, "stub", CallSurfaceKind::Tool, 2)
+        .await;
+    let claim_route = scopes
+        .bind_route(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            identity.clone(),
+            Some(claim_selector),
+            false,
+        )
+        .await
+        .unwrap();
+    let third_scopes = Arc::clone(&scopes);
+    let third = async move {
+        let slot = third_scopes
+            .windows
+            .acquire(peer, "stub", CallSurfaceKind::Tool, 2)
+            .await;
+        let route = third_scopes
+            .bind_route(peer, "stub", CallSurfaceKind::Tool, identity, None, false)
+            .await?;
+        Ok::<_, String>((slot, route))
+    };
+    tokio::pin!(third);
+    assert!(
+        futures_util::poll!(&mut third).is_pending(),
+        "a full module window holds the third call instead of refusing it"
+    );
+    assert_eq!(
+        scopes
+            .state
+            .lock()
+            .await
+            .active_calls(peer, "stub", CallSurfaceKind::Tool),
+        2
+    );
+    drop(base_route);
+    drop(base_slot);
+    let (third_slot, third_route) = tokio::time::timeout(Duration::from_secs(30), &mut third)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        scopes
+            .state
+            .lock()
+            .await
+            .active_calls(peer, "stub", CallSurfaceKind::Tool),
+        2
+    );
+    assert_eq!(
+        scopes.state.lock().await.routes.len(),
+        2,
+        "the base route reuses its credit"
+    );
+    drop(third_route);
+    drop(third_slot);
+    drop(claim_route);
+    drop(claim_slot);
+    assert_eq!(
+        scopes
+            .state
+            .lock()
+            .await
+            .active_calls(peer, "stub", CallSurfaceKind::Tool),
+        0
+    );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[derive(Clone)]
+struct ScopeApplyCall {
+    upsert: Vec<ScopeRecord>,
+    end: Vec<ScopeEnd>,
+}
+
+#[derive(Default)]
+struct ScriptedScopeControl {
+    calls: StdMutex<Vec<ScopeApplyCall>>,
+    live: StdMutex<HashMap<String, ScopeRecord>>,
+    lose_reply: StdMutex<std::collections::VecDeque<bool>>,
+    fail_before_apply: StdMutex<std::collections::VecDeque<bool>>,
+}
+
+impl ScriptedScopeControl {
+    fn record_results(records: &[ScopeRecord]) -> Vec<ScopeRecordResult> {
+        records
+            .iter()
+            .map(|record| ScopeRecordResult {
+                scope_ref: record.scope_ref.clone(),
+                scope_epoch: record.scope_epoch,
+                outcome: ScopeRecordOutcome::Created,
+                code: None,
+                message: None,
+                version: Some(1),
+                parent_state: None,
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl FederatedScopeControl for ScriptedScopeControl {
+    async fn scope_sync(
+        &self,
+        _generation: u64,
+        records: Vec<ScopeRecord>,
+    ) -> Result<ScopeSyncAck, subc_client_rs::ScopeCallError> {
+        *self.live.lock().unwrap() = records
+            .iter()
+            .map(|record| (record.scope_ref.clone(), record.clone()))
+            .collect();
+        Ok(ScopeSyncAck {
+            results: Self::record_results(&records),
+        })
+    }
+
+    async fn scope_apply(
+        &self,
+        _generation: u64,
+        upsert: Vec<ScopeRecord>,
+        end: Vec<ScopeEnd>,
+    ) -> Result<ScopeApplyAck, subc_client_rs::ScopeCallError> {
+        self.calls.lock().unwrap().push(ScopeApplyCall {
+            upsert: upsert.clone(),
+            end: end.clone(),
+        });
+        if self
+            .fail_before_apply
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(false)
+        {
+            return Err(subc_client_rs::ScopeCallError::ConnectionClosed);
+        }
+        let mut live = self.live.lock().unwrap();
+        for record in &upsert {
+            live.insert(record.scope_ref.clone(), record.clone());
+        }
+        let end_results = end
+            .iter()
+            .map(|end| {
+                let exists = live
+                    .get(&end.scope_ref)
+                    .is_some_and(|record| record.scope_epoch == end.scope_epoch);
+                if exists {
+                    live.remove(&end.scope_ref);
+                }
+                subc_protocol::scope::ScopeEndResult::new(
+                    &end.scope_ref,
+                    end.scope_epoch,
+                    if exists {
+                        subc_protocol::scope::ScopeEndOutcome::Ended
+                    } else {
+                        subc_protocol::scope::ScopeEndOutcome::NotLive
+                    },
+                )
+            })
+            .collect();
+        drop(live);
+        if self.lose_reply.lock().unwrap().pop_front().unwrap_or(false) {
+            return Err(subc_client_rs::ScopeCallError::ConnectionClosed);
+        }
+        Ok(ScopeApplyAck {
+            results: Self::record_results(&upsert),
+            end_results,
+        })
+    }
+}
+
+fn seed_scope_test_peer(scopes: &FederatedScopes, directory: &std::path::Path) -> PublicKey {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let path = directory.join("store.db");
+    let deadline = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 600_000)
+        .try_into()
+        .unwrap();
+    crate::store::rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, deadline, None).unwrap();
+    assert_eq!(
+        crate::store::rdv_cli_confirm_pairing_ceremony_for_machine(&path, peer, None).unwrap(),
+        crate::store::RdvPairingConfirmationOutcome::Granted
+    );
+    assert_eq!(rusqlite::Connection::open(&path).unwrap().execute(
+        "UPDATE roster SET device_class='computer',roster_version=roster_version+1 WHERE peer_pubkey_hex=?1",[peer.to_hex()]).unwrap(),1);
+    let durable = scopes.store.paired_device_snapshot(peer).unwrap().unwrap();
+    scopes.roster.publish(peer, durable.entry.clone());
+    peer
+}
+
+async fn seed_scope_test_base(
+    scopes: &FederatedScopes,
+    control: &ScriptedScopeControl,
+    peer: PublicKey,
+    carrier: Option<Principal>,
+) {
+    let durable = scopes.store.paired_device_snapshot(peer).unwrap().unwrap();
+    let facts = FederatedAttributes::new(
+        federated_class(durable.entry.device_class),
+        peer.fingerprint(),
+        format!(
+            "{}:{}",
+            scopes.store.incarnation(),
+            durable.ceremony_counter
+        ),
+        "Peer".into(),
+    );
+    let mut record = base_record(facts, 1);
+    if let Some(principal) = carrier {
+        record
+            .carriers
+            .push(ScopeCarrier::new(principal).with_targets(Some(vec!["cingulate".into()])));
+    }
+    control
+        .live
+        .lock()
+        .unwrap()
+        .insert(record.scope_ref.clone(), record.clone());
+    scopes.state.lock().await.bases.insert(
+        peer,
+        BaseScope {
+            record,
+            trusted: true,
+        },
+    );
+}
+
+async fn seed_scope_test_claim(
+    scopes: &FederatedScopes,
+    control: &ScriptedScopeControl,
+    peer: PublicKey,
+    agent: &str,
+    carrier: Option<Principal>,
+) -> (PublicKey, String) {
+    let claim =
+        crate::claims::Claim::parse(&serde_json::json!({"kind":"agent","agent_id":agent})).unwrap();
+    let key = (
+        peer,
+        crate::claims::identity(&Some(claim.wire()))
+            .unwrap()
+            .to_string(),
+    );
+    let mut state = scopes.state.lock().await;
+    let base = &state.bases[&peer].record;
+    let attributes = base
+        .attributes
+        .federated
+        .clone()
+        .unwrap()
+        .with_remote_claim(Some(claim.remote_claim()));
+    let mut record = ScopeRecord::new(format!("claim:{agent}"), 1, ScopeKind::Federated)
+        .with_attributes(ScopeAttributes::new().with_federated(Some(attributes)))
+        .with_parent(Some(ScopeParent::new(
+            scopes.owner.clone(),
+            &base.scope_ref,
+            base.scope_epoch,
+        )));
+    if let Some(principal) = carrier {
+        record
+            .carriers
+            .push(ScopeCarrier::new(principal).with_targets(Some(vec!["cingulate".into()])));
+    }
+    control
+        .live
+        .lock()
+        .unwrap()
+        .insert(record.scope_ref.clone(), record.clone());
+    state.claims.insert(
+        key.clone(),
+        ClaimScope {
+            record,
+            activity: ClaimActivity::new(tokio::time::Instant::now()),
+        },
+    );
+    key
+}
+
+#[tokio::test]
+async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-carrier-only").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let key = seed_scope_test_claim(&scopes, &control, peer, "sage", Some(provider)).await;
+    let prepared = scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            Some(&serde_json::json!({"kind":"agent","agent_id":"sage"})),
+            64,
+            32,
+        )
+        .await
+        .unwrap();
+    let (base_carriers, claim_carriers) = {
+        let state = scopes.state.lock().await;
+        (
+            state.bases[&peer].record.carriers.len(),
+            state.claims[&key].record.carriers.len(),
+        )
+    };
+    assert_eq!(
+        (base_carriers, claim_carriers),
+        (0, 1),
+        "a claimed-only call must not grant an onward route under the claimless base"
+    );
+    drop(prepared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn federated_claim_regression_lost_creation_reply_is_ended_and_not_untracked() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-apply-loss").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
+    control.lose_reply.lock().unwrap().push_back(true);
+    let result = scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            Some(&serde_json::json!({"kind":"agent","agent_id":"sage"})),
+            64,
+            32,
+        )
+        .await;
+    assert!(matches!(result, Err("fed_busy")));
+    let live_claims = control
+        .live
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|record| {
+            record
+                .attributes
+                .federated
+                .as_ref()
+                .is_some_and(|facts| facts.remote_claim.is_some())
+        })
+        .map(|record| record.scope_ref.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        live_claims.is_empty(),
+        "a committed creation whose reply was lost must be explicitly ended: {live_claims:?}"
+    );
+    let calls = control.calls.lock().unwrap().clone();
+    let created = calls
+        .iter()
+        .flat_map(|call| &call.upsert)
+        .find(|record| record.scope_ref.starts_with("fed-claim:"))
+        .unwrap();
+    assert!(calls
+        .iter()
+        .any(|call| call.end.iter().any(
+            |end| end.scope_ref == created.scope_ref && end.scope_epoch == created.scope_epoch
+        )));
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_completes() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-evict-drain").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&dispatch);
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let key = seed_scope_test_claim(&scopes, &control, peer, "sage", None).await;
+    let mut state = std::mem::take(&mut *scopes.state.lock().await);
+    let reference = state.claims[&key].record.scope_ref.clone();
+    state.routes.push(ClaimRoute {
+        peer,
+        module: "stub".into(),
+        surface: CallSurfaceKind::Tool,
+        watch: false,
+        selector: Some(ScopeSelector::new(
+            scopes.owner.clone(),
+            &reference,
+            Some(1),
+        )),
+        identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+        activity: ClaimActivity::new(tokio::time::Instant::now()),
+        closed_at: None,
+        close_task: None,
+    });
+    {
+        let wake = scopes.close_notifier();
+        let completed = wake.notified();
+        tokio::pin!(completed);
+        completed.as_mut().enable();
+        let eviction = scopes.end_claim(&mut state, &key);
+        tokio::pin!(eviction);
+        assert!(
+            futures_util::poll!(&mut eviction).is_pending(),
+            "eviction must wait for draining credit instead of refusing its triggering call"
+        );
+        completed.await;
+        assert!(
+            futures_util::poll!(&mut eviction).is_pending(),
+            "provider grace starts after the owned close returns"
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::timeout(Duration::from_secs(30), &mut eviction)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(!state.claims.contains_key(&key));
+    assert!(state.routes.is_empty());
+    assert!(!control.live.lock().unwrap().contains_key(&reference));
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn federated_claim_regression_lowered_peer_budget_evicts_down_to_the_cap() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-lowered-budget").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    for index in 0..4 {
+        seed_scope_test_claim(
+            &scopes,
+            &control,
+            peer,
+            &format!("old-{index}"),
+            Some(provider.clone()),
+        )
+        .await;
+    }
+    let prepared = scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            Some(&serde_json::json!({"kind":"agent","agent_id":"new"})),
+            2,
+            32,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        scopes.state.lock().await.claims.len(),
+        2,
+        "a reduced max_in_flight needs repeated idle eviction before adding a claim"
+    );
+    drop(prepared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn federated_claim_regression_route_cap_eviction_holds_then_reuses_credit() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("route-credit-evict").await;
+    let dispatch = ConsumerDispatchShared::disconnected();
+    Arc::get_mut(&mut scopes).unwrap().dispatch = Arc::downgrade(&dispatch);
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let mut state = ScopeState::default();
+    for index in 0..256 {
+        let activity = ClaimActivity::new(tokio::time::Instant::now());
+        if index != 0 {
+            activity.pins.store(1, Ordering::SeqCst);
+        }
+        state.routes.push(ClaimRoute {
+            peer,
+            module: format!("module-{index}"),
+            surface: CallSurfaceKind::Tool,
+            watch: false,
+            selector: None,
+            identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            activity,
+            closed_at: None,
+            close_task: None,
+        });
+    }
+    {
+        let wake = scopes.close_notifier();
+        let completed = wake.notified();
+        tokio::pin!(completed);
+        completed.as_mut().enable();
+        let reserve = scopes.reserve_route_locked(
+            &mut state,
+            peer,
+            "new-module",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            None,
+            false,
+        );
+        tokio::pin!(reserve);
+        assert!(
+            futures_util::poll!(&mut reserve).is_pending(),
+            "the triggering bind must wait for its idle victim's credit"
+        );
+        completed.await;
+        assert!(
+            futures_util::poll!(&mut reserve).is_pending(),
+            "the freed credit still observes the provider grace"
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::timeout(Duration::from_secs(30), &mut reserve)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(state.routes.len(), 256);
+    assert!(state
+        .routes
+        .iter()
+        .any(|route| route.module == "new-module"));
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_ack() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-cleanup-retry").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
+    *control.fail_before_apply.lock().unwrap() = [false, true, true].into();
+    control.lose_reply.lock().unwrap().push_back(true);
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    let first = serde_json::json!({"kind":"agent","agent_id":"sage"});
+    assert!(matches!(
+        scopes
+            .prepare_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                identity.clone(),
+                Some(&first),
+                1,
+                32
+            )
+            .await,
+        Err("fed_busy")
+    ));
+    let original_ref = control.calls.lock().unwrap()[0].upsert[0].scope_ref.clone();
+    let other = serde_json::json!({"kind":"agent","agent_id":"other"});
+    assert!(matches!(
+        scopes
+            .prepare_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                identity.clone(),
+                Some(&other),
+                1,
+                32
+            )
+            .await,
+        Err("fed_busy")
+    ));
+    {
+        let state = scopes.state.lock().await;
+        assert_eq!(state.uncertain_claims.len(), 1);
+        assert_eq!(state.peer_claim_count(peer), 1);
+        assert_eq!(state.claim_creations.len(), 1);
+    }
+    assert!(control.live.lock().unwrap().contains_key(&original_ref));
+    let prepared = scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            identity,
+            Some(&first),
+            1,
+            32,
+        )
+        .await
+        .unwrap();
+    {
+        let state = scopes.state.lock().await;
+        assert!(state.uncertain_claims.is_empty());
+        assert_eq!(state.claims.len(), 1);
+        assert_ne!(
+            state.claims.values().next().unwrap().record.scope_ref,
+            original_ref,
+            "a confirmed end requires a fresh ref, never a daemon tombstone collision"
+        );
+    }
+    assert!(!control.live.lock().unwrap().contains_key(&original_ref));
+    drop(prepared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_close_waiter_keeps_credit_until_owned_close_and_grace_finish() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("owned-close-cancel").await;
+    let dispatch = ConsumerDispatchShared::disconnected();
+    Arc::get_mut(&mut scopes).unwrap().dispatch = Arc::downgrade(&dispatch);
+    let peer = DeviceKeypair::generate().unwrap().public();
+    {
+        let mut state = scopes.state.lock().await;
+        for index in 0..256 {
+            let activity = ClaimActivity::new(tokio::time::Instant::now());
+            if index != 0 {
+                activity.pins.store(1, Ordering::SeqCst);
+            }
+            state.routes.push(ClaimRoute {
+                peer,
+                module: format!("module-{index}"),
+                surface: CallSurfaceKind::Tool,
+                watch: false,
+                selector: None,
+                identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                activity,
+                closed_at: None,
+                close_task: None,
+            });
+        }
+    }
+    let (entered, release) = dispatch.pause_next_close();
+    let waiter = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move {
+            let mut state = scopes.state.lock().await;
+            scopes
+                .close_matching_routes(&mut state, |route| route.module == "module-0")
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    let task = {
+        let state = scopes.state.lock().await;
+        assert_eq!(state.routes.len(), 256);
+        assert_eq!(
+            state.route_victim(peer),
+            Err(()),
+            "a close in progress is not an idle route to reuse"
+        );
+        Arc::clone(state.routes[0].close_task.as_ref().unwrap())
+    };
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert!(
+        task.finished_at().is_none(),
+        "the close has not returned despite the caller's deadline"
+    );
+    scopes
+        .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(scopes.state.lock().await.routes.len(), 256);
+    assert!(
+        release.send(()).is_ok(),
+        "cancelling the waiter must not cancel the actual close"
+    );
+    assert!(task.wait().await.closed);
+    tokio::time::advance(Duration::from_secs(29)).await;
+    scopes
+        .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(scopes.state.lock().await.routes.len(), 256);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    scopes
+        .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
+        .await
+        .unwrap();
+    assert_eq!(scopes.state.lock().await.routes.len(), 255);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
 }

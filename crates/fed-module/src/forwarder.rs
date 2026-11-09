@@ -55,7 +55,7 @@ pub(crate) const FED_PAYLOAD_NOT_ACCEPTED: &str = "fed_payload_not_accepted";
 /// A framed call whose payload exceeds its operation's declared `max_bytes`.
 /// Refused before admission.
 pub(crate) const FED_PAYLOAD_TOO_LARGE: &str = "fed_payload_too_large";
-const INTERNAL_WIRE_MESSAGE: &str = "internal error";
+pub(crate) const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 
 /// Local management operation that returns every peer the one accessor for
 /// peer names and sealing keys serves.
@@ -696,6 +696,7 @@ impl PureDedupTracker {
         cancel: CancellationToken,
         claim: Option<Value>,
     ) -> Option<PureReservation> {
+        let claim = crate::claims::identity(&claim);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect) {
             return None;
@@ -726,13 +727,14 @@ impl PureDedupTracker {
     }
 
     pub(crate) fn claim_mismatch(&self, call: &CallMeta) -> bool {
+        let incoming = crate::claims::identity(&call.on_behalf_of);
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state
             .in_flight
             .get(&call.effect)
             .map(|entry| &entry.claim)
             .or_else(|| state.settled_members.get(&call.effect))
-            .is_some_and(|claim| claim != &call.on_behalf_of)
+            .is_some_and(|claim| claim != &incoming)
     }
 
     #[cfg(test)]
@@ -799,12 +801,13 @@ impl PureDedupTracker {
         state.in_flight.remove(&reservation.effect).is_some()
     }
 
-    pub(crate) fn settle_without_reservation(&self, effect: &EffectRef) {
+    pub(crate) fn settle_without_reservation(&self, effect: &EffectRef, claim: Option<Value>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        Self::remember_settled(&mut state, effect, None);
+        Self::remember_settled(&mut state, effect, claim);
     }
 
     fn remember_settled(state: &mut PureDedupState, effect: &EffectRef, claim: Option<Value>) {
+        let claim = crate::claims::identity(&claim);
         if state.settled_members.contains_key(effect) {
             return;
         }
@@ -849,8 +852,9 @@ impl RingAdmission {
     }
 
     /// Record `effect` in the settled ring. No I/O.
+    #[cfg(test)]
     pub(crate) fn settle_pure(&self, effect: &EffectRef) {
-        self.pure_dedup.settle_without_reservation(effect);
+        self.pure_dedup.settle_without_reservation(effect, None);
     }
 }
 
@@ -883,7 +887,8 @@ impl EffectAdmission for RingAdmission {
         _body: &[u8],
         _binary: bool,
     ) -> Result<(), String> {
-        self.settle_pure(&call.effect);
+        self.pure_dedup
+            .settle_without_reservation(&call.effect, call.on_behalf_of.clone());
         Ok(())
     }
 }
@@ -1307,9 +1312,20 @@ struct ForwarderState {
 
 struct InFlightEntry {
     cancel: CancellationToken,
+    claim: Option<Value>,
 }
 
 impl ForwarderState {
+    fn claim_mismatch(&self, call: &CallMeta) -> bool {
+        let incoming = crate::claims::identity(&call.on_behalf_of);
+        self.in_flight
+            .get(&call.effect)
+            .is_some_and(|entry| entry.claim != incoming)
+            || self
+                .pending_admissions
+                .get(&call.effect)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.claim != incoming))
+    }
     /// Stop tracking a ledgered call. False when it was no longer tracked.
     fn remove_owner(&mut self, effect: &EffectRef) -> bool {
         self.in_flight.remove(effect).is_some()
@@ -1319,6 +1335,7 @@ impl ForwarderState {
 struct PendingAdmission {
     id: u64,
     cancel: CancellationToken,
+    claim: Option<Value>,
 }
 
 /// A call refused before any admission state exists: the name to audit
@@ -1621,6 +1638,84 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await
     }
 
+    /// Check ledger and pure-dedup entries before gates that may refuse new calls.
+    pub(crate) async fn classify_existing_call(&self, call: &InboundCall) -> AdmissionDecision {
+        let metadata = CallMeta::from(call);
+        let decision = self.lookup_existing_decision(&metadata).await;
+        if matches!(decision, AdmissionDecision::Admit) && self.pure_dedup.contains(&call.effect) {
+            AdmissionDecision::Refuse {
+                code: "fed_duplicate_effect",
+                message: "effect id already used".into(),
+            }
+        } else {
+            decision
+        }
+    }
+
+    pub(crate) async fn existing_call_frame(
+        &self,
+        call: &InboundCall,
+        decision: AdmissionDecision,
+    ) -> Option<OutboundCallFrame> {
+        match decision {
+            AdmissionDecision::Refuse { code, message } => {
+                Some(self.refuse(&call.effect, call, "", code, &message).await)
+            }
+            AdmissionDecision::ReplayRecorded { kind, body, binary } => Some(
+                self.replay_recorded(&call.effect, call, kind, body, binary)
+                    .await,
+            ),
+            AdmissionDecision::Admit => None,
+        }
+    }
+
+    async fn lookup_existing_decision(&self, metadata: &CallMeta) -> AdmissionDecision {
+        let admission = Arc::clone(&self.admission);
+        let peer_fp = self.peer_fingerprint.clone();
+        let metadata_for_read = metadata.clone();
+        let ledgered = self.effects_v1 && matches!(metadata.mutating, Some(true));
+        let decision = match ledger_completion_unit(move || {
+            admission.lookup(&peer_fp, &metadata_for_read, ledgered)
+        })
+        .await
+        {
+            Ok(AdmissionDecision::Refuse {
+                code: "fed_internal",
+                message,
+            }) => {
+                tracing::error!(target:"runtime",detail=%message,"effect classification failed");
+                AdmissionDecision::Refuse {
+                    code: "fed_dispatch_ambiguous",
+                    message: INTERNAL_WIRE_MESSAGE.into(),
+                }
+            }
+            Ok(decision) => decision,
+            Err(error) => {
+                tracing::error!(target:"runtime",%error,"effect classification task failed");
+                AdmissionDecision::Refuse {
+                    code: "fed_dispatch_ambiguous",
+                    message: INTERNAL_WIRE_MESSAGE.into(),
+                }
+            }
+        };
+        if !matches!(decision, AdmissionDecision::Admit) {
+            return decision;
+        }
+        let local_mismatch = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim_mismatch(metadata);
+        if local_mismatch || self.pure_dedup.claim_mismatch(metadata) {
+            AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                message: "effect claim differs from the original call".into(),
+            }
+        } else {
+            AdmissionDecision::Admit
+        }
+    }
+
     /// Handle one inbound `call`. Admission is decided inline; an admitted call
     /// spawns its dispatch task and returns. Immediate terminals are returned to
     /// the session so it can place them on the bounded output queue itself.
@@ -1665,39 +1760,9 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let call_meta = CallMeta::from(&call);
         let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
-        let admission = Arc::clone(&self.admission);
-        let peer_fp = self.peer_fingerprint.clone();
-        let metadata = call_meta.clone();
-        let decision =
-            ledger_completion_unit(move || admission.lookup(&peer_fp, &metadata, ledgered))
-                .await
-                .unwrap_or_else(|error| AdmissionDecision::Refuse {
-                    code: "fed_internal",
-                    message: error.to_string(),
-                });
-        match decision {
-            AdmissionDecision::Refuse { code, message } => {
-                return Some(self.refuse(&effect, &call, "", code, &message).await)
-            }
-            AdmissionDecision::ReplayRecorded { kind, body, binary } => {
-                return Some(
-                    self.replay_recorded(&effect, &call, kind, body, binary)
-                        .await,
-                )
-            }
-            AdmissionDecision::Admit => {}
-        }
-        if self.pure_dedup.claim_mismatch(&call_meta) {
-            return Some(
-                self.refuse(
-                    &effect,
-                    &call,
-                    "",
-                    "fed_claim_mismatch",
-                    "effect claim differs from the original call",
-                )
-                .await,
-            );
+        let decision = self.lookup_existing_decision(&call_meta).await;
+        if let Some(frame) = self.existing_call_frame(&call, decision).await {
+            return Some(frame);
         }
         if let Some(value) = &call.on_behalf_of {
             if call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Computer)
@@ -1787,17 +1852,19 @@ impl<D: LocalDispatch> Forwarder<D> {
         let mut prepared = if call.on_behalf_of.is_none() {
             PreparedDispatch::default()
         } else {
-            match self
-                .dispatch
-                .prepare_claim(
+            let placement = tokio::time::timeout_at(
+                received_at + Duration::from_millis(call.deadline_ms),
+                self.dispatch.prepare_claim(
                     &call.module,
                     surface_kind,
                     call.on_behalf_of.as_ref(),
                     peer.max_in_flight.min(64) as usize,
                     module_window,
-                )
-                .await
-            {
+                ),
+            )
+            .await
+            .unwrap_or(Err("fed_busy"));
+            match placement {
                 Ok(prepared) => prepared,
                 Err(code) => {
                     return Some(
@@ -2069,7 +2136,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
 
         let cancel = CancellationToken::new();
-        let pending_id = {
+        let (pending_id, pending_mismatch) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             // docs/fed-wire.md §8.8 requires rejecting an incoming ledgered call
             // whose effect key is pure-owned, before SQLite or dispatch. A
@@ -2077,8 +2144,10 @@ impl<D: LocalDispatch> Forwarder<D> {
             // it as a replay, fence, or expiry instead of a cross-class duplicate.
             // Lock order is session-local ForwarderState, then the peer-wide
             // pure tracker. Pure admission uses the same order below.
-            if self.pure_dedup.contains(&effect) {
-                None
+            if state.claim_mismatch(&call_meta) {
+                (None, true)
+            } else if self.pure_dedup.contains(&effect) {
+                (None, self.pure_dedup.claim_mismatch(&call_meta))
             } else {
                 let id = state.next_pending_id;
                 state.next_pending_id = state
@@ -2092,8 +2161,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                     .push(PendingAdmission {
                         id,
                         cancel: cancel.clone(),
+                        claim: call_meta.on_behalf_of.clone(),
                     });
-                Some(id)
+                (Some(id), false)
             }
         };
         let Some(pending_id) = pending_id else {
@@ -2102,7 +2172,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     &effect,
                     &call,
                     &canonical.name,
-                    if self.pure_dedup.claim_mismatch(&call_meta) {
+                    if pending_mismatch {
                         "fed_claim_mismatch"
                     } else {
                         "fed_duplicate_effect"
@@ -2352,6 +2422,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         } else if let Some(slot) = precommit.transfer() {
                             entry.insert(InFlightEntry {
                                 cancel: cancel.clone(),
+                                claim: call_meta.on_behalf_of.clone(),
                             });
                             (Some(slot), false)
                         } else {
@@ -2468,7 +2539,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                 || state.pending_admissions.contains_key(&effect)
             {
                 break 'admission Err(AdmissionDecision::Refuse {
-                    code: "fed_duplicate_effect",
+                    code: if state.claim_mismatch(&call_meta) {
+                        "fed_claim_mismatch"
+                    } else {
+                        "fed_duplicate_effect"
+                    },
                     message: "effect id already used".to_string(),
                 });
             }
@@ -8817,6 +8892,139 @@ mod tests {
         }
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn federated_claim_regression_pending_mutation_replay_compares_claim_before_schema() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"executed".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("pending-claim-mismatch");
+        let policy: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            100,
+            100_000,
+            PureDedupTracker::new(),
+        ));
+        let (parked, entered, release) = ParkBeforeLedgerAdmission::new(policy);
+        let (out, mut rx) = mpsc::channel(64);
+        let fwd = Arc::new(Forwarder::new(
+            Arc::clone(&dispatch),
+            Arc::new(parked),
+            Arc::clone(&store),
+            "fp".into(),
+            4,
+            Duration::from_secs(30),
+            true,
+            4096,
+            out,
+        ));
+        let mut original = effects_call(1, "stub", "stub_echo", true);
+        original.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+        original.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+        let work = tokio::spawn({
+            let fwd = Arc::clone(&fwd);
+            let peer = peer.clone();
+            let original = original.clone();
+            async move { fwd.on_call(&peer, original).await }
+        });
+        wait_for_test_signal(entered, "ledger admission did not reach the pending window").await;
+        let mut codes = Vec::new();
+        for claim in [
+            None,
+            Some(json!({"kind":"agent","agent_id":"other"})),
+            Some(json!({"kind":"unknown"})),
+        ] {
+            let mut replay = original.clone();
+            replay.mutating = Some(false);
+            replay.on_behalf_of = claim;
+            fwd.on_call(peer, replay).await;
+            codes.push(error_code(
+                &recv_frame(&mut rx, "pending claim mismatch").await,
+            ));
+        }
+        release.send(()).unwrap();
+        work.await.unwrap();
+        assert_eq!(
+            recv_frame(&mut rx, "original mutation response").await.body,
+            b"executed"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            codes,
+            vec!["fed_claim_mismatch"; 3],
+            "a pending original can still execute, so changed claims must never answer not sent"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn federated_claim_regression_failed_lookup_is_ambiguous_and_sanitized() {
+        for panic_lookup in [false, true] {
+            let profile = test_peer();
+            let peer = &profile.peers[0];
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"must-not-run".to_vec(),
+                binary: false,
+            }));
+            let (store, dir) = temp_store("claim-lookup-failure");
+            let effect = effect(1);
+            let original = json!({"kind":"agent","agent_id":"sage"});
+            assert!(
+                store
+                    .ledger_admit_claim(
+                        "fp",
+                        &effect,
+                        1024,
+                        100,
+                        100_000,
+                        0,
+                        None,
+                        &mut || true,
+                        Some(&original)
+                    )
+                    .unwrap()
+                    .committed
+            );
+            store
+                .ledger_record("fp", &effect, "response", b"executed", false, 0)
+                .unwrap();
+            if panic_lookup {
+                store
+                    .fault_hooks()
+                    .arm_callback(FaultPoint::BeforeLedgerClaimLookup, || {
+                        panic!("private lookup detail")
+                    });
+            } else {
+                store.fault_hooks().arm(FaultPoint::BeforeLedgerClaimLookup);
+            }
+            let (fwd, mut rx) = ledger_forwarder(
+                Arc::clone(&dispatch),
+                Arc::clone(&store),
+                4,
+                100,
+                100_000,
+                Duration::from_secs(30),
+            );
+            let mut replay = effects_call(1, "stub", "stub_echo", true);
+            replay.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+            replay.on_behalf_of = Some(json!({"kind":"agent","agent_id":"other"}));
+            fwd.on_call(peer, replay).await;
+            let frame = recv_frame(&mut rx, "ambiguous classification failure").await;
+            assert_eq!(error_code(&frame), "fed_dispatch_ambiguous");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&frame.body).unwrap()["message"],
+                INTERNAL_WIRE_MESSAGE
+            );
+            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+            assert!(
+                matches!(store.ledger_lookup("fp",&effect).unwrap(),crate::store::LedgerAnswer::Recorded {body,..} if body==b"executed")
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     struct BusyClaimPlacement {

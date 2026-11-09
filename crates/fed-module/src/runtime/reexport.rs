@@ -159,7 +159,44 @@ impl ProviderCallEffects {
     }
 }
 
+struct ClaimBindGuard<'a> {
+    handler: &'a ReexportHandler,
+    handle: subc_client_rs::RouteHandle,
+    generation: u64,
+}
+
+impl Drop for ClaimBindGuard<'_> {
+    fn drop(&mut self) {
+        self.handler
+            .route_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reject(self.handle, self.generation);
+    }
+}
+
 impl ReexportHandler {
+    fn reject_claim_bind(
+        &self,
+        handle: subc_client_rs::RouteHandle,
+        generation: u64,
+        code: &str,
+        message: impl Into<String>,
+    ) -> subc_client_rs::BindDecision {
+        self.route_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reject(handle, generation);
+        subc_client_rs::BindDecision::reject(code, message)
+    }
+    #[cfg(test)]
+    pub(super) fn route_claim_count(&self) -> usize {
+        self.route_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len()
+    }
     pub(super) fn bind_attested_surface(
         &self,
         handle: subc_client_rs::RouteHandle,
@@ -212,13 +249,19 @@ impl ReexportHandler {
                 };
             }
         }
-        let claim = self
+        let Some(claim) = self
             .route_claims
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .entries
             .get(&handle)
             .cloned()
-            .flatten();
+        else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_claim_unsupported".into(),
+                message: "route has no accepted scope attribution".into(),
+            };
+        };
         let Some(surface) = self.surface_for_channel(handle.channel) else {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_bad_route".into(),
@@ -528,12 +571,12 @@ impl ReexportHandler {
                     return self.ambiguous_error(true, &effect, "fed_partition", message);
                 }
             }
-        } else if wire_claim.is_some() {
-            // A claimed pure call cannot ride a replacement session that may
-            // not have negotiated claims. Use the session that supplied its facts.
+        } else if claim.is_some() {
+            // Compatibility may omit a derived claim for this session only.
+            // Never carry that omission onto a claim-capable replacement.
             let Some(session) = self
                 .admission
-                .current_exact_session(facts.session_generation)
+                .current_pure_session(facts.session_generation)
             else {
                 self.outbound.lock().await.remove(&effect);
                 return self.ambiguous_error(
@@ -1145,27 +1188,56 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         &self,
         request: &subc_client_rs::RouteBindRequest,
     ) -> subc_client_rs::BindDecision {
-        self.route_claims
+        let generation = self
+            .route_claims
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(request.handle, None);
+            .begin(request.handle);
+        let Some(generation) = generation else {
+            return subc_client_rs::BindDecision::reject(
+                "fed_claim_unsupported",
+                "route binding generation exhausted",
+            );
+        };
+        let _bind = ClaimBindGuard {
+            handler: self,
+            handle: request.handle,
+            generation,
+        };
         let claim = match crate::claims::derive(request.scope.as_ref()) {
             Ok(claim) => claim,
             Err(message) => {
-                return subc_client_rs::BindDecision::reject("fed_claim_unsupported", message)
+                return self.reject_claim_bind(
+                    request.handle,
+                    generation,
+                    "fed_claim_unsupported",
+                    message,
+                )
             }
         };
+        if !self.admission.local_membership.allows_new() {
+            return self.reject_claim_bind(
+                request.handle,
+                generation,
+                FED_SUSPENDED_BYE,
+                "local membership is suspended",
+            );
+        }
         let claim = match (claim, self.claim_names.as_ref()) {
             (Some(claim), Some(names)) => {
                 Some(crate::claims::with_local_name(claim, names.as_ref()).await)
             }
             (claim, _) => claim,
         };
-        self.route_claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(request.handle, claim);
+        let mut claims = self.route_claims.lock().unwrap_or_else(|p| p.into_inner());
+        if claims.pending_generations.get(&request.handle) != Some(&generation) {
+            return subc_client_rs::BindDecision::reject(
+                "fed_claim_unsupported",
+                "route binding ended before attribution completed",
+            );
+        }
         if !self.admission.local_membership.allows_new() {
+            claims.reject(request.handle, generation);
             return subc_client_rs::BindDecision::reject(
                 FED_SUSPENDED_BYE,
                 "local membership is suspended",
@@ -1176,8 +1248,15 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             &request.target,
             request.principal.as_ref(),
         ) {
-            Ok(()) => subc_client_rs::BindDecision::accept(),
-            Err((code, message)) => subc_client_rs::BindDecision::reject(code, message),
+            Ok(()) => {
+                claims.pending_generations.remove(&request.handle);
+                claims.entries.insert(request.handle, claim);
+                subc_client_rs::BindDecision::accept()
+            }
+            Err((code, message)) => {
+                claims.reject(request.handle, generation);
+                subc_client_rs::BindDecision::reject(code, message)
+            }
         }
     }
 
@@ -1191,10 +1270,11 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
-        self.route_claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(handle);
+        {
+            let mut claims = self.route_claims.lock().unwrap_or_else(|p| p.into_inner());
+            claims.entries.remove(handle);
+            claims.pending_generations.remove(handle);
+        }
         match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
             Ok(mut callers) => {
                 callers.remove(handle);

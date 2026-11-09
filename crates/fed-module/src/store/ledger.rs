@@ -310,6 +310,9 @@ impl FedStore {
                 });
             }
 
+            let canonical_claim=claim.map(crate::claims::Claim::parse).transpose()
+                .map_err(|_|counter_error("invalid claim metadata"))?
+                .map(|claim|claim.canonical_value().to_string());
             let usage = query_usage_row(&transaction, peer_fp)?;
             if usage.is_none()
                 && transaction.query_row(
@@ -382,7 +385,7 @@ impl FedStore {
                     i64::try_from(meta.reachable_time_ms)
                         .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
                     reservation_i64,
-                    claim.map(serde_json::Value::to_string),
+                    canonical_claim,
                 ],
             )?;
             #[cfg(feature = "fault-hooks")]
@@ -739,6 +742,12 @@ impl FedStore {
         claim: Option<&serde_json::Value>,
         ledgered: bool,
     ) -> Result<LedgerAdmitDecision, StoreError> {
+        #[cfg(test)]
+        if self.fault_hooks.fail(FaultPoint::BeforeLedgerClaimLookup) {
+            return Err(StoreError::Backend(
+                "fault hook rejected claim lookup".into(),
+            ));
+        }
         self.store.with_read(|conn| {
             if !ledger_claim_matches(conn, peer_fp, effect, claim)? {
                 return Ok(LedgerAdmitDecision::ClaimMismatch);
@@ -2191,7 +2200,22 @@ fn ledger_claim_matches(
             |row| row.get(0),
         )
         .optional()?;
-    Ok(stored.is_none_or(|stored| stored == claim.map(serde_json::Value::to_string)))
+    let Some(stored) = stored else {
+        return Ok(true);
+    };
+    let stored = stored
+        .map(|text| {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|_| counter_error("invalid stored claim metadata"))
+        })
+        .transpose()?;
+    if stored
+        .as_ref()
+        .is_some_and(|value| crate::claims::Claim::parse(value).is_err())
+    {
+        return Err(counter_error("invalid stored claim identity"));
+    }
+    Ok(crate::claims::identity(&stored) == crate::claims::identity(&claim.cloned()))
 }
 
 fn lookup_unrecorded_ledger_answer(

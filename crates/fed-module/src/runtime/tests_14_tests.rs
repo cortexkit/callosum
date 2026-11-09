@@ -1777,7 +1777,7 @@
             handler
                 .route_claims
                 .lock()
-                .unwrap()
+                .unwrap().entries
                 .get(&old)
                 .unwrap()
                 .as_ref()
@@ -1788,7 +1788,7 @@
         assert!(handler
             .route_claims
             .lock()
-            .unwrap()
+            .unwrap().entries
             .get(&new)
             .unwrap()
             .is_none());
@@ -1835,8 +1835,8 @@
                 .join()
         });
         handler.on_route_gone(&old).await;
-        assert!(!handler.route_claims.lock().unwrap().contains_key(&old));
-        assert!(handler.route_claims.lock().unwrap().contains_key(&new));
+        assert!(!handler.route_claims.lock().unwrap().entries.contains_key(&old));
+        assert!(handler.route_claims.lock().unwrap().entries.contains_key(&new));
         // Use a non-vault request under the replacement handle. No stamp means
         // the convincing harness cannot manufacture a remote agent claim.
         let call = tokio::spawn({
@@ -1935,7 +1935,7 @@
                 handler
                     .route_claims
                     .lock()
-                    .unwrap()
+                    .unwrap().entries
                     .get(&route)
                     .unwrap()
                     .as_ref()

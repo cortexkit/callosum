@@ -740,7 +740,7 @@ pub struct ConsumerDispatchShared {
     /// both builds means every caller handles a missing consumer the same
     /// way, through [`Self::consumer`], instead of a test-only branch beside
     /// a production one.
-    consumer: Option<SubcConsumer>,
+    consumer: Option<Arc<SubcConsumer>>,
     #[cfg(test)]
     test_hooks: DispatchTestHooks,
     /// Routes ended that callosum knows about: watch routes it closed itself,
@@ -755,7 +755,78 @@ pub struct ConsumerDispatchShared {
     /// closes and reopens the route itself when the class changes. A route
     /// whose class never changes is never touched, so caching is otherwise
     /// exactly as before.
-    route_build_classes: std::sync::Mutex<HashMap<RouteBuildClassKey, Option<String>>>,
+    route_build_classes: std::sync::Mutex<HashMap<RouteBuildClassKey, RouteBuildClassState>>,
+}
+
+struct RouteBuildClassState {
+    class: Option<String>,
+    closing: Option<Arc<RouteCloseTask>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RouteCloseResult {
+    pub(crate) at: tokio::time::Instant,
+    pub(crate) closed: bool,
+}
+
+/// The close belongs to an independent task; dropping a waiter never cancels it.
+pub(crate) struct RouteCloseTask {
+    finished: std::sync::Mutex<Option<RouteCloseResult>>,
+    changed: tokio::sync::Notify,
+    route_wake: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl RouteCloseTask {
+    pub(crate) fn new(route_wake: Option<Arc<tokio::sync::Notify>>) -> Arc<Self> {
+        Arc::new(Self {
+            finished: Default::default(),
+            changed: Default::default(),
+            route_wake,
+        })
+    }
+
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        close: impl std::future::Future<Output = bool> + Send + 'static,
+    ) {
+        let task = Arc::clone(self);
+        tokio::spawn(async move {
+            let closed = close.await;
+            *task.finished.lock().unwrap_or_else(|p| p.into_inner()) = Some(RouteCloseResult {
+                at: tokio::time::Instant::now(),
+                closed,
+            });
+            task.changed.notify_waiters();
+            if let Some(wake) = &task.route_wake {
+                wake.notify_waiters();
+            }
+        });
+    }
+
+    pub(crate) fn finished_at(&self) -> Option<tokio::time::Instant> {
+        self.finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .and_then(|result| result.closed.then_some(result.at))
+    }
+
+    pub(crate) async fn wait(&self) -> RouteCloseResult {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(result) = *self.finished.lock().unwrap_or_else(|p| p.into_inner()) {
+                return result;
+            }
+            changed.await;
+        }
+    }
+}
+
+enum CloseRegistration {
+    Tracked,
+    Rebind,
+    Watch,
 }
 
 /// Frames the SDK received and could not deliver.
@@ -979,36 +1050,157 @@ fn route_target_label(target: &RouteTarget) -> String {
 }
 
 impl ConsumerDispatchShared {
-    pub(crate) async fn close_federated_route(
+    pub(crate) fn start_route_close(
         &self,
+        task: Arc<RouteCloseTask>,
         module: &str,
         surface: CallSurfaceKind,
         identity: &BindIdentity,
-        scope: &subc_protocol::scope::ScopeSelector,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
     ) {
-        // In subc-client-rs 0.38.0 close_route can drop GOODBYE when its
-        // writer queue is full. Credit release requires GOODBYE to be queued,
-        // so the daemon removes the old route before any later route.open.
-        if let Some(consumer) = self.consumer() {
-            let target = match surface {
-                CallSurfaceKind::Tool => RouteTarget::ToolProvider {
-                    module_id: module.into(),
-                },
-                CallSurfaceKind::Management => RouteTarget::ManagementSurface {
-                    module_id: module.into(),
-                },
-            };
-            consumer
-                .close_route(
-                    target,
-                    identity.clone(),
-                    CloseRouteOptions {
-                        scope: Some(scope.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let target = match surface {
+            CallSurfaceKind::Tool => RouteTarget::ToolProvider {
+                module_id: module.into(),
+            },
+            CallSurfaceKind::Management => RouteTarget::ManagementSurface {
+                module_id: module.into(),
+            },
+        };
+        self.spawn_route_close(
+            task,
+            target,
+            identity.clone(),
+            scope.cloned(),
+            None,
+            CloseRegistration::Tracked,
+        );
+    }
+
+    fn new_close_task(&self) -> Arc<RouteCloseTask> {
+        RouteCloseTask::new(
+            self.federated_scopes
+                .get()
+                .map(|scopes| scopes.close_notifier()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_route_close(
+        &self,
+        task: Arc<RouteCloseTask>,
+        target: RouteTarget,
+        identity: BindIdentity,
+        scope: Option<subc_protocol::scope::ScopeSelector>,
+        previous: Option<Arc<RouteCloseTask>>,
+        registration: CloseRegistration,
+    ) {
+        let close = self.route_close_future(
+            Arc::clone(&task),
+            target,
+            identity,
+            scope,
+            previous,
+            registration,
+        );
+        task.start(close);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_close_future(
+        &self,
+        tracked: Arc<RouteCloseTask>,
+        target: RouteTarget,
+        identity: BindIdentity,
+        scope: Option<subc_protocol::scope::ScopeSelector>,
+        previous: Option<Arc<RouteCloseTask>>,
+        registration: CloseRegistration,
+    ) -> impl std::future::Future<Output = bool> + Send + 'static {
+        self.route_endings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let consumer = self.consumer.clone();
+        let scopes = if matches!(registration, CloseRegistration::Tracked) {
+            None
+        } else {
+            self.federated_scopes.get().cloned()
+        };
+        #[cfg(test)]
+        let pause = self.test_hooks.close_pause.lock().unwrap().take();
+        async move {
+            if let Some(previous) = previous {
+                previous.wait().await;
+            }
+            if let Some(scopes) = scopes {
+                let (module, surface) = match &target {
+                    RouteTarget::ToolProvider { module_id } => (module_id, CallSurfaceKind::Tool),
+                    RouteTarget::ManagementSurface { module_id } => {
+                        (module_id, CallSurfaceKind::Management)
+                    }
+                    _ => unreachable!("only provider routes are closed here"),
+                };
+                match registration {
+                    CloseRegistration::Rebind => {
+                        scopes
+                            .note_route_rebound(
+                                module,
+                                surface,
+                                &identity,
+                                scope.as_ref(),
+                                Arc::clone(&tracked),
+                            )
+                            .await
+                    }
+                    CloseRegistration::Watch => {
+                        if !scopes
+                            .begin_watch_close(
+                                module,
+                                surface,
+                                &identity,
+                                scope.as_ref(),
+                                Arc::clone(&tracked),
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                    }
+                    CloseRegistration::Tracked => {}
+                }
+            }
+            #[cfg(test)]
+            if let Some(pause) = pause {
+                let _ = pause.entered.send(());
+                let _ = pause.release.await;
+            }
+            if let Some(consumer) = consumer {
+                consumer
+                    .close_route(
+                        target,
+                        identity,
+                        CloseRouteOptions {
+                            scope,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            true
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_close(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        *self.test_hooks.close_pause.lock().unwrap() = Some(CloseTestPause {
+            entered,
+            release: blocked,
+        });
+        (wait, release)
     }
     pub(crate) async fn prepare_federated_scope_selector(
         &self,
@@ -1021,19 +1213,8 @@ impl ConsumerDispatchShared {
         }
     }
 
-    /// Drop the SDK's cached route for (target, identity, scope) when the bind's
-    /// `build_class` changed since that route was opened, so the next call
-    /// rebinds with the current one.
-    ///
-    /// The SDK keys its managed routes without `build_class`, so a route
-    /// opened while the fed session was unverified would otherwise keep
-    /// serving after that same session verifies, and a verified route would
-    /// keep serving the peer's next fed session when that one never proves
-    /// itself (both share one bind identity, hence one SDK key). The close is by the same key the SDK caches
-    /// under, so either identity closes that one cached route; recording the
-    /// current class makes the next change close again. Calls already in
-    /// flight on the old route end with the SDK's own route-loss errors, the
-    /// same as any other route close under them.
+    /// The SDK cache omits build_class. All callers of the new class wait
+    /// for the same independently owned close before reusing that cache key.
     pub(crate) async fn rebind_route_for_build_class(
         &self,
         target: &RouteTarget,
@@ -1047,54 +1228,63 @@ impl ConsumerDispatchShared {
             scope: scope
                 .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
         };
-        let rebind = {
-            let mut classes = self
+        loop {
+            let (closing, previous, start) = {
+                let mut classes = self
+                    .route_build_classes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match classes.get_mut(&key) {
+                    None => {
+                        classes.insert(
+                            key.clone(),
+                            RouteBuildClassState {
+                                class: identity.build_class.clone(),
+                                closing: None,
+                            },
+                        );
+                        (None, None, false)
+                    }
+                    Some(state) if state.class == identity.build_class => {
+                        (state.closing.clone(), None, false)
+                    }
+                    Some(state) => {
+                        let closing = self.new_close_task();
+                        let previous = state.closing.take();
+                        state.class = identity.build_class.clone();
+                        state.closing = Some(Arc::clone(&closing));
+                        (Some(closing), previous, true)
+                    }
+                }
+            };
+            let Some(closing) = closing else {
+                return;
+            };
+            if start {
+                self.spawn_route_close(
+                    Arc::clone(&closing),
+                    target.clone(),
+                    identity.clone(),
+                    scope.cloned(),
+                    previous,
+                    CloseRegistration::Rebind,
+                );
+            }
+            closing.wait().await;
+            let current = self
                 .route_build_classes
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match classes.insert(key, identity.build_class.clone()) {
-                // The first bind for this key: nothing cached from us yet.
-                None => false,
-                // The cached route already binds this class: keep serving it.
-                Some(last) if last == identity.build_class => false,
-                // The cached route binds the other class: close it so the
-                // next call reopens with the current one.
-                Some(_) => true,
-            }
-        };
-        if rebind {
-            // Counted before the close, so any frame the SDK drops because
-            // this route is gone is counted no earlier than the ending that
-            // explains it.
-            self.route_endings
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(consumer) = self.consumer() {
-                consumer
-                    .close_route(
-                        target.clone(),
-                        identity.clone(),
-                        CloseRouteOptions {
-                            scope: scope.cloned(),
-                            ..CloseRouteOptions::default()
-                        },
-                    )
-                    .await;
-            }
-            if let (Some(scopes), Some(selector)) = (self.federated_scopes.get(), scope) {
-                let target = match target {
-                    RouteTarget::ToolProvider { module_id } => {
-                        Some((module_id, CallSurfaceKind::Tool))
-                    }
-                    RouteTarget::ManagementSurface { module_id } => {
-                        Some((module_id, CallSurfaceKind::Management))
-                    }
-                    _ => None,
-                };
-                if let Some((module, surface)) = target {
-                    scopes
-                        .note_route_rebound(module, surface, identity, selector)
-                        .await;
-                }
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .is_some_and(|state| {
+                    state.class == identity.build_class
+                        && state
+                            .closing
+                            .as_ref()
+                            .is_some_and(|task| Arc::ptr_eq(task, &closing))
+                });
+            if current {
+                return;
             }
         }
     }
@@ -1197,7 +1387,7 @@ impl ConsumerDispatchShared {
         let consumer =
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
-            consumer: Some(consumer),
+            consumer: Some(Arc::new(consumer)),
             #[cfg(test)]
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1210,7 +1400,7 @@ impl ConsumerDispatchShared {
     /// dispatch. A `None` here means nothing was sent, so each caller answers
     /// it with its own "not sent" result.
     fn consumer(&self) -> Option<&SubcConsumer> {
-        self.consumer.as_ref()
+        self.consumer.as_deref()
     }
 }
 
@@ -1224,6 +1414,7 @@ const CONSUMER_NOT_CONNECTED: &str = "the subc consumer is not connected";
 #[cfg(test)]
 #[derive(Default)]
 struct DispatchTestHooks {
+    close_pause: std::sync::Mutex<Option<CloseTestPause>>,
     dispatched_calls: std::sync::atomic::AtomicUsize,
     cancel_calls: std::sync::atomic::AtomicUsize,
     dispatched_identities: std::sync::Mutex<Vec<BindIdentity>>,
@@ -1231,6 +1422,12 @@ struct DispatchTestHooks {
     scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
     dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     call_timeout: std::sync::Mutex<Option<Duration>>,
+}
+
+#[cfg(test)]
+struct CloseTestPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(test)]
@@ -1509,32 +1706,25 @@ impl ConsumerDispatchShared {
         Ok(Box::new(subscription))
     }
 
-    /// Close a peer's watch route to a module after its last subscription.
+    /// Close an idle watch route without lending ownership of the close to its waiter.
     pub(crate) async fn close_management_route(
         &self,
         module_id: &str,
         identity: BindIdentity,
         scope: Option<subc_protocol::scope::ScopeSelector>,
-    ) {
-        // Counted before the close, so any frame the SDK drops because this
-        // route is gone is counted no earlier than the ending that explains it.
-        self.route_endings
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(consumer) = self.consumer() else {
-            return;
-        };
-        consumer
-            .close_route(
-                RouteTarget::ManagementSurface {
-                    module_id: module_id.to_string(),
-                },
-                identity,
-                subc_client_rs::CloseRouteOptions {
-                    scope,
-                    ..Default::default()
-                },
-            )
-            .await;
+    ) -> bool {
+        let closing = self.new_close_task();
+        self.spawn_route_close(
+            Arc::clone(&closing),
+            RouteTarget::ManagementSurface {
+                module_id: module_id.into(),
+            },
+            identity,
+            scope,
+            None,
+            CloseRegistration::Watch,
+        );
+        closing.wait().await.closed
     }
 }
 
@@ -2044,13 +2234,7 @@ impl LocalDispatch for PeerDispatch {
                     )
                     .await
             }
-            _ if claim.is_some_and(|claim| {
-                crate::claims::Claim::parse(claim).is_ok_and(|claim| claim.requires_support())
-            }) =>
-            {
-                Err("fed_claim_unsupported")
-            }
-            _ => Ok(crate::forwarder::PreparedDispatch::default()),
+            _ => Err("fed_claim_unsupported"),
         }
     }
     fn permits_module(&self, module: &str) -> bool {
@@ -2139,6 +2323,34 @@ impl LocalDispatch for PeerDispatch {
         self.inner
             .rebind_route_for_build_class(&target, &identity, scope_selector.as_ref())
             .await;
+        // Admission and quota already succeeded. A shared module window queues
+        // base and claim routes like the SDK queues calls on one full route.
+        let _window = match (self.federated_peer, self.inner.federated_scopes.get()) {
+            (Some(peer), Some(scopes)) => {
+                Some(scopes.acquire_module_window(peer, module, surface).await)
+            }
+            _ => None,
+        };
+        let mut route_lease = match (self.federated_peer, self.inner.federated_scopes.get()) {
+            (Some(peer), Some(scopes)) => match scopes
+                .bind_route(
+                    peer,
+                    module,
+                    surface,
+                    identity.clone(),
+                    scope_selector.clone(),
+                    false,
+                )
+                .await
+            {
+                Ok(lease) => Some(lease),
+                Err(error) => return DispatchOutcome::NotDispatched(error, None),
+            },
+            _ => None,
+        };
+        self.inner
+            .rebind_route_for_build_class(&target, &identity, scope_selector.as_ref())
+            .await;
         // The forwarder owns the call's lifetime (the fed deadline for a pure
         // call, the dispatch bound for a ledgered one) and drops this future
         // when it ends it; this local timeout is only the backstop for a
@@ -2172,6 +2384,33 @@ impl LocalDispatch for PeerDispatch {
             // Nothing was sent, so the module cannot have run the call.
             return DispatchOutcome::NotDispatched(CONSUMER_NOT_CONNECTED.to_string(), None);
         };
+        if let (Some(peer), Some(scopes)) = (self.federated_peer, self.inner.federated_scopes.get())
+        {
+            loop {
+                self.inner
+                    .rebind_route_for_build_class(&target, &identity, opts.scope.as_ref())
+                    .await;
+                if let Some(lease) = &route_lease {
+                    if scopes.route_lease_is_open(lease).await {
+                        break;
+                    }
+                }
+                route_lease = match scopes
+                    .bind_route(
+                        peer,
+                        module,
+                        surface,
+                        identity.clone(),
+                        opts.scope.clone(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(lease) => Some(lease),
+                    Err(error) => return DispatchOutcome::NotDispatched(error, None),
+                };
+            }
+        }
         // The two SDK calls return different future types, so each branch
         // awaits its own reply; both register the cancel handle the same way.
         // The handle stays findable for exactly as long as this call can still
@@ -4050,5 +4289,42 @@ mod scoped_route_tests {
             channels[2]
         );
         drop(watches);
+    }
+}
+
+#[cfg(test)]
+mod missing_claim_scope_regression_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn federated_claim_regression_claimed_dispatch_cannot_fall_back_without_scopes() {
+        let shared = ConsumerDispatchShared::disconnected();
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let dispatch = PeerDispatch::new(shared, BindIdentity::new("fed-computer:peer", "fed"))
+            .with_federated_peer(peer);
+        assert!(dispatch
+            .prepare_claim("stub", CallSurfaceKind::Tool, None, 64, 32)
+            .await
+            .is_ok());
+        for claim in [
+            serde_json::json!({"kind":"agent","agent_id":"sage"}),
+            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64)}),
+            serde_json::json!({"kind":"run","agent_id":"sage"}),
+            serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
+        ] {
+            let result = dispatch
+                .prepare_claim("stub", CallSurfaceKind::Tool, Some(&claim), 64, 32)
+                .await;
+            let code = match result {
+                Err(code) => code,
+                Ok(_) => "claimless-fallback",
+            };
+            assert_eq!(
+                code, "fed_claim_unsupported",
+                "a claim cannot become peer-level authority when scope placement is unavailable"
+            );
+        }
     }
 }
