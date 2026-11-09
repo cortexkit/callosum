@@ -1746,9 +1746,6 @@ impl FederatedScopes {
 }
 
 fn release_after_close(closed_at: tokio::time::Instant) -> bool {
-    // This bound assumes GOODBYE was queued. subc-client-rs 0.38.0 can drop it
-    // when the writer queue is full; 0.38.1's awaited send is required before
-    // these credits can safely be reused in that case.
     // The daemon's LATE_MODULE_GOODBYE_DEADLINE (DEFAULT_DRAIN_TIMEOUT)
     // bounds delivery of GOODBYE to a provider with a full writer queue.
     closed_at.elapsed() >= PROVIDER_ROUTE_CLOSE_GRACE
