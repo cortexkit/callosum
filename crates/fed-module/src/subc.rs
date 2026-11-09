@@ -277,9 +277,18 @@ impl CatalogClient {
     }
 
     pub(crate) async fn supports_federated_scopes(&self) -> Result<bool, CatalogClientError> {
+        self.federated_scopes_with_connector(CONTROL_TIMEOUT, self.connect())
+            .await
+    }
+
+    async fn federated_scopes_with_connector(
+        &self,
+        control_timeout: Duration,
+        connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
+    ) -> Result<bool, CatalogClientError> {
         Ok(has_federated_scope_capability(
             &self
-                .server_capabilities_with_connector(CONTROL_TIMEOUT, self.connect())
+                .server_capabilities_with_connector(control_timeout, connector)
                 .await?,
         ))
     }
@@ -2534,6 +2543,53 @@ pub(crate) mod scripted_daemon {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn federated_scope_probe_uses_server_describe_and_preserves_legacy_absence() {
+        use super::*;
+        for supported in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_frame(&mut stream).await.unwrap().unwrap();
+                assert_eq!(request.header.channel, 0);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                    serde_json::json!({"op":"server.describe"})
+                );
+                let capabilities = if supported {
+                    vec![subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY]
+                } else {
+                    vec![]
+                };
+                let reply = Frame::build(
+                    FrameType::Response,
+                    Flags::new(false, Priority::Passive, false),
+                    0,
+                    0,
+                    request.header.corr,
+                    serde_json::to_vec(&serde_json::json!({
+                        "op":"server.describe", "protocol_ver":subc_protocol::PROTOCOL_VERSION,
+                        "subc_ops":[], "capabilities":capabilities, "connected_clients":1
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                write_frame(&mut stream, &reply).await.unwrap();
+            });
+            let client = CatalogClient::new(Path::new("unused-connector"));
+            let connector = async { TcpStream::connect(address).await.map_err(io_err) };
+            assert_eq!(
+                client
+                    .federated_scopes_with_connector(CONTROL_TIMEOUT, connector)
+                    .await
+                    .unwrap(),
+                supported
+            );
+            server.await.unwrap();
+        }
+    }
+
     #[test]
     fn federated_scope_requires_daemon_advertisement_and_provider_declaration() {
         use super::*;
