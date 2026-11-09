@@ -141,6 +141,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_framed_calls() {
         features.push(fed_core::session::FEATURE_FRAMED_CALLS_V1);
     }
+    if negotiated.peer_supports_on_behalf() {
+        features.push(fed_core::session::FEATURE_ON_BEHALF_V1);
+    }
     features
 }
 
