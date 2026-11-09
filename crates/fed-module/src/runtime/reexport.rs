@@ -167,11 +167,12 @@ struct ClaimBindGuard<'a> {
 
 impl Drop for ClaimBindGuard<'_> {
     fn drop(&mut self) {
-        self.handler
-            .route_claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .reject(self.handle, self.generation);
+        match crate::lock_poison::lock_or_refuse(&self.handler.route_claims) {
+            Ok(mut claims) => claims.reject(self.handle, self.generation),
+            Err(_) => {
+                tracing::error!(target: "runtime", "route claim attribution lock poisoned; skipping bind release");
+            }
+        }
     }
 }
 
@@ -183,19 +184,23 @@ impl ReexportHandler {
         code: &str,
         message: impl Into<String>,
     ) -> subc_client_rs::BindDecision {
-        self.route_claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .reject(handle, generation);
+        match crate::lock_poison::lock_or_refuse(&self.route_claims) {
+            Ok(mut claims) => claims.reject(handle, generation),
+            Err(_) => {
+                tracing::error!(target: "runtime", "route claim attribution lock poisoned; refusing bind");
+                return subc_client_rs::BindDecision::reject(
+                    "fed_claim_unsupported",
+                    "route scope attribution is unavailable",
+                );
+            }
+        }
         subc_client_rs::BindDecision::reject(code, message)
     }
     #[cfg(test)]
     pub(super) fn route_claim_count(&self) -> usize {
-        self.route_claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entries
-            .len()
+        crate::lock_poison::lock_or_refuse(&self.route_claims)
+            .map(|claims| claims.entries.len())
+            .expect("test route claim attribution lock poisoned")
     }
     pub(super) fn bind_attested_surface(
         &self,
@@ -249,14 +254,17 @@ impl ReexportHandler {
                 };
             }
         }
-        let Some(claim) = self
-            .route_claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entries
-            .get(&handle)
-            .cloned()
-        else {
+        let claim = match crate::lock_poison::lock_or_refuse(&self.route_claims) {
+            Ok(claims) => claims.entries.get(&handle).cloned(),
+            Err(_) => {
+                tracing::error!(target: "runtime", "route claim attribution lock poisoned; refusing request");
+                return subc_client_rs::HandlerOutcome::Error {
+                    code: "fed_claim_unsupported".into(),
+                    message: "route scope attribution is unavailable".into(),
+                };
+            }
+        };
+        let Some(claim) = claim else {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_claim_unsupported".into(),
                 message: "route has no accepted scope attribution".into(),
@@ -1188,11 +1196,16 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         &self,
         request: &subc_client_rs::RouteBindRequest,
     ) -> subc_client_rs::BindDecision {
-        let generation = self
-            .route_claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .begin(request.handle);
+        let generation = match crate::lock_poison::lock_or_refuse(&self.route_claims) {
+            Ok(mut claims) => claims.begin(request.handle),
+            Err(_) => {
+                tracing::error!(target: "runtime", "route claim attribution lock poisoned; refusing bind");
+                return subc_client_rs::BindDecision::reject(
+                    "fed_claim_unsupported",
+                    "route scope attribution is unavailable",
+                );
+            }
+        };
         let Some(generation) = generation else {
             return subc_client_rs::BindDecision::reject(
                 "fed_claim_unsupported",
@@ -1229,7 +1242,16 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             }
             (claim, _) => claim,
         };
-        let mut claims = self.route_claims.lock().unwrap_or_else(|p| p.into_inner());
+        let mut claims = match crate::lock_poison::lock_or_refuse(&self.route_claims) {
+            Ok(claims) => claims,
+            Err(_) => {
+                tracing::error!(target: "runtime", "route claim attribution lock poisoned; refusing bind");
+                return subc_client_rs::BindDecision::reject(
+                    "fed_claim_unsupported",
+                    "route scope attribution is unavailable",
+                );
+            }
+        };
         if claims.pending_generations.get(&request.handle) != Some(&generation) {
             return subc_client_rs::BindDecision::reject(
                 "fed_claim_unsupported",
@@ -1270,10 +1292,14 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
-        {
-            let mut claims = self.route_claims.lock().unwrap_or_else(|p| p.into_inner());
-            claims.entries.remove(handle);
-            claims.pending_generations.remove(handle);
+        match crate::lock_poison::lock_or_refuse(&self.route_claims) {
+            Ok(mut claims) => {
+                claims.entries.remove(handle);
+                claims.pending_generations.remove(handle);
+            }
+            Err(_) => {
+                tracing::error!(target: "runtime", "route claim attribution lock poisoned; skipping route release");
+            }
         }
         match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
             Ok(mut callers) => {

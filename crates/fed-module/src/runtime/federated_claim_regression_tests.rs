@@ -81,6 +81,100 @@ async fn federated_claim_regression_missing_route_claim_entry_is_not_claimless()
     harness.cleanup();
 }
 
+fn fed_claim_test_poison_attribution(handler: &ReexportHandler) {
+    let poisoned = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _claims = handler.route_claims.lock().unwrap();
+                panic!("poison route attribution fixture");
+            })
+            .join()
+    });
+    assert!(poisoned.is_err());
+}
+
+#[tokio::test]
+async fn federated_claim_regression_poisoned_attribution_refuses_binds_and_requests() {
+    use subc_client_rs::{BindDecision, ModuleHandler, RouteHandle};
+    use subc_protocol::scope::ScopeKind;
+
+    let mut harness = Harness::new(&["effects-v1", "mgmt-v1"]).await;
+    let handler = harness.provider_handler(30_000);
+    let route = RouteHandle::detached(28, 1);
+    fed_claim_test_bind(&handler, route, ScopeKind::Head).await;
+    fed_claim_test_poison_attribution(&handler);
+
+    let request = fed_claim_test_bind_request(RouteHandle::detached(28, 2), ScopeKind::Head);
+    let decision = handler.on_bind(&request).await;
+    assert_eq!(
+        format!("{decision:?}"),
+        format!(
+            "{:?}",
+            BindDecision::reject(
+                "fed_claim_unsupported",
+                "route scope attribution is unavailable"
+            )
+        )
+    );
+    let (outcome, _) =
+        fed_claim_test_drive_origin(&mut harness, Arc::clone(&handler), route).await;
+    assert!(
+        matches!(outcome, subc_client_rs::HandlerOutcome::Error { ref code, ref message }
+            if code == "fed_claim_unsupported" && !message.contains("[effect:")),
+        "poisoned attribution must refuse before admission: {outcome:?}"
+    );
+    handler.on_route_gone(&route).await;
+    assert!(!handler.route_surfaces.lock().unwrap().contains_key(&route.channel));
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn federated_claim_regression_poison_during_name_lookup_refuses_and_releases_guard() {
+    use subc_client_rs::{BindDecision, ModuleHandler, RouteHandle};
+    use subc_protocol::scope::ScopeKind;
+
+    let harness = Harness::new(&["effects-v1", "mgmt-v1"]).await;
+    let (names, mut daemon) = crate::subc::scripted_daemon::start("claim-name-poison").await;
+    let mut handler = harness.provider_handler(30_000);
+    Arc::get_mut(&mut handler).unwrap().claim_names = Some(names);
+    let route = RouteHandle::detached(29, 1);
+    let request = fed_claim_test_bind_request(route, ScopeKind::Head);
+    let binding = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move { handler.on_bind(&request).await }
+    });
+    let query = loop {
+        let frame = daemon.next_of(subc_protocol::FrameType::Request).await;
+        if frame.header.channel != 0 {
+            break frame;
+        }
+    };
+    assert!(!binding.is_finished());
+    fed_claim_test_poison_attribution(&handler);
+    daemon.send(crate::subc::scripted_daemon::reply(
+        subc_protocol::FrameType::Response,
+        query.header.channel,
+        query.header.epoch,
+        query.header.corr,
+        serde_json::json!({"result":{"agents":[]}})
+            .to_string()
+            .into_bytes(),
+    ));
+    let decision = binding.await.expect("bind guard must not panic on poison");
+    assert_eq!(
+        format!("{decision:?}"),
+        format!(
+            "{:?}",
+            BindDecision::reject(
+                "fed_claim_unsupported",
+                "route scope attribution is unavailable"
+            )
+        )
+    );
+    assert!(handler.route_surfaces.lock().unwrap().is_empty());
+    harness.cleanup();
+}
+
 #[tokio::test]
 async fn federated_claim_regression_pure_reads_do_not_require_mutation_gate() {
     for state in ["recovery", "poisoned", "rotation"] {
