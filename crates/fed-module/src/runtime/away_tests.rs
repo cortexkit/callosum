@@ -278,7 +278,8 @@ async fn away_tracker_is_lru_bounded_and_excludes_non_agent_scopes() {
 struct AwayNoticeClient {
     posts: StdMutex<Vec<serde_json::Value>>,
     entered: Notify,
-    hang: bool,
+    release_post: StdMutex<Option<oneshot::Receiver<()>>>,
+    returned: Notify,
 }
 
 #[async_trait::async_trait]
@@ -307,9 +308,11 @@ impl crate::subc::LocalManagementCall for AwayNoticeClient {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         self.posts.lock().unwrap().push(value.clone());
         self.entered.notify_one();
-        if self.hang {
-            std::future::pending::<()>().await;
+        let release_post = self.release_post.lock().unwrap().take();
+        if let Some(release_post) = release_post {
+            release_post.await.unwrap();
         }
+        self.returned.notify_one();
         if value["params"]["scope"]["scope_ref"] == "head-1" {
             return Err("module error scope_ended: scope ended".into());
         }
@@ -328,7 +331,8 @@ async fn away_notices_use_live_scope_contract_replace_per_machine_and_drop_ended
     let client = Arc::new(AwayNoticeClient {
         posts: StdMutex::default(),
         entered: Notify::new(),
-        hang: false,
+        release_post: StdMutex::new(None),
+        returned: Notify::new(),
     });
     for index in 0..2 {
         harness.admission.track_machine_route(
@@ -391,23 +395,37 @@ async fn away_notices_use_live_scope_contract_replace_per_machine_and_drop_ended
     harness.cleanup();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn away_unpaired_notice_never_delays_provider_withdrawal() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     away_test_computer(&harness);
     let (session, _events, _dispatch, link) = harness.peer_session(None, None);
     link.enable_fake_provider_spawn();
-    link.reconcile_providers(1, vec![provider_reconcile_test_module()])
-        .await;
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "remote".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    link.process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert!(!link.provider_snapshot().is_empty());
+    assert!(harness
+        .store
+        .peer_catalog(harness.peer_public)
+        .unwrap()
+        .is_some());
     harness.admission.track_machine_route(
         1,
         subc_client_rs::RouteHandle::detached(1, 1),
         Some(&away_test_scope(0)),
     );
+    let (release_post, post_gate) = oneshot::channel();
     let client = Arc::new(AwayNoticeClient {
         posts: StdMutex::default(),
         entered: Notify::new(),
-        hang: true,
+        release_post: StdMutex::new(Some(post_gate)),
+        returned: Notify::new(),
     });
     harness
         .admission
@@ -435,22 +453,33 @@ async fn away_unpaired_notice_never_delays_provider_withdrawal() {
         )
         .unwrap();
     harness.admission.publish_roster_downgrade(revoked.clone());
-    let started = Instant::now();
     tokio::time::timeout(
         Duration::from_secs(30),
         manager.apply_control(PeerControl::RosterChanged(revoked), &mut None, &mut None),
     )
     .await
     .expect("notice delivery held revocation");
-    assert!(started.elapsed() < Duration::from_millis(200));
-    assert!(link.provider_snapshot().is_empty());
     tokio::time::timeout(Duration::from_secs(30), client.entered.notified())
         .await
         .unwrap();
+    assert!(link.provider_snapshot().is_empty());
+    assert!(harness
+        .store
+        .peer_catalog(harness.peer_public)
+        .unwrap()
+        .is_none());
+    assert!(
+        !release_post.is_closed(),
+        "notice post must remain blocked until withdrawal and catalog deletion finish"
+    );
     assert_eq!(
         client.posts.lock().unwrap()[0]["params"]["notice"]["content"]["text"],
         "“peer” was unpaired from this computer."
     );
+    release_post.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), client.returned.notified())
+        .await
+        .unwrap();
     harness.cleanup();
 }
 
