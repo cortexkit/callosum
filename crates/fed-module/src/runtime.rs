@@ -1239,6 +1239,7 @@ pub(crate) struct DispatchAuthoritySnapshot {
 }
 
 struct PeerAdmissionState {
+    scope_rename_pending: bool,
     tombstoned: bool,
     tombstone_token: CancellationToken,
     /// Reversible roster membership fence. This is separate from the permanent
@@ -2172,6 +2173,7 @@ use audit_retention::*;
 mod authority;
 
 mod catalog;
+pub(crate) mod federated;
 mod sharing;
 pub use catalog::new_catalog_credit_pool;
 pub use catalog::new_catalog_parse_permits;
@@ -2257,6 +2259,7 @@ source_files!(
         "runtime/audit_retention.rs",
         "runtime/authority.rs",
         "runtime/catalog.rs",
+        "runtime/federated.rs",
         "runtime/sharing.rs",
         "runtime/compaction.rs",
         "runtime/cpair_dial.rs",
@@ -2274,6 +2277,7 @@ source_files!(
         "runtime/subscriptions.rs",
     ],
     tests: [
+        "runtime/federated_tests.rs",
         "runtime/admission_accounting_tests.rs",
         "runtime/admission_internals_tests.rs",
         "runtime/call_authority_fence_tests.rs",

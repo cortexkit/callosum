@@ -25,6 +25,7 @@ mod fed_wire_conformance_origin_smoke;
 mod fed_wire_conformance_refusals;
 mod fed_wire_conformance_smoke;
 mod fed_wire_conformance_surface;
+mod federated_scopes;
 mod launch_nonce_readers;
 mod ledger_confirmations;
 mod n1_ceremony_binding;

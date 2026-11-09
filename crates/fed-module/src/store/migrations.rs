@@ -1124,4 +1124,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 62,
+        statements: "
+            CREATE TABLE federated_scope_epochs (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer' AND epoch > 0),
+                facts TEXT NOT NULL
+            );
+        ",
+    },
 ];

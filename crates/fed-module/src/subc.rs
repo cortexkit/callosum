@@ -43,6 +43,8 @@ pub struct CatalogClient {
     connection_file_path: std::path::PathBuf,
     stream: Mutex<Option<TcpStream>>,
     next_corr: std::sync::atomic::AtomicU64,
+    pub(crate) federated_providers:
+        Arc<std::sync::RwLock<HashMap<String, Option<subc_protocol::Principal>>>>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -75,6 +77,7 @@ impl CatalogClient {
             connection_file_path: connection_file_path.to_path_buf(),
             stream: Mutex::new(None),
             next_corr: std::sync::atomic::AtomicU64::new(1),
+            federated_providers: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -86,6 +89,7 @@ impl CatalogClient {
             connection_file_path: std::path::PathBuf::new(),
             stream: Mutex::new(None),
             next_corr: std::sync::atomic::AtomicU64::new(1),
+            federated_providers: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -207,6 +211,10 @@ impl CatalogClient {
         };
 
         let sharing = crate::sharing::Declarations::from_catalog(&modules);
+        *self
+            .federated_providers
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = federated_provider_principals(&modules);
         let mut local = Vec::new();
         for entry in modules {
             if let Some(module) = local_module_from_catalog_entry(entry) {
@@ -253,6 +261,34 @@ impl CatalogClient {
         control_timeout: Duration,
         connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
     ) -> Result<(), CatalogClientError> {
+        let capabilities = self
+            .server_capabilities_with_connector(control_timeout, connector)
+            .await?;
+        if capabilities
+            .iter()
+            .any(|capability| capability == ADMISSION_FACTS_RELAY_CAPABILITY)
+        {
+            Ok(())
+        } else {
+            Err(CatalogClientError::MissingCapability(
+                ADMISSION_FACTS_RELAY_CAPABILITY.to_string(),
+            ))
+        }
+    }
+
+    pub(crate) async fn supports_federated_scopes(&self) -> Result<bool, CatalogClientError> {
+        Ok(has_federated_scope_capability(
+            &self
+                .server_capabilities_with_connector(CONTROL_TIMEOUT, self.connect())
+                .await?,
+        ))
+    }
+
+    async fn server_capabilities_with_connector(
+        &self,
+        control_timeout: Duration,
+        connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
+    ) -> Result<Vec<String>, CatalogClientError> {
         let corr = next_nonzero_corr(&self.next_corr);
         let body = serde_json::to_vec(&ClientControlRequest::ServerDescribe {})
             .expect("server.describe serialization cannot fail");
@@ -300,18 +336,40 @@ impl CatalogClient {
                     "server.describe answered with a different op".to_string(),
                 ));
             };
-            if capabilities
-                .iter()
-                .any(|capability| capability == ADMISSION_FACTS_RELAY_CAPABILITY)
-            {
-                Ok(())
-            } else {
-                Err(CatalogClientError::MissingCapability(
-                    ADMISSION_FACTS_RELAY_CAPABILITY.to_string(),
-                ))
-            }
+            Ok(capabilities)
         })
     }
+}
+
+fn federated_provider_principals(
+    entries: &[CatalogEntry],
+) -> HashMap<String, Option<subc_protocol::Principal>> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.capabilities.as_ref().is_some_and(|caps| {
+                caps.provides
+                    .iter()
+                    .any(|cap| cap == subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY)
+            })
+        })
+        .map(|entry| {
+            (
+                entry.module_id.clone(),
+                entry
+                    .nonce_verified
+                    .then(|| subc_protocol::Principal::Reserved {
+                        module_id: entry.module_id.clone(),
+                    }),
+            )
+        })
+        .collect()
+}
+
+fn has_federated_scope_capability(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| capability == subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY)
 }
 
 /// Mint a channel-0 correlation while skipping its reserved zero value.
@@ -661,10 +719,13 @@ pub struct PeerDispatch {
     inner: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
     pending_cancels: Arc<PendingCancels>,
+    federated_peer: Option<fed_core::identity::PublicKey>,
 }
 
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
+    pub(crate) federated_scopes:
+        std::sync::OnceLock<Arc<crate::runtime::federated::FederatedScopes>>,
     /// Always `Some` once [`Self::connect`] has returned; only the test
     /// build's [`Self::disconnected`] holds `None`. Keeping the one type in
     /// both builds means every caller handles a missing consumer the same
@@ -908,6 +969,17 @@ fn route_target_label(target: &RouteTarget) -> String {
 }
 
 impl ConsumerDispatchShared {
+    pub(crate) async fn prepare_federated_scope_selector(
+        &self,
+        peer: Option<fed_core::identity::PublicKey>,
+        module: &str,
+    ) -> Result<Option<subc_protocol::scope::ScopeSelector>, String> {
+        match (peer, self.federated_scopes.get()) {
+            (Some(peer), Some(scopes)) => scopes.selector_for_provider(peer, module).await,
+            _ => Ok(None),
+        }
+    }
+
     /// Drop the SDK's cached route for (target, identity) when the bind's
     /// `build_class` changed since that route was opened, so the next call
     /// rebinds with the current one.
@@ -1067,6 +1139,7 @@ impl ConsumerDispatchShared {
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
+            federated_scopes: Default::default(),
         }))
     }
 
@@ -1141,6 +1214,7 @@ impl ConsumerDispatchShared {
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
+            federated_scopes: Default::default(),
         })
     }
 
@@ -1207,7 +1281,22 @@ impl PeerDispatch {
             inner,
             identity,
             pending_cancels: Arc::default(),
+            federated_peer: None,
         }
+    }
+
+    pub(crate) fn with_federated_peer(mut self, peer: fed_core::identity::PublicKey) -> Self {
+        self.federated_peer = Some(peer);
+        self
+    }
+
+    async fn prepare_federated_scope_selector(
+        &self,
+        module: &str,
+    ) -> Result<Option<subc_protocol::scope::ScopeSelector>, String> {
+        self.inner
+            .prepare_federated_scope_selector(self.federated_peer, module)
+            .await
     }
 
     /// Bind one admitted route. The returned handle is permanently tied to the
@@ -1899,6 +1988,12 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
+        let _scope_selector = match self.prepare_federated_scope_selector(module).await {
+            Ok(selector) => selector,
+            Err(error) => return DispatchOutcome::NotDispatched(error, None),
+        };
+        // Scoped dispatch awaits a scoped variant of the cached call API in
+        // subc-client-rs; the unscoped path preserves framed and binary replies.
         // A verified session must not travel on a route bound without its
         // class, nor an unverified one on a verified route: close the cached
         // route when the class changed so the SDK reopens with this bind.
@@ -2439,6 +2534,41 @@ pub(crate) mod scripted_daemon {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn federated_scope_requires_daemon_advertisement_and_provider_declaration() {
+        use super::*;
+        use subc_protocol::{
+            manifest::CapabilityDeclarations, scope::SCOPE_FEDERATED_CAPABILITY, Principal,
+        };
+        assert!(!has_federated_scope_capability(&[]));
+        assert!(!has_federated_scope_capability(&["scope-sync/v1".into()]));
+        assert!(has_federated_scope_capability(&[
+            SCOPE_FEDERATED_CAPABILITY.into()
+        ]));
+        let legacy = CatalogEntry::new("legacy", vec![], vec![]);
+        let mut declared = CatalogEntry::new("declared", vec![], vec![]);
+        declared.nonce_verified = true;
+        declared.capabilities = Some(CapabilityDeclarations {
+            provides: vec![SCOPE_FEDERATED_CAPABILITY.into()],
+            requires: vec![],
+            must_never_reach: vec![],
+        });
+        let mut unverified = declared.clone();
+        unverified.module_id = "unverified".into();
+        unverified.nonce_verified = false;
+        let providers = federated_provider_principals(&[legacy, declared, unverified]);
+        assert!(!providers.contains_key("legacy"));
+        assert_eq!(
+            providers["declared"],
+            Some(Principal::Reserved {
+                module_id: "declared".into()
+            })
+        );
+        assert_eq!(
+            providers["unverified"], None,
+            "a declaration must not mint a reserved principal"
+        );
+    }
     /// The delta must be per-counter and must not report a cumulative value as
     /// a fresh drop. A reader that logs `current` instead of `current.since(previous)`
     /// re-reports every historical drop on every tick, which reads as a storm

@@ -15,6 +15,77 @@ pub struct RosterAttestation {
 }
 
 impl FedStore {
+    pub(crate) fn paired_device_snapshot(
+        &self,
+        key: PublicKey,
+    ) -> Result<Option<PairedDeviceState>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let Some(entry) = roster_entry_conn(&tx, &key.to_hex())? else {
+                return Ok(None);
+            };
+            let ceremony_counter = tx.query_row(
+                "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![key.to_hex()],
+                |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
+            )?;
+            let state = PairedDeviceState {
+                key,
+                entry,
+                ceremony_counter,
+                tombstoned: rdv_is_tombstoned_conn(&tx, &key.to_hex())?,
+            };
+            tx.commit()?;
+            Ok(Some(state))
+        })
+    }
+
+    pub(crate) fn federated_scope_known_peers(&self) -> Result<Vec<PublicKey>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.prepare("SELECT peer_pubkey_hex FROM federated_scope_epochs")?
+                .query_map([], |row| {
+                    let key: String = row.get(0)?;
+                    PublicKey::from_hex(&key)
+                        .map_err(|error| domain_error(StoreDomain::Roster, &error.to_string()))
+                })?
+                .collect()
+        })
+    }
+
+    /// Keep scope epochs monotone even across unpairing, re-pairing and restarts.
+    /// The facts include verification, so loss and return each retire old routes.
+    pub(crate) fn federated_scope_epoch(
+        &self,
+        peer: PublicKey,
+        facts: &str,
+    ) -> Result<u64, StoreError> {
+        with_write_transaction(self, |tx| {
+            let previous: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT epoch, facts FROM federated_scope_epochs WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer.to_hex()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let epoch = match previous {
+                Some((epoch, previous_facts)) if previous_facts == facts => {
+                    return nonnegative_i64(epoch, "federated scope epoch")
+                }
+                Some((epoch, _)) => epoch.checked_add(1).ok_or_else(|| {
+                    domain_error(StoreDomain::Roster, "federated scope epoch overflow")
+                })?,
+                None => 1,
+            };
+            tx.execute(
+                "INSERT INTO federated_scope_epochs (peer_pubkey_hex, epoch, facts)
+                 VALUES (?1, ?2, ?3) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                 epoch = excluded.epoch, facts = excluded.facts",
+                rusqlite::params![peer.to_hex(), epoch, facts],
+            )?;
+            nonnegative_i64(epoch, "federated scope epoch")
+        })
+    }
+
     /// Read proof state without publishing it into runtime/session projections.
     /// A missing roster row is distinct from an existing row with NULL proof.
     pub fn roster_attestation(

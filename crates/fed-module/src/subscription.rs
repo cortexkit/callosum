@@ -517,6 +517,7 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
 /// The production watch routes: one shared consumer, with the peer's watch
 /// bind identity.
 pub(crate) struct PeerWatchRoutes {
+    federated_peer: Option<fed_core::identity::PublicKey>,
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
     /// All identities used for each module, so an idle-route close releases
@@ -530,10 +531,16 @@ impl PeerWatchRoutes {
         identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
     ) -> Self {
         Self {
+            federated_peer: None,
             dispatch,
             identity,
             opened: StdMutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_federated_peer(mut self, peer: fed_core::identity::PublicKey) -> Self {
+        self.federated_peer = Some(peer);
+        self
     }
 
     /// The binds one module's watch route opened with, oldest first, so a
@@ -580,6 +587,12 @@ impl WatchRoutes for PeerWatchRoutes {
                 identities.push(identity.clone());
             }
         }
+        let _scope_selector = self
+            .dispatch
+            .prepare_federated_scope_selector(self.federated_peer, module)
+            .await?;
+        // Scoped watches await the managed subscription API in subc-client-rs;
+        // keep its existing reconnect and idle-close behavior in the meantime.
         let watch = self
             .dispatch
             .subscribe_management(module, identity, request)

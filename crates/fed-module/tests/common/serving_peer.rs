@@ -149,7 +149,7 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
         stub_env,
         peer_knobs,
         extra_peer_names,
-        json!({}),
+        RigExtensions::default(),
         setup_timeout,
         read_timeout,
     )
@@ -173,7 +173,10 @@ pub(crate) async fn start_serving_peer_rig_with_callosum_settings(
         stub_env,
         peer_knobs,
         &[],
-        callosum_settings,
+        RigExtensions {
+            callosum_settings,
+            ..Default::default()
+        },
         setup_timeout,
         read_timeout,
     )
@@ -181,12 +184,50 @@ pub(crate) async fn start_serving_peer_rig_with_callosum_settings(
     .0
 }
 
+/// Add supervised providers so tests can exercise daemon-verified carrier
+/// principals, which an in-process direct provider cannot present.
+pub(crate) async fn start_serving_peer_rig_with_modules(
+    expose: Vec<Value>,
+    modules: Value,
+    setup_timeout: Duration,
+    read_timeout: Duration,
+) -> ServingPeerRig {
+    start_rig(
+        expose,
+        json!({}),
+        json!({}),
+        &[],
+        RigExtensions {
+            callosum_settings: json!({}),
+            modules,
+        },
+        setup_timeout,
+        read_timeout,
+    )
+    .await
+    .0
+}
+
+struct RigExtensions {
+    callosum_settings: Value,
+    modules: Value,
+}
+
+impl Default for RigExtensions {
+    fn default() -> Self {
+        Self {
+            callosum_settings: json!({}),
+            modules: json!({}),
+        }
+    }
+}
+
 async fn start_rig(
     expose: Vec<Value>,
     stub_env: Value,
     peer_knobs: Value,
     extra_peer_names: &[&str],
-    callosum_settings: Value,
+    extensions: RigExtensions,
     setup_timeout: Duration,
     read_timeout: Duration,
 ) -> (ServingPeerRig, Vec<ExtraPeer>) {
@@ -271,7 +312,8 @@ async fn start_rig(
         "reserved": true,
         "reserved_prefixes": ["fed:"]
     });
-    for (key, value) in callosum_settings
+    for (key, value) in extensions
+        .callosum_settings
         .as_object()
         .expect("callosum settings must be an object")
     {
@@ -284,7 +326,7 @@ async fn start_rig(
         );
         callosum[key] = value.clone();
     }
-    let daemon_config = json!({
+    let mut daemon_config = json!({
         "version": 1,
         "storage": { "backend": "sqlite" },
         "modules": {
@@ -292,6 +334,17 @@ async fn start_rig(
             "callosum": callosum
         }
     });
+    for (name, settings) in extensions
+        .modules
+        .as_object()
+        .expect("extra modules must be an object")
+    {
+        assert!(
+            !matches!(name.as_str(), "callosum" | "stub"),
+            "core rig modules cannot be replaced"
+        );
+        daemon_config["modules"][name] = settings.clone();
+    }
     let daemon = start_daemon(
         &subc,
         "fed-conformance-serving",

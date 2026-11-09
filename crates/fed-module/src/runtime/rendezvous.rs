@@ -903,6 +903,15 @@ impl ExposureApplier for RendezvousRuntime {
         for admission in notify {
             admission.publish_authority_change();
         }
+        drop(locks);
+        if self.shared.dispatch.federated_scopes.get().is_some() {
+            let Some(executor) = &self.executor else {
+                return Err((vec!["federated scope executor unavailable".into()], false));
+            };
+            executor
+                .block_on(self.refresh_federated_scopes(Some(profile)))
+                .map_err(|error| (vec![error], true))?;
+        }
         Ok(())
     }
 }
@@ -2121,6 +2130,7 @@ impl RendezvousRuntime {
             #[cfg(test)]
             self.run_before_candidate_refresh_hook();
             control.try_send(PeerControl::CandidatesRefreshed);
+            let _ = self.refresh_federated_scopes(None).await;
             return;
         }
         let registry = self.clone();
@@ -2130,6 +2140,7 @@ impl RendezvousRuntime {
             registry.start_discovered_peer(pubkey, &row);
         })
         .await;
+        let _ = self.refresh_federated_scopes(None).await;
     }
 
     pub(super) fn start_discovered_peer(&self, pubkey: PublicKey, row: &RegistryRow) {
@@ -2849,6 +2860,7 @@ impl RendezvousRuntime {
         // as AbsentNoMember would widen an active member to static exposure.
         let claims = MemberExposureClaims::from_claim(None, has_membership);
         let _ = self.reconcile_exposure(pubkey, claims).await;
+        let _ = self.refresh_federated_scopes(None).await;
     }
 
     fn spawn_roster_retry(
@@ -3573,6 +3585,7 @@ impl RendezvousRuntime {
             }
             self.reconcile_tombstone_after_roster(pubkey).await;
         }
+        let _ = self.refresh_federated_scopes(None).await;
         applied
     }
 
@@ -3905,6 +3918,7 @@ impl RendezvousRuntime {
         for (pubkey, current) in missing {
             self.withdraw_missing_roster_entry(pubkey, current).await;
         }
+        let _ = self.refresh_federated_scopes(None).await;
     }
 
     /// Enforce a rendezvous tombstone and try to store it durably.
@@ -3925,7 +3939,7 @@ impl RendezvousRuntime {
             return false;
         };
         if pubkey != self.shared.keypair.public() {
-            return apply_tombstone_inner(
+            let settled = apply_tombstone_inner(
                 &self.shared.store,
                 &self.peers,
                 &self.router,
@@ -3933,6 +3947,8 @@ impl RendezvousRuntime {
                 record,
             )
             .await;
+            let _ = self.refresh_federated_scopes(None).await;
+            return settled;
         }
 
         let runtime = self.clone();

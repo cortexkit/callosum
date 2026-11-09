@@ -858,6 +858,9 @@ async fn run_module() -> Result<Stop, String> {
         shared.profile.listen_addr.as_deref(),
     )
     .await?;
+    rendezvous_runtime
+        .initialize_federated_scopes(handle.clone())
+        .await?;
     // Report every knob running off-default. A relaxed knob is otherwise
     // invisible: the daemon boots, works, and says nothing, so a drill-time
     // override outlives the drill. Logged at WARN because the interesting case

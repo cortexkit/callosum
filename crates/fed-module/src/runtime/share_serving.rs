@@ -385,6 +385,7 @@ async fn call(
         let admission = Arc::clone(&admission);
         let drain = Arc::clone(shared.health.serving_drain());
         let shutdown = shared.shutdown.clone();
+        let federated_scopes = shared.dispatch.federated_scopes.get().is_some();
         let payload_catalog = match &*shared.catalog_tx.borrow() {
             Some(Ok(catalog)) => Some(Arc::clone(catalog)),
             _ => None,
@@ -425,7 +426,12 @@ async fn call(
                             return Err("fed_busy");
                         }
                         let permit = budget.try_acquire_share().ok_or("fed_busy")?;
-                        Ok((permit, gauge, authority))
+                        let scope_dispatch = if federated_scopes {
+                            Some(admission.begin_scope_dispatch().ok_or("fed_busy")?)
+                        } else {
+                            None
+                        };
+                        Ok((permit, gauge, authority, scope_dispatch))
                     },
                 )
             }),
@@ -436,7 +442,8 @@ async fn call(
         Ok(Ok(Ok(value))) => value,
         _ => return Err(()),
     };
-    let (owner, attempt, _permit, _gauge, authority, committed_at) = match admitted {
+    let (owner, attempt, _permit, _gauge, authority, _scope_dispatch, committed_at) = match admitted
+    {
         ShareAdmit::Reply(reply) => {
             if reply.kind == ShareResultKind::Error
                 && serde_json::from_slice::<serde_json::Value>(&reply.body)
@@ -465,14 +472,22 @@ async fn call(
         ShareAdmit::Run {
             owner,
             attempt,
-            resources: (permit, gauge, authority),
+            resources: (permit, gauge, authority, scope_dispatch),
             committed_at,
-        } => (owner, attempt, permit, gauge, authority, committed_at),
+        } => (
+            owner,
+            attempt,
+            permit,
+            gauge,
+            authority,
+            scope_dispatch,
+            committed_at,
+        ),
     };
-    let dispatch = Arc::new(PeerDispatch::with_identity_provider(
-        Arc::clone(&shared.dispatch),
-        identity,
-    ));
+    let dispatch = Arc::new(
+        PeerDispatch::with_identity_provider(Arc::clone(&shared.dispatch), identity)
+            .with_federated_peer(peer.public_key),
+    );
     let effect = fed_core::frame::EffectRef {
         incarnation: id.clone(),
         seq: attempt,

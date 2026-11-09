@@ -83,10 +83,13 @@ pub(super) fn session_subscription_relay(
     session_generation: u64,
     release_build: &Arc<AtomicBool>,
 ) -> Arc<crate::subscription::SubscriptionRelay> {
-    let routes = Arc::new(crate::subscription::PeerWatchRoutes::new(
-        Arc::clone(&shared.dispatch),
-        watch_bind_identity(peer, Arc::clone(admission), Arc::clone(release_build)),
-    ));
+    let routes = Arc::new(
+        crate::subscription::PeerWatchRoutes::new(
+            Arc::clone(&shared.dispatch),
+            watch_bind_identity(peer, Arc::clone(admission), Arc::clone(release_build)),
+        )
+        .with_federated_peer(peer.public_key),
+    );
     session_subscription_relay_with_routes(
         shared,
         peer,

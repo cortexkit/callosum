@@ -602,14 +602,17 @@ impl PeerSession {
 
         // Serving side: the forwarder for this peer's inbound calls.
         let (fwd_out_tx, mut fwd_out_rx) = forwarder_output_channel();
-        let dispatch = Arc::new(PeerDispatch::with_identity_provider(
-            Arc::clone(&self.shared.dispatch),
-            peer_bind_identity(
-                peer,
-                Arc::clone(&self.link.admission),
-                Arc::clone(&self.release_build),
-            ),
-        ));
+        let dispatch = Arc::new(
+            PeerDispatch::with_identity_provider(
+                Arc::clone(&self.shared.dispatch),
+                peer_bind_identity(
+                    peer,
+                    Arc::clone(&self.link.admission),
+                    Arc::clone(&self.release_build),
+                ),
+            )
+            .with_federated_peer(peer.public_key),
+        );
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&self.shared.store),
             fingerprint.clone(),

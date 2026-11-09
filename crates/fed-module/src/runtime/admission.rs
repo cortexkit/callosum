@@ -198,6 +198,7 @@ impl PeerAdmission {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: StdMutex::new(PeerAdmissionState {
+                scope_rename_pending: false,
                 tombstoned: false,
                 tombstone_token: CancellationToken::new(),
                 membership_latched: true,
@@ -1606,8 +1607,9 @@ impl PeerAdmission {
         let mut state = self.lock_state();
         // Recheck absolute management ceilings here as well as at the route
         // boundary; a named switch cannot override class or local-only rules.
-        if (matches!(surface, CallSurfaceKind::Management)
-            && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
+        if state.scope_rename_pending
+            || (matches!(surface, CallSurfaceKind::Management)
+                && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
             || (matches!(surface, CallSurfaceKind::Management)
                 && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
                 && state
