@@ -1010,12 +1010,7 @@ impl FederatedScopes {
         .map_err(|_| "fed_busy")?;
         let mut pins = Vec::new();
         let selector = if let Some(claim) = claim.filter(|_| declares) {
-            let key = (
-                peer,
-                crate::claims::identity(&Some(claim.wire()))
-                    .expect("claim identity")
-                    .to_string(),
-            );
+            let key = (peer, claim.canonical_value().to_string());
             if state
                 .needs_claim_creation(&key, now)
                 .map_err(|_| "fed_busy")?

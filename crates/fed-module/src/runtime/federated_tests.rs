@@ -857,6 +857,67 @@ async fn seed_scope_test_claim(
 }
 
 #[tokio::test]
+async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-display-names").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    scopes.providers.write().unwrap().insert(
+        "stub".into(),
+        Some(Principal::Reserved {
+            module_id: "stub".into(),
+        }),
+    );
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    for (named, unnamed) in [
+        (
+            serde_json::json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"}),
+            serde_json::json!({"kind":"agent","agent_id":"sage"}),
+        ),
+        (
+            serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,
+                "flow_install_id":"install","flow_code_hash":"a".repeat(64),"flow_name":"Digest"}),
+            serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,
+                "flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
+        ),
+    ] {
+        assert_eq!(
+            crate::claims::identity(&Some(named.clone())),
+            Some(unnamed.clone())
+        );
+        let mut selectors = Vec::new();
+        for value in [&named, &unnamed] {
+            let prepared = scopes
+                .prepare_claim(
+                    peer,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(value),
+                    64,
+                    32,
+                )
+                .await
+                .unwrap();
+            selectors.push(prepared.selector.clone().unwrap());
+        }
+        assert_eq!(selectors[0], selectors[1]);
+        let state = scopes.state.lock().await;
+        let record = &state.claims[&(peer, unnamed.to_string())].record;
+        assert_eq!(record.scope_ref, selectors[0].scope_ref);
+        assert_eq!(
+            serde_json::to_value(&record.attributes.federated.as_ref().unwrap().remote_claim)
+                .unwrap(),
+            named
+        );
+    }
+    assert_eq!(scopes.state.lock().await.claims.len(), 2);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope() {
     let (mut scopes, mut harness, directory) = scope_test_manager("claim-carrier-only").await;
     let control = Arc::new(ScriptedScopeControl::default());

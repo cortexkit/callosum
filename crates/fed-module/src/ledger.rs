@@ -1887,6 +1887,9 @@ mod canonical_claim_metadata_tests {
             claim[field]=json!("Renamed");
             assert!(matches!(store.ledger_classify_claim("peer",&effect,Some(&claim),true).unwrap(),
                 LedgerAdmitDecision::ReplayRecorded {body,..} if body==b"executed"));
+            claim.as_object_mut().unwrap().remove(field);
+            assert!(matches!(store.ledger_classify_claim("peer",&effect,Some(&claim),true).unwrap(),
+                LedgerAdmitDecision::ReplayRecorded {body,..} if body==b"executed"));
         }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
