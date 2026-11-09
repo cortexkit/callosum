@@ -252,6 +252,20 @@ fn change_roster(store: &Path, rig: &ServingPeerRig, sql: &str) {
     assert_eq!(conn.execute(sql, [key.to_hex()]).unwrap(), 1);
 }
 
+fn scope_is_gone(status: &ScopeStatus, owner_synced: bool) -> bool {
+    *status == ScopeStatus::Ended || (*status == ScopeStatus::NotLive && owner_synced)
+}
+
+#[test]
+fn ended_or_synced_not_live_scope_is_gone() {
+    for owner_synced in [false, true] {
+        assert!(scope_is_gone(&ScopeStatus::Ended, owner_synced));
+        assert!(!scope_is_gone(&ScopeStatus::Live, owner_synced));
+    }
+    assert!(scope_is_gone(&ScopeStatus::NotLive, true));
+    assert!(!scope_is_gone(&ScopeStatus::NotLive, false));
+}
+
 #[tokio::test]
 #[ignore = "builds real daemon and binds loopback listener"]
 async fn base_scope_sync_class_verification_rename_and_unpair() {
@@ -368,7 +382,7 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
             .scope_describe(initial.owner.clone(), reference.clone())
             .await
             .unwrap();
-        if ended.status == ScopeStatus::NotLive {
+        if scope_is_gone(&ended.status, ended.owner_synced) {
             break;
         }
         assert!(
