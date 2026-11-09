@@ -261,11 +261,17 @@ impl FederatedScopes {
                 .map(|facts| facts.peer_name.clone());
             if let (Some(old_name), Some(admission)) = (old_name, peer.admission) {
                 if old_name != peer.attributes.peer_name {
+                    let first_pause = !state.renames.contains_key(&peer.key);
                     let pause = state
                         .renames
                         .entry(peer.key)
                         .or_insert_with(|| RenamePause::start(admission));
                     if !pause.quiescent() {
+                        if first_pause {
+                            tracing::info!(target: "runtime", peer = %peer.key.fingerprint(),
+                                old_name = %old_name, new_name = %peer.attributes.peer_name,
+                                "deferring federated scope rename until admitted calls drain");
+                        }
                         // The roster poll retries this peer after its admitted
                         // work drains. Other peers' revocations must not wait.
                         waiting.insert(peer.key);
@@ -346,6 +352,17 @@ impl FederatedScopes {
                 .await
                 .map_err(|error| error.to_string())?;
             check_results(&reply.results, upsert.len())?;
+        }
+        for record in &upsert {
+            let facts = record
+                .attributes
+                .federated
+                .as_ref()
+                .expect("base attributes");
+            tracing::info!(target: "runtime", peer = %facts.peer_fingerprint,
+                scope_ref = %record.scope_ref, epoch = record.scope_epoch,
+                peer_class = ?facts.peer_class, peer_name = %facts.peer_name,
+                "applied federated base scope");
         }
         state.bases = bases;
         state.renames.retain(|key, _| waiting.contains(key));

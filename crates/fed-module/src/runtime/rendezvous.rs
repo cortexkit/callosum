@@ -791,6 +791,10 @@ impl AcceptRouter {
 }
 
 impl ExposureApplier for RendezvousRuntime {
+    fn supports_live_peer_names(&self) -> bool {
+        self.shared.dispatch.federated_scopes.get().is_some()
+    }
+
     fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
         if self.profile_peers_changed(profile) {
             // ProfileHealthGauge calls this on its dedicated blocking thread.

@@ -181,6 +181,17 @@ fn same_non_exposure(baseline: &Profile, candidate: &Profile) -> bool {
     NonExposure::of(baseline, candidate) == NonExposure::of(candidate, baseline)
 }
 
+fn same_except_exposure_and_peer_names(baseline: &Profile, candidate: &Profile) -> bool {
+    let mut old = NonExposure::of(baseline, candidate);
+    let mut new = NonExposure::of(candidate, baseline);
+    // Callosum refreshes scope display names after already-admitted calls finish.
+    // All session identity, transport and budget settings stay fixed.
+    for peer in old.shared_peers.iter_mut().chain(&mut new.shared_peers) {
+        peer.name = "";
+    }
+    old == new
+}
+
 /// Every profile setting a running session captures, compared field by field.
 /// The constructors destructure each fed-core struct without `..`, so adding a
 /// field there fails to compile here until someone decides whether the new
@@ -548,7 +559,19 @@ impl ProfileHealthState {
             }
             Ok(profile) => profile,
         };
-        if !same_non_exposure(&state.baseline, &profile) {
+        let applier = self
+            .applier
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let live_names = applier
+            .as_ref()
+            .is_some_and(|applier| applier.supports_live_peer_names());
+        if !same_non_exposure(&state.baseline, &profile)
+            && !(live_names && same_except_exposure_and_peer_names(&state.baseline, &profile))
+        {
+            tracing::warn!(target: "runtime", profile = %self.path.display(), live_peer_names = live_names,
+                "profile change requires restart; live profile was not applied");
             return ProfileHealthReport::drifted(
                 std::fs::metadata(&self.path)
                     .ok()
@@ -562,11 +585,6 @@ impl ProfileHealthState {
                 "exposure apply deferred: authority generation exhausted".into(),
             );
         }
-        let applier = self
-            .applier
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
         let Some(applier) = applier else {
             return ProfileHealthReport::deferred(
                 "exposure apply deferred: applier not installed".into(),
@@ -920,6 +938,78 @@ mod tests {
             &parse(&configured),
             &parse(&configured.replace("paired", "different"))
         ));
+    }
+
+    #[test]
+    fn federated_peer_name_reload_reaches_applier_but_session_identity_never_does() {
+        struct NameApplier {
+            names: Mutex<Vec<String>>,
+            enabled: bool,
+        }
+        impl ExposureApplier for NameApplier {
+            fn supports_live_peer_names(&self) -> bool {
+                self.enabled
+            }
+
+            fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+                self.names
+                    .lock()
+                    .unwrap()
+                    .push(profile.peers[0].name.clone());
+                Ok(())
+            }
+        }
+        let boot = format!(
+            r#"{{"device_key_path":"key","peers":[{{"name":"phone","public_key_hex":"{}","bind_identity":{{"project_root":".","session":"paired"}}}}]}}"#,
+            "22".repeat(32)
+        );
+        for enabled in [false, true] {
+            let (path, now) = temp_profile("peer-name-reload", boot.as_bytes());
+            let gauge = ProfileHealthGauge::new(
+                path.clone(),
+                boot.as_bytes(),
+                PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
+            );
+            let applier = Arc::new(NameApplier {
+                names: Mutex::new(vec![]),
+                enabled,
+            });
+            gauge.install_applier(Arc::clone(&applier) as Arc<dyn ExposureApplier>);
+            std::fs::write(&path, boot.replace("phone", "renamed")).unwrap();
+            let report = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL);
+            if enabled {
+                assert_eq!(
+                    report.status,
+                    ProfileHealthStatus::Current,
+                    "federated name changes must reach scope reconciliation"
+                );
+                assert_eq!(*applier.names.lock().unwrap(), vec!["renamed"]);
+            } else {
+                assert_eq!(report.status, ProfileHealthStatus::Drifted);
+                assert!(report.restart_required);
+                assert!(
+                    applier.names.lock().unwrap().is_empty(),
+                    "legacy behavior must not reload names"
+                );
+            }
+            let applied = applier.names.lock().unwrap().len();
+            std::fs::write(
+                &path,
+                boot.replace("phone", "renamed")
+                    .replace("paired", "different"),
+            )
+            .unwrap();
+            let report = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 2);
+            assert_eq!(report.status, ProfileHealthStatus::Drifted);
+            assert!(report.restart_required);
+            assert_eq!(
+                applier.names.lock().unwrap().len(),
+                applied,
+                "name reload must not allow session identity changes"
+            );
+            drop(gauge);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

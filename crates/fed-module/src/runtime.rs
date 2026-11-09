@@ -832,6 +832,11 @@ struct AcceptRouterInner {
 }
 
 pub(crate) trait ExposureApplier: Send + Sync {
+    /// Whether peer display names can be refreshed without replacing sessions.
+    fn supports_live_peer_names(&self) -> bool {
+        false
+    }
+
     /// A failed transaction must leave every peer's static set unchanged.
     fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)>;
 }

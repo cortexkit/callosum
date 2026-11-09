@@ -1,6 +1,11 @@
 use super::*;
 
 impl ExposureApplier for std::sync::Weak<RendezvousRuntime> {
+    fn supports_live_peer_names(&self) -> bool {
+        self.upgrade()
+            .is_some_and(|runtime| runtime.supports_live_peer_names())
+    }
+
     fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
         let runtime = self
             .upgrade()
