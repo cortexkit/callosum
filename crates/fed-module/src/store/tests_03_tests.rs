@@ -2062,10 +2062,14 @@
             let rows = statement.query_map([], |row| (0..count).map(|i| row.get(i)).collect())?.collect();
             rows
         };
-        let before = store.with_conn(snapshot).unwrap();
+        let mut expected = store.with_conn(snapshot).unwrap();
+        // Existing rows gain only the nullable claim metadata column.
+        for row in &mut expected {
+            row.push(rusqlite::types::Value::Null);
+        }
         assert_eq!(MIGRATIONS[59].version, 60);
         store.migrate("fed", &MIGRATIONS[59..]).unwrap();
-        assert_eq!(store.with_conn(snapshot).unwrap(), before);
+        assert_eq!(store.with_conn(snapshot).unwrap(), expected);
         store.with_conn(|conn| {
             assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN ('dedup_ledger_peer_state_seq','dedup_ledger_orphan_reservations','dedup_ledger_retention_age')", [], |row| row.get::<_, i64>(0))?, 3);
             assert_eq!(conn.execute(

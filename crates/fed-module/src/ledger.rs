@@ -433,7 +433,7 @@ impl EffectAdmission for LedgerAdmission {
             }
             Ok(decision) => admission_decision(decision),
             Err(error) => {
-                tracing::error!(target:"runtime",%error,"ledger effect classification failed");
+                tracing::error!(target:"ledger",%error,"ledger effect classification failed");
                 AdmissionDecision::Refuse {
                     code: "fed_dispatch_ambiguous",
                     message: crate::forwarder::INTERNAL_WIRE_MESSAGE.into(),

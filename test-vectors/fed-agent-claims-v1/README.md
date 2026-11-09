@@ -8,6 +8,8 @@ on the wire but are not claim identity.
 
 `claims.jsonl` includes decoded headers/bodies and the complete encoded
 frame as lowercase hex. `SHA256SUMS` pins the generated JSONL file.
+Call headers target the synthetic `fixture-module` placeholder, which is
+reserved for fixtures by the vendored module-id scanner.
 
 Verify with:
 

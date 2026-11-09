@@ -787,9 +787,22 @@
             matches!(handler.handle_attested_request(handle, CancellationToken::new(), vec![]).await, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
         );
         assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
-        handler
-            .bind_attested_surface(handle, &target, Some(&principal))
-            .unwrap();
+        // Initialize all route-bind state before the successful call, rather than
+        // only its vault-caller authorization: an unbound route must not dispatch.
+        let decision = subc_client_rs::ModuleHandler::on_bind(
+            handler.as_ref(),
+            &subc_client_rs::RouteBindRequest::new(
+                handle,
+                target,
+                subc_protocol::BindIdentity::new("vault-test", "vault-test"),
+            )
+            .with_principal(principal),
+        )
+        .await;
+        assert_eq!(
+            format!("{decision:?}"),
+            format!("{:?}", subc_client_rs::BindDecision::accept())
+        );
         let _pump = harness.spawn_origin_pump();
         let task = tokio::spawn({
             let handler = Arc::clone(&handler);

@@ -1683,7 +1683,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 code: "fed_internal",
                 message,
             }) => {
-                tracing::error!(target:"runtime",detail=%message,"effect classification failed");
+                tracing::error!(target:"forwarder",detail=%message,"effect classification failed");
                 AdmissionDecision::Refuse {
                     code: "fed_dispatch_ambiguous",
                     message: INTERNAL_WIRE_MESSAGE.into(),
@@ -1691,7 +1691,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
             Ok(decision) => decision,
             Err(error) => {
-                tracing::error!(target:"runtime",%error,"effect classification task failed");
+                tracing::error!(target:"forwarder",%error,"effect classification task failed");
                 AdmissionDecision::Refuse {
                     code: "fed_dispatch_ambiguous",
                     message: INTERNAL_WIRE_MESSAGE.into(),
@@ -11447,7 +11447,7 @@ mod claim_vectors {
                 &call_header(
                     incarnation,
                     1,
-                    "stub",
+                    "fixture-module",
                     Some(&CallSurface::Tool),
                     Some(true),
                     None,
