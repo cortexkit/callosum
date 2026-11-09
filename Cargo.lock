@@ -2134,9 +2134,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.36.0"
+version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65a41aaba5b6bad110375cc4d640b005ee5e331060cc6afb88f92f749adfd077"
+checksum = "df113d235473c5d184fa031937fe83c64be11de340b2e363dbc6654b2bd68dea"
 dependencies = [
  "async-trait",
  "serde",
@@ -2153,9 +2153,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.37.0"
+version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fb7a697c95ab59be38f720da06a5f03f431986f03906eb405fdb80f05d8e86a"
+checksum = "753b30e6b23bf04a6d080507389630154a7a056cb88e0a979ab0b4407080b229"
 dependencies = [
  "serde",
  "serde_json",

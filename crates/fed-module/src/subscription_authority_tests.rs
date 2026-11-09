@@ -190,7 +190,7 @@ async fn idle_watch_route_closes_every_bound_identity_once() {
     assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
     identity.lock().unwrap().harness = "fed-computer:peer".to_string();
     assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
-    let identities = routes.opened.lock().unwrap().get(MODULE).unwrap().clone();
+    let identities = routes.opened_identities(MODULE);
     assert_eq!(
         identities.len(),
         2,
@@ -206,6 +206,40 @@ async fn idle_watch_route_closes_every_bound_identity_once() {
         2,
         "closed routes must not be closed again"
     );
+}
+
+#[tokio::test]
+async fn idle_watch_route_retains_each_scope_epoch_for_the_same_identity() {
+    use subc_protocol::scope::ScopeSelector;
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let identity = BindIdentity::new("fed-phone:peer", "s:watch");
+    let routes = PeerWatchRoutes::new(Arc::clone(&dispatch), {
+        let identity = identity.clone();
+        Arc::new(move || identity.clone())
+    });
+    let owner = subc_protocol::Principal::Reserved {
+        module_id: "callosum".into(),
+    };
+    let first = OpenedWatchRoute {
+        identity: identity.clone(),
+        scope: Some(ScopeSelector::new(
+            owner.clone(),
+            "fed-base:peer:pair",
+            Some(1),
+        )),
+    };
+    let second = OpenedWatchRoute {
+        identity,
+        scope: Some(ScopeSelector::new(owner, "fed-base:peer:pair", Some(2))),
+    };
+    assert!(first != second, "a new epoch must have its own close key");
+    routes.remember_route(MODULE, first.clone());
+    routes.remember_route(MODULE, first);
+    routes.remember_route(MODULE, second);
+    routes.close_route(MODULE).await;
+    assert_eq!(dispatch.route_endings(), 2);
+    routes.close_route(MODULE).await;
+    assert_eq!(dispatch.route_endings(), 2, "each scoped key closes once");
 }
 
 #[tokio::test]

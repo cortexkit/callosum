@@ -952,7 +952,7 @@ fn is_route_ending_notice(op: &str) -> bool {
 
 /// One SDK managed route, as callosum keys the class it was opened with:
 /// the fields of the route's bind identity that vary per peer route
-/// (harness, session) plus its target. This mirrors the SDK's own
+/// (harness, session) plus its target and scope. This mirrors the SDK's own
 /// managed-route key over the same route, which carries the same fields
 /// (plus the process-constant project root) but not the class.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -960,6 +960,7 @@ struct RouteBuildClassKey {
     harness: String,
     session: String,
     target: String,
+    scope: Option<String>,
 }
 
 /// The managed-route label of one call target, so calls and watches to the
@@ -989,7 +990,7 @@ impl ConsumerDispatchShared {
         }
     }
 
-    /// Drop the SDK's cached route for (target, identity) when the bind's
+    /// Drop the SDK's cached route for (target, identity, scope) when the bind's
     /// `build_class` changed since that route was opened, so the next call
     /// rebinds with the current one.
     ///
@@ -1006,11 +1007,14 @@ impl ConsumerDispatchShared {
         &self,
         target: &RouteTarget,
         identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
     ) {
         let key = RouteBuildClassKey {
             harness: identity.harness.clone(),
             session: identity.session.clone(),
             target: route_target_label(target),
+            scope: scope
+                .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
         };
         let rebind = {
             let mut classes = self
@@ -1038,7 +1042,10 @@ impl ConsumerDispatchShared {
                     .close_route(
                         target.clone(),
                         identity.clone(),
-                        CloseRouteOptions::default(),
+                        CloseRouteOptions {
+                            scope: scope.cloned(),
+                            ..CloseRouteOptions::default()
+                        },
                     )
                     .await;
             }
@@ -1427,13 +1434,15 @@ impl ConsumerDispatchShared {
         module_id: &str,
         identity: BindIdentity,
         request: Vec<u8>,
+        scope: Option<subc_protocol::scope::ScopeSelector>,
     ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
         let target = RouteTarget::ManagementSurface {
             module_id: module_id.to_string(),
         };
         // Like a forwarded call, a new watch must not travel on a route
         // bound under the other class.
-        self.rebind_route_for_build_class(&target, &identity).await;
+        self.rebind_route_for_build_class(&target, &identity, scope.as_ref())
+            .await;
         let Some(consumer) = self.consumer() else {
             return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
@@ -1443,6 +1452,7 @@ impl ConsumerDispatchShared {
                 identity,
                 request,
                 subc_client_rs::SubscribeOptions {
+                    scope,
                     event_buffer: crate::subscription::MODULE_EVENT_BUFFER,
                     ..subc_client_rs::SubscribeOptions::default()
                 },
@@ -1453,7 +1463,12 @@ impl ConsumerDispatchShared {
     }
 
     /// Close a peer's watch route to a module after its last subscription.
-    pub(crate) async fn close_management_route(&self, module_id: &str, identity: BindIdentity) {
+    pub(crate) async fn close_management_route(
+        &self,
+        module_id: &str,
+        identity: BindIdentity,
+        scope: Option<subc_protocol::scope::ScopeSelector>,
+    ) {
         // Counted before the close, so any frame the SDK drops because this
         // route is gone is counted no earlier than the ending that explains it.
         self.route_endings
@@ -1467,7 +1482,10 @@ impl ConsumerDispatchShared {
                     module_id: module_id.to_string(),
                 },
                 identity,
-                subc_client_rs::CloseRouteOptions::default(),
+                subc_client_rs::CloseRouteOptions {
+                    scope,
+                    ..Default::default()
+                },
             )
             .await;
     }
@@ -1997,24 +2015,23 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        let _scope_selector = match self.prepare_federated_scope_selector(module).await {
+        let scope_selector = match self.prepare_federated_scope_selector(module).await {
             Ok(selector) => selector,
             Err(error) => return DispatchOutcome::NotDispatched(error, None),
         };
-        // Scoped dispatch awaits a scoped variant of the cached call API in
-        // subc-client-rs; the unscoped path preserves framed and binary replies.
         // A verified session must not travel on a route bound without its
         // class, nor an unverified one on a verified route: close the cached
         // route when the class changed so the SDK reopens with this bind.
         // Refused calls never reach a route, so this runs only past the gate.
         self.inner
-            .rebind_route_for_build_class(&target, &identity)
+            .rebind_route_for_build_class(&target, &identity, scope_selector.as_ref())
             .await;
         // The forwarder owns the call's lifetime (the fed deadline for a pure
         // call, the dispatch bound for a ledgered one) and drops this future
         // when it ends it; this local timeout is only the backstop for a
         // forwarder bug, so it uses the protocol's maximum deadline.
         let opts = CallOptions {
+            scope: scope_selector,
             timeout: Duration::from_millis(fed_core::profile::MAX_DEADLINE_MS),
             ..CallOptions::default()
         };
@@ -2858,6 +2875,7 @@ mod tests {
                 "subc-ended-watch-test",
                 own_key_bind_identity(),
                 b"{}".to_vec(),
+                None,
             )
             .await
             .expect("the scripted management subscription opens");
@@ -3862,3 +3880,62 @@ mod role_merge_tests;
 #[cfg(test)]
 #[path = "subc/catalog_device_class_tests.rs"]
 mod catalog_device_class_tests;
+#[cfg(test)]
+mod scoped_route_tests {
+    use super::*;
+    #[tokio::test]
+    async fn scoped_watch_close_and_class_rebind_leave_other_scope_keys_open() {
+        use subc_protocol::scope::ScopeSelector;
+        let (dispatch, mut daemon) = scripted_daemon::start("scoped-watch-cache").await;
+        let identity = BindIdentity::new("fed-phone:peer", "session:watch");
+        let owner = subc_protocol::Principal::Reserved {
+            module_id: "callosum".into(),
+        };
+        let first = ScopeSelector::new(owner.clone(), "fed-base:peer:pair", Some(1));
+        let second = ScopeSelector::new(owner, "fed-base:peer:pair", Some(2));
+        let mut watches = Vec::new();
+        let mut channels = Vec::new();
+        for scope in [Some(first.clone()), Some(second.clone()), None] {
+            watches.push(
+                dispatch
+                    .subscribe_management("scoped-watch", identity.clone(), b"{}".to_vec(), scope)
+                    .await
+                    .unwrap(),
+            );
+            channels.push(daemon.next_of(FrameType::Request).await.header.channel);
+        }
+        assert_ne!(channels[0], channels[1]);
+        assert_ne!(channels[1], channels[2]);
+        assert_ne!(channels[0], channels[2]);
+        dispatch
+            .close_management_route("scoped-watch", identity.clone(), Some(first))
+            .await;
+        assert_eq!(
+            daemon.next_of(FrameType::Goodbye).await.header.channel,
+            channels[0]
+        );
+        let mut verified = identity.clone();
+        verified.build_class = Some("phone".into());
+        dispatch
+            .rebind_route_for_build_class(
+                &RouteTarget::ManagementSurface {
+                    module_id: "scoped-watch".into(),
+                },
+                &verified,
+                Some(&second),
+            )
+            .await;
+        assert_eq!(
+            daemon.next_of(FrameType::Goodbye).await.header.channel,
+            channels[1]
+        );
+        dispatch
+            .close_management_route("scoped-watch", identity, None)
+            .await;
+        assert_eq!(
+            daemon.next_of(FrameType::Goodbye).await.header.channel,
+            channels[2]
+        );
+        drop(watches);
+    }
+}

@@ -520,9 +520,15 @@ pub(crate) struct PeerWatchRoutes {
     federated_peer: Option<fed_core::identity::PublicKey>,
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
-    /// All identities used for each module, so an idle-route close releases
-    /// both the old and new routes when a device-class change overlapped opens.
-    opened: StdMutex<HashMap<String, Vec<BindIdentity>>>,
+    /// All identity/scope pairs used for each module, so an idle close releases
+    /// the exact routes opened before and after peer scope or class changes.
+    opened: StdMutex<HashMap<String, Vec<OpenedWatchRoute>>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OpenedWatchRoute {
+    identity: BindIdentity,
+    scope: Option<subc_protocol::scope::ScopeSelector>,
 }
 
 impl PeerWatchRoutes {
@@ -543,6 +549,17 @@ impl PeerWatchRoutes {
         self
     }
 
+    fn remember_route(&self, module: &str, route: OpenedWatchRoute) {
+        let mut opened = self
+            .opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let routes = opened.entry(module.to_string()).or_default();
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+
     /// The binds one module's watch route opened with, oldest first, so a
     /// test can check that a rebind retains every bind until the idle close.
     #[cfg(test)]
@@ -551,7 +568,7 @@ impl PeerWatchRoutes {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(module)
-            .cloned()
+            .map(|routes| routes.iter().map(|route| route.identity.clone()).collect())
             .unwrap_or_default()
     }
 }
@@ -577,38 +594,35 @@ impl WatchRoutes for PeerWatchRoutes {
             Some("fed-computer") => Some("computer"),
             _ => None,
         };
-        {
-            let mut opened = self
-                .opened
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let identities = opened.entry(module.to_string()).or_default();
-            if !identities.contains(&identity) {
-                identities.push(identity.clone());
-            }
-        }
-        let _scope_selector = self
+        let scope = self
             .dispatch
             .prepare_federated_scope_selector(self.federated_peer, module)
             .await?;
-        // Scoped watches await the managed subscription API in subc-client-rs;
-        // keep its existing reconnect and idle-close behavior in the meantime.
+        self.remember_route(
+            module,
+            OpenedWatchRoute {
+                identity: identity.clone(),
+                scope: scope.clone(),
+            },
+        );
         let watch = self
             .dispatch
-            .subscribe_management(module, identity, request)
+            .subscribe_management(module, identity, request, scope)
             .await?;
         Ok((watch, device_class))
     }
 
     async fn close_route(&self, module: &str) {
-        let identities = self
+        let routes = self
             .opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(module)
             .unwrap_or_default();
-        for identity in identities {
-            self.dispatch.close_management_route(module, identity).await;
+        for route in routes {
+            self.dispatch
+                .close_management_route(module, route.identity, route.scope)
+                .await;
         }
     }
 }

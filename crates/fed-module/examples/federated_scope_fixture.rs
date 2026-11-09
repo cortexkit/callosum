@@ -8,7 +8,9 @@ use subc_client_rs::{
 };
 use subc_protocol::{
     manifest::{
-        CapabilityDeclarations, Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool,
+        CapabilityDeclarations, Concurrency, ExecutionMode, ManagementOperation,
+        ManagementOperationKind, ModuleManifest, OperationDelivery, OperationPayload, ProviderRole,
+        Tool,
     },
     scope::{ScopeSelector, SCOPE_FEDERATED_CAPABILITY},
     BindIdentity, RouteTarget,
@@ -18,6 +20,7 @@ struct Probe {
     binds: Mutex<HashMap<RouteHandle, RouteBindRequest>>,
     consumer: SubcConsumer,
     journal: PathBuf,
+    id: String,
 }
 
 #[async_trait::async_trait]
@@ -27,9 +30,40 @@ impl ModuleHandler for Probe {
         BindDecision::accept()
     }
 
+    async fn on_route_gone(&self, handle: &RouteHandle) {
+        if let Some(bind) = self.binds.lock().unwrap().remove(handle) {
+            if let Some(scope) = bind.scope {
+                let surface = if matches!(bind.target, RouteTarget::ManagementSurface { .. }) {
+                    "management"
+                } else {
+                    "tool"
+                };
+                std::fs::write(
+                    self.journal
+                        .join(format!("{}-{surface}-{}-gone", self.id, scope.scope_epoch)),
+                    b"gone",
+                )
+                .unwrap();
+            }
+        }
+    }
+
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let bind = self.binds.lock().unwrap()[&ctx.route_handle()].clone();
+        if let Some((head, payload)) = ctx.request_payload().unwrap() {
+            assert_eq!(head, json!({"method":"upload", "params":{"label":"scope"}}));
+            std::fs::write(self.journal.join("upload"), payload).unwrap();
+            std::fs::write(self.journal.join("upload-bind"), serde_json::to_vec(&json!({"identity": bind.identity, "principal": bind.principal, "scope": bind.scope})).unwrap()).unwrap();
+            ctx.mark_binary_reply();
+            return HandlerOutcome::Response(payload.to_vec());
+        }
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] == "watch" {
+            let observed = serde_json::to_vec(&json!({"identity": bind.identity, "principal": bind.principal, "scope": bind.scope})).unwrap();
+            ctx.emit(observed).await.unwrap();
+            ctx.cancelled().await;
+            return HandlerOutcome::Streamed;
+        }
         if request["arguments"]["hold"] == true {
             std::fs::write(self.journal.join("entered"), b"entered").unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -75,7 +109,7 @@ impl ModuleHandler for Probe {
 }
 
 fn manifest(id: &str) -> ModuleManifest {
-    ModuleManifest::builder(id, "1.0.0")
+    let mut manifest = ModuleManifest::builder(id, "1.0.0")
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .capabilities(Some(CapabilityDeclarations {
             provides: if id != "legacy-probe" {
@@ -86,27 +120,54 @@ fn manifest(id: &str) -> ModuleManifest {
             requires: vec![],
             must_never_reach: vec![],
         }))
-        .provides(vec![ProviderRole::ToolProvider {
-            tools: vec![
-                Tool {
-                    name: "stamp".into(),
-                    description: None,
-                    execution_mode: ExecutionMode::Pure,
-                    schema: json!({"type":"object"}),
-                },
-                Tool {
-                    name: "mutate".into(),
-                    description: None,
-                    execution_mode: ExecutionMode::Mutating,
-                    schema: json!({"type":"object"}),
-                },
-            ],
-            identity_scope: vec![],
-            concurrency: Concurrency::ModuleManaged,
-            emits_push: false,
-            sub_supervises: false,
-        }])
-        .build()
+        .provides(vec![
+            ProviderRole::ToolProvider {
+                tools: vec![
+                    Tool {
+                        name: "stamp".into(),
+                        description: None,
+                        execution_mode: ExecutionMode::Pure,
+                        schema: json!({"type":"object"}),
+                    },
+                    Tool {
+                        name: "mutate".into(),
+                        description: None,
+                        execution_mode: ExecutionMode::Mutating,
+                        schema: json!({"type":"object"}),
+                    },
+                ],
+                identity_scope: vec![],
+                concurrency: Concurrency::ModuleManaged,
+                emits_push: false,
+                sub_supervises: false,
+            },
+            ProviderRole::ManagementSurface {
+                operations: vec![
+                    ManagementOperation {
+                        name: "upload".into(),
+                        description: None,
+                        kind: ManagementOperationKind::Query,
+                    },
+                    ManagementOperation {
+                        name: "watch".into(),
+                        description: None,
+                        kind: ManagementOperationKind::Query,
+                    },
+                ],
+                config_schema: json!({"type":"object"}),
+                observability: vec![],
+                identity_scope: vec![],
+                concurrency: Concurrency::ModuleManaged,
+            },
+        ])
+        .build();
+    manifest
+        .operation_payload
+        .insert("upload".into(), OperationPayload::new(1_048_576));
+    manifest
+        .operation_delivery
+        .insert("watch".into(), OperationDelivery::Watch);
+    manifest
 }
 
 #[tokio::main]
@@ -131,6 +192,7 @@ async fn main() {
             binds: Mutex::default(),
             consumer,
             journal: std::env::var_os("FED_SCOPE_JOURNAL").unwrap().into(),
+            id,
         },
     )
     .await

@@ -104,6 +104,8 @@ async fn rig() -> (ServingPeerRig, PathBuf) {
             json!({"module":"scope-probe", "tool":"stamp"}),
             json!({"module":"scope-probe", "tool":"mutate"}),
             json!({"module":"legacy-probe", "tool":"stamp"}),
+            json!({"module":"scope-probe", "operation":"upload"}),
+            json!({"module":"scope-probe", "operation":"watch"}),
         ],
         modules,
         WAIT,
@@ -204,7 +206,7 @@ async fn wait_scope(
 async fn dial(rig: &ServingPeerRig) -> ConformancePeer {
     let mut params = common::conformance::serving::hello_params(
         &uuid::Uuid::new_v4().to_string(),
-        &["effects-v1"],
+        &["effects-v1", "mgmt-v1", "framed-calls-v1", "subscribe-v1"],
         "scope-test",
     );
     params.device_name = "Untrusted hello name".into();
@@ -225,8 +227,13 @@ async fn dial(rig: &ServingPeerRig) -> ConformancePeer {
     peer
 }
 
-async fn response(peer: &mut ConformancePeer, seq: u64) -> Value {
+async fn response_frame(peer: &mut ConformancePeer, seq: u64) -> fed_core::frame::FedFrame {
+    let deadline = tokio::time::Instant::now() + WAIT;
     loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provider did not answer call {seq}"
+        );
         match peer.read(WAIT).await {
             ReadOutcome::Frame(frame) => {
                 if let FedHeader::CallFrame { effect, kind, .. } = &frame.header {
@@ -237,13 +244,42 @@ async fn response(peer: &mut ConformancePeer, seq: u64) -> Value {
                             "forwarding failed: {}",
                             String::from_utf8_lossy(&frame.body)
                         );
-                        return serde_json::from_slice(&frame.body).unwrap();
+                        return *frame;
                     }
                 }
             }
             other => panic!("expected provider response: {other:?}"),
         }
     }
+}
+
+async fn response(peer: &mut ConformancePeer, seq: u64) -> Value {
+    serde_json::from_slice(&response_frame(peer, seq).await.body).unwrap()
+}
+
+async fn wait_file(path: &Path) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provider did not record {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn assert_base_bind(observed: &Value, expected: &ScopeStamp) {
+    let scope: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
+    assert_eq!(scope.owner, expected.owner);
+    assert_eq!(scope.scope_ref, expected.scope_ref);
+    assert_eq!(scope.scope_epoch, expected.scope_epoch);
+    assert_eq!(scope.kind, subc_protocol::scope::ScopeKind::Federated);
+    assert_eq!(scope.attributes.federated, expected.attributes.federated);
+    assert_eq!(
+        observed["principal"],
+        json!({"kind":"reserved", "module_id":"callosum"})
+    );
 }
 
 fn change_roster(store: &Path, rig: &ServingPeerRig, sql: &str) {
@@ -322,11 +358,10 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
         &json!({"name":"stamp", "arguments":{}}),
     )
     .await;
-    let legacy = response(&mut peer, 1).await;
+    let legacy = response_frame(&mut peer, 1).await;
     assert_eq!(
-        legacy,
-        json!({"identity":{"harness":format!("fed-phone:{}", key.fingerprint()), "session":"fed-peer-scripted"},
-        "principal":{"kind":"reserved", "module_id":"callosum"}, "scope":null})
+        legacy.body,
+        format!(r#"{{"identity":{{"harness":"fed-phone:{}","session":"fed-peer-scripted"}},"principal":{{"kind":"reserved","module_id":"callosum"}},"scope":null}}"#, key.fingerprint()).into_bytes()
     );
 
     peer.call(
@@ -365,6 +400,7 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
     );
     std::fs::write(journal.join("release"), b"release").unwrap();
     let mutation = response(&mut peer, 2).await;
+    assert_base_bind(&mutation, &returned);
     assert!(mutation["identity"]["harness"]
         .as_str()
         .unwrap()
@@ -374,6 +410,18 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
     })
     .await;
     assert!(renamed.scope_epoch > returned.scope_epoch);
+    wait_file(&journal.join(format!("scope-probe-tool-{}-gone", returned.scope_epoch))).await;
+    peer.call(
+        3,
+        "scope-probe",
+        None,
+        Some(false),
+        None,
+        20_000,
+        &json!({"name":"stamp","arguments":{}}),
+    )
+    .await;
+    assert_base_bind(&response(&mut peer, 3).await, &renamed);
 
     change_roster(&store, &rig, "DELETE FROM roster WHERE peer_pubkey_hex=?1");
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -391,6 +439,82 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    wait_file(&journal.join(format!("scope-probe-tool-{}-gone", renamed.scope_epoch))).await;
+    observer.abort();
+    drop(rig);
+    std::fs::remove_dir_all(journal).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn scoped_framed_upload_binary_reply_and_watch_preserve_bytes_and_stamp() {
+    let (rig, journal) = rig().await;
+    let store = locate_store(&rig.daemon.as_ref().unwrap().rig.join("data")).unwrap();
+    let reference = scope_ref(&rig, &store);
+    let (handle, observer) = observer(&rig).await;
+    let base = wait_scope(&handle, &reference, |_| true).await;
+    let mut peer = dial(&rig).await;
+    let payload = b"\x00\xff\x80not JSON\r\n\0\x01";
+    let body = subc_protocol::framed_body::encode(
+        &json!({"method":"upload", "params":{"label":"scope"}}),
+        payload,
+    )
+    .unwrap();
+    let mut header: Value = serde_json::from_slice(&fed_core::session::call_header(
+        &peer.ours.incarnation,
+        1,
+        "scope-probe",
+        Some(&fed_core::frame::CallSurface::Management),
+        Some(false),
+        None,
+        20_000,
+    ))
+    .unwrap();
+    header["framed"] = json!(true);
+    peer.send_frame(&serde_json::to_vec(&header).unwrap(), &body)
+        .await;
+    let reply = response_frame(&mut peer, 1).await;
+    assert!(matches!(
+        reply.header,
+        FedHeader::CallFrame { binary: true, .. }
+    ));
+    assert_eq!(reply.body, payload);
+    assert_eq!(std::fs::read(journal.join("upload")).unwrap(), payload);
+    let observed: Value =
+        serde_json::from_slice(&std::fs::read(journal.join("upload-bind")).unwrap()).unwrap();
+    assert_base_bind(&observed, &base);
+
+    peer.send_frame(
+        br#"{"type":"subscribe","id":1,"module":"scope-probe","op":"watch"}"#,
+        b"{}",
+    )
+    .await;
+    let mut opened = false;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watch never emitted its bind stamp"
+        );
+        match peer.read(WAIT).await {
+            ReadOutcome::Frame(frame) => match frame.header {
+                FedHeader::Open { id: 1 } => opened = true,
+                FedHeader::Notice { id: 1 } => {
+                    assert!(opened);
+                    assert_base_bind(&serde_json::from_slice(&frame.body).unwrap(), &base);
+                    break;
+                }
+                FedHeader::SubscriptionRefused { .. } | FedHeader::End { .. } => {
+                    panic!("watch refused: {:?}", frame.header)
+                }
+                _ => {}
+            },
+            other => panic!("watch did not open: {other:?}"),
+        }
+    }
+    peer.send_frame(br#"{"type":"unsubscribe","id":1}"#, &[])
+        .await;
+    wait_file(&journal.join(format!("scope-probe-management-{}-gone", base.scope_epoch))).await;
     observer.abort();
     drop(rig);
     std::fs::remove_dir_all(journal).unwrap();
