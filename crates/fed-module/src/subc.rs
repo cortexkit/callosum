@@ -2027,6 +2027,9 @@ impl LocalDispatch for PeerDispatch {
         max_claims: usize,
         module_window: usize,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+        if claim.is_none() {
+            return Ok(crate::forwarder::PreparedDispatch::default());
+        }
         match (self.federated_peer, self.inner.federated_scopes.get()) {
             (Some(peer), Some(scopes)) => {
                 scopes
@@ -2121,7 +2124,13 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        let scope_selector = prepared.selector.clone();
+        let scope_selector = match prepared.selector.clone() {
+            Some(selector) => Some(selector),
+            None => match self.prepare_federated_scope_selector(module).await {
+                Ok(selector) => selector,
+                Err(error) => return DispatchOutcome::NotDispatched(error, None),
+            },
+        };
         let _placement = prepared;
         // A verified session must not travel on a route bound without its
         // class, nor an unverified one on a verified route: close the cached

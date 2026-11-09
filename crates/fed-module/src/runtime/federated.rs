@@ -599,6 +599,11 @@ impl FederatedScopes {
         if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !declares {
             return Err("fed_claim_unsupported");
         }
+        if !declares {
+            // Agent and worker claims use the legacy route when the provider
+            // does not declare scope-federated/v1; there is no claim to place.
+            return Ok(crate::forwarder::PreparedDispatch::default());
+        }
         let selector = self
             .selector_for_provider(peer, module)
             .await

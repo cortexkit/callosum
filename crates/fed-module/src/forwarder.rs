@@ -1782,29 +1782,35 @@ impl<D: LocalDispatch> Forwarder<D> {
         } else {
             None
         };
-        let mut prepared = match self
-            .dispatch
-            .prepare_claim(
-                &call.module,
-                surface_kind,
-                call.on_behalf_of.as_ref(),
-                peer.max_in_flight.min(64) as usize,
-                module_window,
-            )
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(code) => {
-                return Some(
-                    self.refuse(
-                        &effect,
-                        &call,
-                        &canonical.name,
-                        code,
-                        "claim placement unavailable",
-                    )
-                    .await,
+        // Claimless calls retain peer-level admission and the SDK's route
+        // window. Claim placement must not change the ledger's quota decision.
+        let mut prepared = if call.on_behalf_of.is_none() {
+            PreparedDispatch::default()
+        } else {
+            match self
+                .dispatch
+                .prepare_claim(
+                    &call.module,
+                    surface_kind,
+                    call.on_behalf_of.as_ref(),
+                    peer.max_in_flight.min(64) as usize,
+                    module_window,
                 )
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(code) => {
+                    return Some(
+                        self.refuse(
+                            &effect,
+                            &call,
+                            &canonical.name,
+                            code,
+                            "claim placement unavailable",
+                        )
+                        .await,
+                    )
+                }
             }
         };
         prepared._scope_guard = scope_guard;
@@ -8811,6 +8817,90 @@ mod tests {
         }
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    struct BusyClaimPlacement {
+        inner: Arc<FakeDispatch>,
+        preparations: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for BusyClaimPlacement {
+        async fn prepare_claim(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _claim: Option<&serde_json::Value>,
+            _max_claims: usize,
+            _module_window: usize,
+        ) -> Result<PreparedDispatch, &'static str> {
+            self.preparations.fetch_add(1, Ordering::SeqCst);
+            Err("fed_busy")
+        }
+
+        async fn call(
+            &self,
+            effect: &EffectRef,
+            module: &str,
+            surface: CallSurfaceKind,
+            body: Vec<u8>,
+            framed: bool,
+        ) -> DispatchOutcome {
+            self.inner.call(effect, module, surface, body, framed).await
+        }
+
+        async fn cancel(&self, effect: &EffectRef) {
+            self.inner.cancel(effect).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn claimless_calls_skip_claim_placement_and_keep_ledger_quota_precedence() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        for (quota, expected) in [(0, "fed_ledger_full"), (100, "response")] {
+            let inner = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"ok".to_vec(),
+                binary: false,
+            }));
+            let dispatch = Arc::new(BusyClaimPlacement {
+                inner: Arc::clone(&inner),
+                preparations: AtomicUsize::new(0),
+            });
+            let (store, dir) = temp_store("claimless-placement-quota");
+            let (fwd, mut rx) = ledger_forwarder(
+                Arc::clone(&dispatch),
+                store,
+                4,
+                quota,
+                100_000,
+                Duration::from_secs(30),
+            );
+            fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+                .await;
+            let frame = recv_frame(&mut rx, "claimless quota or response").await;
+            if quota == 0 {
+                assert_eq!(error_code(&frame), expected);
+            } else {
+                assert_eq!(frame.kind, expected);
+            }
+            assert_eq!(
+                dispatch.preparations.load(Ordering::SeqCst),
+                0,
+                "claim placement must not affect claimless calls"
+            );
+            assert_eq!(inner.calls.load(Ordering::SeqCst), usize::from(quota != 0));
+            let mut claimed = effects_call(2, "stub", "stub_echo", true);
+            claimed.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+            claimed.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+            fwd.on_call(peer, claimed).await;
+            assert_eq!(
+                error_code(&recv_frame(&mut rx, "claimed placement refusal").await),
+                "fed_busy"
+            );
+            assert_eq!(dispatch.preparations.load(Ordering::SeqCst), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
