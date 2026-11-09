@@ -29,6 +29,7 @@ fn without_display_names(value: &Value) -> Value {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Claim {
+    // Keep the identity name-free; attach display names only for wire and scope stamps.
     remote: RemoteClaim,
     agent_name: Option<String>,
     flow_name: Option<String>,
@@ -81,8 +82,14 @@ impl Claim {
     }
 
     pub(crate) fn remote_claim(&self) -> RemoteClaim {
-        // Display names wait on subc-protocol's RemoteClaim gaining them.
-        self.remote.clone()
+        let mut remote = self.remote.clone();
+        if let Some(name) = &self.agent_name {
+            remote = remote.with_agent_name(name);
+        }
+        if let Some(name) = &self.flow_name {
+            remote = remote.with_flow_name(name);
+        }
+        remote
     }
 
     pub(crate) fn canonical_value(&self) -> Value {
@@ -90,14 +97,7 @@ impl Claim {
     }
 
     pub(crate) fn wire(&self) -> Value {
-        let mut value = self.canonical_value();
-        if let Some(name) = &self.agent_name {
-            value["agent_name"] = name.clone().into();
-        }
-        if let Some(name) = &self.flow_name {
-            value["flow_name"] = name.clone().into();
-        }
-        value
+        serde_json::to_value(self.remote_claim()).expect("wire claim serializes")
     }
 
     pub(crate) fn requires_support(&self) -> bool {
@@ -336,11 +336,30 @@ mod tests {
     }
 
     #[test]
+    fn claims_remote_claim_carries_agent_and_flow_display_names() {
+        for value in [
+            json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"}),
+            json!({"kind":"flow","flow_id":"digest","flow_version":1,
+                "flow_install_id":"install","flow_code_hash":"a".repeat(64),
+                "flow_name":"Morning digest"}),
+        ] {
+            let claim = Claim::parse(&value).unwrap();
+            assert_eq!(serde_json::to_value(claim.remote_claim()).unwrap(), value);
+        }
+    }
+
+    #[test]
     fn claims_names_are_display_only_and_current_daemon_claims_accept_them() {
         let named = json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"});
+        let unnamed = json!({"kind":"agent","agent_id":"sage"});
         let renamed = json!({"kind":"agent","agent_id":"sage","agent_name":"Another name"});
         assert_eq!(identity(&Some(named.clone())), identity(&Some(renamed)));
+        assert_eq!(identity(&Some(named.clone())), Some(unnamed.clone()));
         let claim = Claim::parse(&named).unwrap();
+        assert_eq!(claim.canonical_value(), unnamed);
+        assert!(claim
+            .remote_claim()
+            .same_identity(&Claim::parse(&unnamed).unwrap().remote_claim()));
         assert_eq!(claim.wire(), named);
         let facts = FederatedAttributes::new(
             FederatedPeerClass::Computer,
@@ -352,10 +371,7 @@ mod tests {
         let daemon: FederatedAttributes =
             serde_json::from_value(serde_json::to_value(facts).unwrap()).unwrap();
         daemon.validate().unwrap();
-        assert_eq!(
-            serde_json::to_value(daemon.remote_claim).unwrap(),
-            json!({"kind":"agent","agent_id":"sage"})
-        );
+        assert_eq!(serde_json::to_value(daemon.remote_claim).unwrap(), named);
         for bad_name in [
             json!("bad\nname"),
             json!("\u{202e}Spoof"),
@@ -382,7 +398,7 @@ mod tests {
         let flow=Claim::parse(&json!({"kind":"flow","flow_id":"digest","flow_version":1,
             "flow_install_id":"install","flow_code_hash":"a".repeat(64),"flow_name":"Morning digest"})).unwrap();
         let encoded = serde_json::to_value(flow.remote_claim()).unwrap();
-        assert!(encoded.get("flow_name").is_none());
+        assert_eq!(encoded["flow_name"], "Morning digest");
         serde_json::from_value::<subc_protocol::scope::RemoteClaim>(encoded)
             .unwrap()
             .validate()

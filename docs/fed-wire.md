@@ -1208,7 +1208,9 @@ canonical forms, including absent versus present claims. Optional `agent_name`
 (agent, run, or a worker with `on_behalf_of`) and `flow_name` (flow) are display
 only: 1–80 characters, with the same plain-text rule as a federated peer name.
 An invalid display name is dropped, never the call. Names are not equality,
-ledger metadata, grant keys, or consent subjects. Consent subject identity is
+ledger metadata, claim scope keys, grant keys, or consent subjects. The receiving
+provider's federated scope stamp carries valid names as display metadata.
+Consent subject identity is
 (peer fingerprint, pairing id, peer class, claim identity); a worker subject is
 its owner module plus worker ref, not its display-only `on_behalf_of`.
 Run claims never exercise delegated agent authority or match standing grants.
