@@ -979,11 +979,23 @@ impl RendezvousRuntime {
                     if !promote && !remove {
                         return None;
                     }
-                    Some((*key, Arc::clone(&entry.admission), entry.control.clone()))
+                    Some((
+                        *key,
+                        Arc::clone(&entry.admission),
+                        entry.control.clone(),
+                        remove,
+                    ))
                 })
                 .collect::<Vec<_>>()
         };
-        for (key, admission, control) in retire {
+        for (key, admission, control, removed) in retire {
+            if removed {
+                admission.notice_machine(
+                    Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>,
+                    &key.fingerprint(),
+                    "unpaired",
+                );
+            }
             {
                 let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(entry) = peers
@@ -1530,7 +1542,9 @@ impl RendezvousRuntime {
             // Health also uses membership refusal labels. The inventory's
             // tunnel vocabulary represents those as closed reasons.
             let tunnel = match tunnel {
-                "established" | "dormant" | "dialing" | "awaiting_dial" => tunnel.to_owned(),
+                "established" | "dormant" | "dialing" | "awaiting_dial" | "away" => {
+                    tunnel.to_owned()
+                }
                 value if value.starts_with("closed:") => value.to_owned(),
                 reason => format!("closed:{reason}"),
             };
@@ -1542,6 +1556,7 @@ impl RendezvousRuntime {
                 "tunnel": tunnel,
                 "since_unix_ms": live["since_unix_ms"].as_u64().unwrap_or(0),
                 "last_seen_unix_ms": live["last_seen_unix_ms"],
+                "away_since_ms": live["away_since_ms"],
                 "subscriptions_live": live["subscriptions_live"].as_u64().unwrap_or(0),
                 // True only while this device's current session proved a
                 // release build with an App Attest assertion (fed-wire §3.6.1).
@@ -3832,6 +3847,11 @@ impl RendezvousRuntime {
                 .get(&pubkey)
                 .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
             if let Some((admission, control)) = target {
+                admission.notice_machine(
+                    Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>,
+                    &pubkey.fingerprint(),
+                    "unpaired",
+                );
                 admission.publish_roster_downgrade(withdrawal.clone());
                 control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
             }

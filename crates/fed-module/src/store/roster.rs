@@ -15,6 +15,85 @@ pub struct RosterAttestation {
 }
 
 impl FedStore {
+    /// Publish only observations of the still-verified computer incarnation.
+    /// The version check prevents an in-flight catalog resurrecting revoked data.
+    pub(crate) fn save_peer_catalog(
+        &self,
+        peer: PublicKey,
+        roster_version: u64,
+        catalog: &[u8],
+        observed_ms: u64,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            let entry = roster_entry_conn(tx, &peer.to_hex())?;
+            if !entry.is_some_and(|entry| {
+                entry.roster_version == roster_version
+                    && entry.effective_verified()
+                    && entry.device_class == Some(DeviceClass::Computer)
+            }) || rdv_is_tombstoned_conn(tx, &peer.to_hex())?
+            {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO peer_catalogs (peer_pubkey_hex, roster_version, catalog, observed_ms)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                 roster_version = excluded.roster_version, catalog = excluded.catalog,
+                 observed_ms = excluded.observed_ms, away_since_ms = NULL",
+                rusqlite::params![peer.to_hex(), roster_version, catalog, observed_ms],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn peer_catalog(
+        &self,
+        peer: PublicKey,
+    ) -> Result<Option<(Vec<u8>, u64)>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let entry = roster_entry_conn(&tx, &peer.to_hex())?;
+            if !entry.is_some_and(|entry| {
+                entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+            }) || rdv_is_tombstoned_conn(&tx, &peer.to_hex())?
+            {
+                return Ok(None);
+            }
+            tx.query_row(
+                "SELECT catalog, COALESCE(away_since_ms, ?2) FROM peer_catalogs WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex(), now_unix_ms()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        nonnegative_i64(row.get(1)?, "catalog observed_ms")?,
+                    ))
+                },
+            )
+            .optional()
+        })
+    }
+
+    pub(crate) fn delete_peer_catalog(&self, peer: PublicKey) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            tx.execute(
+                "DELETE FROM peer_catalogs WHERE peer_pubkey_hex = ?1",
+                [peer.to_hex()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn mark_peer_catalog_away(
+        &self,
+        peer: PublicKey,
+        since: u64,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            tx.execute("UPDATE peer_catalogs SET away_since_ms = COALESCE(away_since_ms, ?2) WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex(), since])?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn paired_device_snapshot(
         &self,
         key: PublicKey,

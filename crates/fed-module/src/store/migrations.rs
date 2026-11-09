@@ -1140,4 +1140,32 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE dedup_ledger ADD COLUMN remote_claim TEXT NULL;
         ",
     },
+    Migration {
+        version: 64,
+        statements: "
+            CREATE TABLE peer_catalogs (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                roster_version INTEGER NOT NULL,
+                catalog BLOB NOT NULL CHECK (length(catalog) <= 1048576),
+                observed_ms INTEGER NOT NULL,
+                away_since_ms INTEGER NULL
+            );
+            CREATE TRIGGER peer_catalogs_roster_update AFTER UPDATE ON roster
+            WHEN NEW.provenance NOT IN ('local_verified', 'org_member')
+                OR NEW.device_class IS NOT 'computer'
+                OR NEW.device_epoch != OLD.device_epoch
+                OR NEW.ceremony_counter != OLD.ceremony_counter
+            BEGIN
+                DELETE FROM peer_catalogs WHERE peer_pubkey_hex = NEW.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER peer_catalogs_roster_delete AFTER DELETE ON roster
+            BEGIN
+                DELETE FROM peer_catalogs WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER peer_catalogs_tombstone AFTER INSERT ON rdv_tombstones
+            BEGIN
+                DELETE FROM peer_catalogs WHERE peer_pubkey_hex = NEW.x25519_pubkey_hex;
+            END;
+        ",
+    },
 ];

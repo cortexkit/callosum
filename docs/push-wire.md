@@ -1263,6 +1263,7 @@ Example reply (timestamps and addresses are illustrative):
     "carrier": "direct",
     "since_unix_ms": 1792500000000,
     "last_seen_unix_ms": 1792500001000,
+    "away_since_ms": null,
     "subscriptions_live": 2,
     "release_build": true
   }],
@@ -1293,7 +1294,7 @@ Names use the runtime/profile name, falling back to the fingerprint.
 
 Tunnel, carrier, transition time and live subscription count use the same
 `HealthState` entries as health.check. Tunnel values are `established`, `dormant`,
-`dialing`, `awaiting_dial`, or `closed:<reason>` (health's `unpaired` and
+`dialing`, `awaiting_dial`, `away`, or `closed:<reason>` (health's `unpaired` and
 `fed_suspended` membership labels become closed reasons); `carrier` (`direct|relay`) is
 absent without an active session. A roster-only peer without a runtime reports
 `closed:not_running`, transition time `0` (no recorded transition), no carrier,
@@ -1306,6 +1307,16 @@ authenticates a nonempty inbound record; it updates even when that record's
 plaintext ends partway through a Fed frame, excludes idle/outbound/empty/rejected
 records, and survives reconnects and tunnel
 state changes in memory. It is not persisted across process restarts.
+
+`away_since_ms` is a Unix millisecond timestamp for a disconnected paired
+computer, and null while connected or for phones and sims. A sleeping computer
+is neutral (`away`) in health; a pending poisoned epoch or closed authority gate
+and real transport, catalog, store or rendezvous faults still degrade health.
+After reconnect grace, computer re-exports remain registered and answer locally
+with `fed_peer_away` and `{machine, away_since_ms}` detail before allocating an
+effect. The last verified computer catalog is local persisted state, restored
+as away after restart and discarded on revocation or a catalog protocol violation.
+`devices_watch` snapshots have the same additive field.
 
 `release_build` is `true` only while the device's current session has proved a
 release build: its first frame after `hello` was a `session_assertion` (fed-wire

@@ -446,6 +446,8 @@ impl PeerLink {
             runtime.peer.as_ref(),
         );
         Self {
+            shared: Arc::clone(&runtime.shared),
+            catalog_observation: Mutex::new(None),
             peer_fp,
             session,
             admission,
@@ -498,12 +500,27 @@ impl PeerLink {
         if self.fail_next_activation.swap(false, Ordering::SeqCst) {
             return false;
         }
-        self.admission.final_install(
+        let installed = self.admission.final_install(
             generation,
             &self.session,
             &self.execution_budget,
             max_in_flight,
-        )
+        );
+        if installed {
+            let mut state = self.admission.lock_state();
+            let was_away = state.away_since_ms.is_some();
+            state.away_since_ms = None;
+            for provider in state.providers.values_mut() {
+                if provider.lifecycle == ProviderLifecycle::Away {
+                    provider.lifecycle = ProviderLifecycle::Active;
+                }
+            }
+            drop(state);
+            if was_away {
+                self.machine_notice("back");
+            }
+        }
+        installed
     }
 
     pub(super) fn enter_dormant(
@@ -750,7 +767,7 @@ impl PeerLink {
         panic!("provider reconcile worker did not complete {expected} attempts");
     }
 
-    async fn translate_catalog(&self, body: &[u8]) -> Result<Vec<RemoteModule>, String> {
+    pub(super) async fn translate_catalog(&self, body: &[u8]) -> Result<Vec<RemoteModule>, String> {
         // The caller holds the body credit until this returns. Parse
         // concurrency is a separate bound on transient DOMs, and provider
         // drains stay outside the session loop.
@@ -778,9 +795,8 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
     ) -> Result<(), String> {
-        let modules = self.translate_catalog(body).await?;
-        self.enqueue_provider_reconcile(session_generation, generation, modules);
-        Ok(())
+        self.accept_catalog(session_generation, generation, body)
+            .await
     }
 
     pub(super) async fn process_catalog_with_credit(
@@ -793,9 +809,53 @@ impl PeerLink {
         if !credit.is_held() {
             return Err("catalog body credit missing before translation".to_string());
         }
-        let translated = self.translate_catalog(body).await;
+        let result = self
+            .accept_catalog(session_generation, generation, body)
+            .await;
         drop(credit);
-        let modules = translated?;
+        result
+    }
+
+    async fn accept_catalog(
+        self: &Arc<Self>,
+        session_generation: u64,
+        generation: u64,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let mut latest = self.catalog_observation.lock().await;
+        let version = self.admission.roster_version();
+        let translated = self.translate_catalog(body).await;
+        let modules = match translated {
+            Ok(modules) => modules,
+            Err(error) => {
+                if self.admission.catalog_session_current(session_generation) {
+                    self.forget_catalog().await;
+                    self.teardown_providers().await;
+                }
+                return Err(error);
+            }
+        };
+        if self.admission.catalog_session_current(session_generation)
+            && self.admission.is_computer()
+        {
+            if latest.is_some_and(|(session, accepted)| {
+                session == session_generation && accepted >= generation
+            }) {
+                return Ok(());
+            }
+            if let Some((peer, store)) = self.admission.exposure_context.as_ref() {
+                let peer = *peer;
+                let store = Arc::clone(store);
+                let body = body.to_vec();
+                run_blocking("persist peer catalog", move || {
+                    store.save_peer_catalog(peer, version, &body, unix_now_ms())
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            }
+            *latest = Some((session_generation, generation));
+        }
         self.enqueue_provider_reconcile(session_generation, generation, modules);
         Ok(())
     }
@@ -1095,6 +1155,9 @@ impl PeerLink {
     }
 
     pub(super) async fn invalidate_roster(&self, entry: RosterEntry) {
+        if !entry.effective_verified() || entry.device_class != Some(DeviceClass::Computer) {
+            self.forget_catalog().await;
+        }
         let _peer_reconcile = self.catalog_processing.lock().await;
         let mut providers = ProviderSetLease::take(&self.providers);
         providers.providers_mut().invalidate_roster(entry).await;
@@ -1127,6 +1190,10 @@ impl PeerLink {
     }
 
     pub(super) async fn teardown_reachable_close(&self) {
+        self.teardown_reachable_close_inner(false).await;
+    }
+
+    pub(super) async fn teardown_reachable_close_inner(&self, retain_providers: bool) {
         self.admission.clear_rotating();
         self.admission.down("peer session closed");
         self.session.clear();
@@ -1150,6 +1217,8 @@ impl PeerLink {
         }
         drop(pending);
         self.pending_status.lock().await.clear();
-        self.teardown_providers().await;
+        if !retain_providers {
+            self.teardown_providers().await;
+        }
     }
 }

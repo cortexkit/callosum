@@ -1,0 +1,339 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct MachineScopes {
+    pub(super) scopes: VecDeque<subc_protocol::scope::ScopeStamp>,
+    routes: HashMap<(u64, subc_client_rs::RouteHandle), subc_protocol::scope::ScopeStamp>,
+    post_lane: Arc<Mutex<()>>,
+    last_change: Option<&'static str>,
+    revision: u64,
+    #[cfg(test)]
+    pub(super) notice_client: Option<Arc<dyn crate::subc::LocalManagementCall>>,
+}
+
+impl MachineScopes {
+    fn touch(&mut self, scope: subc_protocol::scope::ScopeStamp) {
+        self.scopes
+            .retain(|old| old.owner != scope.owner || old.scope_ref != scope.scope_ref);
+        self.scopes.push_back(scope);
+        if self.scopes.len() > 64 {
+            self.scopes.pop_front();
+        }
+    }
+
+    fn eligible(scope: &subc_protocol::scope::ScopeStamp) -> bool {
+        use subc_protocol::{scope::ScopeKind, Principal};
+        scope.owner_authorized
+            && matches!(&scope.owner, Principal::Reserved { module_id } if module_id == "prefrontal-core")
+            && matches!(scope.kind, ScopeKind::Head | ScopeKind::Worker)
+            && scope.attributes.flow_id.is_none()
+            && scope.attributes.run_id.is_none()
+    }
+}
+
+impl PeerAdmission {
+    pub(super) fn track_machine_route(
+        &self,
+        generation: u64,
+        handle: subc_client_rs::RouteHandle,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+    ) {
+        if !self.is_computer() {
+            return;
+        }
+        let mut scopes = self
+            .machine_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        scopes.routes.remove(&(generation, handle));
+        if let Some(scope) = scope.filter(|scope| MachineScopes::eligible(scope)) {
+            scopes.routes.insert((generation, handle), scope.clone());
+            scopes.touch(scope.clone());
+        }
+    }
+
+    pub(super) fn touch_machine_route(&self, generation: u64, handle: subc_client_rs::RouteHandle) {
+        let mut scopes = self
+            .machine_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(scope) = scopes.routes.get(&(generation, handle)).cloned() {
+            scopes.touch(scope);
+        }
+    }
+
+    pub(super) fn forget_machine_route(
+        &self,
+        generation: u64,
+        handle: subc_client_rs::RouteHandle,
+    ) {
+        self.machine_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .routes
+            .remove(&(generation, handle));
+    }
+
+    pub(super) fn forget_machine_provider(&self, generation: u64) {
+        self.machine_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .routes
+            .retain(|(provider, _), _| *provider != generation);
+    }
+
+    pub(super) fn is_computer(&self) -> bool {
+        self.roster_entry().is_some_and(|entry| {
+            entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+        })
+    }
+
+    pub(super) fn away_error(
+        &self,
+        generation: u64,
+        machine: &str,
+    ) -> Option<subc_client_rs::HandlerOutcome> {
+        let current_name = self.health.as_ref().and_then(|(health, peer, _)| {
+            health.peer_snapshot(*peer)["name"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        let machine = current_name.as_deref().unwrap_or(machine);
+        let _barrier = self.local_membership.admission_barrier();
+        let state = self.lock_state();
+        if !self.local_membership.gate().allows_new
+            || state.tombstoned
+            || state.membership_latched
+            || !state.roster_entry.as_ref().is_some_and(|entry| {
+                entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+            })
+            || !state.providers.get(&generation).is_some_and(|provider| {
+                matches!(
+                    provider.lifecycle,
+                    ProviderLifecycle::Active | ProviderLifecycle::Away
+                )
+            })
+        {
+            return None;
+        }
+        state
+            .away_since_ms
+            .map(|since| subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                code: "fed_peer_away".into(),
+                message: format!(
+                    "“{machine}” is away. Calls to its modules fail until it reconnects."
+                ),
+                detail: serde_json::json!({"machine": machine, "away_since_ms": since}),
+            })
+    }
+}
+
+impl PeerLink {
+    pub(super) fn machine_notice(&self, change: &'static str) {
+        let client = Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>;
+        self.admission.notice_machine(client, &self.peer_fp, change);
+    }
+}
+
+impl PeerAdmission {
+    pub(super) fn notice_machine(
+        self: &Arc<Self>,
+        client: Arc<dyn crate::subc::LocalManagementCall>,
+        fingerprint: &str,
+        change: &'static str,
+    ) {
+        #[cfg(test)]
+        let client = self
+            .machine_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notice_client
+            .clone()
+            .unwrap_or(client);
+        let machine = self
+            .health
+            .as_ref()
+            .map(|(health, peer, name)| {
+                health.peer_snapshot(*peer)["name"]
+                    .as_str()
+                    .unwrap_or(name)
+                    .to_owned()
+            })
+            .unwrap_or_else(|| fingerprint.to_owned());
+        self.spawn_machine_notice(client, fingerprint, machine, change);
+    }
+}
+
+impl PeerAdmission {
+    pub(super) fn spawn_machine_notice(
+        self: &Arc<Self>,
+        client: Arc<dyn crate::subc::LocalManagementCall>,
+        fingerprint: &str,
+        machine: String,
+        change: &'static str,
+    ) {
+        let (scopes, lane, revision) = {
+            let mut tracked = self
+                .machine_scopes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if tracked.last_change == Some(change) {
+                return;
+            }
+            tracked.last_change = Some(change);
+            tracked.revision = tracked.revision.wrapping_add(1);
+            (
+                tracked.scopes.clone(),
+                Arc::clone(&tracked.post_lane),
+                tracked.revision,
+            )
+        };
+        if scopes.is_empty() {
+            return;
+        }
+        let admission = Arc::clone(self);
+        let replace_key = format!("callosum:machine:{fingerprint}");
+        let text = match change {
+            "away" => {
+                format!("“{machine}” is away. Calls to its modules fail until it reconnects.")
+            }
+            "back" => format!("“{machine}” is back."),
+            "unpaired" => format!("“{machine}” was unpaired from this computer."),
+            _ => return,
+        };
+        // The daemon credits acknowledged re-export binds to callosum itself
+        // (subconscious/docs/federation.md, scoped re-export service credit).
+        // prefrontal/crates/prefrontal-core-module/src/inbox/module_post.rs
+        // validates the exact live epoch before insertion; its published
+        // test-vectors/agent-inbox-v1/posts.json supplies this scope/notice shape.
+        // Quiet delivery means `ride`, not wake, per Attention in
+        // commons/crates/cortexkit-role-agent-inbox/src/post.rs.
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                let _serial = lane.lock().await;
+                if admission
+                    .machine_scopes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .revision
+                    != revision
+                {
+                    return;
+                }
+                join_all(scopes.into_iter().map(|scope| {
+                    let client = Arc::clone(&client);
+                    let admission = Arc::clone(&admission);
+                    let replace_key = replace_key.clone();
+                    let text = text.clone();
+                    async move {
+                    let body = serde_json::json!({"method":"inbox.post","params":{
+                        "scope":{"scope_ref":scope.scope_ref,"epoch":scope.scope_epoch},
+                        "notice":{"idempotency_key":format!("callosum:{}", uuid::Uuid::new_v4()),
+                            "replace_key":replace_key,"attention":"ride","content":{"text":text}}
+                    }});
+                    let result = client
+                        .call_management(
+                            "prefrontal-core",
+                            body.to_string().into_bytes(),
+                            Duration::from_secs(1),
+                        )
+                        .await;
+                    if let Ok(body) = result {
+                        if serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .is_some_and(|reply| reply["error"]["code"] == "scope_ended")
+                        {
+                            admission
+                                .machine_scopes
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .scopes
+                                .retain(|old| {
+                                    old.scope_ref != scope.scope_ref
+                                        || old.scope_epoch != scope.scope_epoch
+                                });
+                        }
+                    }
+                    }
+                })).await;
+            })
+            .await;
+        });
+    }
+}
+
+impl PeerLink {
+    pub(super) async fn restore_away_catalog(&self) -> Result<(), String> {
+        if !self.admission.is_computer() {
+            return Ok(());
+        }
+        let (store, peer) = self
+            .admission
+            .exposure_context
+            .as_ref()
+            .map(|(peer, store)| (Arc::clone(store), *peer))
+            .ok_or("computer catalog has no store")?;
+        let stored = run_blocking("restore peer catalog", move || store.peer_catalog(peer))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let Some((body, since)) = stored else {
+            return Ok(());
+        };
+        let modules = self.translate_catalog(&body).await?;
+        let _processing = self.catalog_processing.lock().await;
+        self.admission.lock_state().away_since_ms = Some(since);
+        if let Some((health, peer, _)) = &self.admission.health {
+            if let Some(entry) = health
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(peer)
+            {
+                entry.away_since_ms = Some(since);
+            }
+        }
+        let mut providers = ProviderSetLease::take(&self.providers);
+        let stage = providers.providers_mut().stage_reconcile(0, &modules).await;
+        if let ProviderReconcileStage::Prepared(staged) = stage {
+            let _barrier = self.admission.local_membership.admission_barrier();
+            let mut state = self.admission.lock_state();
+            if !state.tombstoned
+                && !state.membership_latched
+                && self.admission.local_membership.gate().allows_new
+                && state.session.is_none()
+                && state.roster_entry.as_ref().is_some_and(|entry| {
+                    entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+                })
+            {
+                for generation in staged.authority_generations() {
+                    state
+                        .providers
+                        .get_mut(&generation)
+                        .expect("staged provider")
+                        .lifecycle = ProviderLifecycle::Away;
+                }
+                providers.providers_mut().commit_staged_reconcile(staged);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn forget_catalog(&self) {
+        self.admission.lock_state().away_since_ms = None;
+        if let Some((peer, store)) = self.admission.exposure_context.as_ref() {
+            let peer = *peer;
+            let store = Arc::clone(store);
+            let result = run_blocking("delete peer catalog", move || {
+                store.delete_peer_catalog(peer)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+            if let Err(error) = result {
+                tracing::error!(target: "runtime", "catalog deletion failed: {error}");
+                self.shared.shutdown.cancel();
+            }
+        }
+    }
+}

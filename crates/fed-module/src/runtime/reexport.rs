@@ -276,6 +276,8 @@ impl ReexportHandler {
                 message: "route has no bound surface".into(),
             };
         };
+        self.admission
+            .touch_machine_route(self.provider_generation, handle);
         self.handle_provider_request_claim(cancellation, surface, body, claim)
             .await
     }
@@ -751,6 +753,12 @@ impl ReexportHandler {
         body: Vec<u8>,
         claim: Option<crate::claims::Claim>,
     ) -> subc_client_rs::HandlerOutcome {
+        if let Some(outcome) = self
+            .admission
+            .away_error(self.provider_generation, &self.peer_name)
+        {
+            return outcome;
+        }
         let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_partition".to_string(),
@@ -1031,6 +1039,7 @@ impl ReexportHandler {
             | "fed_unknown_module"
             | "fed_bad_call"
             | "fed_claim_unsupported"
+            | "fed_peer_away"
             | "fed_busy"
             | "fed_duplicate_effect"
             | "fed_ledger_full"
@@ -1273,6 +1282,11 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             Ok(()) => {
                 claims.pending_generations.remove(&request.handle);
                 claims.entries.insert(request.handle, claim);
+                self.admission.track_machine_route(
+                    self.provider_generation,
+                    request.handle,
+                    request.scope.as_ref(),
+                );
                 subc_client_rs::BindDecision::accept()
             }
             Err((code, message)) => {
@@ -1292,6 +1306,8 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        self.admission
+            .forget_machine_route(self.provider_generation, *handle);
         match crate::lock_poison::lock_or_refuse(&self.route_claims) {
             Ok(mut claims) => {
                 claims.entries.remove(handle);

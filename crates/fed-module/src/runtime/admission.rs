@@ -197,7 +197,9 @@ fn install_recovered_exposure_record_locked(
 impl PeerAdmission {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
+            machine_scopes: StdMutex::default(),
             state: StdMutex::new(PeerAdmissionState {
+                away_since_ms: None,
                 scope_rename_pending: false,
                 tombstoned: false,
                 tombstone_token: CancellationToken::new(),
@@ -1483,6 +1485,13 @@ impl PeerAdmission {
 
     pub(super) fn publish_roster_entry(&self, entry: RosterEntry) -> bool {
         debug_assert!(entry.effective_verified());
+        if let Some((health, peer, name)) = &self.health {
+            health.set_computer_for_peer(
+                *peer,
+                name,
+                entry.device_class == Some(DeviceClass::Computer),
+            );
+        }
         let mut state = self.lock_state();
         if state.roster_entry.as_ref() != Some(&entry)
             && !Self::bump_authority_generation_or_close(&mut state)
@@ -1510,6 +1519,9 @@ impl PeerAdmission {
     /// authority, and close signal all move together so no reader can admit a
     /// mutation after the downgrade becomes observable.
     pub(super) fn publish_roster_downgrade(&self, entry: RosterEntry) -> bool {
+        if let Some((health, peer, name)) = &self.health {
+            health.set_computer_for_peer(*peer, name, false);
+        }
         let mut state = self.lock_state();
         if state.roster_entry.as_ref() != Some(&entry)
             && !Self::bump_authority_generation_or_close(&mut state)
@@ -1989,6 +2001,7 @@ impl PeerAdmission {
             provider.lifecycle = ProviderLifecycle::Draining;
         }
         drop(state);
+        self.forget_machine_provider(generation);
         self.changed.notify_waiters();
     }
 

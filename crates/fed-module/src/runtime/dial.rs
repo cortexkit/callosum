@@ -677,6 +677,11 @@ impl ConnectionManager {
     pub(super) async fn run(mut self) {
         let mut active: Option<ActivePeerSession> = None;
         let mut dormant: Option<DormantPeerState> = None;
+        if let Err(error) = self.link.restore_away_catalog().await {
+            tracing::error!(target: "runtime", "cannot restore peer catalog: {error}");
+            self.runtime.shared.shutdown.cancel();
+            return;
+        }
         let mut drain_deadline = None;
         loop {
             self.drain_control(&mut active, &mut dormant).await;
@@ -1401,7 +1406,29 @@ impl ConnectionManager {
     pub(super) async fn partition_dormant(&mut self, detail: &str) {
         self.cancel_pending_connections().await;
         tracing::warn!(target: "runtime", "peer {} left dormant: {detail}", self.peer().name);
-        self.link.teardown_reachable_close().await;
+        let computer = self.link.admission.is_computer();
+        if computer {
+            let since = self
+                .runtime
+                .shared
+                .health
+                .peer_snapshot(self.peer().public_key)["away_since_ms"]
+                .as_u64()
+                .unwrap_or_else(unix_now_ms);
+            self.link.admission.lock_state().away_since_ms = Some(since);
+            self.link.machine_notice("away");
+            let store = Arc::clone(&self.runtime.shared.store);
+            let peer = self.peer().public_key;
+            let result = run_blocking("mark peer catalog away", move || {
+                store.mark_peer_catalog_away(peer, since)
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::error!(target: "runtime", "cannot persist machine away timestamp: {result:?}");
+                self.runtime.shared.shutdown.cancel();
+            }
+        }
+        self.link.teardown_reachable_close_inner(computer).await;
         self.runtime.shared.health.set_for_peer(
             self.peer().public_key,
             &self.peer().name,
@@ -2423,13 +2450,41 @@ impl ConnectionManager {
         reason: &CloseReason,
         carrier: CarrierKind,
     ) -> SessionCloseClass {
-        let class = classify_close(reason, carrier);
+        let protocol_fault = matches!(reason, CloseReason::Violation { .. })
+            || matches!(reason, CloseReason::LocalBye { code } | CloseReason::LocalClose { code }
+                | CloseReason::PeerBye { code } if code == "fed_protocol_violation");
+        if protocol_fault {
+            self.link.forget_catalog().await;
+        }
+        let class = if self.link.admission.is_computer()
+            && !protocol_fault
+            && (matches!(
+                reason,
+                CloseReason::Transport { .. }
+                    | CloseReason::TransportClosed { .. }
+                    | CloseReason::Stale
+            ) || matches!(reason, CloseReason::PeerBye { code } if code == SHUTDOWN_BYE))
+        {
+            self.runtime
+                .shared
+                .health
+                .set_away_for_peer(self.peer().public_key, &self.peer().name);
+            SessionCloseClass::Dormant
+        } else {
+            classify_close(reason, carrier)
+        };
         match class {
             SessionCloseClass::Partition | SessionCloseClass::Graceful => {
                 self.link.teardown_reachable_close().await;
             }
             SessionCloseClass::Dormant => {}
             SessionCloseClass::Rotation => {
+                if self.link.admission.is_computer() {
+                    self.runtime
+                        .shared
+                        .health
+                        .set_away_for_peer(self.peer().public_key, &self.peer().name);
+                }
                 let capacity = self.link.admission.lock_state().demand_limit;
                 self.link
                     .admission
@@ -2488,6 +2543,7 @@ impl ConnectionManager {
                 }
             }
             PeerControl::ProfileWithdrawn(done) => {
+                self.link.forget_catalog().await;
                 self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
                 self.cancel_preparations().await;
                 self.cancel_pending_connections().await;
@@ -2499,6 +2555,9 @@ impl ConnectionManager {
             }
             PeerControl::RosterChanged(entry) => {
                 if !entry.effective_verified() {
+                    if matches!(entry.provenance, Provenance::Local(LocalTrust::Revoked)) {
+                        self.link.machine_notice("unpaired");
+                    }
                     self.cancel_pending_connections().await;
                     if self.link.admission.hard_fenced() {
                         self.close_active_for_tombstone(active, dormant).await;
@@ -2535,6 +2594,7 @@ impl ConnectionManager {
                 self.start_relay_dial(*ticket).await;
             }
             PeerControl::Tombstone => {
+                self.link.machine_notice("unpaired");
                 self.cancel_pending_connections().await;
                 self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
@@ -2639,6 +2699,8 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
+        self.link.machine_notice("unpaired");
+        self.link.forget_catalog().await;
         self.link.share_slot.close(RECIPIENT_TOMBSTONED_BYE);
         self.link
             .admission

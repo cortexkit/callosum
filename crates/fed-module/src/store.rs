@@ -338,6 +338,8 @@ const DERIVED_TABLES: &[&str] = &[
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
+    // Catalogs are local observations, not pairing authority restored by import.
+    "peer_catalogs",
     // Ceremony evidence is local observation, never restored trust authority.
     "cpair_peer_evidence",
     "qr_foreign_attempts",

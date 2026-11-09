@@ -11,7 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v1";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v2";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -1149,7 +1149,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v1",
+            version: "computer-pairing-ops-v2",
             cases,
         })
         .unwrap()
@@ -1200,12 +1200,25 @@ async fn vectors_match_production() {
     );
     let document: Value = serde_json::from_str(&committed).unwrap();
     let cases = document["cases"].as_array().unwrap();
-    // Pin every published case independently of the new slice's generator.
-    // Hash the compact JSON values so adding a separator after case 34 does
-    // not make an append look like a change to that case's bytes.
+    // The old version stays immutable; the new one adds away_since_ms to the
+    // device snapshot without changing any operation's request or case order.
+    let previous: Value = serde_json::from_slice(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/computer-pairing-ops-v1/cases.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&previous["cases"].as_array().unwrap()[..34]).unwrap()
+        )),
+        "98a4f20c00b6f47283f8e3482b7229b0b408f5cffdaa1131d7068d4f19150035"
+    );
     assert_eq!(
         hex::encode(Sha256::digest(serde_json::to_vec(&cases[..34]).unwrap())),
-        "98a4f20c00b6f47283f8e3482b7229b0b408f5cffdaa1131d7068d4f19150035"
+        "8e78d46aa430f75415432a24db8076145a02023468472c785416a8d875667f09"
     );
     assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9 + 3);
     // Published cases never change: the ten published through

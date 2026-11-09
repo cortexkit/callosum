@@ -36,7 +36,11 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              DROP TABLE peer_sharing;
              DROP TABLE rdv_own_registry_name;
              DROP TABLE cpair_peer_evidence;
-             DROP TABLE federated_scope_epochs;
+              DROP TABLE federated_scope_epochs;
+              DROP TRIGGER peer_catalogs_roster_update;
+              DROP TRIGGER peer_catalogs_roster_delete;
+              DROP TRIGGER peer_catalogs_tombstone;
+              DROP TABLE peer_catalogs;
              DELETE FROM sqlite_sequence WHERE name = 'cpair_windows';
              DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 52;"
         )?;

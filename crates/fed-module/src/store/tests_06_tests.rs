@@ -270,6 +270,7 @@
     fn registry_platform_is_ephemeral_and_not_trust_restore_state() {
         assert!(EPHEMERAL_TABLES.contains(&"rdv_candidates"));
         assert!(EPHEMERAL_TABLES.contains(&"rdv_registry_platform"));
+        assert!(EPHEMERAL_TABLES.contains(&"peer_catalogs"));
         assert!(!TRUST_TABLES
             .iter()
             .any(|table| table.name == "rdv_registry_platform"));
@@ -1813,4 +1814,29 @@
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn peer_catalogs_are_computer_only_bounded_and_deleted_by_durable_revocation() {
+        let root = temp_dir("peer-catalogs");
+        let store = FedStore::open(&descriptor(&root)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let entry = store.roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 1)).unwrap();
+        assert!(!store.save_peer_catalog(peer, entry.roster_version, b"{}", 10).unwrap());
+        roster_cli_set_class(&root.join("store.db"), peer, entry.roster_version, None, "computer").unwrap();
+        let entry = store.roster_entry(peer).unwrap().unwrap();
+        assert!(store.save_peer_catalog(peer, entry.roster_version, b"{}", 10).unwrap());
+        store.mark_peer_catalog_away(peer, 20).unwrap();
+        assert_eq!(store.peer_catalog(peer).unwrap(), Some((b"{}".to_vec(), 20)));
+        assert!(store.save_peer_catalog(peer, entry.roster_version, &vec![0; 1_048_577], 10).is_err());
+        let revoked = store.roster_commit(peer, RosterEntry::local(LocalTrust::Revoked, 0)).unwrap();
+        assert!(!store.save_peer_catalog(peer, entry.roster_version, b"{}", 10).unwrap());
+        let row_count = || store.store.with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM peer_catalogs", [], |row| row.get::<_,i64>(0))).unwrap();
+        assert_eq!(row_count(), 0, "revocation must delete the stored observation, not only hide it");
+        let verified = store.roster_commit(peer, RosterEntry::local(LocalTrust::Verified, revoked.roster_version)).unwrap();
+        assert!(store.save_peer_catalog(peer, verified.roster_version, b"{}", 30).unwrap());
+        store.roster_delete(peer).unwrap();
+        assert_eq!(row_count(), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }

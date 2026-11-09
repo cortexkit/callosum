@@ -51,6 +51,7 @@ impl TunnelState {
             "awaiting_dial" => Self::AwaitingDial,
             "established" => Self::Established,
             "dormant" => Self::Dormant,
+            "away" => Self::Away,
             "unpaired" => Self::Unpaired,
             "fed_suspended" => Self::FedSuspended,
             value if value.starts_with("closed:") => Self::Closed(label),
@@ -64,6 +65,7 @@ impl TunnelState {
             Self::AwaitingDial => "awaiting_dial",
             Self::Established => "established",
             Self::Dormant => "dormant",
+            Self::Away => "away",
             Self::Unpaired => "unpaired",
             Self::FedSuspended => "fed_suspended",
             Self::Closed(label) => label,
@@ -76,7 +78,7 @@ impl TunnelState {
     }
 
     fn is_neutral(&self) -> bool {
-        matches!(self, Self::AwaitingDial | Self::Unpaired)
+        matches!(self, Self::AwaitingDial | Self::Unpaired | Self::Away)
     }
 }
 
@@ -95,6 +97,32 @@ pub(super) fn serialize_last_seen<S: serde::Serializer>(
 }
 
 impl HealthState {
+    pub(super) fn set_away_for_peer(&self, peer: PublicKey, name: &str) {
+        self.set_for_peer(peer, name, "away");
+        if let Some(entry) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&peer)
+        {
+            entry.transport_fault = None;
+        }
+    }
+    pub(super) fn set_computer_for_peer(&self, peer: PublicKey, name: &str, computer: bool) {
+        self.last_seen_observer_for_peer(peer, name);
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = peers.get_mut(&peer).expect("seeded health peer");
+        entry.computer = computer;
+        if computer
+            && matches!(
+                entry.tunnel,
+                TunnelState::Dialing | TunnelState::AwaitingDial | TunnelState::Dormant
+            )
+        {
+            entry.tunnel = TunnelState::Away;
+            entry.away_since_ms.get_or_insert_with(unix_now_ms);
+        }
+    }
     pub(super) fn last_seen_observer_for_peer(
         &self,
         peer_key: PublicKey,
@@ -233,7 +261,38 @@ impl HealthState {
         carrier: Option<&'static str>,
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let tunnel = TunnelState::from_label(tunnel.into());
+        let mut tunnel = TunnelState::from_label(tunnel.into());
+        let computer = peers.get(&peer_key).is_some_and(|entry| entry.computer);
+        let transport_fault = if tunnel == TunnelState::Established {
+            None
+        } else if computer
+            && matches!(tunnel, TunnelState::Closed(_))
+            && tunnel.as_label() != "closed:dormant_grace_elapsed"
+        {
+            Some(tunnel.as_label().to_owned())
+        } else {
+            peers
+                .get(&peer_key)
+                .and_then(|entry| entry.transport_fault.clone())
+        };
+        if computer
+            && (matches!(
+                tunnel,
+                TunnelState::Dialing | TunnelState::AwaitingDial | TunnelState::Dormant
+            ) || tunnel.as_label() == "closed:dormant_grace_elapsed")
+        {
+            tunnel = TunnelState::Away;
+        }
+        let away_since_ms = if tunnel == TunnelState::Established || !computer {
+            None
+        } else {
+            Some(
+                peers
+                    .get(&peer_key)
+                    .and_then(|entry| entry.away_since_ms)
+                    .unwrap_or_else(unix_now_ms),
+            )
+        };
         let last_seen_unix_ms = peers
             .get(&peer_key)
             .map(|entry| Arc::clone(&entry.last_seen_unix_ms))
@@ -276,6 +335,9 @@ impl HealthState {
         peers.insert(
             peer_key,
             PeerHealthEntry {
+                computer,
+                transport_fault,
+                away_since_ms,
                 name: peer_name.to_string(),
                 gate_closed_reason,
                 gate_closed,
@@ -965,36 +1027,15 @@ impl HealthState {
         })
     }
 
-    /// Overall status is derived from per-peer tunnel, rendezvous,
-    /// candidate-publication, and profile health. Peer tunnels are classified three ways:
-    /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial` | `unpaired`), and
-    /// DOWN (all other states, including `dialing`, `fed_suspended`, `closed:<reason>`).
+    /// Sleeping paired computers are neutral, like an accept-only phone waiting
+    /// for a dial. Transport absence is not a fault; a poisoned epoch, an
+    /// authority gate closed for a non-transport reason, and observed connection
+    /// faults remain loud even while the computer is away.
     ///
-    /// - Failing (first bool): every configured peer is non-available AND at
-    ///   least one is genuinely DOWN. With no configured peers, a refused
-    ///   rendezvous also makes the status Failing. Peers parked in
-    ///   `awaiting_dial` and `unpaired` peers are NEUTRAL, not down: an
-    ///   accept-only peer (e.g. a phone that dials in) sits in `awaiting_dial`
-    ///   while it waits for the remote to dial, and a rendezvous-discovered
-    ///   account device with no local pairing is not expected to connect yet.
-    ///   Reporting a failure for either state would confuse normal waiting with
-    ///   a broken connection. `dialing` and
-    ///   `closed:<reason>` DO count as down, so neutrality here does not mask
-    ///   an unreachable dial-capable peer. Note that `dialing` means an attempt
-    ///   is in progress, not that one failed: a peer whose candidate will not
-    ///   answer (a sleeping phone with a relay candidate still published) sits
-    ///   in `dialing` across retries, so a node whose only peers are asleep
-    ///   reports Failing. That is harmless while the supervisor only reports
-    ///   Failing; it would restart callosum for a remote device's sleep if
-    ///   `on_failing` were ever set to restart.
-    /// - Degraded (second bool): any DOWN peer, any `dormant` peer (dormant
-    ///   is deliberately first-class degraded), a refused rendezvous, candidate
-    ///   publication that cannot enumerate local interfaces, or a profile that
-    ///   drifted, became unreadable, or holds an exposure edit the live
-    ///   applier has not accepted (`deferred`) after boot.
-    ///   `awaiting_dial` and `unpaired` peers do not count toward degraded: an
-    ///   idle listener or unpaired account device with no failed or dormant
-    ///   tunnels reports Ok, with each tunnel state visible in the metrics.
+    /// The first boolean marks failure when no peer is available and at least
+    /// one is down (or there are no peers and rendezvous is refused). The second
+    /// also includes dormant non-computers, retained transport/catalog faults,
+    /// rendezvous, publication, profile, mapping, identity and audit problems.
     pub fn status(&self) -> (bool, bool) {
         let profile_down = self
             .profile_snapshot()
@@ -1021,7 +1062,19 @@ impl HealthState {
         let available = peers.values().filter(|p| p.tunnel.is_available()).count();
         let down = peers
             .values()
-            .filter(|p| !p.tunnel.is_available() && !p.tunnel.is_neutral())
+            .filter(|p| {
+                let pending_gate = p.authority_gate.as_ref().is_some_and(|gate| match gate {
+                    MutationGateState::Open => false,
+                    MutationGateState::Closed(GateCloseReason::Other(reason)) => {
+                        reason != "peer session closed"
+                            && reason != "no active session"
+                            && reason != "peer entered dormant state"
+                    }
+                    MutationGateState::Closed(GateCloseReason::PoisonedEpoch(_)) => true,
+                });
+                (!p.tunnel.is_available() && !p.tunnel.is_neutral())
+                    || (p.computer && (p.poisoned_ledger_epoch.is_some() || pending_gate))
+            })
             .count();
         let dormant = peers.values().any(|p| p.tunnel == TunnelState::Dormant);
         // The first echo above what this machine can open is enough: it is
@@ -1029,6 +1082,9 @@ impl HealthState {
         let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
         let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
         let degraded = down > 0
+            || peers.values().any(|peer| {
+                peer.transport_fault.is_some() || peer.catalog_refusal_reason.is_some()
+            })
             || dormant
             || rendezvous_down
             || candidate_publication_down

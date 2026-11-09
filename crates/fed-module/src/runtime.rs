@@ -548,6 +548,7 @@ pub enum TunnelState {
     AwaitingDial,
     Established,
     Dormant,
+    Away,
     Unpaired,
     FedSuspended,
     Closed(String),
@@ -556,6 +557,11 @@ pub enum TunnelState {
 
 #[derive(Clone, serde::Serialize)]
 pub struct PeerHealthEntry {
+    #[serde(skip)]
+    computer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport_fault: Option<String>,
+    pub away_since_ms: Option<u64>,
     /// The peer's display name; identity is carried by the public-key map key.
     pub name: String,
     /// `dialing` | `awaiting_dial` | `established` | `dormant` | `closed:<reason>`
@@ -1209,6 +1215,7 @@ struct GenerationObligations {
 enum ProviderLifecycle {
     Registering,
     Active,
+    Away,
     Draining,
 }
 
@@ -1246,6 +1253,7 @@ pub(crate) struct DispatchAuthoritySnapshot {
 }
 
 struct PeerAdmissionState {
+    away_since_ms: Option<u64>,
     scope_rename_pending: bool,
     tombstoned: bool,
     tombstone_token: CancellationToken,
@@ -1328,6 +1336,7 @@ struct PeerAdmissionState {
 /// Synchronous authority for privileges tied to one peer session.
 /// The lock protects only in-memory state and is never held across I/O or await.
 pub(crate) struct PeerAdmission {
+    machine_scopes: StdMutex<away::MachineScopes>,
     state: StdMutex<PeerAdmissionState>,
     poison_published: std::sync::atomic::AtomicBool,
     /// A blocking worker panicked during publication; its change may be durable.
@@ -1559,6 +1568,8 @@ thread_local! {
 }
 
 struct PeerLink {
+    shared: Arc<Shared>,
+    catalog_observation: Mutex<Option<(u64, u64)>>,
     peer_fp: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
@@ -2095,6 +2106,7 @@ mod tests {
     include!("runtime/tests_13_tests.rs");
     include!("runtime/tests_14_tests.rs");
     include!("runtime/federated_claim_regression_tests.rs");
+    include!("runtime/away_tests.rs");
 
     mod catalog_device_class_tests {
         include!("runtime/catalog_device_class_tests.rs");
@@ -2208,6 +2220,7 @@ pub use audit_retention::spawn_audit_retention_task;
 use audit_retention::*;
 
 mod authority;
+mod away;
 
 mod catalog;
 pub(crate) mod federated;
@@ -2295,6 +2308,7 @@ source_files!(
         "runtime/admission.rs",
         "runtime/audit_retention.rs",
         "runtime/authority.rs",
+        "runtime/away.rs",
         "runtime/catalog.rs",
         "runtime/federated.rs",
         "runtime/sharing.rs",
@@ -2314,6 +2328,7 @@ source_files!(
         "runtime/subscriptions.rs",
     ],
     tests: [
+        "runtime/away_tests.rs",
         "runtime/federated_tests.rs",
         "runtime/admission_accounting_tests.rs",
         "runtime/admission_internals_tests.rs",
