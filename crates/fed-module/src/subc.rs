@@ -769,7 +769,9 @@ pub(crate) struct RouteCloseResult {
     pub(crate) closed: bool,
 }
 
-/// The close belongs to an independent task; dropping a waiter never cancels it.
+/// The SDK's close is cancel-safe as of subc-client-rs 0.38.2. Keep the close in
+/// an independent task so route credit is released only after the close finishes
+/// and its provider GOODBYE delivery grace has elapsed.
 pub(crate) struct RouteCloseTask {
     finished: std::sync::Mutex<Option<RouteCloseResult>>,
     changed: tokio::sync::Notify,
