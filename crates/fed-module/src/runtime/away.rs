@@ -232,17 +232,18 @@ impl PeerAdmission {
                             "replace_key":replace_key,"attention":"ride","content":{"text":text}}
                     }});
                     let result = client
-                        .call_management(
+                        .call_management_with_error(
                             "prefrontal-core",
                             body.to_string().into_bytes(),
                             Duration::from_secs(1),
                         )
                         .await;
-                    if let Ok(body) = result {
-                        if serde_json::from_slice::<serde_json::Value>(&body)
-                            .ok()
-                            .is_some_and(|reply| reply["error"]["code"] == "scope_ended")
-                        {
+                    let ended = match result {
+                        Err(error) => error.code.as_deref() == Some("scope_ended"),
+                        Ok(body) => serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok().is_some_and(|reply| reply["error"]["code"] == "scope_ended"),
+                    };
+                    if ended {
                             admission
                                 .machine_scopes
                                 .lock()
@@ -252,7 +253,6 @@ impl PeerAdmission {
                                     old.scope_ref != scope.scope_ref
                                         || old.scope_epoch != scope.scope_epoch
                                 });
-                        }
                     }
                     }
                 })).await;

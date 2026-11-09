@@ -89,7 +89,16 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
         &subc[subc
             .find("impl LocalManagementCall for ConsumerDispatchShared")
             .unwrap()..],
+        "call_management_with_error",
+    );
+    let legacy = function(
+        &subc[subc
+            .find("impl LocalManagementCall for ConsumerDispatchShared")
+            .unwrap()..],
         "call_management",
+    );
+    assert!(
+        compact(&legacy).contains("self.call_management_with_error(module_id,body,deadline).await")
     );
     let watch = function(
         &subc[subc
@@ -99,7 +108,7 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
     );
     assert!(compact(&reads).contains("letidentity=own_key_bind_identity();"));
     assert!(compact(&watch).contains("own_key_bind_identity(),"));
-    for body in [&reads, &watch] {
+    for body in [&reads, &watch, &legacy] {
         assert!(
             !body.contains("\"fed\"")
                 && !body.contains("BindIdentity::")

@@ -283,6 +283,20 @@ struct AwayNoticeClient {
 
 #[async_trait::async_trait]
 impl crate::subc::LocalManagementCall for AwayNoticeClient {
+    async fn call_management_with_error(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, crate::subc::LocalManagementCallError> {
+        self.call_management(module, body, deadline)
+            .await
+            .map_err(|message| crate::subc::LocalManagementCallError {
+                code: Some("scope_ended".into()),
+                message,
+            })
+    }
+
     async fn call_management(
         &self,
         module: &str,
@@ -296,13 +310,12 @@ impl crate::subc::LocalManagementCall for AwayNoticeClient {
         if self.hang {
             std::future::pending::<()>().await;
         }
-        Ok(if value["params"]["scope"]["scope_ref"] == "head-1" {
-            serde_json::json!({"error":{"code":"scope_ended"}})
-        } else {
-            serde_json::json!({"result":{"status":"posted"}})
+        if value["params"]["scope"]["scope_ref"] == "head-1" {
+            return Err("module error scope_ended: scope ended".into());
         }
-        .to_string()
-        .into_bytes())
+        Ok(serde_json::json!({"result":{"status":"posted"}})
+            .to_string()
+            .into_bytes())
     }
 }
 

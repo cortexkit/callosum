@@ -1595,6 +1595,56 @@ pub trait LocalManagementCall: Send + Sync {
         body: Vec<u8>,
         deadline: Duration,
     ) -> Result<Vec<u8>, String>;
+
+    /// Keep a module or daemon's error code separate from its display message.
+    /// A code such as `scope_ended` tells the caller that its target scope is
+    /// no longer live; the display message is not a machine-readable protocol.
+    /// A transport exposing only text leaves the code unknown.
+    async fn call_management_with_error(
+        &self,
+        module_id: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, LocalManagementCallError> {
+        self.call_management(module_id, body, deadline)
+            .await
+            .map_err(|message| LocalManagementCallError {
+                code: None,
+                message,
+            })
+    }
+}
+
+#[derive(Debug)]
+pub struct LocalManagementCallError {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl From<subc_client_rs::CallError> for LocalManagementCallError {
+    fn from(error: subc_client_rs::CallError) -> Self {
+        Self {
+            code: error.code().map(str::to_owned),
+            message: error.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod management_call_error_tests {
+    use super::*;
+
+    #[test]
+    fn management_call_error_preserves_terminal_code_without_parsing_message() {
+        let error = subc_client_rs::CallError::Module(subc_protocol::ErrorBody::new(
+            "scope_ended",
+            "epoch is no longer live",
+        ));
+        let display = error.to_string();
+        let classified = LocalManagementCallError::from(error);
+        assert_eq!(classified.code.as_deref(), Some("scope_ended"));
+        assert_eq!(classified.message, display);
+    }
 }
 
 /// A held vault request on the same consumer and principal as local reads.
@@ -1817,8 +1867,22 @@ impl LocalManagementCall for ConsumerDispatchShared {
         body: Vec<u8>,
         deadline: Duration,
     ) -> Result<Vec<u8>, String> {
+        self.call_management_with_error(module_id, body, deadline)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    async fn call_management_with_error(
+        &self,
+        module_id: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, LocalManagementCallError> {
         let Some(consumer) = self.consumer() else {
-            return Err(CONSUMER_NOT_CONNECTED.to_string());
+            return Err(LocalManagementCallError {
+                code: None,
+                message: CONSUMER_NOT_CONNECTED.to_string(),
+            });
         };
         let target = RouteTarget::ManagementSurface {
             module_id: module_id.to_string(),
@@ -1836,7 +1900,7 @@ impl LocalManagementCall for ConsumerDispatchShared {
         consumer
             .call(target, identity, body, opts)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(LocalManagementCallError::from)
     }
 }
 
