@@ -167,7 +167,7 @@ fn unsafe_registry_name_and_refused_record_are_isolated_to_their_peers() {
             peer,
             BaseScope {
                 record: base_record(facts, 2),
-                verified: true,
+                trusted: true,
             },
         );
     }

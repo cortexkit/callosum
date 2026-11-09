@@ -61,13 +61,16 @@ fn peer_attributes_valid(
 #[derive(Clone)]
 struct BaseScope {
     record: ScopeRecord,
-    verified: bool,
+    /// The peer's `effective_verified()` when this epoch was applied; a
+    /// change re-epochs the scope.
+    trusted: bool,
 }
 
 struct ScopePeer {
     key: PublicKey,
     attributes: FederatedAttributes,
-    verified: bool,
+    /// The peer's `effective_verified()` from the roster snapshot.
+    trusted: bool,
     admission: Option<Arc<PeerAdmission>>,
 }
 
@@ -313,7 +316,7 @@ impl FederatedScopes {
                         ),
                         peer_name,
                     ),
-                    verified: peer.entry.effective_verified(),
+                    trusted: peer.entry.effective_verified(),
                     admission: admissions.get(&peer.key).cloned(),
                 });
             }
@@ -362,13 +365,13 @@ impl FederatedScopes {
                     .federated
                     .as_ref()
                     .expect("base attributes");
-                if old == &peer.attributes && previous.verified == peer.verified {
+                if old == &peer.attributes && previous.trusted == peer.trusted {
                     bases.insert(peer.key, previous.clone());
                     continue;
                 }
             }
             let store = Arc::clone(&self.store);
-            let facts = serde_json::to_string(&(&peer.attributes, peer.verified))
+            let facts = serde_json::to_string(&(&peer.attributes, peer.trusted))
                 .map_err(|error| error.to_string())?;
             let key = peer.key;
             let epoch = crate::blocking::run_blocking("federated scope epoch", move || {
@@ -389,7 +392,7 @@ impl FederatedScopes {
                 key,
                 BaseScope {
                     record,
-                    verified: peer.verified,
+                    trusted: peer.trusted,
                 },
             );
         }
@@ -507,7 +510,7 @@ impl FederatedScopes {
             .federated
             .as_ref()
             .expect("base attributes");
-        if !base.verified
+        if !base.trusted
             || !current.effective_verified()
             || !durable.entry.effective_verified()
             || durable.tombstoned
