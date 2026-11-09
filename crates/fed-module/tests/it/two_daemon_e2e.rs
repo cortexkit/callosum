@@ -113,6 +113,17 @@ struct FedRig {
 
 impl Drop for FedRig {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // List both roots before either daemon's independent post-mortem.
+            // A missing segment must not look like an omitted second daemon.
+            for (side, daemon) in [("serving", &self.serving), ("origin", &self.origin)] {
+                println!(
+                    "==== {side} callosum logs: {} ====\n{}",
+                    daemon.rig.display(),
+                    crate::common::rig_report::callosum_log_inventory(&daemon.rig)
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.keys_dir);
     }
 }
@@ -237,6 +248,39 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
     )
     .await;
     let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
+
+    #[cfg(unix)]
+    if claims {
+        // Seed and observe the receiver's class before the origin can connect.
+        // Changing the class after connection can close the session and replace re-exports.
+        let store = super::federated_scopes::locate_store(&serving.rig.join("data")).unwrap();
+        let key = fed_core::identity::PublicKey::from_hex(&origin_pub).unwrap();
+        let version: String = rusqlite::Connection::open(&store)
+            .unwrap()
+            .query_row(
+                "SELECT CAST(roster_version AS TEXT) FROM roster WHERE peer_pubkey_hex=?1",
+                [key.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        fed_module::store::roster_cli_set_class(
+            &store,
+            key,
+            version.parse().unwrap(),
+            None,
+            "computer",
+        )
+        .unwrap();
+        let reference = super::federated_scopes::scope_ref_for(key, &store);
+        let (observer, observer_task) =
+            super::federated_scopes::observer_at(&serving.connection_file).await;
+        super::federated_scopes::wait_scope(&observer, &reference, |scope| {
+            scope.attributes.federated.as_ref().unwrap().peer_class
+                == subc_protocol::scope::FederatedPeerClass::Computer
+        })
+        .await;
+        observer_task.abort();
+    }
 
     // Publish the bound address before starting the peer that dials it.
     let origin_profile = keys_dir.join("origin-profile.json");
@@ -903,22 +947,6 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         Flags, Priority,
     };
     let rig = start_fed_rig_with_claims(true).await;
-    let store = super::federated_scopes::locate_store(&rig.serving.rig.join("data")).unwrap();
-    let key = fed_core::identity::DeviceKeypair::load(&rig.keys_dir.join("origin.key"))
-        .unwrap()
-        .public();
-    let reference = super::federated_scopes::scope_ref_for(key, &store);
-    let (observer, observer_task) =
-        super::federated_scopes::observer_at(&rig.serving.connection_file).await;
-    let initial = super::federated_scopes::wait_scope(&observer, &reference, |_| true).await;
-    assert_eq!(rusqlite::Connection::open(&store).unwrap().execute(
-        "UPDATE roster SET device_class='computer',roster_version=roster_version+1 WHERE peer_pubkey_hex=?1",[key.to_hex()]).unwrap(),1);
-    super::federated_scopes::wait_scope(&observer, &reference, |scope| {
-        scope.scope_epoch > initial.scope_epoch
-            && scope.attributes.federated.as_ref().unwrap().peer_class
-                == subc_protocol::scope::FederatedPeerClass::Computer
-    })
-    .await;
     let deadline = Instant::now() + SETUP_TIMEOUT;
     while !rig.keys_dir.join("claim-journal/head-ready").exists() {
         assert!(
@@ -930,6 +958,12 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
     let fed_id = format!("fed:{}:scope-probe", rig.serving_fp);
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
     wait_for_module(&mut consumer, &fed_id, SETUP_TIMEOUT).await;
+    wait_for_module(
+        &mut consumer,
+        &format!("fed:{}:stub", rig.serving_fp),
+        SETUP_TIMEOUT,
+    )
+    .await;
     wait_for_module(&mut consumer, "scope-origin", SETUP_TIMEOUT).await;
     let route = route_open(&mut consumer, "scope-origin", 91_000, SETUP_TIMEOUT).await;
     async fn invoke(
@@ -969,23 +1003,12 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
             }
         }
     }
-    let deadline = Instant::now() + SETUP_TIMEOUT;
-    let mut corr = 91_001;
-    let base = loop {
-        let observed = invoke(&mut consumer, route, corr, &fed_id, false).await;
-        corr += 1;
-        let stamp: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
-        if stamp.attributes.federated.as_ref().unwrap().peer_class
-            == subc_protocol::scope::FederatedPeerClass::Computer
-        {
-            break stamp;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "receiver did not reclassify its base scope"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let observed = invoke(&mut consumer, route, 91_001, &fed_id, false).await;
+    let base: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
+    assert_eq!(
+        base.attributes.federated.as_ref().unwrap().peer_class,
+        subc_protocol::scope::FederatedPeerClass::Computer
+    );
     assert_eq!(base.kind, ScopeKind::Federated);
     assert!(base.scope_ref.starts_with("fed-base:"));
     assert!(base.parent.is_none());
@@ -996,7 +1019,7 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         .unwrap()
         .remote_claim
         .is_none());
-    let observed = invoke(&mut consumer, route, corr, &fed_id, true).await;
+    let observed = invoke(&mut consumer, route, 91_002, &fed_id, true).await;
     let claimed: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
     assert_eq!(claimed.kind, ScopeKind::Federated);
     assert!(!claimed.owner_authorized);
@@ -1020,5 +1043,4 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         .unwrap(),
         json!({"kind":"agent","agent_id":"sage"})
     );
-    observer_task.abort();
 }

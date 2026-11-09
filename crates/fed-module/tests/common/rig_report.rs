@@ -126,6 +126,7 @@ pub(crate) fn failure_report(rig: &Path, processes: Option<&str>) -> String {
     }
     let _ = writeln!(report, "---- rig processes before teardown ----");
     report.push_str(processes.unwrap_or("(daemon had already exited)\n"));
+    report.push_str(&callosum_log_inventory(rig));
 
     let mut logs = Vec::new();
     collect_logs(rig, 0, &mut logs);
@@ -177,6 +178,53 @@ pub(crate) fn failure_report(rig: &Path, processes: Option<&str>) -> String {
     }
     let _ = writeln!(report, "==== end of rig post-mortem ====");
     report
+}
+
+/// List the expected callosum log directory even when no log file was created.
+/// Session-close and provider-replacement reasons can be absent from captured stderr.
+pub(crate) fn callosum_log_inventory(rig: &Path) -> String {
+    let directory = rig.join("data/cortexkit/callosum/logs");
+    let mut inventory = format!(
+        "---- callosum log directory: {} ----\n",
+        directory.display()
+    );
+    match std::fs::read_dir(&directory) {
+        Ok(entries) => {
+            let mut paths = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(error) => {
+                        let _ = writeln!(inventory, "(unreadable directory entry: {error})");
+                    }
+                }
+            }
+            paths.sort();
+            if paths.is_empty() {
+                let _ = writeln!(inventory, "(directory is empty)");
+            }
+            for path in paths {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => {
+                        let _ =
+                            writeln!(inventory, "{} ({} bytes)", path.display(), metadata.len());
+                    }
+                    Err(error) => {
+                        let _ = writeln!(inventory, "{} (unreadable: {error})", path.display());
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            let state = if error.kind() == std::io::ErrorKind::NotFound {
+                "missing"
+            } else {
+                "unreadable"
+            };
+            let _ = writeln!(inventory, "({state}: {error})");
+        }
+    }
+    inventory
 }
 
 /// Lower ranks print first: callosum's fleet log, then the daemon's, then
@@ -250,5 +298,48 @@ fn clip(line: &str) -> String {
     } else {
         let kept: String = line.chars().take(LINE_CHARS).collect();
         format!("{kept} ... [line cut]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callosum_inventory_names_both_roots_and_reports_missing_or_unreadable() {
+        let serving = super::super::TempDir::new("inventory-serving");
+        let origin = super::super::TempDir::new("inventory-origin");
+        let serving_logs = serving.join("data/cortexkit/callosum/logs");
+        let origin_logs = origin.join("data/cortexkit/callosum/logs");
+        std::fs::create_dir_all(&serving_logs).unwrap();
+        for name in ["callosum.2026-11-09.log", "writer-state"] {
+            std::fs::write(serving_logs.join(name), b"session-close-reason\n").unwrap();
+        }
+        let reports = [serving.as_ref(), origin.as_ref()]
+            .map(callosum_log_inventory)
+            .join("\n");
+        for expected in [
+            serving_logs.display().to_string(),
+            origin_logs.display().to_string(),
+            "callosum.2026-11-09.log".into(),
+            "writer-state".into(),
+            "(missing:".into(),
+        ] {
+            assert!(
+                reports.contains(&expected),
+                "missing {expected:?}: {reports}"
+            );
+        }
+        let report = failure_report(&serving, None);
+        assert!(report.contains("session-close-reason"));
+        assert!(report.contains("callosum log directory:"));
+
+        std::fs::create_dir_all(origin_logs.parent().unwrap()).unwrap();
+        std::fs::write(&origin_logs, b"not a directory").unwrap();
+        let unreadable = callosum_log_inventory(&origin);
+        assert!(unreadable.contains("(unreadable:"), "{unreadable}");
+        std::fs::remove_file(&origin_logs).unwrap();
+        std::fs::create_dir(&origin_logs).unwrap();
+        assert!(callosum_log_inventory(&origin).contains("(directory is empty)"));
     }
 }
