@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use crate::common::{
-    self,
+    self, ckdev_binary,
     conformance_peer::{ConformancePeer, ReadOutcome},
     serving_peer::{self, ServingPeerRig},
 };
@@ -12,84 +12,20 @@ use fed_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    process::Command,
     time::Duration,
 };
-use subc_client_rs::{
-    BindDecision, ConsumerOptions, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
-    RouteHandle, SubcConsumer,
-};
+use subc_client_rs::{HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::{
     manifest::{
         CapabilityDeclarations, Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool,
     },
     scope::{ScopeSelector, ScopeStamp, ScopeStatus, SCOPE_FEDERATED_CAPABILITY},
-    BindIdentity, Principal, RouteTarget,
+    Principal,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
-
-struct Probe {
-    binds: Mutex<HashMap<RouteHandle, RouteBindRequest>>,
-    consumer: SubcConsumer,
-    journal: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl ModuleHandler for Probe {
-    async fn on_bind(&self, req: &RouteBindRequest) -> BindDecision {
-        self.binds.lock().unwrap().insert(req.handle, req.clone());
-        BindDecision::accept()
-    }
-
-    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
-        let bind = self.binds.lock().unwrap()[&ctx.route_handle()].clone();
-        let request: Value = serde_json::from_slice(&body).unwrap();
-        if request["arguments"]["hold"] == true {
-            std::fs::write(self.journal.join("entered"), b"entered").unwrap();
-            let deadline = tokio::time::Instant::now() + WAIT;
-            while !self.journal.join("release").exists() {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "held mutation was not released"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-        let mut observed =
-            json!({"identity": bind.identity, "principal": bind.principal, "scope": bind.scope});
-        if let Some(module) = request["arguments"]["onward"].as_str() {
-            let selector: ScopeSelector =
-                serde_json::from_value(request["arguments"]["selector"].clone()).unwrap();
-            let onward = self
-                .consumer
-                .open_route_scoped(
-                    RouteTarget::ToolProvider {
-                        module_id: module.into(),
-                    },
-                    BindIdentity::new("scope-probe-onward", "scope-probe-onward"),
-                    selector,
-                    Default::default(),
-                )
-                .await;
-            observed["onward"] = match onward {
-                Ok(handle) => {
-                    self.consumer
-                        .close_handle(&handle, Default::default())
-                        .await
-                        .unwrap();
-                    json!({"opened": true})
-                }
-                Err(error) => {
-                    json!({"opened": false, "error": error.route_open_refusal().map(|body| body.code.clone())})
-                }
-            };
-        }
-        HandlerOutcome::Response(serde_json::to_vec(&observed).unwrap())
-    }
-}
 
 fn manifest(id: &str, declares: bool) -> ModuleManifest {
     ModuleManifest::builder(id, "1.0.0")
@@ -126,43 +62,33 @@ fn manifest(id: &str, declares: bool) -> ModuleManifest {
         .build()
 }
 
-/// The daemon starts this same test binary as a supervised fixture, so its
-/// provider proves the launch nonce rather than impersonating a reserved id.
-#[tokio::test]
-async fn supervised_provider() {
-    let Ok(connection) = std::env::var("FED_SCOPE_CONNECTION") else {
-        return;
-    };
-    let _ = subc_client_rs::launch_nonce();
-    let id = std::env::var("SUBC_MODULE_ID").unwrap();
-    let consumer = SubcConsumer::connect(Path::new(&connection), ConsumerOptions::default())
-        .await
+fn fixture() -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = root.join("target/federated-scope-fixture");
+    let status = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "fed-module",
+            "--example",
+            "federated_scope_fixture",
+            "--target-dir",
+        ])
+        .arg(&target)
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .status()
         .unwrap();
-    let (_, serve) = subc_client_rs::serve_with_handle(
-        Path::new(&connection),
-        manifest(&id, id != "legacy-probe"),
-        Probe {
-            binds: Mutex::default(),
-            consumer,
-            journal: std::env::var_os("FED_SCOPE_JOURNAL").unwrap().into(),
-        },
-    )
-    .await
-    .unwrap();
-    serve.await.unwrap();
-}
-
-fn shell_quote(value: &Path) -> String {
-    format!("'{}'", value.to_str().unwrap().replace('\'', "'\\''"))
+    assert!(status.success(), "federated scope fixture must build");
+    ckdev_binary(target.join("debug/examples/federated_scope_fixture"))
 }
 
 async fn rig() -> (ServingPeerRig, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
+    let launcher = fixture();
     let journal = common::unique_temp_dir("federated-scope-probe");
     std::fs::create_dir_all(&journal).unwrap();
-    let launcher = journal.join("provider.sh");
-    std::fs::write(&launcher, format!("#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --subc) export FED_SCOPE_CONNECTION=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nexec {} --exact federated_scopes::supervised_provider --nocapture\n", shell_quote(&std::env::current_exe().unwrap()))).unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut modules = json!({});
     for id in [
         "scope-probe",
@@ -170,8 +96,8 @@ async fn rig() -> (ServingPeerRig, PathBuf) {
         "cingulate",
         "forbidden-probe",
     ] {
-        modules[id] =
-            json!({"program": launcher, "reserved": true, "env": {"FED_SCOPE_JOURNAL": journal}});
+        modules[id] = json!({"program": launcher, "reserved": true,
+            "env": {"FED_SCOPE_JOURNAL": journal, "FED_SCOPE_MODULE_ID": id}});
     }
     let rig = serving_peer::start_serving_peer_rig_with_modules(
         vec![
