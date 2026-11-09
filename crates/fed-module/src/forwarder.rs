@@ -1472,12 +1472,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         module: &str,
         name: &str,
         snapshot: &DispatchAuthoritySnapshot,
-    ) -> Result<Option<InboundDispatchGuard>, ()> {
+    ) -> Result<Option<InboundDispatchGuard>, &'static str> {
         match &self.authority {
             Some(authority) => authority
-                .final_start(peer, surface, module, name, snapshot)
-                .map(Some)
-                .ok_or(()),
+                .final_start_checked(peer, surface, module, name, snapshot)
+                .map(Some),
             // The legacy constructor remains available for profile-only unit
             // tests. Runtime-created forwarders always install an authority and
             // therefore cannot take this compatibility path.
@@ -1899,16 +1898,19 @@ impl<D: LocalDispatch> Forwarder<D> {
             &call.authority_snapshot,
         ) {
             Ok(guard) => guard,
-            Err(()) => {
+            Err(code) => {
                 return Some(
                     self.refuse(
                         &effect,
                         &call,
                         &canonical.name,
-                        if self
-                            .dispatch
-                            .permits_call(&call.module, surface_kind, &canonical.name)
-                        {
+                        if code == "fed_busy" {
+                            code
+                        } else if self.dispatch.permits_call(
+                            &call.module,
+                            surface_kind,
+                            &canonical.name,
+                        ) {
                             "fed_admission_fenced"
                         } else {
                             "fed_not_exposed"
@@ -2318,7 +2320,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             &call.authority_snapshot,
         ) {
             Ok(guard) => guard,
-            Err(()) => {
+            Err(code) => {
                 reservation.release();
                 drop(permit);
                 return Some(
@@ -2326,10 +2328,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                         &effect,
                         &call,
                         &canonical.name,
-                        if self
-                            .dispatch
-                            .permits_call(&call.module, surface_kind, &canonical.name)
-                        {
+                        if code == "fed_busy" {
+                            code
+                        } else if self.dispatch.permits_call(
+                            &call.module,
+                            surface_kind,
+                            &canonical.name,
+                        ) {
                             "fed_admission_fenced"
                         } else {
                             "fed_not_exposed"

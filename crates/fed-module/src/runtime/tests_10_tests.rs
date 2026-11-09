@@ -389,6 +389,52 @@
         forwarder.shutdown();
         harness.cleanup();
     }
+    #[tokio::test]
+    async fn rename_paused_calls_are_busy_and_live_watch_authority_is_unchanged() {
+        use crate::subscription::SubscriptionAuthority;
+        for mutating in [false, true] {
+            let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+            let exposure = vec![ExposeEntry::Tool { module: "remote".into(), tool: "mutate".into() },
+                ExposeEntry::Operation { module: "remote".into(), operation: "watch".into() }];
+            let (session, _events, _, link) = harness.peer_session_with_catalog_and_exposure(
+                None, None, &exposure, CatalogClient::new(&harness.root.join("missing-connection.json")));
+            let peer = Arc::clone(&session.peer);
+            let reachability = Arc::new(LedgerReachability::new(Arc::clone(&harness.store), harness.peer_fp.clone()));
+            let ledger_admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::with_reachability(
+                Arc::clone(&harness.store), peer.max_ledger_rows_per_peer, peer.max_ledger_bytes_per_peer,
+                reachability, Arc::clone(&link.pure_dedup)));
+            let dispatch = Arc::new(CountingPureDispatch { calls: AtomicUsize::new(0) });
+            let (out, mut terminals) = mpsc::channel(1);
+            let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
+                Arc::clone(&dispatch), ledger_admission, Arc::clone(&harness.store), harness.peer_fp.clone(),
+                Arc::clone(&link.execution_budget), Duration::from_millis(peer.ledger_dispatch_max_ms), true,
+                session.negotiated.peer_max_body_bytes, Some(Arc::clone(&harness.admission)),
+                session.shared.catalog_tx.subscribe(), out));
+            let permit = harness.admission.inbound_permit(session.admission_generation, session.authority_generation).unwrap();
+            let watch = SessionSubscriptionAuthority { admission: Arc::clone(&harness.admission), session_generation: session.admission_generation };
+            assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot));
+            harness.admission.lock_state().scope_rename_pending = true;
+            assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot),
+                "a rename pause must not revoke a live subscription");
+            let effect = EffectRef { incarnation: INC_B.into(), seq: 47 };
+            forwarder.on_call(&peer, InboundCall {
+                effect: effect.clone(), module: "remote".into(), surface: CallSurface::Tool, mutating: Some(mutating),
+                confirmed_watermark: None, peer_mgmt_v1: false, authority_snapshot: permit.snapshot.clone(),
+                deadline_ms: 30_000, framed: false, body: call_body("mutate"),
+            }).await;
+            let terminal = timeout(Duration::from_secs(30), terminals.recv()).await.unwrap().unwrap();
+            assert_eq!(frame_error_code(&terminal), "fed_busy", "mutating={mutating}");
+            assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 0);
+            assert!(matches!(harness.store.ledger_lookup(&harness.peer_fp, &effect), Ok(LedgerAnswer::NotFound { .. })));
+            harness.admission.lock_state().scope_rename_pending = false;
+            assert!(harness.admission.final_start(&peer, CallSurfaceKind::Tool, "remote", "mutate", &permit.snapshot).is_some());
+            harness.admission.lock_state().tombstoned = true;
+            assert!(!watch.still_exposed(&peer, "remote", "watch", &permit.snapshot), "real revocation must still end a watch");
+            forwarder.shutdown();
+            harness.cleanup();
+        }
+    }
+
     /// fed-wire §8.3 makes `mutating` REQUIRED on every call once effects-v1 is
     /// negotiated, and §10.5 classes a header-schema violation as fail-loud:
     /// `fed_protocol_violation` and close, never a per-call refusal.

@@ -19,12 +19,8 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
         op: &str,
         snapshot: &DispatchAuthoritySnapshot,
     ) -> bool {
-        // The call path's final-start fence. Its guard counts a running
-        // dispatch for the drain; a subscription is not one, so it is
-        // released at once.
         self.admission
-            .final_start(peer, CallSurfaceKind::Management, module, op, snapshot)
-            .is_some()
+            .subscription_still_exposed(peer, module, op, snapshot)
     }
 
     fn membership_refused(&self) -> bool {

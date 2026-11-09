@@ -144,3 +144,89 @@ fn abandoned_rename_releases_admission_fence() {
     drop(outstanding);
     assert!(admission.begin_scope_dispatch().is_some());
 }
+
+#[test]
+fn unsafe_registry_name_and_refused_record_are_isolated_to_their_peers() {
+    let first = DeviceKeypair::generate().unwrap().public();
+    let second = DeviceKeypair::generate().unwrap().public();
+    let refused = DeviceKeypair::generate().unwrap().public();
+    let invalid = DeviceKeypair::generate().unwrap().public();
+    let raw_registry_name = format!("\n{}\u{200b}\t", "界".repeat(90));
+    let mut state = ScopeState::default();
+    let mut bases = HashMap::new();
+    for (peer, name) in [
+        (first, raw_registry_name),
+        (second, "Healthy peer".into()),
+        (refused, "Refused peer".into()),
+    ] {
+        let mut facts = attributes();
+        facts.peer_fingerprint = peer.fingerprint();
+        facts.peer_name = safe_peer_name(Some(&name), peer);
+        assert!(peer_attributes_valid(&mut state, peer, &facts));
+        bases.insert(
+            peer,
+            BaseScope {
+                record: base_record(facts, 2),
+                verified: true,
+            },
+        );
+    }
+    assert_eq!(
+        bases[&first]
+            .record
+            .attributes
+            .federated
+            .as_ref()
+            .unwrap()
+            .peer_name,
+        "界".repeat(80)
+    );
+    assert_eq!(
+        safe_peer_name(Some(&"\n\u{200b}\t".into()), first),
+        first.fingerprint()
+    );
+    let mut bad = attributes();
+    bad.peer_fingerprint = "not a fingerprint".into();
+    assert!(!peer_attributes_valid(&mut state, invalid, &bad));
+    assert!(state.failures.contains_key(&invalid));
+    let mut previous = bases[&refused].clone();
+    previous.record.scope_epoch = 1;
+    state.bases.insert(refused, previous);
+    let upsert: Vec<_> = bases.values().map(|base| base.record.clone()).collect();
+    let results: Vec<ScopeRecordResult> = upsert.iter().map(|record| {
+        let reject = record.scope_ref == bases[&refused].record.scope_ref;
+            serde_json::from_value(serde_json::json!({"ref":record.scope_ref,"scope_epoch":2,
+            "outcome":if reject {"refused"} else {"created"},"code":if reject {Some("invalid_attributes")} else {None}})).unwrap()
+    }).collect();
+    let end = isolate_refused_records(&mut state, &mut bases, &upsert, &results)
+        .expect("one refused peer must not stop reconciliation");
+    assert_eq!(bases.len(), 2);
+    assert!(bases.contains_key(&first));
+    assert!(bases.contains_key(&second));
+    assert!(!bases.contains_key(&refused));
+    assert_eq!(end.len(), 2);
+    assert_eq!(end[0].scope_epoch, 2);
+    assert_eq!(
+        end[1].scope_epoch, 1,
+        "refused replacement must end the old epoch"
+    );
+    assert_eq!(
+        end[0].scope_ref,
+        upsert
+            .iter()
+            .find(|record| record
+                .attributes
+                .federated
+                .as_ref()
+                .unwrap()
+                .peer_fingerprint
+                == refused.fingerprint())
+            .unwrap()
+            .scope_ref
+    );
+    assert!(state.failures.contains_key(&refused));
+    assert!(
+        isolate_refused_records(&mut state, &mut bases, &upsert, &results[..2]).is_err(),
+        "a malformed reply is still fatal"
+    );
+}

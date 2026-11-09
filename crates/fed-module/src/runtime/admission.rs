@@ -1594,6 +1594,7 @@ impl PeerAdmission {
     /// point. The lock is held while the current trust and capability state are
     /// read and while the call is marked running, so a concurrent withdrawal
     /// cannot slip between validation and execution.
+    #[cfg(test)]
     pub(crate) fn final_start(
         self: &Arc<Self>,
         peer: &Peer,
@@ -1602,14 +1603,57 @@ impl PeerAdmission {
         name: &str,
         snapshot: &DispatchAuthoritySnapshot,
     ) -> Option<InboundDispatchGuard> {
+        self.final_start_checked(peer, surface, module, name, snapshot)
+            .ok()
+    }
+
+    pub(crate) fn final_start_checked(
+        self: &Arc<Self>,
+        peer: &Peer,
+        surface: CallSurfaceKind,
+        module: &str,
+        name: &str,
+        snapshot: &DispatchAuthoritySnapshot,
+    ) -> Result<InboundDispatchGuard, &'static str> {
+        self.start_exposed(peer, surface, module, name, snapshot, true)
+    }
+
+    pub(crate) fn subscription_still_exposed(
+        self: &Arc<Self>,
+        peer: &Peer,
+        module: &str,
+        op: &str,
+        snapshot: &DispatchAuthoritySnapshot,
+    ) -> bool {
+        // A rename pauses new calls, not the authority of an existing watch.
+        // The daemon ends the watch when the owner publishes its new epoch.
+        self.start_exposed(
+            peer,
+            CallSurfaceKind::Management,
+            module,
+            op,
+            snapshot,
+            false,
+        )
+        .is_ok()
+    }
+
+    fn start_exposed(
+        self: &Arc<Self>,
+        peer: &Peer,
+        surface: CallSurfaceKind,
+        module: &str,
+        name: &str,
+        snapshot: &DispatchAuthoritySnapshot,
+        check_rename: bool,
+    ) -> Result<InboundDispatchGuard, &'static str> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();
         // Recheck absolute management ceilings here as well as at the route
         // boundary; a named switch cannot override class or local-only rules.
-        if state.scope_rename_pending
-            || (matches!(surface, CallSurfaceKind::Management)
-                && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
+        if (matches!(surface, CallSurfaceKind::Management)
+            && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
             || (matches!(surface, CallSurfaceKind::Management)
                 && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
                 && state
@@ -1629,7 +1673,7 @@ impl PeerAdmission {
             || state.capability_generation != snapshot.capability_generation
             || !Self::effective_verified_locked(&state)
         {
-            return None;
+            return Err("fed_admission_fenced");
         }
         let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
         let exposed = match surface {
@@ -1649,10 +1693,16 @@ impl PeerAdmission {
             ),
         };
         if !exposed {
-            return None;
+            return Err("fed_admission_fenced");
         }
-        state.inbound_dispatches = state.inbound_dispatches.checked_add(1)?;
-        Some(InboundDispatchGuard {
+        if check_rename && state.scope_rename_pending {
+            return Err("fed_busy");
+        }
+        state.inbound_dispatches = state
+            .inbound_dispatches
+            .checked_add(1)
+            .ok_or("fed_admission_fenced")?;
+        Ok(InboundDispatchGuard {
             authority: Arc::downgrade(self),
         })
     }

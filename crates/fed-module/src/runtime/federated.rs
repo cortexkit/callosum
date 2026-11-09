@@ -21,6 +21,41 @@ struct ScopeState {
     bases: HashMap<PublicKey, BaseScope>,
     names: HashMap<PublicKey, String>,
     renames: HashMap<PublicKey, RenamePause>,
+    failures: HashMap<PublicKey, String>,
+}
+
+impl ScopeState {
+    fn refuse_peer(&mut self, peer: PublicKey, reason: String) {
+        if self.failures.get(&peer) != Some(&reason) {
+            tracing::warn!(target: "runtime", peer = %peer.fingerprint(), %reason,
+                "federated base scope unavailable for peer");
+            self.failures.insert(peer, reason);
+        }
+    }
+}
+
+fn safe_peer_name(name: Option<&String>, peer: PublicKey) -> String {
+    name.map(|name| {
+        fed_core::pairing::display_safe(name)
+            .chars()
+            .take(80)
+            .collect::<String>()
+    })
+    .filter(|name| !name.is_empty())
+    .unwrap_or_else(|| peer.fingerprint())
+}
+
+fn peer_attributes_valid(
+    state: &mut ScopeState,
+    peer: PublicKey,
+    attributes: &FederatedAttributes,
+) -> bool {
+    if let Err(error) = attributes.validate() {
+        state.refuse_peer(peer, format!("invalid attributes: {error}"));
+        false
+    } else {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -87,16 +122,52 @@ fn check_results(results: &[ScopeRecordResult], count: usize) -> Result<(), Stri
     if results.len() != count {
         return Err("scope reply did not account for every federated record".into());
     }
-    if let Some(refused) = results
-        .iter()
-        .find(|result| result.outcome == ScopeRecordOutcome::Refused)
-    {
-        return Err(format!(
-            "federated scope refused: {:?}: {:?}",
-            refused.code, refused.message
-        ));
-    }
     Ok(())
+}
+
+fn isolate_refused_records(
+    state: &mut ScopeState,
+    bases: &mut HashMap<PublicKey, BaseScope>,
+    upsert: &[ScopeRecord],
+    results: &[ScopeRecordResult],
+) -> Result<Vec<ScopeEnd>, String> {
+    check_results(results, upsert.len())?;
+    let mut end = Vec::new();
+    for (record, result) in upsert.iter().zip(results) {
+        if result.scope_ref != record.scope_ref || result.scope_epoch != record.scope_epoch {
+            return Err("scope reply did not match the federated record".into());
+        }
+        let key = bases
+            .iter()
+            .find_map(|(key, base)| (base.record.scope_ref == record.scope_ref).then_some(*key))
+            .ok_or("federated scope reply had no peer")?;
+        if result.outcome == ScopeRecordOutcome::Refused {
+            bases.remove(&key);
+            state.refuse_peer(
+                key,
+                format!(
+                    "daemon refused scope: {:?}: {:?}",
+                    result.code, result.message
+                ),
+            );
+            // A refused replacement leaves the old epoch live. End it as well
+            // as the attempted epoch before allowing any more dispatches.
+            end.push(ScopeEnd::new(&record.scope_ref, record.scope_epoch));
+            if let Some(previous) = state
+                .bases
+                .get(&key)
+                .filter(|base| base.record.scope_epoch != record.scope_epoch)
+            {
+                end.push(ScopeEnd::new(
+                    &previous.record.scope_ref,
+                    previous.record.scope_epoch,
+                ));
+            }
+        } else {
+            state.failures.remove(&key);
+        }
+    }
+    Ok(end)
 }
 
 impl RendezvousRuntime {
@@ -223,12 +294,12 @@ impl FederatedScopes {
                 {
                     continue;
                 }
-                let peer_name = names
-                    .get(&peer.key)
-                    .or_else(|| registry_names.get(&peer.key))
-                    .filter(|name| !name.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| peer.key.fingerprint());
+                let peer_name = safe_peer_name(
+                    names
+                        .get(&peer.key)
+                        .or_else(|| registry_names.get(&peer.key)),
+                    peer.key,
+                );
                 let class = federated_class(peer.entry.device_class);
                 peers.push(ScopePeer {
                     key: peer.key,
@@ -253,7 +324,12 @@ impl FederatedScopes {
         .map_err(|error| error.to_string())?;
         let mut bases = HashMap::new();
         let mut waiting = HashSet::new();
+        let present: HashSet<_> = peers.iter().map(|peer| peer.key).collect();
+        state.failures.retain(|key, _| present.contains(key));
         for mut peer in peers {
+            if !peer_attributes_valid(&mut state, peer.key, &peer.attributes) {
+                continue;
+            }
             let old_name = state
                 .bases
                 .get(&peer.key)
@@ -291,7 +367,6 @@ impl FederatedScopes {
                     continue;
                 }
             }
-            peer.attributes.validate()?;
             let store = Arc::clone(&self.store);
             let facts = serde_json::to_string(&(&peer.attributes, peer.verified))
                 .map_err(|error| error.to_string())?;
@@ -338,22 +413,43 @@ impl FederatedScopes {
             })
             .map(|(_, base)| ScopeEnd::new(&base.record.scope_ref, base.record.scope_epoch))
             .collect();
-        if full {
+        let results = if full {
             let reply = self
                 .handle
                 .scope_sync(self.generation().await?, upsert.clone())
                 .await
                 .map_err(|error| error.to_string())?;
-            check_results(&reply.results, upsert.len())?;
+            reply.results
         } else if !upsert.is_empty() || !end.is_empty() {
             let reply = self
                 .handle
-                .scope_apply(self.generation().await?, upsert.clone(), end)
+                .scope_apply(self.generation().await?, upsert.clone(), end.clone())
                 .await
                 .map_err(|error| error.to_string())?;
-            check_results(&reply.results, upsert.len())?;
+            if reply.end_results.len() != end.len() {
+                return Err("scope reply did not account for every federated end".into());
+            }
+            reply.results
+        } else {
+            vec![]
+        };
+        let refused_ends = isolate_refused_records(&mut state, &mut bases, &upsert, &results)?;
+        if !refused_ends.is_empty() {
+            let reply = self
+                .handle
+                .scope_apply(self.generation().await?, vec![], refused_ends.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            check_results(&reply.results, 0)?;
+            if reply.end_results.len() != refused_ends.len() {
+                return Err("scope reply did not account for every refused-peer end".into());
+            }
         }
-        for record in &upsert {
+        for record in upsert.iter().filter(|record| {
+            bases
+                .values()
+                .any(|base| base.record.scope_ref == record.scope_ref)
+        }) {
             let facts = record
                 .attributes
                 .federated
@@ -364,6 +460,7 @@ impl FederatedScopes {
                 peer_class = ?facts.peer_class, peer_name = %facts.peer_name,
                 "applied federated base scope");
         }
+        waiting.retain(|key| bases.contains_key(key));
         state.bases = bases;
         state.renames.retain(|key, _| waiting.contains(key));
         Ok(())
@@ -397,7 +494,8 @@ impl FederatedScopes {
         let mut state = self.state.lock().await;
         let base = state
             .bases
-            .get_mut(&peer)
+            .get(&peer)
+            .cloned()
             .ok_or("paired peer has no federated base scope")?;
         let current = self
             .roster
@@ -439,7 +537,36 @@ impl FederatedScopes {
                 .await
                 .map_err(|error| error.to_string())?;
             check_results(&reply.results, 1)?;
-            base.record = record;
+            if reply.results[0].outcome == ScopeRecordOutcome::Refused {
+                let reason = format!(
+                    "daemon refused carrier: {:?}: {:?}",
+                    reply.results[0].code, reply.results[0].message
+                );
+                state.bases.remove(&peer);
+                state.refuse_peer(peer, reason.clone());
+                let ended = self
+                    .handle
+                    .scope_apply(
+                        self.generation().await?,
+                        vec![],
+                        vec![ScopeEnd::new(
+                            &base.record.scope_ref,
+                            base.record.scope_epoch,
+                        )],
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                check_results(&ended.results, 0)?;
+                if ended.end_results.len() != 1 {
+                    return Err("scope reply did not account for refused carrier end".into());
+                }
+                return Err(reason);
+            }
+            state
+                .bases
+                .get_mut(&peer)
+                .expect("base retained under state lock")
+                .record = record;
         }
         Ok(Some(ScopeSelector::new(
             self.owner.clone(),
