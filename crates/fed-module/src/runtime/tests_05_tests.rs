@@ -1738,6 +1738,7 @@
     #[cfg(test)]
     fn negotiated_for_incarnation(incarnation: &str) -> NegotiatedSession {
         NegotiatedSession {
+            peer_max_subscriptions: Some(16),
             version: 1,
             peer_max_body_bytes: 16 * 1024 * 1024,
             peer_max_in_flight: 64,

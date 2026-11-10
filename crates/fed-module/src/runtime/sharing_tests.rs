@@ -25,6 +25,76 @@ async fn toggle(
 }
 
 #[tokio::test]
+async fn origin_watch_sharing_approved_set_and_live_switch_match_unary_gates() {
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _events, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let watch = "federation.remote_watch";
+    let allowed = |op| {
+        let snapshot = harness.admission.authority_snapshot();
+        let unary = harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "claustrum",
+                op,
+                &snapshot,
+            )
+            .is_some();
+        let watch = harness.admission.subscription_still_exposed(
+            session.peer(),
+            "claustrum",
+            op,
+            &snapshot,
+        );
+        assert_eq!(unary, watch);
+        watch
+    };
+    assert!(!allowed(VAULT_OPERATIONS[0]));
+    toggle(&f, peer, true).await;
+    assert!(allowed(VAULT_OPERATIONS[0]));
+    let mut operations = VAULT_OPERATIONS.to_vec();
+    operations.push(watch);
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            &operations,
+            Some(declaration(&operations)),
+            true,
+        )],
+    );
+    assert!(
+        !allowed(watch),
+        "a newly declared watch needs approval, just like a unary operation"
+    );
+    toggle(&f, peer, true).await;
+    assert!(allowed(watch));
+    toggle(&f, peer, false).await;
+    assert!(
+        !allowed(watch),
+        "switch-off removes live watch exposure too"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the_session() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

@@ -180,7 +180,7 @@ async fn subscription_assert_protocol_close(
 }
 
 #[tokio::test]
-async fn subscription_direction_and_feature_violations_bye_and_close() {
+async fn subscription_feature_gate_and_bidirectional_frames() {
     for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
         for negotiated in [false, true] {
             for header in [
@@ -201,14 +201,6 @@ async fn subscription_direction_and_feature_violations_bye_and_close() {
                     reason: "completed".into(),
                 },
             ] {
-                if negotiated
-                    && matches!(
-                        header,
-                        FedHeader::Subscribe { .. } | FedHeader::Unsubscribe { .. }
-                    )
-                {
-                    continue;
-                }
                 let features: &[&str] = if negotiated {
                     &[FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1]
                 } else {
@@ -226,8 +218,23 @@ async fn subscription_direction_and_feature_violations_bye_and_close() {
                 let frame = encode_frame(&crate::frame::subscription_header(&header).unwrap(), &[])
                     .unwrap();
                 send_plaintext(&mut sa, &mut na, &frame).await.unwrap();
-                subscription_assert_protocol_close(carrier, &mut sa, &mut na, &mut events, task)
+                if negotiated {
+                    let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(event, SessionEvent::Frame(frame) if frame.header == header));
+                    task.abort();
+                } else {
+                    subscription_assert_protocol_close(
+                        carrier,
+                        &mut sa,
+                        &mut na,
+                        &mut events,
+                        task,
+                    )
                     .await;
+                }
             }
         }
     }

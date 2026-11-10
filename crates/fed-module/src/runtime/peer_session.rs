@@ -590,6 +590,12 @@ impl PeerSession {
         mut events: mpsc::Receiver<SessionEvent>,
         notice_tx: mpsc::Sender<SessionNotice>,
     ) -> CloseReason {
+        let _origin_subscriptions = origin_subscriptions::SessionRegistration::new(
+            &self.link.session,
+            self.admission_generation,
+            self.handle.clone(),
+            &self.negotiated,
+        );
         #[cfg(test)]
         {
             *self
@@ -1744,11 +1750,20 @@ impl PeerSession {
             FedHeader::Unsubscribe { id } => {
                 self.subscriptions.on_unsubscribe(id).await;
             }
-            FedHeader::Open { .. }
+            header @ (FedHeader::Open { .. }
             | FedHeader::SubscriptionRefused { .. }
             | FedHeader::Notice { .. }
-            | FedHeader::End { .. } => {
-                return self.begin_protocol_close().await;
+            | FedHeader::End { .. }) => {
+                if let Some(origin) = self.link.session.origin_session(self.admission_generation) {
+                    if !origin.deliver(FedFrame {
+                        header,
+                        body: frame.body,
+                    }) {
+                        return self.begin_protocol_close().await;
+                    }
+                } else {
+                    return self.begin_protocol_close().await;
+                }
             }
             FedHeader::Call {
                 effect,

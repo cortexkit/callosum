@@ -1209,6 +1209,7 @@
             vault_callers: StdMutex::new(HashSet::new()),
             tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
             ops_modes: HashMap::new(),
+                watch_ops: HashSet::new(),
             mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
             deadline_ms: 5_000,
             provider_generation: 0,

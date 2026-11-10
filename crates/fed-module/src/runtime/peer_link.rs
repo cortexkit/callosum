@@ -104,6 +104,7 @@ impl From<SessionSendError> for PeerLinkSendError {
 impl PeerLinkHandle {
     pub(super) fn new() -> Self {
         Self {
+            origin_subscriptions: Arc::default(),
             state: Arc::new(StdMutex::new(PeerLinkState::Down)),
             changed: Arc::new(Notify::new()),
             #[cfg(test)]
@@ -771,6 +772,14 @@ impl PeerLink {
         &self,
         body: &[u8],
     ) -> Result<Vec<RemoteModule>, CatalogRejection> {
+        self.translate_catalog_with_subscriptions(body, false).await
+    }
+
+    async fn translate_catalog_with_subscriptions(
+        &self,
+        body: &[u8],
+        subscriptions: bool,
+    ) -> Result<Vec<RemoteModule>, CatalogRejection> {
         // The caller holds the body credit until this returns. Parse
         // concurrency is a separate bound on transient DOMs, and provider
         // drains stay outside the session loop.
@@ -785,7 +794,7 @@ impl PeerLink {
         let body = body.to_vec();
         run_blocking("catalog translation", move || {
             let _parse_permit = parse_permit;
-            translate_and_validate_catalog(&body)
+            translate_and_validate_catalog_with_subscriptions(&body, subscriptions)
         })
         .await
         .map_err(|error| {
@@ -829,7 +838,13 @@ impl PeerLink {
     ) -> Result<(), String> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
-        let translated = self.translate_catalog(body).await;
+        let subscriptions = self
+            .session
+            .origin_session(session_generation)
+            .is_some_and(|session| session.supported());
+        let translated = self
+            .translate_catalog_with_subscriptions(body, subscriptions)
+            .await;
         let modules = match translated {
             Ok(modules) => modules,
             Err(error) => {

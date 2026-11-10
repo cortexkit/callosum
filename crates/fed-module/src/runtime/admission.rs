@@ -3760,13 +3760,29 @@ pub(super) fn provider_reconcile_retry_delay(attempt: usize) -> Duration {
 
 /// Translate a peer catalog body and apply the Class-A checks. CPU-bound on up
 /// to a 1 MiB body, so callers run it on the blocking pool.
-pub(super) fn translate_and_validate_catalog(
+pub(super) fn translate_and_validate_catalog_with_subscriptions(
     body: &[u8],
+    subscriptions: bool,
 ) -> Result<Vec<RemoteModule>, CatalogRejection> {
     #[cfg(test)]
     CATALOG_TRANSLATIONS_ON_THREAD.with(|count| count.set(count.get() + 1));
-    let modules =
-        translate_snapshot(body).map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
+    let mut modules = fed_core::catalog::translate_snapshot_with_subscriptions(body, subscriptions)
+        .map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
+    for module in &mut modules {
+        if let Some(management) = module.management.as_mut() {
+            management.operations.retain(|operation| {
+                !crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS
+                    .contains(&operation.name.as_str())
+            });
+            module
+                .operation_delivery
+                .retain(|name, _| management.operations.iter().any(|op| op.name == *name));
+            if management.operations.is_empty() {
+                module.management = None;
+            }
+        }
+    }
+    modules.retain(|module| !module.tools.is_empty() || module.management.is_some());
     validate_class_a(&modules).map_err(CatalogRejection::ClassA)?;
     Ok(modules)
 }

@@ -1776,6 +1776,7 @@
                 vault_callers: StdMutex::new(HashSet::new()),
                 tool_modes,
                 ops_modes: HashMap::new(),
+                watch_ops: HashSet::new(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
                 provider_generation: 0,
@@ -1816,6 +1817,7 @@
                     ("usage.get".to_string(), WireOpKind::Query),
                     ("usage.reset".to_string(), WireOpKind::Mutate),
                 ]),
+                watch_ops: HashSet::new(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
                 provider_generation: 0,
@@ -1826,10 +1828,29 @@
         fn spawn_origin_pump(&mut self) -> tokio::task::JoinHandle<()> {
             let mut events = self.events.take().expect("origin pump already spawned");
             let outbound = Arc::clone(&self.outbound);
+            let generation = self.admission.pure_facts().unwrap().session_generation;
+            let registration = origin_subscriptions::SessionRegistration::new(
+                &self.link_handle,
+                generation,
+                self.handle.clone(),
+                &self.negotiated,
+            );
+            let origin = self.link_handle.origin_session(generation).unwrap();
             tokio::spawn(async move {
+                let _registration = registration;
                 while let Some(event) = events.recv().await {
                     match event {
                         SessionEvent::Frame(frame) => {
+                            if matches!(
+                                frame.header,
+                                FedHeader::Open { .. }
+                                    | FedHeader::Notice { .. }
+                                    | FedHeader::End { .. }
+                                    | FedHeader::SubscriptionRefused { .. }
+                            ) {
+                                assert!(origin.deliver(frame));
+                                continue;
+                            }
                             if let FedHeader::CallFrame {
                                 effect,
                                 kind,
