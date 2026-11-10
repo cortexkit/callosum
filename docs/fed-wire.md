@@ -645,11 +645,13 @@ providers and discard the catalog.
 Phones and sims retain their existing disconnect behavior.
 
 Deferred-call unpair cleanup is two steps, not one transaction. Roster retirement
-commits first; an independent reducer transaction then marks queued requests
-`target_gone` and settles still-unsettled linked `send_log` rows ambiguous. A
-startup sweep repeats the cleanup after a crash between these steps. A recorded
-or not-sent durable winner is preserved. Suspension with the same roster pairing
-holds queued work and does not retire unsettled links.
+commits first; a separate transaction then marks the peer's queued deferred
+requests `target_gone` and settles their still-unsettled `send_log` rows
+`ambiguous`. A startup sweep repeats that cleanup after a crash between the two
+steps. A `send_log` row that already has a final outcome (`recorded` or
+`not_sent`) keeps it; only rows still waiting for one become `ambiguous`.
+Suspension with the same roster pairing holds queued work and leaves unsettled
+rows alone.
 
 Deferred result notices use the computer name shown by local away notices,
 captured when the request is submitted. A static profile name does not require
