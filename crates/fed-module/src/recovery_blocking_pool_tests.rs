@@ -156,6 +156,8 @@ async fn dropped_recovery_holds_its_permit_until_the_store_unit_finishes() {
 
 fn recorded_row(outcome_kind: Option<&str>, outcome_body: Option<&[u8]>) -> SendLogRow {
     SendLogRow {
+        outcome_code: None,
+        deferred_request_id: None,
         incarnation: "origin-incarnation".to_string(),
         seq: 7,
         peer_fp: "peer".to_string(),

@@ -179,7 +179,8 @@ impl FedStore {
             let mut stmt = conn.prepare(counted_sql(
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
-                         created_ms, settled_ms, body_compacted, body_digest
+                         created_ms, settled_ms, body_compacted, body_digest,
+                         outcome_code, deferred_request_id
                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
                  WHERE mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY peer_fp ASC, incarnation ASC, seq ASC",
@@ -200,7 +201,8 @@ impl FedStore {
             let mut stmt = conn.prepare(counted_sql(
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
-                         created_ms, settled_ms, body_compacted, body_digest
+                         created_ms, settled_ms, body_compacted, body_digest,
+                         outcome_code, deferred_request_id
                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
                  WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY seq ASC",
@@ -639,7 +641,8 @@ fn send_log_get_conn(
     conn.query_row(
         "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                 state, module, name, mutating, outcome_kind, outcome_body,
-                created_ms, settled_ms, body_compacted, body_digest
+                created_ms, settled_ms, body_compacted, body_digest,
+                outcome_code, deferred_request_id
          FROM send_log
          WHERE incarnation = ?1 AND seq = ?2",
         rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?],
@@ -672,6 +675,8 @@ fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
             .transpose()?,
         body_compacted: row.get::<_, i64>(13)? != 0,
         body_digest: row.get(14)?,
+        outcome_code: row.get(15)?,
+        deferred_request_id: row.get(16)?,
     })
 }
 
