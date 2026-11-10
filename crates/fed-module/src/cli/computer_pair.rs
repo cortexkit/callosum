@@ -431,17 +431,44 @@ pub(crate) async fn set_share(
         .await
         .map_err(ops_error)?;
     let devices = inventory["devices"].as_array().cloned().unwrap_or_default();
-    let matches: Vec<_> = devices
+    // A name can itself look like another peer's fingerprint. Resolve the
+    // stable identifier first so a mutable name cannot shadow it.
+    let fingerprint_match = devices
         .iter()
-        .filter(|device| {
-            device["fingerprint"].as_str() == Some(wanted)
-                || device["name"].as_str() == Some(wanted)
-        })
-        .collect();
-    let [device] = matches.as_slice() else {
-        return Err(CliError::usage(
-            "name must identify exactly one paired device; use its fingerprint",
-        ));
+        .find(|device| device["fingerprint"].as_str() == Some(wanted));
+    let device = if let Some(device) = fingerprint_match {
+        device
+    } else {
+        let matches: Vec<_> = devices
+            .iter()
+            .filter(|device| device["name"].as_str() == Some(wanted))
+            .collect();
+        match matches.as_slice() {
+            [device] => *device,
+            [] => {
+                return Err(CliError::usage(
+                    "no paired device matches; pass its fingerprint",
+                ))
+            }
+            _ => {
+                let choices = matches
+                    .iter()
+                    .map(|device| {
+                        format!(
+                            "{} ({})",
+                            fed_core::pairing::display_safe(
+                                device["name"].as_str().unwrap_or_default()
+                            ),
+                            device["fingerprint"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(CliError::usage(format!(
+                    "name matches more than one paired device: {choices}; pass the fingerprint"
+                )));
+            }
+        }
     };
     ops.call("callosum.sharing_set", serde_json::json!({
         "fingerprint": device["fingerprint"], "module": module, "share": share, "enabled": enabled
@@ -450,7 +477,7 @@ pub(crate) async fn set_share(
 }
 
 pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum share <name-or-fingerprint> <module>/<share> on|off";
+    let usage = "usage: ck callosum share <fingerprint> <module>/<share> on|off\n       a unique paired device name is accepted as a convenience";
     let [wanted, share, enabled] = args else {
         return Err(CliError::usage(usage));
     };

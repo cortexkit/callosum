@@ -126,7 +126,10 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
         |summary| async move {
             assert_eq!(
                 summary,
-                "Let \"phone\" use \"Use this computer's vault\" on this computer (6 operations)?"
+                format!(
+                    "Let \"phone\" ({}) use \"Use this computer's vault\" on this computer (6 operations)?",
+                    peer.fingerprint()
+                )
             );
             Err(OperatorConfirmError::OperationInvalid)
         },

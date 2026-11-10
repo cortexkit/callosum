@@ -1370,10 +1370,11 @@ switch without editing `fed-profile.json`:
 {"method":"callosum.sharing_set","params":{"fingerprint":"<peer fingerprint>","module":"claustrum","share":"vault","enabled":true}}
 ```
 
-This local-only mutate operation replies `{}`. Enabling, including re-approval,
+The `fingerprint` parameter requires the exact 32-hex fingerprint, not a name or
+prefix. This local-only mutate operation replies `{}`. Enabling, including re-approval,
 uses the daemon's `operator.confirm` with kind `enrollment`, the prompt a daemon
 never skips, with the summary
-`Let "<peer name>" use "<label>" on this computer (<n> operations)?`. The name
+`Let "<peer name>" (<32-hex fingerprint>) use "<label>" on this computer (<n> operations)?`. The name
 and label pass through `display_safe`. On a platform where the daemon reports
 that it has no operator prompt (`operator_presence_unavailable` with reason
 `unsupported_platform`), the direct caller's own request counts as the operator
@@ -1387,9 +1388,12 @@ by the daemon. Disabling needs no prompt. An unknown peer returns
 be selected and approved again. Non-Direct callers receive `fed_not_authorized`.
 Federation always refuses the operation, even if a profile or switch names it.
 
-`ck callosum share <name-or-fingerprint> <module>/<share> on|off` resolves the
-device using `devices_read` and calls this operation through the daemon. A name
-must identify exactly one paired device; use a fingerprint to disambiguate.
+`ck callosum share <fingerprint> <module>/<share> on|off` resolves the
+device using `devices_read` and calls this operation through the daemon. Use the
+full 32-hex fingerprint; prefixes are not accepted. An exact fingerprint takes
+precedence over name matches. A name is accepted as a convenience only when it
+identifies exactly one paired device. Ambiguous names are refused with each
+matching name and fingerprint listed, without changing sharing.
 The CLI never opens the store or edits the profile for this command.
 
 Module owners declare switches in their manifest's opaque `role_declarations`
