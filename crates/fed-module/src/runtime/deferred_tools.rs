@@ -479,9 +479,12 @@ pub async fn handle(
         Ok(value) => value,
         Err(error) => return error,
     };
-    let Some(name) = value["name"].as_str() else {
-        return refusal("invalid_params");
+    let request = match super::deferred_catalog::request(value) {
+        Ok(super::deferred_catalog::Request::Answer(answer)) => return response(answer),
+        Ok(super::deferred_catalog::Request::Call(request)) => *request,
+        Err(error) => return super::deferred_catalog::error_outcome(error),
     };
+    let name = request.name.as_str();
     let outcome = match name {
         CALL_WHEN_ONLINE_TOOL => {
             // Params and claim failures take precedence even before the runtime
@@ -496,11 +499,11 @@ pub async fn handle(
             let targets: &dyn Targets = runtime
                 .map(|runtime| runtime as &dyn Targets)
                 .unwrap_or(&Absent);
-            submit(store, caller, value["arguments"].clone(), targets, handle).await
+            submit(store, caller, request.arguments, targets, handle).await
         }
-        CALL_STATUS_TOOL => access(store, caller, value["arguments"].clone(), false).await,
-        CALL_CANCEL_TOOL => access(store, caller, value["arguments"].clone(), true).await,
-        _ => refusal("invalid_params"),
+        CALL_STATUS_TOOL => access(store, caller, request.arguments, false).await,
+        CALL_CANCEL_TOOL => access(store, caller, request.arguments, true).await,
+        _ => unreachable!("tool names were checked before dispatch"),
     };
     if matches!(name, CALL_WHEN_ONLINE_TOOL | CALL_CANCEL_TOOL) {
         if let Some(runtime) = runtime {

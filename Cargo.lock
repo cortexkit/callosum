@@ -336,6 +336,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-role-harness"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54901f6290132d5f70ffbf6bd3e06d31c128cb70566a73fb201866b8394bb8aa"
+dependencies = [
+ "async-trait",
+]
+
+[[package]]
+name = "cortexkit-role-tool-display"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4984bdea7810ecef09c980ed4adca5eaae2cb3fe9f99b8c5d0dffdc1fb5109c2"
+dependencies = [
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "subc-protocol",
+ "url",
+]
+
+[[package]]
+name = "cortexkit-role-tool-provider"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95accce529549c4c6289845e9939d2e6eec954323a9208066c4f66dbe061f49b"
+dependencies = [
+ "cortexkit-role-tool-display",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "subc-protocol",
+]
+
+[[package]]
+name = "cortexkit-role-tool-provider-conformance"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6074e303ef023ea9b33894b584021ecc6721b8db2cc34f9abfc9511c11ae4e1"
+dependencies = [
+ "async-trait",
+ "cortexkit-role-harness",
+ "cortexkit-role-tool-provider",
+ "futures-util",
+ "serde_json",
+ "subc-protocol",
+ "tokio",
+]
+
+[[package]]
 name = "cortexkit-store"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -655,6 +706,9 @@ dependencies = [
  "cortexkit-claustrum-client",
  "cortexkit-lease",
  "cortexkit-log",
+ "cortexkit-role-harness",
+ "cortexkit-role-tool-provider",
+ "cortexkit-role-tool-provider-conformance",
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-test-support",
@@ -1911,6 +1965,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "ryu-js"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6518fc26bced4d53678a22d6e423e9d8716377def84545fe328236e3af070e7f"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1964,6 +2024,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "serde_jcs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3a60f3fda61525e439ef6d67422118f11e986566997d9021c56867ad814a0aa"
+dependencies = [
+ "ryu-js",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
