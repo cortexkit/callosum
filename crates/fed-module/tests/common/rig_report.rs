@@ -130,9 +130,7 @@ pub(crate) fn failure_report(rig: &Path, processes: Option<&str>) -> String {
     report.push_str(processes.unwrap_or("(daemon had already exited)\n"));
     report.push_str(&callosum_log_inventory(rig));
 
-    let mut logs = Vec::new();
-    collect_logs(rig, 0, &mut logs);
-    logs.sort_by_key(|path| (log_rank(path), path.clone()));
+    let logs = report_logs(rig);
     if logs.is_empty() {
         let _ = writeln!(report, "---- no log files under the rig ----");
     }
@@ -142,23 +140,7 @@ pub(crate) fn failure_report(rig: &Path, processes: Option<&str>) -> String {
             1 => FLEET_LOG_LINES,
             _ => OTHER_LOG_LINES,
         };
-        let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
-        let shown = path.strip_prefix(rig).unwrap_or(path);
-        let _ = writeln!(
-            report,
-            "---- {} ({size} bytes, last {lines} lines) ----",
-            shown.display()
-        );
-        match tail_lines(path, lines) {
-            Ok(tail) => {
-                for line in tail {
-                    let _ = writeln!(report, "{}", clip(&line));
-                }
-            }
-            Err(error) => {
-                let _ = writeln!(report, "(unreadable: {error})");
-            }
-        }
+        write_log_tail(&mut report, rig, path, lines);
         if report.len() > REPORT_BYTES {
             break;
         }
@@ -180,6 +162,51 @@ pub(crate) fn failure_report(rig: &Path, processes: Option<&str>) -> String {
     }
     let _ = writeln!(report, "==== end of rig post-mortem ====");
     report
+}
+
+/// The same dated component-log tail used by post-mortems, without requiring
+/// a test failure. Captured stderr is not callosum's routine log destination.
+pub(crate) fn callosum_log_tail(rig: &Path) -> String {
+    let mut report = callosum_log_inventory(rig);
+    for path in report_logs(rig)
+        .iter()
+        .take(MAX_FILES)
+        .filter(|path| log_rank(path) == 0)
+    {
+        write_log_tail(&mut report, rig, path, CALLOSUM_LOG_LINES);
+        if report.len() > REPORT_BYTES {
+            break;
+        }
+    }
+    report
+}
+
+fn report_logs(rig: &Path) -> Vec<PathBuf> {
+    let mut logs = Vec::new();
+    collect_logs(rig, 0, &mut logs);
+    // Prefer the current dated segment when retention exceeds the file cap.
+    logs.sort_by_key(|path| (log_rank(path), std::cmp::Reverse(path.clone())));
+    logs
+}
+
+fn write_log_tail(report: &mut String, rig: &Path, path: &Path, lines: usize) {
+    let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let shown = path.strip_prefix(rig).unwrap_or(path);
+    let _ = writeln!(
+        report,
+        "---- {} ({size} bytes, last {lines} lines) ----",
+        shown.display()
+    );
+    match tail_lines(path, lines) {
+        Ok(tail) => {
+            for line in tail {
+                let _ = writeln!(report, "{}", clip(&line));
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(report, "(unreadable: {error})");
+        }
+    }
 }
 
 /// List the expected callosum log directory even when no log file was created.
@@ -306,6 +333,43 @@ fn clip(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callosum_post_mortem_prioritizes_newest_segment_when_file_cap_is_full() {
+        let rig = super::super::TempDir::new("callosum-latest-post-mortem");
+        let logs = rig.join("data/cortexkit/callosum/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let stderr = rig.join("data/cortexkit/run/logs");
+        std::fs::create_dir_all(&stderr).unwrap();
+        std::fs::write(stderr.join("callosum.stderr.log"), "").unwrap();
+        for day in 1..=13 {
+            std::fs::write(
+                logs.join(format!("callosum.2026-11-{day:02}.log")),
+                "older segment\n",
+            )
+            .unwrap();
+        }
+        let lines: Vec<_> = (0..450)
+            .map(|i| format!("newest session event {i:04}"))
+            .collect();
+        std::fs::write(logs.join("callosum.2026-11-14.log"), lines.join("\n")).unwrap();
+        let report = failure_report(&rig, None);
+        let tail = callosum_log_tail(&rig);
+        assert!(report.contains(&tail), "success and failure tails differ");
+        assert!(
+            !tail.contains("callosum.stderr.log"),
+            "component tail read stderr"
+        );
+        assert!(
+            report.contains(&lines[50]),
+            "newest segment missing: {report}"
+        );
+        assert!(
+            report.contains(&lines[449]),
+            "newest session close missing: {report}"
+        );
+        assert!(!report.contains(&lines[49]), "tail exceeded 400 lines");
+    }
 
     #[test]
     fn callosum_post_mortem_keeps_peer_session_events_in_last_400_lines() {

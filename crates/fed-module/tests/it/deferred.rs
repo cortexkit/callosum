@@ -511,16 +511,24 @@ async fn deferred_e2e_carrier_removed() {
     revoked.carriers.clear();
     sync(&rig.consumer, CORE, 2, vec![revoked]).await;
     reconnect.add_permits(1);
-    let log = rig
-        .peer
-        .wait_for("peer reconnect after carrier removal", |log| {
-            hello_session(log, previous).is_some()
-        })
-        .await;
-    assert_eq!(
-        rig.peer.only_open_session(),
-        hello_session(&log, previous).unwrap()
-    );
+    // Multiple pending hellos can finish before duplicate arbitration closes
+    // the losers. The first hello need not belong to the surviving session.
+    let deadline = Instant::now() + WAIT;
+    let reconnected = loop {
+        let sessions = rig.peer.open_session_ids();
+        if let [session] = sessions.as_slice() {
+            if *session > previous {
+                break *session;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "peer did not converge to one reconnect: {sessions:?}; log: {:?}",
+            rig.peer.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(rig.peer.only_open_session(), reconnected);
     let status = rig.terminal(&request, "source_gone").await;
     assert_eq!(status["outcome_kind"], "source_gone");
     assert_eq!(status["outcome_code"], "source_gone");
@@ -537,6 +545,12 @@ async fn deferred_e2e_carrier_removed() {
         )
         .unwrap();
     assert_eq!(attempts, 0, "revoked source allocated an attempt");
+    if std::env::var_os("CALLOSUM_DEFERRED_LOG_TAIL_ON_SUCCESS").is_some() {
+        println!(
+            "==== deferred carrier-removal success: callosum log tail ====\n{}",
+            common::rig_report::callosum_log_tail(&rig.daemon.rig)
+        );
+    }
 }
 
 fn store_connection(rig: &Rig) -> rusqlite::Connection {

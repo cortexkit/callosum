@@ -684,6 +684,16 @@ impl ListeningPeer {
         *state.sessions.keys().next().unwrap()
     }
 
+    pub(crate) fn open_session_ids(&self) -> Vec<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// A bounded event barrier, rather than a sleep that assumes scheduling order.
     pub(crate) async fn wait_for(
         &self,

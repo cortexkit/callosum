@@ -1253,7 +1253,7 @@ fn local_outcome_label(outcome: &HandlerOutcome) -> &str {
     }
 }
 
-/// One DEBUG line per local management call: operation, caller, outcome and
+/// One DEBUG line per local call: operation, caller, outcome and
 /// elapsed time. The line carries no params, bodies or keys: it answers
 /// whether a local module's call reached callosum and how it ended, without
 /// recording what it asked.
@@ -1269,10 +1269,22 @@ fn log_local_management_call(
         "local {operation} caller {caller} {outcome} in {elapsed_ms}ms");
 }
 
+fn local_tool_operation(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
 #[async_trait::async_trait]
 impl ModuleHandler for FedModuleHandler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
-        // One DEBUG line per local management call (see
+        // One DEBUG line per local call (see
         // `log_local_management_call`): whether a local module's call reached
         // callosum and how it ended. The timer starts before the store check
         // so even a refused call reports its cost; the single caller lookup
@@ -1314,7 +1326,7 @@ impl ModuleHandler for FedModuleHandler {
             // what the caller tried to reach.
             let operation = LocalManagementRequest::decode(&body)
                 .map(|request| request.method)
-                .unwrap_or_else(|_| "unknown".to_string());
+                .unwrap_or_else(|_| local_tool_operation(&body));
             finish!(
                 operation,
                 HandlerOutcome::Error {
@@ -1326,7 +1338,7 @@ impl ModuleHandler for FedModuleHandler {
         let source = match self.state.deferred_callers.lock() {
             Ok(callers) => callers.get(&(route.channel, route.epoch)).cloned(),
             Err(_) => finish!(
-                "deferred",
+                local_tool_operation(&body),
                 HandlerOutcome::Error {
                     code: "not_authorized".into(),
                     message: "caller context unavailable".into()
@@ -1348,7 +1360,7 @@ impl ModuleHandler for FedModuleHandler {
                 &ctx.module_handle(),
             )
             .await;
-            finish!("deferred", outcome);
+            finish!(local_tool_operation(&body), outcome);
         }
         let request = match LocalManagementRequest::decode(&body) {
             Ok(request) => request,
@@ -3162,10 +3174,26 @@ mod tests {
         }
         module.shutdown().await;
 
+        // The process-wide capture also sees other tests' operations.
+        log_local_management_call(
+            fed_module::CALL_STATUS_TOOL,
+            Some(&subc_protocol::Principal::Direct),
+            &HandlerOutcome::Response(Vec::new()),
+            0,
+        );
         let records = test_records_since(mark);
         let local: Vec<_> = records
             .iter()
-            .filter(|record| record.target == "callosum" && record.message.starts_with("local "))
+            .filter(|record| {
+                record.target == "callosum"
+                    && record
+                        .message
+                        .strip_prefix("local ")
+                        .and_then(|message| message.split_once(" caller "))
+                        .is_some_and(|(operation, _)| {
+                            expected.iter().any(|(wanted, _, _)| operation == *wanted)
+                        })
+            })
             .collect();
         assert_eq!(
             local.len(),

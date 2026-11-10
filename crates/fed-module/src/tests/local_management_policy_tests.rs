@@ -337,6 +337,9 @@ fn deferred_access_tools_have_stamped_context_and_documented_caller_policy() {
 
 #[tokio::test]
 async fn deferred_access_tool_dispatch_uses_bound_surface_and_scope() {
+    use fed_module::rdv_control::test_log::{install_test_logger, test_records_since};
+
+    let mark = install_test_logger();
     let root = temp_dir("deferred-tool-dispatch");
     let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
     let handler = test_handler();
@@ -349,7 +352,6 @@ async fn deferred_access_tool_dispatch_uses_bound_surface_and_scope() {
         Vec::new(),
     )
     .await;
-    let route = subc_client_rs::RouteHandle::detached(11, 1);
     let mut scope = subc_protocol::scope::ScopeStamp::new(
         subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),
@@ -361,22 +363,32 @@ async fn deferred_access_tool_dispatch_uses_bound_surface_and_scope() {
     scope.owner_authorized = true;
     scope.attributes.agent_id = Some("sage".into());
     scope.attributes.delegates = true;
-    let route = module
-        .bind_route(
-            subc_client_rs::RouteBindRequest::new(
-                route,
-                subc_protocol::RouteTarget::ToolProvider {
-                    module_id: "callosum".into(),
-                },
-                subc_protocol::BindIdentity::new("test", "test"),
+    for (channel, principal) in [
+        (11, subc_protocol::Principal::Direct),
+        (
+            12,
+            subc_protocol::Principal::Reserved {
+                module_id: "deferred-log-test".into(),
+            },
+        ),
+    ] {
+        let route = module
+            .bind_route(
+                subc_client_rs::RouteBindRequest::new(
+                    subc_client_rs::RouteHandle::detached(channel, 1),
+                    subc_protocol::RouteTarget::ToolProvider {
+                        module_id: "callosum".into(),
+                    },
+                    subc_protocol::BindIdentity::new("test", "test"),
+                )
+                .with_principal(principal)
+                .with_scope(scope.clone()),
             )
-            .with_principal(subc_protocol::Principal::Direct)
-            .with_scope(scope),
-        )
-        .await;
-    for (body, expected) in [
+            .await;
+        for (body, expected) in [
         (b"not json".to_vec(), json!({"code":"invalid_params"})),
         (serde_json::to_vec(&json!({"name":fed_module::CALL_STATUS_TOOL,"arguments":{"request_id":"lost"}})).unwrap(), json!({"state":"unknown"})),
+        (serde_json::to_vec(&json!({"name":fed_module::CALL_CANCEL_TOOL,"arguments":{"request_id":"lost"}})).unwrap(), json!({"state":"unknown"})),
         (serde_json::to_vec(&json!({"name":fed_module::CALL_WHEN_ONLINE_TOOL,"arguments":{
             "machine_fingerprint":"0123456789abcdef0123456789abcdef","surface":"tool","module":"messages","name":"send","arguments":{},"expires_in":61,"client_request_id":"01932dc6-4800-7000-8000-000000000001"
         }})).unwrap(), json!({"code":"target_unknown"})),
@@ -385,6 +397,52 @@ async fn deferred_access_tool_dispatch_uses_bound_surface_and_scope() {
         let reply = module.read_reply(route, corr).await;
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
         for (key,value) in expected.as_object().unwrap() { assert_eq!(&reply[key],value); }
+    }
+        *state.store.lock().unwrap() = None;
+        let corr = module
+            .send_request(
+                route,
+                serde_json::to_vec(&json!({
+                    "name": fed_module::CALL_STATUS_TOOL, "arguments": {"request_id": "lost"}
+                }))
+                .unwrap(),
+            )
+            .await;
+        let reply = module.read_reply(route, corr).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap()["code"],
+            "fed_not_ready"
+        );
+        *state.store.lock().unwrap() = Some(Arc::clone(&store));
+    }
+    let records = test_records_since(mark);
+    let local: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record.target == "callosum"
+                && record.message.starts_with("local ")
+                && record
+                    .message
+                    .contains(" caller reserved:deferred-log-test ")
+        })
+        .collect();
+    assert_eq!(local.len(), 5, "one log line per deferred tool call");
+    for (operation, outcome) in [
+        ("unknown", "invalid_params"),
+        (fed_module::CALL_STATUS_TOOL, "response"),
+        (fed_module::CALL_CANCEL_TOOL, "response"),
+        (fed_module::CALL_WHEN_ONLINE_TOOL, "target_unknown"),
+        (fed_module::CALL_STATUS_TOOL, "fed_not_ready"),
+    ] {
+        let prefix = format!("local {operation} caller reserved:deferred-log-test {outcome} in ");
+        assert!(
+            local.iter().any(|record| {
+                record.level == tracing::Level::DEBUG
+                    && record.message.starts_with(&prefix)
+                    && record.message.ends_with("ms")
+            }),
+            "missing operation-specific log line {prefix:?}: {local:?}"
+        );
     }
     drop(module);
     drop(state);
