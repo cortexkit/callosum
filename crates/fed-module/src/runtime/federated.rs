@@ -475,6 +475,23 @@ fn isolate_refused_records(
     Ok(end)
 }
 
+fn finish_federated_scope_initialization(
+    result: Result<bool, String>,
+    daemon_version: Option<&str>,
+) -> Result<(), String> {
+    match &result {
+        Ok(false) => tracing::info!(target: "runtime",
+            "federated scopes are unavailable: daemon {} does not advertise scope-federated/v1; on-behalf-v1 and deferred-v1 won't be offered",
+            fed_core::pairing::display_safe(daemon_version.unwrap_or("unknown")),
+        ),
+        Err(error) => tracing::warn!(target: "runtime",
+            "federated scope initialization failed: {error}"
+        ),
+        Ok(true) => {}
+    }
+    result.map(|_| ())
+}
+
 impl RendezvousRuntime {
     /// Discover support before registering any scope, preserving old daemons'
     /// unscoped binds and the existing callosum-self routes.
@@ -482,6 +499,17 @@ impl RendezvousRuntime {
         &self,
         handle: subc_client_rs::ModuleHandle,
     ) -> Result<(), String> {
+        let result = self.try_initialize_federated_scopes(handle).await;
+        finish_federated_scope_initialization(
+            result,
+            self.shared.catalog.daemon_version().as_deref(),
+        )
+    }
+
+    async fn try_initialize_federated_scopes(
+        &self,
+        handle: subc_client_rs::ModuleHandle,
+    ) -> Result<bool, String> {
         if !self
             .shared
             .catalog
@@ -489,7 +517,7 @@ impl RendezvousRuntime {
             .await
             .map_err(|error| error.to_string())?
         {
-            return Ok(());
+            return Ok(false);
         }
         let scopes = Arc::new(FederatedScopes {
             handle: Arc::new(handle),
@@ -520,6 +548,7 @@ impl RendezvousRuntime {
             .dispatch
             .federated_scopes
             .set(scopes)
+            .map(|()| true)
             .map_err(|_| "federated scopes already initialized".to_string())
     }
 

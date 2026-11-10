@@ -47,6 +47,7 @@ pub struct CatalogClient {
         Arc<std::sync::RwLock<HashMap<String, Option<subc_protocol::Principal>>>>,
     pub(crate) deferred_providers: Arc<std::sync::RwLock<DeferredProviders>>,
     deferred_daemon: std::sync::atomic::AtomicBool,
+    daemon_version: std::sync::RwLock<Option<String>>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -82,6 +83,7 @@ impl CatalogClient {
             federated_providers: Default::default(),
             deferred_providers: Default::default(),
             deferred_daemon: Default::default(),
+            daemon_version: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -96,6 +98,7 @@ impl CatalogClient {
             federated_providers: Default::default(),
             deferred_providers: Default::default(),
             deferred_daemon: Default::default(),
+            daemon_version: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -259,7 +262,18 @@ impl CatalogClient {
             daemon_supports_deferred(&conn.daemon_ver),
             std::sync::atomic::Ordering::Release,
         );
+        *self
+            .daemon_version
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(conn.daemon_ver);
         Ok(stream)
+    }
+
+    pub(crate) fn daemon_version(&self) -> Option<String> {
+        self.daemon_version
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub(crate) fn supports_deferred_calls(&self) -> bool {
@@ -513,8 +527,10 @@ mod deferred_version_tests {
             });
             let client = CatalogClient::new(&path);
             assert!(!client.supports_deferred_calls());
+            assert_eq!(client.daemon_version(), None);
             let stream = client.connect().await.unwrap();
             assert_eq!(client.supports_deferred_calls(), expected, "{version}");
+            assert_eq!(client.daemon_version().as_deref(), Some(version));
             drop(stream);
             task.await.unwrap();
             std::fs::remove_dir_all(root).unwrap();

@@ -4028,6 +4028,7 @@ mod tests {
             peer_incarnation: INCARNATION.to_string(),
             peer_ledger_epoch: "phone-ledger".to_string(),
             peer_features: features.clone(),
+            peer_offered_features: features.clone(),
             peer_connection_attempt_id: None,
             peer_announcement: Default::default(),
             peer_session_kind: Default::default(),

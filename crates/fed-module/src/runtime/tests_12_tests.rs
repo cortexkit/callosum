@@ -359,6 +359,7 @@
                 peer_incarnation: INC_B.into(),
                 peer_ledger_epoch: "1".into(),
                 peer_features: vec![FEATURE_EFFECTS_V1.into()],
+                peer_offered_features: vec![FEATURE_EFFECTS_V1.into()],
                 peer_connection_attempt_id: None,
                 peer_announcement: HelloAnnouncement::default(),
                 peer_session_kind: Default::default(),

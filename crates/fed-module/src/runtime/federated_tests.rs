@@ -1,6 +1,40 @@
 use super::*;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 
+#[test]
+fn federated_scope_initialization_logs_unavailable_daemon_and_errors() {
+    use crate::rdv_control::{install_test_logger, test_records_since};
+    let mark = install_test_logger();
+    finish_federated_scope_initialization(Ok(false), Some("0.20.157")).unwrap();
+    finish_federated_scope_initialization(Ok(false), None).unwrap();
+    let error = "scope diagnostic test: server.describe timed out";
+    assert_eq!(
+        finish_federated_scope_initialization(Err(error.into()), None),
+        Err(error.into())
+    );
+    let records = test_records_since(mark);
+    for version in ["0.20.157", "unknown"] {
+        let expected = format!("federated scopes are unavailable: daemon {version} does not advertise scope-federated/v1; on-behalf-v1 and deferred-v1 won't be offered");
+        let matching: Vec<_> = records.iter().filter(|r| r.message == expected).collect();
+        assert_eq!(matching.len(), 1, "{records:?}");
+        assert_eq!(matching[0].level, tracing::Level::INFO);
+        assert_eq!(matching[0].target, "runtime");
+    }
+    let matching: Vec<_> = records
+        .iter()
+        .filter(|r| r.message == format!("federated scope initialization failed: {error}"))
+        .collect();
+    assert_eq!(matching.len(), 1, "{records:?}");
+    assert_eq!(matching[0].level, tracing::Level::WARN);
+    assert_eq!(matching[0].target, "runtime");
+
+    let mark = install_test_logger();
+    finish_federated_scope_initialization(Ok(true), Some("supported-test-daemon")).unwrap();
+    assert!(!test_records_since(mark)
+        .iter()
+        .any(|r| r.message.contains("supported-test-daemon")));
+}
+
 #[tokio::test]
 async fn deferred_final_hop_live_registry_distinguishes_downgrade_from_restart() {
     let (scopes, mut harness, directory) = scope_test_manager("deferred-final-hop").await;
