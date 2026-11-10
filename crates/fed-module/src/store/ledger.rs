@@ -223,6 +223,65 @@ impl FedStore {
         try_acquire: &mut dyn FnMut() -> bool,
         claim: Option<&serde_json::Value>,
     ) -> Result<LedgerAdmitResult, StoreError> {
+        self.ledger_admit_claim_with_deferred(
+            peer_fp,
+            effect,
+            reservation_bytes,
+            max_rows_per_peer,
+            max_bytes_per_peer,
+            reachable_delta_ms,
+            confirmed_watermark,
+            try_acquire,
+            claim,
+            false,
+        )
+    }
+
+    /// Admit a deferred mutation only after the receiver verifies that the local
+    /// provider marks the operation deferrable and supports federated scopes,
+    /// for a new effect on a session that negotiated `deferred-v1`. The fixed
+    /// reply cap replaces the session's negotiated maximum-body reservation in
+    /// the main serving-ledger quota and its deferred sub-quota.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ledger_admit_deferred_claim(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        max_rows_per_peer: u64,
+        max_bytes_per_peer: u64,
+        reachable_delta_ms: u64,
+        confirmed_watermark: Option<&EffectRef>,
+        try_acquire: &mut dyn FnMut() -> bool,
+        claim: Option<&serde_json::Value>,
+    ) -> Result<LedgerAdmitResult, StoreError> {
+        self.ledger_admit_claim_with_deferred(
+            peer_fp,
+            effect,
+            DEFERRED_REPLY_CAP_BYTES,
+            max_rows_per_peer,
+            max_bytes_per_peer,
+            reachable_delta_ms,
+            confirmed_watermark,
+            try_acquire,
+            claim,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ledger_admit_claim_with_deferred(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        reservation_bytes: u64,
+        max_rows_per_peer: u64,
+        max_bytes_per_peer: u64,
+        reachable_delta_ms: u64,
+        confirmed_watermark: Option<&EffectRef>,
+        try_acquire: &mut dyn FnMut() -> bool,
+        claim: Option<&serde_json::Value>,
+        deferred: bool,
+    ) -> Result<LedgerAdmitResult, StoreError> {
         let admitted_ms = now_unix_ms();
         let release_keys = self.pending_release_keys(peer_fp)?;
         let result = self.store.with_conn(|conn| {
@@ -241,7 +300,7 @@ impl FedStore {
 
             let exact: Option<LedgerRowState> = transaction
                 .query_row(
-                    "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
+                    "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary, deferred
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
                     rusqlite::params![
@@ -256,12 +315,13 @@ impl FedStore {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
                         ))
                     },
                 )
                 .optional()?;
             let exact_present = exact.is_some();
-            if let Some((state, kind, body, reservation, binary)) = exact {
+            if let Some((state, kind, body, reservation, binary, _)) = exact {
                 let reservation = checked_nonnegative(reservation, "reservation_bytes")?;
                 if state == "recorded" {
                     if reservation != 0 {
@@ -350,6 +410,20 @@ impl FedStore {
                         committed: false,
                     });
                 }
+                if deferred {
+                    let rows = checked_nonnegative(current.deferred_row_count, "deferred_row_count")? as u64;
+                    let reserved = checked_nonnegative(current.deferred_reserved_bytes, "deferred_reserved_bytes")? as u64;
+                    let settled = checked_nonnegative(current.deferred_settled_bytes, "deferred_settled_bytes")? as u64;
+                    if u128::from(rows) + 1 > u128::from(max_rows_per_peer / 4)
+                        || u128::from(reserved) + u128::from(settled) + u128::from(reservation_bytes)
+                            > u128::from(max_bytes_per_peer / 4)
+                    {
+                        return Ok(LedgerAdmitResult {
+                            decision: LedgerAdmitDecision::DeferredQuotaFull,
+                            committed: false,
+                        });
+                    }
+                }
             }
             if !try_acquire() {
                 return Ok(LedgerAdmitResult {
@@ -375,8 +449,8 @@ impl FedStore {
             transaction.execute(
                 "INSERT INTO dedup_ledger
                  (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
-                   recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes, remote_claim)
-                  VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6, ?7)",
+                   recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes, remote_claim, deferred)
+                  VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6, ?7, ?8)",
                 rusqlite::params![
                     peer_fp,
                     effect.incarnation,
@@ -386,6 +460,7 @@ impl FedStore {
                         .map_err(|_| counter_error("reachable_time_ms exceeds SQLite INTEGER"))?,
                     reservation_i64,
                     canonical_claim,
+                    deferred,
                 ],
             )?;
             #[cfg(feature = "fault-hooks")]
@@ -405,6 +480,9 @@ impl FedStore {
                         "reserved_bytes",
                     )?,
                     settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
+                    deferred_row_count: checked_counter_add(current.deferred_row_count, u64::from(deferred), "deferred_row_count")?,
+                    deferred_reserved_bytes: checked_counter_add(current.deferred_reserved_bytes, if deferred { reservation_bytes } else { 0 }, "deferred_reserved_bytes")?,
+                    deferred_settled_bytes: current.deferred_settled_bytes,
                     superseded_through_generation: current.superseded_through_generation,
                 };
                 if usage_exists {
@@ -413,14 +491,17 @@ impl FedStore {
                     transaction.execute(
                         "INSERT INTO ledger_peer_usage
                          (peer_fp, row_count, reserved_bytes, settled_bytes,
-                          superseded_through_generation)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                          superseded_through_generation, deferred_row_count, deferred_reserved_bytes, deferred_settled_bytes)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                         rusqlite::params![
                             peer_fp,
                             next_usage.row_count,
                             next_usage.reserved_bytes,
                             next_usage.settled_bytes,
                             next_usage.superseded_through_generation.to_string(),
+                            next_usage.deferred_row_count,
+                            next_usage.deferred_reserved_bytes,
+                            next_usage.deferred_settled_bytes,
                         ],
                     )?;
                 }
@@ -548,7 +629,7 @@ impl FedStore {
             drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
             let row: Option<LedgerRowState> = conn
                 .query_row(
-                    "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
+                    "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary, deferred
                      FROM dedup_ledger
                      WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
                     rusqlite::params![
@@ -563,11 +644,13 @@ impl FedStore {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((state, stored_kind, stored_body, reservation_bytes, stored_binary)) = row
+            let Some((state, stored_kind, stored_body, reservation_bytes, stored_binary, deferred)) =
+                row
             else {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             };
@@ -664,6 +747,17 @@ impl FedStore {
                         usage.settled_bytes,
                         actual,
                         "settled_bytes",
+                    )?,
+                    deferred_row_count: usage.deferred_row_count,
+                    deferred_reserved_bytes: checked_counter_sub(
+                        usage.deferred_reserved_bytes,
+                        if deferred { reservation } else { 0 },
+                        "deferred_reserved_bytes",
+                    )?,
+                    deferred_settled_bytes: checked_counter_add(
+                        usage.deferred_settled_bytes,
+                        if deferred { actual } else { 0 },
+                        "deferred_settled_bytes",
                     )?,
                     superseded_through_generation: usage.superseded_through_generation,
                 })
@@ -1035,6 +1129,25 @@ impl FedStore {
                     checked_nonnegative(released.settled_bytes, "settled_bytes")? as u64,
                     "settled_bytes",
                 )?;
+                usage.deferred_row_count = checked_counter_sub(
+                    usage.deferred_row_count,
+                    checked_nonnegative(released.deferred_row_count, "deferred_row_count")? as u64,
+                    "deferred_row_count",
+                )?;
+                usage.deferred_reserved_bytes = checked_counter_sub(
+                    usage.deferred_reserved_bytes,
+                    checked_nonnegative(
+                        released.deferred_reserved_bytes,
+                        "deferred_reserved_bytes",
+                    )? as u64,
+                    "deferred_reserved_bytes",
+                )?;
+                usage.deferred_settled_bytes = checked_counter_sub(
+                    usage.deferred_settled_bytes,
+                    checked_nonnegative(released.deferred_settled_bytes, "deferred_settled_bytes")?
+                        as u64,
+                    "deferred_settled_bytes",
+                )?;
             }
 
             if prior_usage.is_some() {
@@ -1076,6 +1189,27 @@ impl FedStore {
                 row_count: checked_nonnegative(usage.row_count, "row_count")? as u64,
                 reserved_bytes: checked_nonnegative(usage.reserved_bytes, "reserved_bytes")? as u64,
                 settled_bytes: checked_nonnegative(usage.settled_bytes, "settled_bytes")? as u64,
+            })
+        })
+    }
+
+    /// The deferred subset of [`Self::ledger_usage`], with the same superseded
+    /// incarnation exemptions. Reading usage does not release reservations for
+    /// abandoned calls; the next ledger write does that transactionally.
+    pub fn ledger_deferred_usage(&self, peer_fp: &str) -> Result<LedgerUsage, StoreError> {
+        self.store.with_conn(|conn| {
+            let usage = query_usage_row(conn, peer_fp)?.unwrap_or_default();
+            Ok(LedgerUsage {
+                row_count: checked_nonnegative(usage.deferred_row_count, "deferred_row_count")?
+                    as u64,
+                reserved_bytes: checked_nonnegative(
+                    usage.deferred_reserved_bytes,
+                    "deferred_reserved_bytes",
+                )? as u64,
+                settled_bytes: checked_nonnegative(
+                    usage.deferred_settled_bytes,
+                    "deferred_settled_bytes",
+                )? as u64,
             })
         })
     }
@@ -1540,6 +1674,37 @@ impl PrunedLedgerRows {
             other.charged_settled_bytes,
             "pruned charged settled_bytes",
         )?;
+        self.deferred_row_count = checked_u64_add(
+            self.deferred_row_count,
+            other.deferred_row_count,
+            "pruned deferred_row_count",
+        )?;
+        self.deferred_reserved_bytes = checked_u64_add(
+            self.deferred_reserved_bytes,
+            other.deferred_reserved_bytes,
+            "pruned deferred_reserved_bytes",
+        )?;
+        self.deferred_settled_bytes = checked_u64_add(
+            self.deferred_settled_bytes,
+            other.deferred_settled_bytes,
+            "pruned deferred_settled_bytes",
+        )?;
+        Ok(())
+    }
+
+    fn charge_deferred(&mut self, reservation: u64, settled: u64) -> rusqlite::Result<()> {
+        self.deferred_row_count =
+            checked_u64_add(self.deferred_row_count, 1, "pruned deferred_row_count")?;
+        self.deferred_reserved_bytes = checked_u64_add(
+            self.deferred_reserved_bytes,
+            reservation,
+            "pruned deferred_reserved_bytes",
+        )?;
+        self.deferred_settled_bytes = checked_u64_add(
+            self.deferred_settled_bytes,
+            settled,
+            "pruned deferred_settled_bytes",
+        )?;
         Ok(())
     }
 }
@@ -1772,7 +1937,7 @@ fn delete_eligible_ledger_rows(
            AND seq <= ?3
             AND state IN ('recorded', 'admitted', 'not_dispatched')
            AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
-         RETURNING seq, state, reservation_bytes, LENGTH(outcome_body)",
+         RETURNING seq, state, reservation_bytes, LENGTH(outcome_body), deferred",
     )?;
     let deleted = statement.query_map(
         rusqlite::params![
@@ -1790,12 +1955,13 @@ fn delete_eligible_ledger_rows(
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, Option<i64>>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         },
     )?;
     let mut pruned = PrunedLedgerRows::default();
     for row in deleted {
-        let (seq, state, reservation, settled) = row?;
+        let (seq, state, reservation, settled, deferred) = row?;
         let seq = nonnegative_i64(seq, "dedup_ledger.seq")?;
         let reservation = checked_nonnegative(reservation, "reservation_bytes")? as u64;
         match state.as_str() {
@@ -1836,6 +2002,12 @@ fn delete_eligible_ledger_rows(
         if counts_toward_quota {
             pruned.charged_row_count =
                 checked_u64_add(pruned.charged_row_count, 1, "pruned charged row_count")?;
+            if deferred {
+                pruned.charge_deferred(
+                    reservation,
+                    checked_nonnegative(settled.unwrap_or(0), "outcome body length")? as u64,
+                )?;
+            }
         }
         pruned.high_seq = Some(pruned.high_seq.map_or(seq, |high| high.max(seq)));
     }
@@ -1859,7 +2031,7 @@ fn delete_eligible_confirmed_rows(
                        WHERE r.peer_fp = dedup_ledger.peer_fp
                          AND r.incarnation = dedup_ledger.incarnation
                          AND dedup_ledger.seq BETWEEN r.from_seq AND r.to_seq)
-          RETURNING LENGTH(outcome_body), reservation_bytes, state",
+          RETURNING LENGTH(outcome_body), reservation_bytes, state, deferred",
     )?;
     let rows = statement.query_map(
         rusqlite::params![
@@ -1875,12 +2047,13 @@ fn delete_eligible_confirmed_rows(
                 row.get::<_, Option<i64>>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         },
     )?;
     let mut pruned = PrunedLedgerRows::default();
     for row in rows {
-        let (body_len, reservation, state) = row?;
+        let (body_len, reservation, state, deferred) = row?;
         if reservation != 0 {
             return Err(counter_error("recorded row retains reservation_bytes"));
         }
@@ -1901,6 +2074,12 @@ fn delete_eligible_confirmed_rows(
                 checked_nonnegative(body_len, "outcome body length")? as u64,
                 "pruned charged settled_bytes",
             )?;
+            if deferred {
+                pruned.charge_deferred(
+                    0,
+                    checked_nonnegative(body_len, "outcome body length")? as u64,
+                )?;
+            }
         }
     }
     Ok(pruned)
@@ -1920,7 +2099,8 @@ fn query_usage_row(
 ) -> rusqlite::Result<Option<LedgerUsageRow>> {
     conn.query_row(
         counted_sql(
-            "SELECT row_count, reserved_bytes, settled_bytes, superseded_through_generation
+            "SELECT row_count, reserved_bytes, settled_bytes, superseded_through_generation,
+                    deferred_row_count, deferred_reserved_bytes, deferred_settled_bytes
          FROM ledger_peer_usage WHERE peer_fp = ?1",
         ),
         rusqlite::params![peer_fp],
@@ -1935,6 +2115,9 @@ fn query_usage_row(
                 row_count: row.get(0)?,
                 reserved_bytes: row.get(1)?,
                 settled_bytes: row.get(2)?,
+                deferred_row_count: row.get(4)?,
+                deferred_reserved_bytes: row.get(5)?,
+                deferred_settled_bytes: row.get(6)?,
                 superseded_through_generation,
             })
         },
@@ -1971,7 +2154,10 @@ fn ledger_usage_for_incarnation(
     conn.query_row(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN state = 'admitted' THEN reservation_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN state = 'recorded' THEN LENGTH(outcome_body) ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN state = 'recorded' THEN LENGTH(outcome_body) ELSE 0 END), 0),
+                COALESCE(SUM(deferred), 0),
+                COALESCE(SUM(CASE WHEN deferred = 1 AND state = 'admitted' THEN reservation_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN deferred = 1 AND state = 'recorded' THEN LENGTH(outcome_body) ELSE 0 END), 0)
          FROM dedup_ledger
          WHERE peer_fp = ?1 AND incarnation = ?2",
         rusqlite::params![peer_fp, incarnation],
@@ -1980,6 +2166,9 @@ fn ledger_usage_for_incarnation(
                 row_count: row.get(0)?,
                 reserved_bytes: row.get(1)?,
                 settled_bytes: row.get(2)?,
+                deferred_row_count: row.get(3)?,
+                deferred_reserved_bytes: row.get(4)?,
+                deferred_settled_bytes: row.get(5)?,
                 superseded_through_generation: 0,
             })
         },
@@ -2025,7 +2214,8 @@ fn update_usage_row(
     let changed = conn.execute(
         "UPDATE ledger_peer_usage
           SET row_count = ?2, reserved_bytes = ?3, settled_bytes = ?4,
-              superseded_through_generation = ?5
+              superseded_through_generation = ?5,
+              deferred_row_count = ?6, deferred_reserved_bytes = ?7, deferred_settled_bytes = ?8
           WHERE peer_fp = ?1",
         rusqlite::params![
             peer_fp,
@@ -2033,6 +2223,9 @@ fn update_usage_row(
             usage.reserved_bytes,
             usage.settled_bytes,
             usage.superseded_through_generation.to_string(),
+            usage.deferred_row_count,
+            usage.deferred_reserved_bytes,
+            usage.deferred_settled_bytes,
         ],
     )?;
     if changed != 1 {
@@ -2052,8 +2245,9 @@ fn drain_orphan_releases(
     }
     let usage = query_usage_row(conn, peer_fp)?;
     let mut released_bytes = 0_u64;
+    let mut deferred_released_bytes = 0_u64;
     let mut select = conn.prepare_cached(
-        "SELECT state, reservation_bytes FROM dedup_ledger
+        "SELECT state, reservation_bytes, deferred FROM dedup_ledger
          WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
     )?;
     let mut release = conn.prepare(
@@ -2062,17 +2256,17 @@ fn drain_orphan_releases(
            AND state = 'admitted' AND reservation_bytes = ?4",
     )?;
     for key in keys.iter().filter(|key| key.peer_fp == peer_fp) {
-        let row: Option<(String, i64)> = select
+        let row: Option<(String, i64, bool)> = select
             .query_row(
                 rusqlite::params![
                     key.peer_fp,
                     key.incarnation,
                     sql_seq(key.seq, "queued orphan seq")?
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((state, reservation)) = row else {
+        let Some((state, reservation, deferred)) = row else {
             continue;
         };
         let reservation = checked_nonnegative(reservation, "reservation_bytes")? as u64;
@@ -2114,6 +2308,13 @@ fn drain_orphan_releases(
         if !quota_exempt {
             released_bytes =
                 checked_u64_add(released_bytes, reservation, "abandoned reserved_bytes")?;
+            if deferred {
+                deferred_released_bytes = checked_u64_add(
+                    deferred_released_bytes,
+                    reservation,
+                    "abandoned deferred_reserved_bytes",
+                )?;
+            }
         }
     }
 
@@ -2141,6 +2342,13 @@ fn drain_orphan_releases(
                 "reserved_bytes",
             )?,
             settled_bytes: checked_nonnegative(usage.settled_bytes, "settled_bytes")?,
+            deferred_reserved_bytes: checked_counter_sub(
+                usage.deferred_reserved_bytes,
+                deferred_released_bytes,
+                "deferred_reserved_bytes",
+            )?,
+            deferred_row_count: usage.deferred_row_count,
+            deferred_settled_bytes: usage.deferred_settled_bytes,
             superseded_through_generation: usage.superseded_through_generation,
         },
     )
@@ -2336,6 +2544,21 @@ fn release_pruned_usage(
                 pruned.charged_settled_bytes,
                 "settled_bytes",
             )?,
+            deferred_row_count: checked_counter_sub(
+                usage.deferred_row_count,
+                pruned.deferred_row_count,
+                "deferred_row_count",
+            )?,
+            deferred_reserved_bytes: checked_counter_sub(
+                usage.deferred_reserved_bytes,
+                pruned.deferred_reserved_bytes,
+                "deferred_reserved_bytes",
+            )?,
+            deferred_settled_bytes: checked_counter_sub(
+                usage.deferred_settled_bytes,
+                pruned.deferred_settled_bytes,
+                "deferred_settled_bytes",
+            )?,
             superseded_through_generation: usage.superseded_through_generation,
         },
     )
@@ -2390,4 +2613,670 @@ fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
         confirmed_watermark_seq: decode_seq_option(row.get(2)?)?,
         reachable_time_ms: nonnegative_i64(row.get(3)?, "reachable_time_ms")?,
     })
+}
+
+#[cfg(test)]
+mod deferred_quota_tests {
+    use super::*;
+    use cortexkit_store::{StorageBackend, StorageDescriptor};
+
+    const MIB: u64 = 1024 * 1024;
+    const HOUR: u64 = 60 * 60 * 1000;
+
+    fn descriptor(path: &std::path::Path) -> StorageDescriptor {
+        StorageDescriptor {
+            module_id: "callosum".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.join("store.db").to_string_lossy().into_owned(),
+            },
+        }
+    }
+
+    fn fixture() -> (FedStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("deferred-quota-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (FedStore::open(&descriptor(&dir)).unwrap(), dir)
+    }
+
+    fn effect(incarnation: &str, seq: u64) -> EffectRef {
+        EffectRef {
+            incarnation: incarnation.into(),
+            seq,
+        }
+    }
+
+    fn admit(store: &FedStore, effect: &EffectRef, rows: u64, bytes: u64) -> LedgerAdmitResult {
+        store
+            .ledger_admit_deferred_claim("peer", effect, rows, bytes, 0, None, &mut || true, None)
+            .unwrap()
+    }
+
+    fn usage(store: &FedStore, expected: (u64, u64, u64)) {
+        let actual = store.ledger_deferred_usage("peer").unwrap();
+        assert_eq!(
+            (
+                actual.row_count,
+                actual.reserved_bytes,
+                actual.settled_bytes
+            ),
+            expected
+        );
+    }
+
+    fn ordinary(
+        store: &FedStore,
+        effect: &EffectRef,
+        reservation: u64,
+        rows: u64,
+        bytes: u64,
+    ) -> LedgerAdmitResult {
+        store
+            .ledger_admit_typed(
+                "peer",
+                effect,
+                reservation,
+                rows,
+                bytes,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn deferred_quota_reserves_one_mib_and_checks_main_before_subquota_before_permit() {
+        let (store, dir) = fixture();
+        let first = effect("inc", 1);
+        assert_eq!(
+            admit(&store, &first, 16, 8 * MIB).decision,
+            LedgerAdmitDecision::Admit
+        );
+        usage(&store, (1, MIB, 0));
+        assert_eq!(store.ledger_usage("peer").unwrap().reserved_bytes, MIB);
+        assert_eq!(
+            admit(&store, &effect("inc", 2), 16, 8 * MIB).decision,
+            LedgerAdmitDecision::Admit
+        );
+        let mut permits = 0;
+        for (rows, bytes, expected) in [
+            (
+                2,
+                8 * MIB,
+                LedgerAdmitDecision::LedgerFull {
+                    reservation_driven: false,
+                },
+            ),
+            (
+                16,
+                2 * MIB,
+                LedgerAdmitDecision::LedgerFull {
+                    reservation_driven: true,
+                },
+            ),
+            (16, 8 * MIB, LedgerAdmitDecision::DeferredQuotaFull),
+        ] {
+            let result = store
+                .ledger_admit_deferred_claim(
+                    "peer",
+                    &effect("inc", 3),
+                    rows,
+                    bytes,
+                    HOUR,
+                    None,
+                    &mut || {
+                        permits += 1;
+                        true
+                    },
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result.decision, expected);
+            assert!(!result.committed);
+            assert!(matches!(
+                store.ledger_lookup("peer", &effect("inc", 3)).unwrap(),
+                LedgerAnswer::NotFound { .. }
+            ));
+        }
+        assert_eq!(permits, 0);
+        assert_eq!(
+            store
+                .ledger_meta_get("peer", "inc")
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            0
+        );
+        assert_eq!(
+            ordinary(&store, &effect("inc", 3), MIB, 16, 8 * MIB).decision,
+            LedgerAdmitDecision::Admit
+        );
+        usage(&store, (2, 2 * MIB, 0));
+        assert_eq!(store.ledger_usage("peer").unwrap().reserved_bytes, 3 * MIB);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn deferred_quota_not_dispatched_keeps_row_charge_and_replay_fence_until_pruned() {
+        let (store, dir) = fixture();
+        let call = effect("inc", 1);
+        assert_eq!(
+            admit(&store, &call, 4, 8 * MIB).decision,
+            LedgerAdmitDecision::Admit
+        );
+        store
+            .ledger_record_not_dispatched_audited("peer", &call, 0, &[])
+            .unwrap();
+        usage(&store, (1, 0, 0));
+        assert_eq!(
+            store.ledger_usage("peer").unwrap(),
+            store.ledger_deferred_usage("peer").unwrap()
+        );
+        assert_eq!(
+            admit(&store, &call, 4, 8 * MIB).decision,
+            LedgerAdmitDecision::Fenced
+        );
+        store
+            .ledger_record_not_dispatched_audited("peer", &call, 0, &[])
+            .unwrap();
+        assert_eq!(
+            admit(&store, &effect("inc", 2), 4, 8 * MIB).decision,
+            LedgerAdmitDecision::DeferredQuotaFull
+        );
+        assert_eq!(
+            ordinary(&store, &effect("inc", 2), 1, 4, 8 * MIB).decision,
+            LedgerAdmitDecision::Admit
+        );
+        usage(&store, (1, 0, 0));
+        store
+            .ledger_note_confirmed_watermark("peer", &call)
+            .unwrap();
+        store
+            .ledger_accrue_reachable_time("peer", 24 * HOUR - 1)
+            .unwrap();
+        store.ledger_prune_due("peer", 0, 24 * HOUR).unwrap();
+        usage(&store, (1, 0, 0));
+        store.ledger_prune_due("peer", 1, 24 * HOUR).unwrap();
+        usage(&store, (0, 0, 0));
+        assert_eq!(
+            admit(&store, &call, 4, 8 * MIB).decision,
+            LedgerAdmitDecision::Expired
+        );
+        assert_eq!(store.ledger_usage("peer").unwrap().row_count, 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn deferred_quota_settlement_releases_to_actual_size_and_enforces_reply_cap() {
+        let (store, dir) = fixture();
+        let call = effect("inc", 1);
+        admit(&store, &call, 4096, 256 * MIB);
+        let oversized = vec![0; MIB as usize + 1];
+        assert!(
+            matches!(store.ledger_record("peer", &call, "response", &oversized, true, 0), Err(LedgerRecordError::ReservationExceeded { reservation: MIB, actual }) if actual == MIB + 1)
+        );
+        usage(&store, (1, MIB, 0));
+        let exact = vec![0; MIB as usize];
+        store
+            .ledger_record("peer", &call, "response", &exact, true, 0)
+            .unwrap();
+        store
+            .ledger_record("peer", &call, "response", &exact, true, 0)
+            .unwrap();
+        usage(&store, (1, 0, MIB));
+        let smaller = effect("inc", 2);
+        admit(&store, &smaller, 4096, 256 * MIB);
+        store
+            .ledger_record("peer", &smaller, "response", b"ok", false, 0)
+            .unwrap();
+        usage(&store, (2, 0, MIB + 2));
+        assert_eq!(
+            store.ledger_usage("peer").unwrap(),
+            store.ledger_deferred_usage("peer").unwrap()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn deferred_quota_orphan_release_is_atomic_with_admission_and_keeps_rows() {
+        let (store, dir) = fixture();
+        let orphan = effect("inc", 1);
+        admit(&store, &orphan, 16, 8 * MIB);
+        store.abandon_admitted("peer", &orphan).unwrap();
+        let next = effect("inc", 2);
+        assert_eq!(
+            admit(&store, &next, 1, 8 * MIB).decision,
+            LedgerAdmitDecision::LedgerFull {
+                reservation_driven: false
+            }
+        );
+        usage(&store, (1, MIB, 0));
+        assert!(store.has_queued_orphan_releases("peer").unwrap());
+        let busy = store
+            .ledger_admit_deferred_claim(
+                "peer",
+                &next,
+                16,
+                8 * MIB,
+                HOUR,
+                None,
+                &mut || false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(busy.decision, LedgerAdmitDecision::Busy);
+        assert!(!busy.committed);
+        usage(&store, (1, MIB, 0));
+        assert_eq!(
+            admit(&store, &next, 16, 8 * MIB).decision,
+            LedgerAdmitDecision::Admit
+        );
+        usage(&store, (2, MIB, 0));
+        assert!(!store.has_queued_orphan_releases("peer").unwrap());
+        assert!(matches!(
+            store.ledger_record("peer", &orphan, "response", b"late", false, 0),
+            Err(LedgerRecordError::UnreservedOrphan)
+        ));
+        store
+            .ledger_note_confirmed_watermark("peer", &orphan)
+            .unwrap();
+        store
+            .ledger_accrue_reachable_time("peer", 24 * HOUR)
+            .unwrap();
+        assert_eq!(
+            store.ledger_prune("peer", "inc", 1, 24 * HOUR).unwrap(),
+            Some(1)
+        );
+        usage(&store, (1, MIB, 0));
+        assert_eq!(
+            store.ledger_usage("peer").unwrap(),
+            store.ledger_deferred_usage("peer").unwrap()
+        );
+        store
+            .ledger_note_confirmed_watermark("peer", &next)
+            .unwrap();
+        assert_eq!(
+            store.ledger_prune("peer", "inc", 2, 24 * HOUR).unwrap(),
+            Some(2)
+        );
+        usage(&store, (0, 0, 0));
+        assert_eq!(store.ledger_usage("peer").unwrap(), LedgerUsage::default());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn deferred_quota_both_pruning_paths_release_only_the_deferred_subset() {
+        for watermark_prune in [false, true] {
+            let (store, dir) = fixture();
+            for seq in 1..=4 {
+                let call = effect("inc", seq);
+                if seq == 4 {
+                    ordinary(&store, &call, 10, 4096, 256 * MIB);
+                } else {
+                    admit(&store, &call, 4096, 256 * MIB);
+                }
+                if seq == 2 {
+                    store
+                        .ledger_record_not_dispatched_audited("peer", &call, 0, &[])
+                        .unwrap();
+                } else {
+                    store
+                        .ledger_record("peer", &call, "response", b"ok", false, 0)
+                        .unwrap();
+                }
+            }
+            usage(&store, (3, 0, 4));
+            if watermark_prune {
+                store
+                    .ledger_note_confirmed_watermark("peer", &effect("inc", 3))
+                    .unwrap();
+                store
+                    .ledger_accrue_reachable_time("peer", 24 * HOUR)
+                    .unwrap();
+                assert_eq!(
+                    store.ledger_prune("peer", "inc", 3, 24 * HOUR).unwrap(),
+                    Some(3)
+                );
+            } else {
+                store
+                    .ledger_apply_confirmed_ranges(
+                        "peer",
+                        &[fed_core::frame::ConfirmedRange {
+                            incarnation: "inc".into(),
+                            from: 1,
+                            to: 3,
+                        }],
+                    )
+                    .unwrap();
+                store
+                    .ledger_prune_due("peer", 24 * HOUR, 24 * HOUR)
+                    .unwrap();
+            }
+            usage(&store, (0, 0, 0));
+            assert_eq!(
+                store.ledger_usage("peer").unwrap(),
+                LedgerUsage {
+                    row_count: 1,
+                    reserved_bytes: 0,
+                    settled_bytes: 2
+                }
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn deferred_quota_superseded_incarnations_are_exempt_on_every_release_path() {
+        let (store, dir) = fixture();
+        store
+            .ledger_note_incarnation_generation("peer", "old", 1)
+            .unwrap();
+        for seq in 1..=4 {
+            admit(&store, &effect("old", seq), 4096, 256 * MIB);
+        }
+        store
+            .ledger_record("peer", &effect("old", 1), "response", b"old", false, 0)
+            .unwrap();
+        store
+            .ledger_record_not_dispatched_audited("peer", &effect("old", 2), 0, &[])
+            .unwrap();
+        usage(&store, (4, 2 * MIB, 3));
+        store
+            .ledger_note_incarnation_generation("peer", "new", 2)
+            .unwrap();
+        usage(&store, (0, 0, 0));
+        admit(&store, &effect("new", 1), 4096, 256 * MIB);
+        store
+            .ledger_record("peer", &effect("old", 3), "response", b"late", false, 0)
+            .unwrap();
+        store.abandon_admitted("peer", &effect("old", 4)).unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer", &effect("old", 4))
+            .unwrap();
+        usage(&store, (1, MIB, 0));
+        // Even a new effect from a superseded incarnation is exempt from both quotas.
+        assert_eq!(
+            admit(&store, &effect("old", 5), 0, 0).decision,
+            LedgerAdmitDecision::Admit
+        );
+        store
+            .ledger_record_not_dispatched_audited("peer", &effect("old", 5), 0, &[])
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer", &effect("old", 5))
+            .unwrap();
+        store
+            .ledger_prune_due("peer", 24 * HOUR, 24 * HOUR)
+            .unwrap();
+        usage(&store, (1, MIB, 0));
+        assert_eq!(
+            store.ledger_usage("peer").unwrap(),
+            store.ledger_deferred_usage("peer").unwrap()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn deferred_quota_restarts_at_two_reachable_hours_per_day_for_many_days() {
+        let (mut store, dir) = fixture();
+        let mut retained = Vec::new();
+        let mut reachable = 0;
+        for day in 0..40 {
+            let call = effect("inc", day + 1);
+            assert_eq!(
+                admit(&store, &call, 4096, 256 * MIB).decision,
+                LedgerAdmitDecision::Admit
+            );
+            let bytes = if day % 3 == 0 {
+                store
+                    .ledger_record("peer", &call, "response", b"kept", false, 0)
+                    .unwrap();
+                4
+            } else if day % 3 == 1 {
+                store
+                    .ledger_record_not_dispatched_audited("peer", &call, 0, &[])
+                    .unwrap();
+                0
+            } else {
+                store.abandon_admitted("peer", &call).unwrap();
+                0
+            };
+            retained.push((reachable, bytes));
+            store
+                .ledger_note_confirmed_watermark("peer", &call)
+                .unwrap();
+            // Session close persists only the online two hours, never the offline day.
+            store.ledger_flush_reachable_time("peer", 2 * HOUR).unwrap();
+            store.ledger_prune_due("peer", 0, 24 * HOUR).unwrap();
+            reachable += 2 * HOUR;
+            retained.retain(|(stamp, _)| reachable - stamp < 24 * HOUR);
+            let expected = (
+                retained.len() as u64,
+                0,
+                retained.iter().map(|(_, bytes)| bytes).sum(),
+            );
+            usage(&store, expected);
+            drop(store);
+            store = FedStore::open(&descriptor(&dir)).unwrap();
+            usage(&store, expected);
+            assert_eq!(
+                store.ledger_usage("peer").unwrap(),
+                store.ledger_deferred_usage("peer").unwrap()
+            );
+            assert_eq!(
+                store
+                    .ledger_meta_get("peer", "inc")
+                    .unwrap()
+                    .unwrap()
+                    .reachable_time_ms,
+                reachable
+            );
+            store.ledger_prune_due("peer", 0, 24 * HOUR).unwrap();
+            usage(&store, expected);
+        }
+        assert_eq!(retained.len(), 11);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn deferred_quota_migration_65_preserves_ordinary_rows_and_never_seeds_usage() {
+        let dir = std::env::temp_dir().join(format!("deferred-migration-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = open_sqlite(&descriptor(&dir)).unwrap();
+        let boundary = MIGRATIONS
+            .iter()
+            .position(|migration| migration.version == 65)
+            .unwrap();
+        assert_eq!(MIGRATIONS[boundary - 1].version, 64);
+        old.migrate("fed", &MIGRATIONS[..boundary]).unwrap();
+        old.with_conn(|conn| {
+            conn.execute("INSERT INTO dedup_ledger (peer_fp, incarnation, seq, state, admitted_ms, reservation_bytes) VALUES ('peer', 'inc', 1, 'admitted', 0, 7)", [])?;
+            conn.execute("INSERT INTO ledger_peer_usage (peer_fp, row_count, reserved_bytes, settled_bytes) VALUES ('peer', 1, 7, 0)", [])?;
+            Ok(())
+        }).unwrap();
+        drop(old);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        usage(&store, (0, 0, 0));
+        assert_eq!(
+            store.ledger_usage("peer").unwrap(),
+            LedgerUsage {
+                row_count: 1,
+                reserved_bytes: 7,
+                settled_bytes: 0
+            }
+        );
+        store
+            .store
+            .with_conn(|conn| {
+                assert!(
+                    !conn.query_row("SELECT deferred FROM dedup_ledger", [], |row| row
+                        .get::<_, bool>(0))?
+                );
+                assert_eq!(
+                    conn.query_row("SELECT COUNT(*) FROM ledger_peer_usage", [], |row| row
+                        .get::<_, u64>(0))?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        let (fresh, fresh_dir) = fixture();
+        fresh
+            .store
+            .with_conn(|conn| {
+                for table in ["dedup_ledger", "ledger_peer_usage"] {
+                    assert_eq!(
+                        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
+                            .get::<_, u64>(0))?,
+                        0
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(fresh_dir).ok();
+    }
+
+    #[test]
+    fn deferred_quota_default_limits_and_peer_and_incarnation_boundaries() {
+        let (store, dir) = fixture();
+        for seq in 1..=64 {
+            assert_eq!(
+                admit(&store, &effect("inc", seq), 4096, 256 * MIB).decision,
+                LedgerAdmitDecision::Admit
+            );
+        }
+        usage(&store, (64, 64 * MIB, 0));
+        assert_eq!(
+            admit(&store, &effect("another", 1), 4096, 256 * MIB).decision,
+            LedgerAdmitDecision::DeferredQuotaFull
+        );
+        assert_eq!(
+            store
+                .ledger_admit_deferred_claim(
+                    "another-peer",
+                    &effect("inc", 1),
+                    4096,
+                    256 * MIB,
+                    0,
+                    None,
+                    &mut || true,
+                    None
+                )
+                .unwrap()
+                .decision,
+            LedgerAdmitDecision::Admit
+        );
+        for seq in 1..=64 {
+            store
+                .ledger_record_not_dispatched_audited("peer", &effect("inc", seq), 0, &[])
+                .unwrap();
+        }
+        for seq in 65..=1024 {
+            let call = effect("inc", seq);
+            assert_eq!(
+                admit(&store, &call, 4096, 256 * MIB).decision,
+                LedgerAdmitDecision::Admit
+            );
+            store
+                .ledger_record_not_dispatched_audited("peer", &call, 0, &[])
+                .unwrap();
+        }
+        usage(&store, (1024, 0, 0));
+        assert_eq!(
+            admit(&store, &effect("inc", 1025), 4096, 256 * MIB).decision,
+            LedgerAdmitDecision::DeferredQuotaFull
+        );
+        assert_eq!(
+            ordinary(&store, &effect("inc", 1025), MIB, 4096, 256 * MIB).decision,
+            LedgerAdmitDecision::Admit
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "fault-hooks")]
+    #[test]
+    fn deferred_quota_faults_rollback_both_counters_with_rows_across_reopen() {
+        let (mut store, dir) = fixture();
+        let call = effect("inc", 1);
+        for fault in [
+            FaultPoint::AfterLedgerAdmitRowBeforeCounter,
+            FaultPoint::BeforeLedgerCommit,
+        ] {
+            store.fault_hooks().arm(fault);
+            assert!(store
+                .ledger_admit_deferred_claim(
+                    "peer",
+                    &call,
+                    16,
+                    8 * MIB,
+                    0,
+                    None,
+                    &mut || true,
+                    None
+                )
+                .is_err());
+            drop(store);
+            store = FedStore::open(&descriptor(&dir)).unwrap();
+            usage(&store, (0, 0, 0));
+            assert_eq!(store.ledger_usage("peer").unwrap(), LedgerUsage::default());
+        }
+        admit(&store, &call, 16, 8 * MIB);
+        for not_dispatched in [false, true] {
+            store
+                .fault_hooks()
+                .arm(FaultPoint::AfterLedgerRecordRowBeforeCounter);
+            let result = if not_dispatched {
+                store.ledger_record_not_dispatched_audited("peer", &call, 0, &[])
+            } else {
+                store.ledger_record("peer", &call, "response", b"ok", false, 0)
+            };
+            assert!(result.is_err());
+            drop(store);
+            store = FedStore::open(&descriptor(&dir)).unwrap();
+            usage(&store, (1, MIB, 0));
+            assert_eq!(
+                store.ledger_usage("peer").unwrap(),
+                store.ledger_deferred_usage("peer").unwrap()
+            );
+        }
+        store.abandon_admitted("peer", &call).unwrap();
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AfterLedgerAbandonRowsBeforeCounter);
+        assert!(store.ledger_accrue_reachable_time("peer", HOUR).is_err());
+        usage(&store, (1, MIB, 0));
+        assert!(store.has_queued_orphan_releases("peer").unwrap());
+        store.ledger_accrue_reachable_time("peer", HOUR).unwrap();
+        usage(&store, (1, 0, 0));
+        let recorded = effect("inc", 2);
+        admit(&store, &recorded, 16, 8 * MIB);
+        store
+            .ledger_record("peer", &recorded, "response", b"ok", false, 0)
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer", &recorded)
+            .unwrap();
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AfterLedgerPruneRowsBeforeCounter);
+        assert!(store
+            .ledger_prune_due("peer", 24 * HOUR, 24 * HOUR)
+            .is_err());
+        drop(store);
+        store = FedStore::open(&descriptor(&dir)).unwrap();
+        usage(&store, (2, 0, 2));
+        assert_eq!(
+            store.ledger_usage("peer").unwrap(),
+            store.ledger_deferred_usage("peer").unwrap()
+        );
+        store
+            .ledger_prune_due("peer", 24 * HOUR, 24 * HOUR)
+            .unwrap();
+        usage(&store, (0, 0, 0));
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

@@ -1168,4 +1168,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    Migration {
+        version: 65,
+        statements: "
+            ALTER TABLE dedup_ledger ADD COLUMN deferred INTEGER NOT NULL DEFAULT 0
+                CHECK (deferred IN (0, 1));
+            ALTER TABLE ledger_peer_usage ADD COLUMN deferred_row_count INTEGER NOT NULL DEFAULT 0
+                CHECK (deferred_row_count >= 0);
+            ALTER TABLE ledger_peer_usage ADD COLUMN deferred_reserved_bytes INTEGER NOT NULL DEFAULT 0
+                CHECK (deferred_reserved_bytes >= 0);
+            ALTER TABLE ledger_peer_usage ADD COLUMN deferred_settled_bytes INTEGER NOT NULL DEFAULT 0
+                CHECK (deferred_settled_bytes >= 0);
+        ",
+    },
 ];
