@@ -17,6 +17,9 @@ needs no question. Everything under "Ask first" does.
 - **Linux jobs can't change tracked files** ("Operation not permitted"). Run
   cargo with `--locked` and `cargo fmt --check`, and name regenerated vector
   files in `return_paths` instead of writing them in the job.
+- **To format, run `rustfmt --edition 2021` locally on the Rust files you
+  touched.** That's the one tool you may run on the Mac: it reads the repo's
+  rustfmt config and builds nothing. Then `cargo fmt --check` on Linux is the gate.
 - **The daemon end-to-end suites need the subconscious sibling,** and the head runs
   them. Don't run them yourself unless the brief asks you to.
 
