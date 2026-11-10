@@ -304,7 +304,7 @@ async fn deferred_away_hint_uses_persisted_catalog_after_restart_and_preserves_d
         };
         let mut expected = detail.clone();
         if hinted {
-            expected["hint"] = serde_json::json!("federation.call_when_online");
+            expected["hint"] = serde_json::json!("federation_call_when_online");
         }
         assert_eq!(actual_code, code);
         assert_eq!(actual_message, message);

@@ -203,7 +203,7 @@ pub(super) fn with_deferred_away_hint(
     if deferrable {
         if let subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } = &mut outcome {
             if code == "fed_peer_away" {
-                detail["hint"] = serde_json::json!("federation.call_when_online");
+                detail["hint"] = serde_json::json!("federation_call_when_online");
             }
         }
     }

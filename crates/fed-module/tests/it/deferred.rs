@@ -411,7 +411,7 @@ impl Rig {
 
     async fn submit_result(&self, record: &ScopeRecord, client: &str) -> Result<Value, CallError> {
         tool_result(&self.consumer, CALLER, "stamp", json!({"action":"call", "module":"callosum",
-            "scope":selector(CORE, record), "body":{"name":"federation.call_when_online", "arguments":{
+            "scope":selector(CORE, record), "body":{"name":"federation_call_when_online", "arguments":{
                 "machine_fingerprint":self.keys.peer_fp, "surface":"tool", "module":REMOTE,
                 "name":"write", "arguments":{"message":"once"}, "expires_in":3600, "client_request_id":client,
             }}})).await
@@ -431,7 +431,7 @@ impl Rig {
         tool_result(
             &self.consumer,
             "callosum",
-            "federation.call_status",
+            "federation_call_status",
             json!({"request_id":request}),
         )
         .await

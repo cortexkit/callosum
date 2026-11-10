@@ -1899,9 +1899,9 @@ peer exposure list names it.
 | `callosum.push_device_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |
-| `federation.call_when_online` (tool) | Claimed source, except run claims; re-export principal checks and daemon route authorization | Never federated |
-| `federation.call_status` (tool) | Request namespace or Direct caller | Never federated |
-| `federation.call_cancel` (tool) | Request namespace or Direct caller | Never federated |
+| `federation_call_when_online` (tool) | Claimed source, except run claims; re-export principal checks and daemon route authorization | Never federated |
+| `federation_call_status` (tool) | Request namespace or Direct caller | Never federated |
+| `federation_call_cancel` (tool) | Request namespace or Direct caller | Never federated |
 | `callosum.paired_devices_read` | `reserved:claustrum` only; returns paired devices and this computer's serving static public key in `self` | Never federated |
 | `callosum.paired_devices_watch` | `reserved:claustrum` only; watches the same caller-scoped pairing inventory | Never federated |
 
@@ -2087,7 +2087,24 @@ refused `fed_not_exposed` regardless of the exposure profile. The module declare
 The caller principal and source scope come exclusively from the daemon's bind
 stamp, never from arguments.
 
-### `federation.call_when_online`
+The manifest also declares `tool-provider/v1`. Its tool route serves
+`role.describe` and `tool.catalog` as role operations, never as model tools.
+`role.describe` advertises `tool-catalog-capability-filter/v1` and indexes the
+single tool capability `callosum:federation.deferred_call/v1`, carried by all
+three tools. Catalog params accept only `capabilities`: a sorted, unique array
+of tags selecting any matching tool; an empty array selects none. Without that
+member, empty params select all three tools. Other params, unknown tags and any
+named preset are refused as `invalid_request`, naming the offending field in
+`detail`; an unknown tag also includes `capability`. No system text is served.
+Catalog answers include stable generation/content digests, structural schema
+digests, semantics version 1 and the manifest execution modes. `digest_only`
+returns only generation and catalog digest. Calls also accept the optional
+`ToolCallRequest` correlation fields, `call_key` and `schema_pin`; malformed
+keys or pins are refused, and a changed pinned schema or semantics receives
+the corresponding typed tool-provider refusal. An unknown tool receives
+`unknown_tool` with `detail.tool`, before parsing deferred-call arguments.
+
+### `federation_call_when_online`
 
 Arguments are exactly `{machine_fingerprint, surface, module, name, arguments,
 expires_in, client_request_id}`. `machine_fingerprint` is 32 lowercase hex digits;
@@ -2149,7 +2166,7 @@ The stored admission context retains the attested principal, scope owner/ref/
 epoch, expected stamp fields, derived claim and destination `fed:<fp>:<module>`
 for authority checks on later attempts.
 
-### `federation.call_status` and `federation.call_cancel`
+### `federation_call_status` and `federation_call_cancel`
 
 Each takes exactly `{request_id}`. Status returns
 `{request_id, client_request_id, state, stop_requested}`. State is one of
@@ -2178,4 +2195,4 @@ one pruned or lost to a trust import, gets the same `unknown` answer: it never
 asserts that an earlier call did not run.
 
 The production-generated tool vectors and receipt digest are published separately
-from the fed-wire vectors in `test-vectors/fed-deferred-tools-v1/`.
+from the fed-wire vectors in `test-vectors/fed-deferred-tools-v2/`.

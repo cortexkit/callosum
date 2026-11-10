@@ -479,9 +479,12 @@ pub async fn handle(
         Ok(value) => value,
         Err(error) => return error,
     };
-    let Some(name) = value["name"].as_str() else {
-        return refusal("invalid_params");
+    let request = match super::deferred_catalog::request(value) {
+        Ok(super::deferred_catalog::Request::Answer(answer)) => return response(answer),
+        Ok(super::deferred_catalog::Request::Call(request)) => *request,
+        Err(error) => return super::deferred_catalog::error_outcome(error),
     };
+    let name = request.name.as_str();
     let outcome = match name {
         CALL_WHEN_ONLINE_TOOL => {
             // Params and claim failures take precedence even before the runtime
@@ -496,11 +499,11 @@ pub async fn handle(
             let targets: &dyn Targets = runtime
                 .map(|runtime| runtime as &dyn Targets)
                 .unwrap_or(&Absent);
-            submit(store, caller, value["arguments"].clone(), targets, handle).await
+            submit(store, caller, request.arguments, targets, handle).await
         }
-        CALL_STATUS_TOOL => access(store, caller, value["arguments"].clone(), false).await,
-        CALL_CANCEL_TOOL => access(store, caller, value["arguments"].clone(), true).await,
-        _ => refusal("invalid_params"),
+        CALL_STATUS_TOOL => access(store, caller, request.arguments, false).await,
+        CALL_CANCEL_TOOL => access(store, caller, request.arguments, true).await,
+        _ => unreachable!("tool names were checked before dispatch"),
     };
     if matches!(name, CALL_WHEN_ONLINE_TOOL | CALL_CANCEL_TOOL) {
         if let Some(runtime) = runtime {
@@ -525,6 +528,32 @@ pub fn provider_role() -> subc_protocol::manifest::ProviderRole {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_tool_names_are_model_safe() {
+        let subc_protocol::manifest::ProviderRole::ToolProvider { tools, .. } = provider_role()
+        else {
+            panic!("deferred calls must be a tool provider");
+        };
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "federation_call_when_online",
+                "federation_call_status",
+                "federation_call_cancel"
+            ]
+        );
+        for tool in tools {
+            assert!(!tool.name.is_empty() && tool.name.len() <= 64);
+            assert!(tool
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')));
+        }
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind};
@@ -747,7 +776,7 @@ mod tests {
             assert_eq!(code(send(&f, p, &fake).await), "invalid_params", "{field}");
         }
         let raw =
-            br#"{"name":"federation.call_when_online","arguments":{"n":18446744073709551617}}"#;
+            br#"{"name":"federation_call_when_online","arguments":{"n":18446744073709551617}}"#;
         assert_eq!(code(decode_request(raw).unwrap_err()), "invalid_params");
         let mut invalid_body = params();
         invalid_body["arguments"] = json!([]);
@@ -1089,7 +1118,7 @@ mod tests {
             json!({
                 "machine":"fixture-computer",
                 "away_since_ms":1_730_000_000_000_u64,
-                "hint":"federation.call_when_online"
+                "hint":"federation_call_when_online"
             })
         );
         rows.push(json!({"id":"fed_peer_away_deferrable_hint", "error":{"code":code,"message":message,"detail":detail}}));
@@ -1100,7 +1129,7 @@ mod tests {
         }
         let sums = format!("{:x}  tools.jsonl\n", Sha256::digest(&bytes));
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/fed-deferred-tools-v1");
+            .join("../../test-vectors/fed-deferred-tools-v2");
         if std::env::var_os("CALLOSUM_GENERATE_DEFERRED_TOOL_VECTORS").is_some() {
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(root.join("tools.jsonl"), &bytes).unwrap();

@@ -366,7 +366,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 "scope-on-behalf-of/v1".into(), "flow-scopes/v1".into(),
                 "flow-identity-scopes/v1".into(), "agent-run-scopes/v1".into(),
-                "route-authorize/v1".into()],
+                "route-authorize/v1".into(), cortexkit_role_tool_provider::PROVIDES.into()],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
         }))
@@ -2759,7 +2759,8 @@ mod tests {
                 "flow-scopes/v1",
                 "flow-identity-scopes/v1",
                 "agent-run-scopes/v1",
-                "route-authorize/v1"
+                "route-authorize/v1",
+                "tool-provider/v1"
             ])
         );
         assert_eq!(wire["capabilities"]["requires"], json!([]));

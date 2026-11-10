@@ -16,7 +16,7 @@ complete `not_found` without changing the wire vocabulary (§8.5, §8.8).
 
 - **I1 — sole WAN endpoint.** The fed-module is the only process that binds a non-loopback socket, and only the profile's `listen_addr`. subc-core on both machines is untouched and loopback-only.
 - **I2 — fail-closed pre-auth.** Until a Noise session is established with a *pinned* peer static key, inbound bytes produce **no** response of any kind on failure: no error frame, no TCP RST timing oracle beyond close, no log line containing attacker-controlled bytes. Drop and close.
-- **I3 — opaque bodies, with bounded durable retention.** Tool-call argument bodies cross the wire as opaque bytes. For forwarding, the fed-module parses only the v1 tool-call contract's routing fields (§8.3) for exposure enforcement; it never interprets or logs arguments or results. Persistence is limited to the receiving effect ledger's terminal bodies (§8.8) and the origin's deferred-call store. For a deferred call, the request body is stored from submit until the request becomes terminal, then deleted. A result body is kept only up to 1 MiB; a larger body is dropped, and `federation.call_status` reports its outcome and `result_size`. The store file is owner-only (0600).
+- **I3 — opaque bodies, with bounded durable retention.** Tool-call argument bodies cross the wire as opaque bytes. For forwarding, the fed-module parses only the v1 tool-call contract's routing fields (§8.3) for exposure enforcement; it never interprets or logs arguments or results. Persistence is limited to the receiving effect ledger's terminal bodies (§8.8) and the origin's deferred-call store. For a deferred call, the request body is stored from submit until the request becomes terminal, then deleted. A result body is kept only up to 1 MiB; a larger body is dropped, and `federation_call_status` reports its outcome and `result_size`. The store file is owner-only (0600).
 - **I4 — no key material or bodies in logs.** Static/ephemeral/session keys, handshake material, and tool bodies never appear in logs or error messages at any level.
 - **I5 — identity from the session, never from the message.** Any peer-identity-bearing decision (exposure policy, namespace, effect-id origin, audit) uses the Noise-authenticated static key of the session the message arrived on. A message field claiming an identity is never trusted.
 - **I6 — address-agnostic transport.** Peer addresses come from the profile only; nothing in the protocol assumes RFC1918 vs public, hostname vs IP, or same-LAN. WAN cutover is config.
@@ -633,7 +633,7 @@ registered as away. Every new call is refused locally with `fed_peer_away`, with
 `ErrorBody.detail` `{ "machine": <roster name>, "away_since_ms": <u64> }`.
 Exactly when the persisted catalog marks the called tool or management operation
 `deferrable` (§7.1), the detail also carries
-`"hint": "federation.call_when_online"`. The origin checks that mark once the
+`"hint": "federation_call_when_online"`. The origin checks that mark once the
 operation name is known, matching the module, surface and name. No other detail
 member changes; unmarked or unknown operations receive no hint.
 This origin-local not-sent terminal is minted before `begin_mutation`, seq
