@@ -1794,6 +1794,13 @@
             vec![FEATURE_MGMT_V1, subscribe, framed]
         );
         assert_eq!(with(&[framed]), Vec::<&str>::new());
+        // A negotiated on-behalf-v1 is listed; like the others it needs mgmt-v1.
+        let on_behalf = fed_core::session::FEATURE_ON_BEHALF_V1;
+        assert_eq!(
+            with(&[FEATURE_MGMT_V1, on_behalf]),
+            vec![FEATURE_MGMT_V1, on_behalf]
+        );
+        assert_eq!(with(&[on_behalf]), Vec::<&str>::new());
     }
     #[cfg(test)]
     fn outbound_catalog(generation: u64) -> OutboundFrame {
