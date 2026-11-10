@@ -1073,6 +1073,8 @@ impl ReexportHandler {
             | "fed_unknown_module"
             | "fed_bad_call"
             | "fed_claim_unsupported"
+            | "fed_not_deferrable"
+            | "fed_deferred_quota_full"
             | "fed_peer_away"
             | "fed_busy"
             | "fed_duplicate_effect"

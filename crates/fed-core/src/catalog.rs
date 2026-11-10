@@ -1011,6 +1011,22 @@ mod tests {
             catalog_header(1),
             serde_json::to_vec(&snapshot).unwrap(),
         ));
+        for (code, message) in [
+            (
+                "fed_not_deferrable",
+                "deferred provider unavailable or operation not deferrable",
+            ),
+            (
+                "fed_deferred_quota_full",
+                "deferred serving ledger quota is exhausted for this peer",
+            ),
+        ] {
+            rows.push(row(
+                code,
+                call_frame_header(incarnation, 1, "error", false, true, false),
+                serde_json::to_vec(&json!({"code":code, "message":message})).unwrap(),
+            ));
+        }
         rows
     }
 
@@ -1018,7 +1034,7 @@ mod tests {
     fn deferred_catalog_vectors_match_production_builders() {
         use sha2::{Digest, Sha256};
         let rows = deferred_catalog_vector_rows();
-        assert_eq!(rows.len(), 5, "the receiving-core corpus must not shrink");
+        assert_eq!(rows.len(), 7, "the receiving-side corpus must not shrink");
         let generated = rows
             .iter()
             .map(|row| serde_json::to_string(row).unwrap())
@@ -1063,6 +1079,19 @@ mod tests {
                     .unwrap();
                     assert!(modules[0].tools[0].deferrable);
                     assert!(modules[0].management.as_ref().unwrap().operations[1].deferrable);
+                }
+                "fed_not_deferrable" | "fed_deferred_quota_full" => {
+                    assert!(matches!(
+                        header,
+                        crate::frame::FedHeader::CallFrame {
+                            kind: crate::frame::CallFrameKind::Error,
+                            binary: false,
+                            last: true,
+                            body_omitted: false,
+                            ..
+                        }
+                    ));
+                    assert_eq!(row["body"]["code"], row["name"]);
                 }
                 _ => assert!(
                     matches!(header, crate::frame::FedHeader::Call { deferred: Some(value), .. }

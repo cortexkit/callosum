@@ -901,6 +901,26 @@ Because the peer retains no pure-call outcome for recovery, session loss after a
 
 **I3/I4 carve-out (explicit; broker-confirmed).** The AUDIT log never stores arguments or results (§8.4, unchanged). The effects ledger is different by design necessity: it persists the opaque TERMINAL BODY of **ledgered mutating effects ONLY** — that body is the recorded outcome dedup re-serves; pure calls never touch the ledger, so the retained-body surface is exactly the mutation-outcome set, nothing broader — and nothing else (never call arguments). The trust analysis: the ledger lives on the serving machine, which executed the call and held the result anyway — persistence extends DURATION on the same trust domain, never AUDIENCE across machines. Bodies are stored opaque, never parsed or logged, encrypted at rest only insofar as the store is, and pruned by watermark or confirmation, plus grace. Bounds: per-peer ledger quotas (`max_ledger_rows_per_peer` default 4096, `max_ledger_bytes_per_peer` default 256 MiB, profile knobs); a mutating call that would exceed either is refused pre-dispatch with `fed_ledger_full` (typed, zero dispatch — the origin surfaces it; the fix is watermark advancement or quota raise). Byte-quota accounting is PROSPECTIVE (r6.1, receiver-local): an admitted effect charges the negotiated per-call body cap as a worst-case reservation until its outcome is recorded (actual size) or the row is pruned or definitively abandoned; `fed_ledger_full` fires when settled bytes plus outstanding reservations plus the new reservation would exceed the quota. The byte quota is a logical worst-case outcome-body commitment, not a stored-bytes-so-far meter — a peer whose negotiated body cap times its unresolved admissions reaches the quota is refused before dispatch even while stored bytes are far below it.
 
+**Deferred mutations (`deferred-v1`).** A ledger row admitted with
+`deferred:true` carries a persisted `deferred` flag and also charges a per-peer
+deferred sub-quota: one quarter of the main ledger quota in both rows and bytes
+(by default 1,024 rows and 64 MiB out of 4,096 rows and 256 MiB). The flag and
+both quota usages survive restart. A deferred mutation reserves **1 MiB** in
+both quotas, instead of the negotiated per-call body cap; its reply is capped
+at 1 MiB (and remains subject to the negotiated cap). A larger reply is replaced
+by the serving-recorded `fed_body_too_large` outcome, as for the ordinary cap.
+Settlement reduces both byte charges to the recorded size. Admission,
+settlement, orphan release (abandoned admissions and drained orphans),
+`not_dispatched` recording and both pruning paths update the sub-quota in the
+same transaction as the row and main quota. Once a newer attested origin
+generation supersedes an incarnation, that incarnation's rows and bytes no
+longer charge either quota. A `not_dispatched` row releases both byte
+reservations but retains its row charge in both quotas until pruning. Thus the
+default 64 MiB sub-quota permits at most 64 unsettled deferred mutations per
+peer. If only the sub-quota is full, refuse `fed_deferred_quota_full` before
+admission, with no row; if both quotas are full, `fed_ledger_full` wins. Pure
+deferred calls write no ledger row and spend neither quota.
+
 **Origin obligations (send-log, design §6.1):**
 - Before the first network write of a mutating call: a durable (fsynced) `intent` row keyed by the effect id. After the write: mark `sent` (durability optional — recovery treats `intent` and `sent` identically). Before the local consumer sees any terminal: the outcome row is durable.
 - **One ordered mutating lane per peer, across sessions.** The serving fence assumes mutating arrival order matches seq order; TCP guarantees order only within one session. The origin therefore never admits mutating seq N+k to the network — on ANY session — before every mutating seq ≤ N toward that peer has terminally settled or the sessions carrying them have been declared lost and their effects entered recovery. During rotation, new mutating calls wait through the drain and redial; mutating seq N+k is not written on the successor until every earlier mutating seq ≤ N has terminally settled or entered recovery. Pure calls are exempt from lane ordering, but calls issued after the rotation trigger park for the successor rather than moving to another session during the drain.
@@ -910,8 +930,8 @@ Because the peer retains no pure-call outcome for recovery, session loss after a
 1. **Dedup:** exact recorded hit → re-send the RECORDED terminal (byte-verbatim body and the recorded binary flag), zero dispatch. The serving ledger persists the response's binary flag with its outcome body, including late outcomes recorded after an advisory. Error outcomes are stored and replayed with `binary:false`; stores upgraded from before binary-flag recording read existing outcomes as `binary:false`. A replay whose body exceeds the current negotiated cap sends an empty body with `body_omitted:true` and `binary:false`, without changing the stored outcome or its flag.
 2. **Expired:** seq ≤ the expired floor (and not a recorded hit) → `fed_outcome_expired`, zero dispatch, never a fabricated outcome. (The floor stands in for per-row tombstones: anything at or below it was either settled-and-pruned or fenced when the floor advanced; a floor answer is honest for both.)
 3. **Fence:** seq at-or-below the high-water mark → `fed_seq_fenced`, zero dispatch. (Unseen incarnation → fresh fence space; old-incarnation rows keep answering dedup until pruned.)
-4. **Quota:** over either per-peer ledger quota → `fed_ledger_full`, zero dispatch.
-5. **Execution slot (§8.7):** try-acquire one non-waiting execution permit from the per-peer-static-key budget. (The §8.3 exposure/validation checks run before this sequence and are likewise zero-dispatch.) Failure → the serving side sends `fed_busy`, zero dispatch, no admitted row; the ORIGIN, on receiving it, durably settles its send-log row `not_sent` (proof-of-non-execution, §8.5). Every zero-dispatch answer — steps 1–4 above and the §8.3 refusals — acquires NO permit; only this step, on the path that actually dispatches, does. Ownership pre-commit belongs to the admission attempt and transfers to the dispatch at commit, released only per the §8.7 lifetime rules.
+4. **Quota:** over either main per-peer ledger quota → `fed_ledger_full`, zero dispatch. For a deferred mutation, only after the main quota passes, over either deferred sub-quota → `fed_deferred_quota_full`, zero dispatch and no row. The new-call validation, final-hop deferrability check and placement in §8.11 run between the fence and this quota step.
+5. **Execution slot (§8.7):** try-acquire one non-waiting execution permit from the per-peer-static-key budget. (The §8.3 exposure/validation checks run before quota, in the §8.11 receiver order, and are likewise zero-dispatch.) Failure → the serving side sends `fed_busy`, zero dispatch, no admitted row; the ORIGIN, on receiving it, durably settles its send-log row `not_sent` (proof-of-non-execution, §8.5). Every zero-dispatch answer — steps 1–4 above and the §8.3 refusals — acquires NO permit; only this step, on the path that actually dispatches, does. Ownership pre-commit belongs to the admission attempt and transfers to the dispatch at commit, released only per the §8.7 lifetime rules.
 6. **Admission row, then dispatch, then outcome row.** A durable `admitted` row is fsynced BEFORE local dispatch; the terminal outcome row is fsynced BEFORE the terminal `call_frame` is sent. Outcome-before-reply makes a clean ledger answer authoritative; admitted-before-dispatch makes the crash window enumerable — on serving restart, every `admitted`-without-outcome row joins the ORPHAN SET for its origin, and `effect_status` for exactly those effects answers `not_found` + `ledger_complete:false`. For every other in-epoch, in-retention effect the ledger's answer is complete: miss = proof of non-execution.
 7. **Retention:** a settled row lives until the origin's confirmed settlement watermark or a confirmed range naming it passes it, plus a bounded reachable-time grace (per-peer PROFILE knob `ledger_retention_grace_ms`, default 24 h); confirmation deletion waits for the same 24 h reachable-time grace as watermark pruning. Watermark pruning advances the expired floor; confirmation deletion removes only `recorded` and `not_dispatched` rows and does NOT advance the expired floor. Orphan-set entries are pruned by the watermark rule only, never by confirmation (the origin advancing its settlement watermark past an orphaned seq declares it durably settled-as-ambiguous on the origin side — the serving side no longer owes an answer). **Retention is floor-bounded by the watermark co-definition:** a configured retention below the age of any unsettled effect would break reconciliation; the fed-module REFUSES such a configuration fail-loud at profile load/reload (never clamps silently), and pruning never removes a row that neither the watermark nor a confirmed range has passed, regardless of the knob.
 
@@ -977,7 +997,7 @@ live hello and answer epochs agree, and must settle `ambiguous` otherwise.
 
 **Ledgered terminal disposition (exhaustive).** Before consumer delivery, the origin durably classifies a ledgered effect's terminal as exactly ONE of:
 - **`recorded`** — a body-present `response`, a module-originated `error`, a recorded replay, or the serving-recorded `fed_body_too_large` cap substitution (the cap-compliant terminal IS the recorded outcome, stored==transmitted).
-- **`not_sent`** — a refusal that PROVES non-execution: `fed_claim_unsupported` (always before admission), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (r6.9, §8.3), `fed_busy` (§8.7 step 5 — no admitted row exists), `fed_ledger_full` (quota refusal precedes permit, admitted row, and dispatch), `fed_duplicate_effect` (cross-class collision below — refused before any admitted row or dispatch), and `fed_target_unavailable`/`fed_internal` ONLY when emitted under the §8.5 provably-before-dispatch rule.
+- **`not_sent`** — a refusal that PROVES non-execution: `fed_claim_unsupported` (always before admission), `fed_not_deferrable` (the registered provider fails the final-hop deferrability check, §8.11), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (r6.9, §8.3), `fed_busy` (§8.7 step 5 — no admitted row exists), `fed_ledger_full` and `fed_deferred_quota_full` (quota refusals precede permit, admitted row, and dispatch), `fed_duplicate_effect` (cross-class collision below — refused before any admitted row or dispatch), and `fed_target_unavailable`/`fed_internal` ONLY when emitted under the §8.5 provably-before-dispatch rule. Both deferred refusals write no ledger row.
 - **`ambiguous`** — `fed_claim_mismatch` (the effect belongs to a different claim), `fed_seq_fenced` (a fenced seq may be an admitted orphan whose outcome is unknown) or `fed_outcome_expired` (the effect may have been executed and pruned). Neither proves non-execution; neither is retried.
 - **UNSETTLED, pending reconciliation** — the four NON-SETTLING control advisories `fed_deadline`, `fed_cancelled`, `fed_shutdown`, `fed_dispatch_ambiguous`, and any `body_omitted:true` replay: receipt MUST NOT settle the send-log or advance the confirmed watermark; §8.8 recovery reconciliation is the settler. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
 
@@ -1267,8 +1287,12 @@ truncated or silently stripped on a negotiated session.
 
 Receiver order is normative:
 
-1. Enforce the negotiated-feature rule above.
-2. Read the ledger, floor and fence in §8.8 order, before checking the claim.
+1. Decode `deferred`, when present on a `call`, as any strict JSON value; its
+   type never causes a header decode failure.
+2. Enforce the negotiated-feature rules: `on_behalf_of` without `on-behalf-v1`,
+   or any `deferred` member without `deferred-v1`, is a §12 protocol violation.
+3. Read the ledger, floor and fence in §8.8 order, before checking a new claim
+   or deferred marker.
    Claim identity is immutable metadata on every durable row, never part of its
    effect key. For an existing admitted, recorded or not-dispatched row, compare
    the incoming claim before any replay: mismatch answers `fed_claim_mismatch`
@@ -1278,22 +1302,45 @@ Receiver order is normative:
    claim identity: mismatches answer `fed_claim_mismatch`, including a mutating
    collision with a pure entry. A fresh pure call remains exempt from the
    mutating high-water fence, so pure seq N may follow mutating seq N+1.
-3. For a new call only, refuse malformed/unknown claims, or **any claim from a
-   non-`computer` peer**, with `fed_bad_call` before admission. The session lives.
-4. Apply §8.3 body and exposure checks.
-5. A flow/run claim to a provider not declaring `scope-federated/v1` is refused
+   An existing effect is answered here; none of the new-call checks below runs
+   or replaces a replay with a not-sent refusal.
+4. For a new call only, refuse malformed/unknown claims, **any claim from a
+   non-`computer` peer**, a `deferred` value other than `true`, or
+   `deferred:true` without `on_behalf_of`, with `fed_bad_call` before admission.
+   The session lives.
+5. Apply §8.3 body, exposure, payload and mutability checks. An operation's
+   deferrability is revealed only after these checks pass.
+6. For a deferred call only, check the live provider registry: a registered
+   provider must declare `scope-federated/v1` and
+   `operation_deferral["tool:<name>"|"management:<name>"]` equal to `true` for
+   the requested surface and operation. Otherwise refuse `fed_not_deferrable`;
+   an unregistered provider (for example, while restarting) instead gets
+   `fed_busy`. Both answers precede placement and admission and write no row.
+   A provider that passes necessarily supports the claim, so a downgraded
+   provider never reaches `fed_claim_unsupported` for a deferred call.
+7. A flow/run claim to a provider not declaring `scope-federated/v1` is refused
    `fed_claim_unsupported`, with no ledger row or claim-budget spend. Agent and
    worker claims to such a provider use legacy claimless provider behavior.
    Declarations come from local `catalog.list` `capabilities.provides`. The daemon
    also refuses a flow/run bind if the target loses the declaration meanwhile.
-6. Find/create the claim scope and install a carrier naming the provider's
+8. Find/create the claim scope and install a carrier naming the provider's
    daemon-verified principal, permitting it to open onward routes under this
    scope to Cingulate only, before dispatch. Any placement failure answers `fed_busy`, never falling back
-   to the base scope. Claim scopes are children of the pairing's base, use fresh
-   random refs, persist while idle, and end in the same apply whenever that base
+   to the base scope. A deferred call uses its own claim scope with
+   `stamp_required:true` in its `FederatedAttributes`, before any legacy
+   unstamped-provider path. If the provider loses `scope-federated/v1` before
+   bind, the daemon refuses `federated_stamp_required` instead of stripping the
+   stamp; after admission this follows §8.8's durable `not_dispatched` path,
+   not a rowless refusal. A placement failure takes no permit, writes no row
+   and changes neither quota. Claim scopes are children of the pairing's base,
+   use fresh random refs, persist while idle, and end in the same apply whenever that base
    ends or re-epochs. Routes close after 60 seconds idle; scopes do not.
-7. Only now apply quota, acquire the §8.7 permit, write the admitted row for a
-   mutation, and dispatch. No execution permit is held across placement.
+9. Only now, for a mutation, check the main quota, then the deferred sub-quota
+   when applicable, acquire the §8.7 permit and write the admitted row; then
+   dispatch. A deferred row reserves 1 MiB in both quotas (§8.8).
+   `fed_ledger_full` takes precedence over `fed_deferred_quota_full` when both
+   quotas are full. Pure calls skip ledger admission and quotas but still need
+   the execution permit. No execution permit is held across placement.
 
 Claim scopes per peer are capped at min(`max_in_flight`,64), with idle LRU
 scope eviction; creation is capped at 60 per peer/hour and 600 per stack/hour.

@@ -1232,6 +1232,41 @@
         origin.cleanup();
     }
     #[cfg(test)]
+    async fn assert_deferred_refusal_settles_not_sent(code: &str) {
+        let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { code: ref outcome_code, .. }
+                if outcome_code == code
+        ));
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(row.state, "not_sent", "wrong disposition for {code}");
+        assert_eq!(row.outcome_kind, None);
+        assert_eq!(row.outcome_body, None);
+        assert!(harness.admission.obligations_clear());
+        assert_eq!(
+            harness
+                .store
+                .send_log_settled_watermark(&harness.peer_fp)
+                .unwrap(),
+            Some(effect)
+        );
+        harness.cleanup();
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn deferred_final_hop_not_deferrable_settles_never_sent() {
+        assert_deferred_refusal_settles_not_sent("fed_not_deferrable").await;
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn deferred_final_hop_quota_full_settles_never_sent() {
+        assert_deferred_refusal_settles_not_sent("fed_deferred_quota_full").await;
+    }
+
+    #[cfg(test)]
     #[tokio::test]
     async fn proof_of_nonexecution_terminals_settle_not_sent() {
         for code in [

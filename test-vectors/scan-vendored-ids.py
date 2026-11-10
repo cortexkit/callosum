@@ -148,12 +148,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/fed-deferred-v1/README.md",
     },
     "test-vectors/fed-deferred-v1/SHA256SUMS": {
-        "sha256": "617122ce8229bb89c5f8ba6fe50eba48ff62251dcc02afd0e9dba537534e8096",
+        "sha256": "1379318d80183a222fba548501eff7bfe6f7223add1595e34217c379b6919bd0",
         "source_repo": "callosum (fed-deferred-v1, awaiting release tag)",
         "source_path": "test-vectors/fed-deferred-v1/SHA256SUMS",
     },
     "test-vectors/fed-deferred-v1/deferred.jsonl": {
-        "sha256": "d31ea8411abb1bc2b2421fe7dc0c77206b18f2f64af0e2b78f02e86fa21651f0",
+        "sha256": "5322bd4505ed18e557abbcdd9eaa66a1d11f0f629055f81f488bf46b96a6e265",
         "source_repo": "callosum (fed-deferred-v1, awaiting release tag)",
         "source_path": "crates/fed-core/src/catalog.rs",
     },
