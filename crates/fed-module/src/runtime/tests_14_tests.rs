@@ -1620,6 +1620,7 @@
             .on_call(
                 &peer,
                 InboundCall {
+                    deferred: None,
                     on_behalf_of: None,
                     effect: EffectRef {
                         incarnation: INC_B.to_string(),

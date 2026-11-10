@@ -1,6 +1,264 @@
 use super::*;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 
+#[tokio::test]
+async fn deferred_final_hop_live_registry_distinguishes_downgrade_from_restart() {
+    let (scopes, mut harness, directory) = scope_test_manager("deferred-final-hop").await;
+    assert_eq!(
+        scopes.check_deferred("stub", CallSurfaceKind::Tool, "echo"),
+        Err("fed_busy")
+    );
+    scopes
+        .deferred_providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Default::default());
+    assert_eq!(
+        scopes.check_deferred("stub", CallSurfaceKind::Tool, "echo"),
+        Err("fed_not_deferrable")
+    );
+    scopes
+        .deferred_providers
+        .write()
+        .unwrap()
+        .get_mut("stub")
+        .unwrap()
+        .insert("tool:echo".into(), true);
+    assert_eq!(
+        scopes.check_deferred("stub", CallSurfaceKind::Tool, "echo"),
+        Ok(())
+    );
+    assert_eq!(
+        scopes.check_deferred("stub", CallSurfaceKind::Management, "echo"),
+        Err("fed_not_deferrable")
+    );
+    assert!(scopes.state.lock().await.claims.is_empty());
+    scopes.deferred_providers.write().unwrap().clear();
+    assert_eq!(
+        scopes.check_deferred("stub", CallSurfaceKind::Tool, "echo"),
+        Err("fed_busy")
+    );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn deferred_final_hop_forwarder_refuses_changed_registry_without_dispatch_or_row() {
+    use crate::forwarder::{Forwarder, InboundCall, PureDedupTracker};
+    let (scopes, mut harness, directory) = scope_test_manager("deferred-live-refusal").await;
+    let inner = ConsumerDispatchShared::disconnected();
+    assert!(inner.federated_scopes.set(scopes.clone()).is_ok());
+    let peer_key = DeviceKeypair::generate().unwrap().public();
+    let profile = Profile::parse(
+        &serde_json::json!({
+            "device_key_path":"/unused/fed.key",
+            "expose_profiles":{"test":{"expose":[{"module":"stub","tool":"echo"}]}},
+            "peers":[{"name":"peer", "public_key_hex":peer_key.to_hex(), "expose_profile":"test",
+                "bind_identity":{"project_root":".", "session":"test"}}]
+        })
+        .to_string(),
+        DeviceKeypair::generate().unwrap().public(),
+    )
+    .unwrap();
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(
+            inner.clone(),
+            subc_protocol::BindIdentity::new("fed", "final-hop"),
+        )
+        .with_federated_peer(peer_key),
+    );
+    let admission = Arc::new(crate::ledger::LedgerAdmission::new(
+        scopes.store.clone(),
+        64,
+        u64::MAX,
+        PureDedupTracker::new(),
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let forwarder = Forwarder::new(
+        dispatch,
+        admission,
+        scopes.store.clone(),
+        "fp".into(),
+        4,
+        Duration::from_secs(30),
+        true,
+        2 * 1024 * 1024,
+        tx,
+    );
+    let mut authority = PeerAdmission::new().authority_snapshot();
+    authority.device_class = Some(DeviceClass::Computer);
+    authority.effective_verified = true;
+    authority.static_expose = profile.peers[0].expose.clone().into();
+    for (seq, registered, expected) in [(1, true, "fed_not_deferrable"), (2, false, "fed_busy")] {
+        if registered {
+            scopes
+                .deferred_providers
+                .write()
+                .unwrap()
+                .insert("stub".into(), Default::default());
+        } else {
+            scopes.deferred_providers.write().unwrap().clear();
+        }
+        let effect = EffectRef {
+            incarnation: scopes.store.incarnation().into(),
+            seq,
+        };
+        forwarder
+            .on_call(
+                &profile.peers[0],
+                InboundCall {
+                    effect: effect.clone(),
+                    on_behalf_of: Some(serde_json::json!({"kind":"run","agent_id":"sage"})),
+                    deferred: Some(serde_json::json!(true)),
+                    module: "stub".into(),
+                    surface: fed_core::frame::CallSurface::Tool,
+                    mutating: Some(true),
+                    confirmed_watermark: None,
+                    peer_mgmt_v1: true,
+                    authority_snapshot: authority.clone(),
+                    deadline_ms: 30_000,
+                    framed: false,
+                    body: br#"{"name":"echo","arguments":{}}"#.to_vec(),
+                },
+            )
+            .await;
+        let frame = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], expected);
+        assert_eq!(
+            scopes.store.ledger_lookup("fp", &effect).unwrap(),
+            crate::store::LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+        assert_eq!(scopes.store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(
+            scopes.store.ledger_deferred_usage("fp").unwrap().row_count,
+            0
+        );
+        assert_eq!(inner.dispatched_calls(), 0);
+    }
+    drop(forwarder);
+    drop(inner);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn deferred_receiver_order_8_own_stamp_required_scope_shares_budgets_and_never_uses_legacy_path(
+) {
+    let (mut scopes, mut harness, directory) = scope_test_manager("deferred-scope").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    scopes.providers.write().unwrap().insert(
+        "stub".into(),
+        Some(Principal::Reserved {
+            module_id: "stub".into(),
+        }),
+    );
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let claim = serde_json::json!({"kind":"agent", "agent_id":"sage"});
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    let ordinary = scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            identity.clone(),
+            Some(&claim),
+            64,
+            32,
+        )
+        .await
+        .unwrap();
+    let full = scopes
+        .prepare_deferred_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            identity.clone(),
+            Some(&claim),
+            1,
+            32,
+        )
+        .await;
+    assert!(
+        matches!(full, Err("fed_busy")),
+        "ordinary and deferred scopes share the per-peer budget"
+    );
+    let deferred = scopes
+        .prepare_deferred_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            identity.clone(),
+            Some(&claim),
+            64,
+            32,
+        )
+        .await
+        .unwrap();
+    assert_ne!(ordinary.selector, deferred.selector);
+    {
+        let state = scopes.state.lock().await;
+        assert_eq!(state.claims.len(), 2);
+        assert_eq!(state.claim_creations.len(), 2);
+        assert_eq!(state.routes.len(), 2);
+        for (prepared, required) in [(&ordinary, false), (&deferred, true)] {
+            let selected = prepared.selector.as_ref().unwrap();
+            let record = state
+                .claims
+                .values()
+                .find(|scope| scope.record.scope_ref == selected.scope_ref)
+                .unwrap();
+            let attributes = record.record.attributes.federated.as_ref().unwrap();
+            assert_eq!(attributes.stamp_required, required);
+            assert!(attributes.remote_claim.is_some());
+            assert_eq!(record.record.carriers.len(), 1);
+        }
+    }
+    scopes.providers.write().unwrap().clear();
+    assert!(scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            identity.clone(),
+            Some(&claim),
+            64,
+            32
+        )
+        .await
+        .unwrap()
+        .selector
+        .is_none());
+    assert!(matches!(
+        scopes
+            .prepare_deferred_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                identity,
+                Some(&claim),
+                64,
+                32
+            )
+            .await,
+        Err("fed_busy")
+    ));
+    drop(ordinary);
+    drop(deferred);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn attributes() -> FederatedAttributes {
     FederatedAttributes::new(
         FederatedPeerClass::Phone,
@@ -491,6 +749,7 @@ async fn scope_test_manager(
     );
     let (_, catalog) = tokio::sync::watch::channel(None);
     let scopes = Arc::new(FederatedScopes {
+        deferred_providers: Default::default(),
         handle: Arc::new(captured.lock().unwrap().take().unwrap()),
         store,
         roster: RosterAuthority::new(),

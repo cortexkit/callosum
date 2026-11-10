@@ -1769,7 +1769,7 @@ impl PeerSession {
             FedHeader::Call {
                 effect,
                 on_behalf_of,
-                deferred: _,
+                deferred,
                 module,
                 surface,
                 mutating,
@@ -1799,6 +1799,7 @@ impl PeerSession {
                 let mut call = InboundCall {
                     effect: effect.clone(),
                     on_behalf_of,
+                    deferred,
                     module,
                     surface,
                     mutating,

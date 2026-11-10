@@ -213,6 +213,7 @@ async fn fed_call_vector_is_admitted_and_forwarded_byte_exact_with_the_framed_fl
     };
     assert!(framed);
     let call = InboundCall {
+        deferred: None,
         on_behalf_of: None,
         effect: wire_effect,
         module,

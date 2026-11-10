@@ -498,6 +498,15 @@ impl LedgerAdmission {
 }
 
 impl EffectAdmission for LedgerAdmission {
+    fn admit_deferred_ledgered(
+        &self,
+        peer_fp: &str,
+        call: &CallMeta,
+        try_acquire: &mut dyn FnMut() -> bool,
+    ) -> Result<TypedAdmissionResult, String> {
+        LedgerAdmission::admit_deferred_ledgered(self, peer_fp, call, try_acquire)
+    }
+
     fn lookup(&self, peer_fp: &str, call: &CallMeta, ledgered: bool) -> AdmissionDecision {
         let result = self.store.ledger_classify_claim(
             peer_fp,
@@ -814,6 +823,7 @@ mod tests {
 
     fn pure_call(effect: EffectRef) -> InboundCall {
         InboundCall {
+            deferred: None,
             on_behalf_of: None,
             effect,
             module: "stub".to_string(),

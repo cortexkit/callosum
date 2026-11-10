@@ -77,6 +77,7 @@ impl VaultPeer {
             .on_call(
                 &self.session.peer,
                 InboundCall {
+                    deferred: None,
                     on_behalf_of: None,
                     effect: EffectRef {
                         incarnation: INC_B.into(),
