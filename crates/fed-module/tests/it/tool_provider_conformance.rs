@@ -174,6 +174,19 @@ impl Harness for Provider {
 #[async_trait]
 impl ToolProviderSubject for Provider {
     fn capabilities(&self) -> BTreeSet<Capability> {
+        // The queue receipt ends the local call immediately. Later notices use
+        // agent.inbox, not tool.withdraw, late_results or reply custody, so the
+        // held-call, approval-execution and custody fixtures do not apply.
+        // Every ScopeStamp case also requires HeldCalls or LateResults: the kit
+        // checks scopes on those protocols, not deferred request namespaces.
+        // Supplying scoped principals alone would exercise no additional case.
+        // Namespace isolation is covered by the deferred-tools access tests.
+        //
+        // There is no per-tool disable switch or slow local call to cancel;
+        // federation_call_cancel acts on work whose queue receipt already ended.
+        // No user commands, system text, presets, model selectors or nondefault
+        // call modes are served. Replies are plain JSON, without tool-result/v1,
+        // legacy result-format negotiation or held-reply/v1 declarations.
         BTreeSet::from([Capability::CallKey, Capability::SchemaPin])
     }
     fn plain_stamp(&self) -> RouteStamp {
@@ -220,5 +233,31 @@ async fn deferred_tools_pass_shared_provider_conformance() {
         .await
         .unwrap();
     println!("{}", report.render());
-    assert_eq!(report.verdict, SuiteVerdict::Passed);
+    assert_eq!(
+        report.verdict,
+        SuiteVerdict::ConformingForDeclaredCapabilities {
+            skipped: vec![
+                Capability::UserCommands,
+                Capability::ScopeStamp,
+                Capability::HeldCalls,
+                Capability::DisableTool,
+                Capability::Cancellation,
+                Capability::ApprovalExecution,
+                Capability::LateResults,
+                Capability::ReplyCustody,
+                Capability::ReplyCustodyPure,
+                Capability::ReplyCustodyHeld,
+                Capability::ReplyCustodyRefusal,
+                Capability::ReplyCustodyCatalogChange,
+                Capability::SystemText,
+                Capability::CallModes,
+                Capability::ToolResultV1,
+                Capability::LegacyReply,
+                Capability::HeldReplyV1,
+                Capability::CatalogModel,
+                Capability::Presets,
+                Capability::SystemTextOptionalPreset,
+            ],
+        }
+    );
 }
