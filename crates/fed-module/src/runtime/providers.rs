@@ -419,6 +419,7 @@ impl ProviderSet {
                 Some(entry)
                     if module.module_version == entry.module_version
                         && module.concurrency == entry.concurrency
+                        && module.operation_delivery == entry.operation_delivery
                         && provider_modes_unchanged(
                             &entry.tool_modes,
                             &entry.ops_modes,
@@ -672,6 +673,7 @@ impl ProviderSet {
             }
             return Ok(SpawnedProvider {
                 entry: ProviderEntry {
+                    operation_delivery: module.operation_delivery.clone(),
                     modules_hash: module_hash(module),
                     module_version: registered_module_version.clone(),
                     handle: Box::new(FakeProviderModuleHandle),
@@ -700,6 +702,12 @@ impl ProviderSet {
             vault_callers: StdMutex::new(HashSet::new()),
             tool_modes: tool_modes.clone(),
             ops_modes: ops_modes.clone(),
+            watch_ops: module
+                .operation_delivery
+                .iter()
+                .filter(|(_, delivery)| delivery.as_str() == "watch")
+                .map(|(name, _)| name.clone())
+                .collect(),
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
             provider_generation: authority_generation,
@@ -737,6 +745,7 @@ impl ProviderSet {
         tracing::info!(target: "runtime", "re-export fed:{}:{remote_id} registered", self.fingerprint);
         Ok(SpawnedProvider {
             entry: ProviderEntry {
+                operation_delivery: module.operation_delivery.clone(),
                 modules_hash: module_hash(module),
                 module_version: registered_module_version,
                 handle: Box::new(handle),
@@ -928,6 +937,7 @@ pub(super) fn module_hash(module: &RemoteModule) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     module.module_id.hash(&mut hasher);
     module.module_version.hash(&mut hasher);
+    module.operation_delivery.hash(&mut hasher);
     if !module.tools.is_empty() {
         format!("{:?}", module.concurrency).hash(&mut hasher);
         for tool in &module.tools {

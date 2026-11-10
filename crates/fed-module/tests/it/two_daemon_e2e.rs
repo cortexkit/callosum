@@ -187,6 +187,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
     ];
     if claims {
         expose.push(json!({"module":"scope-probe","tool":"stamp"}));
+        expose.push(json!({"module":"scope-probe","operation":"watch"}));
     }
     // The serving peer can call stub_echo and modeflip:write.
     let serving_profile = keys_dir.join("serving-profile.json");
@@ -1043,4 +1044,100 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         .unwrap(),
         json!({"kind":"agent","agent_id":"sage"})
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn reexport_watch_two_daemons_two_notices_unsubscribe_one_end() {
+    use subc_protocol::{frame::Frame, Flags, Priority};
+    let rig = start_fed_rig_with_claims(true).await;
+    let module = format!("fed:{}:scope-probe", rig.serving_fp);
+    let mut consumer = connect_consumer(&rig.origin.connection_file).await;
+    wait_for_module(&mut consumer, &module, SETUP_TIMEOUT).await;
+    let catalog = catalog_modules(&mut consumer, 92_000, SETUP_TIMEOUT).await;
+    let exported = catalog
+        .iter()
+        .find(|entry| entry["module_id"] == module)
+        .unwrap();
+    assert_eq!(
+        exported["operation_delivery"]["watch"], "watch",
+        "remote watch must be advertised to local subscribers"
+    );
+    let opened = control_rpc(
+        &mut consumer,
+        92_001,
+        json!({
+            "op":"route.open", "target":subc_protocol::RouteTarget::ManagementSurface { module_id: module },
+            "identity":subc_protocol::BindIdentity::new("watch-e2e", "watch-e2e")
+        }),
+        SETUP_TIMEOUT,
+    )
+    .await;
+    assert_eq!(
+        opened.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&opened.body)
+    );
+    let route: Value = serde_json::from_slice(&opened.body).unwrap();
+    let channel = route["route_channel"].as_u64().unwrap() as u16;
+    let epoch = route["route_epoch"].as_u64().unwrap() as u32;
+    let flags = Flags::new(false, Priority::Interactive, false);
+    let request = Frame::build(
+        FrameType::Request,
+        flags,
+        channel,
+        epoch,
+        92_002,
+        br#"{"method":"watch","params":{"two_notices":true}}"#.to_vec(),
+    )
+    .unwrap();
+    subc_transport::write_frame(&mut consumer, &request)
+        .await
+        .unwrap();
+    let mut notices = Vec::new();
+    while notices.len() < 2 {
+        let frame = crate::common::read_frame_timeout(&mut consumer, SETUP_TIMEOUT).await;
+        if frame.header.corr != 92_002 {
+            continue;
+        }
+        assert_eq!(
+            frame.header.ty,
+            FrameType::StreamData,
+            "watch ended before both notices: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        notices.push(frame.body);
+    }
+    assert!(serde_json::from_slice::<Value>(&notices[0]).unwrap()["scope"].is_object());
+    assert_eq!(notices[1], br#"{"snapshot":2}"#);
+    let cancel =
+        Frame::build(FrameType::Cancel, flags, channel, epoch, 92_002, Vec::new()).unwrap();
+    subc_transport::write_frame(&mut consumer, &cancel)
+        .await
+        .unwrap();
+    loop {
+        let frame = crate::common::read_frame_timeout(&mut consumer, SETUP_TIMEOUT).await;
+        if frame.header.corr != 92_002 {
+            continue;
+        }
+        assert_eq!(frame.header.ty, FrameType::StreamEnd);
+        assert!(frame.body.is_empty());
+        break;
+    }
+    let quiet = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            let frame = subc_transport::read_frame(&mut consumer)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                frame.header.corr, 92_002,
+                "no event or second terminal after end"
+            );
+        }
+    })
+    .await;
+    assert!(quiet.is_err());
 }

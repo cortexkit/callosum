@@ -122,6 +122,8 @@ pub struct RemoteModule {
     pub concurrency: Option<WireConcurrency>,
     pub tools: Vec<RemoteTool>,
     pub management: Option<ManagementSurface>,
+    /// Watch deliveries accepted for this negotiated session; absent entries are unary.
+    pub operation_delivery: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -358,7 +360,7 @@ pub fn build_snapshot_with_exposure(
 /// - unknown FIELDS anywhere → ignored (additive evolution),
 /// - unknown `execution_mode` / non-string name / bad identifier → drop TOOL,
 /// - unknown `kind` / non-string name / bad operation name / any `delivery`
-///   field → drop OPERATION (this receiver does not subscribe to peer watches),
+///   field → drop OPERATION (the compatibility entry point accepts unary only),
 /// - `confirm` present with a value other than true → drop OPERATION (true is
 ///   accepted but not retained),
 /// - unknown `concurrency` / bad module_id / invalid conditional tool shape /
@@ -366,6 +368,14 @@ pub fn build_snapshot_with_exposure(
 /// - duplicate module_ids (all copies) / duplicate tool or operation names /
 ///   more than 256 surviving operations → drop MODULE, never the snapshot.
 pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError> {
+    translate_snapshot_with_subscriptions(body, false)
+}
+
+/// Accept watch queries only when the session negotiated subscriptions.
+pub fn translate_snapshot_with_subscriptions(
+    body: &[u8],
+    subscriptions: bool,
+) -> Result<Vec<RemoteModule>, CatalogError> {
     let doc = strict_json::parse(body).map_err(CatalogError::Json)?;
     let modules_raw = doc
         .get("modules")
@@ -470,6 +480,7 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
             (None, Vec::new())
         };
 
+        let mut operation_delivery = BTreeMap::new();
         let management = if let Some(raw_management) = obj.get("management") {
             if let Some(management_obj) = raw_management.as_object() {
                 if let Some(operations_raw) =
@@ -491,7 +502,18 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                             log::warn!("catalog: dropping module {module_id}: duplicate operation name {name}");
                             continue 'module;
                         }
-                        if operation_obj.contains_key("delivery") {
+                        let watch = match operation_obj.get("delivery") {
+                            None => false,
+                            Some(Value::String(delivery))
+                                if subscriptions && delivery == "watch" =>
+                            {
+                                true
+                            }
+                            Some(_) => continue,
+                        };
+                        if watch
+                            && operation_obj.get("kind").and_then(Value::as_str) != Some("query")
+                        {
                             continue;
                         }
                         if operation_obj
@@ -511,6 +533,9 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                             name: name.to_string(),
                             kind,
                         });
+                        if watch {
+                            operation_delivery.insert(name.to_string(), "watch".to_string());
+                        }
                     }
                     if operations.len() > 256 {
                         log::warn!(
@@ -550,6 +575,7 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
             concurrency,
             tools,
             management,
+            operation_delivery,
         });
     }
     Ok(modules)

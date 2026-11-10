@@ -10,6 +10,7 @@ const FINGERPRINT: &str = "abc123";
 
 fn module(id: &str, tools: usize) -> RemoteModule {
     RemoteModule {
+        operation_delivery: Default::default(),
         module_id: id.to_string(),
         module_version: "1.0.0".to_string(),
         concurrency: Some(WireConcurrency::StatelessParallel),

@@ -142,6 +142,21 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    'test-vectors/fed-reexport-watch-v1/README.md': {
+        "sha256": "322215e1f2c654fae79aed04468cbbe75e1176e5c9b3651da1b80761b0c4435b",
+        "source_repo": "callosum (fed-reexport-watch-v1)",
+        "source_path": 'test-vectors/fed-reexport-watch-v1/README.md',
+    },
+    'test-vectors/fed-reexport-watch-v1/SHA256SUMS': {
+        "sha256": "eb0a29d1c338ad1dac1f87e15560b695d4e3a23980aab1d79636e26506b7fdff",
+        "source_repo": "callosum (fed-reexport-watch-v1)",
+        "source_path": 'test-vectors/fed-reexport-watch-v1/SHA256SUMS',
+    },
+    'test-vectors/fed-reexport-watch-v1/local.json': {
+        "sha256": "d235fcedee29caaf257c984edaa0c4883e19951585acd11a4a8a0991eb19d647",
+        "source_repo": "callosum (fed-reexport-watch-v1)",
+        "source_path": 'crates/fed-module/src/runtime/origin_watch_tests.rs',
+    },
     "test-vectors/share-v2/README.md": {
         "sha256": "eaf6663104ce2ff78de4b235cdac87508ffc43d7eae41635c1be4709de844992",
         "source_repo": "callosum (share-v2-vectors-v1.1)",

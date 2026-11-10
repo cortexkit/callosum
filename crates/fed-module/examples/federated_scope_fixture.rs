@@ -66,6 +66,9 @@ impl ModuleHandler for Probe {
         if request["method"] == "watch" {
             let observed = serde_json::to_vec(&json!({"identity": bind.identity, "principal": bind.principal, "scope": bind.scope})).unwrap();
             ctx.emit(observed).await.unwrap();
+            if request["params"]["two_notices"] == true {
+                ctx.emit(br#"{"snapshot":2}"#.to_vec()).await.unwrap();
+            }
             ctx.cancelled().await;
             return HandlerOutcome::Streamed;
         }
