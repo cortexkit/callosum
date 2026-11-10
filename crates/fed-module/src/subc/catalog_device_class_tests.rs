@@ -129,7 +129,11 @@ fn check_catalog_shape(body: &[u8], expected_counts: &[(&str, usize)]) -> Value 
         );
         assert!(entry.get("tools").is_none(), "phone exposes no tools");
     }
-    let translated = fed_core::catalog::translate_snapshot(body, false).unwrap();
+    let translated = fed_core::catalog::translate_snapshot(
+        body,
+        fed_core::catalog::CatalogNegotiation::default(),
+    )
+    .unwrap();
     crate::reexport::validate_class_a(&translated).unwrap();
     crate::reexport::validate_outbound_class_a(&value).unwrap();
     value

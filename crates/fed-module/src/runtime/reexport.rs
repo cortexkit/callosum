@@ -233,12 +233,28 @@ impl ReexportHandler {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_attested_request(
         &self,
         handle: subc_client_rs::RouteHandle,
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
+        self.handle_attested_request_emitting(handle, cancellation, body, |_| async { false })
+            .await
+    }
+
+    pub(super) async fn handle_attested_request_emitting<E, EF>(
+        &self,
+        handle: subc_client_rs::RouteHandle,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+        emit: E,
+    ) -> subc_client_rs::HandlerOutcome
+    where
+        E: FnMut(Vec<u8>) -> EF,
+        EF: std::future::Future<Output = bool>,
+    {
         if self.remote_module == crate::subc::VAULT_MODULE_ID {
             let allowed = match crate::lock_poison::lock_or_refuse(&self.vault_callers) {
                 Ok(callers) => callers.contains(&handle),
@@ -278,6 +294,21 @@ impl ReexportHandler {
         };
         self.admission
             .touch_machine_route(self.provider_generation, handle);
+        if surface == CallSurfaceKind::Management
+            && serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("method")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|op| self.watch_ops.contains(op))
+                })
+                == Some(true)
+        {
+            return self
+                .handle_origin_watch(cancellation, body, claim, emit)
+                .await;
+        }
         self.handle_provider_request_claim(cancellation, surface, body, claim)
             .await
     }
@@ -808,7 +839,10 @@ impl ReexportHandler {
         }
     }
 
-    fn body_too_large(body_len: usize, peer_max_body: u64) -> subc_client_rs::HandlerOutcome {
+    pub(super) fn body_too_large(
+        body_len: usize,
+        peer_max_body: u64,
+    ) -> subc_client_rs::HandlerOutcome {
         subc_client_rs::HandlerOutcome::Error {
             code: "fed_body_too_large".to_string(),
             message: format!(
@@ -1197,8 +1231,13 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_attested_request(ctx.route_handle(), ctx.cancellation_token(), body)
-            .await
+        self.handle_attested_request_emitting(
+            ctx.route_handle(),
+            ctx.cancellation_token(),
+            body,
+            |notice| async { ctx.emit(notice).await.is_ok() },
+        )
+        .await
     }
 
     async fn on_bind(

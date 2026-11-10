@@ -233,7 +233,7 @@ mod tests {
                         match entry.as_str() {
                             "call" => assert!(parse(&legal_bytes).is_ok()),
                             "header" => assert!(crate::frame::parse_header(format!(r#"{{"type":"keepalive","value":{legal}}}"#).as_bytes()).is_ok()),
-                            "catalog" => assert!(crate::catalog::translate_snapshot(format!(r#"{{"modules":[],"value":{legal}}}"#).as_bytes(), false).is_ok()),
+                            "catalog" => assert!(crate::catalog::translate_snapshot(format!(r#"{{"modules":[],"value":{legal}}}"#).as_bytes(), crate::catalog::CatalogNegotiation::default()).is_ok()),
                             "profile" => assert!(crate::profile::Profile::parse(&format!(r#"{{"device_key_path":"/tmp/fed.key","peers":[],"value":{legal}}}"#), crate::identity::PublicKey::from_bytes_unchecked([0; 32])).is_ok()),
                             "rdv" => assert!(crate::rdv::json::parse(&legal_bytes).is_ok()),
                             "rdv_message" => assert!(crate::rdv::message::parse_server_message(&legal_bytes).is_ok()),
@@ -252,7 +252,7 @@ mod tests {
                                 Err(crate::frame::HeaderError::Json(StrictJsonError::TooDeep))
                             )),
                             "catalog" => assert!(matches!(
-                                crate::catalog::translate_snapshot(&bytes, false),
+                                crate::catalog::translate_snapshot(&bytes, crate::catalog::CatalogNegotiation::default()),
                                 Err(crate::catalog::CatalogError::Json(StrictJsonError::TooDeep))
                             )),
                             "profile" => assert!(crate::profile::Profile::parse(

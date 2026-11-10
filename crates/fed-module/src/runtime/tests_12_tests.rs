@@ -351,6 +351,7 @@
             since: Instant::now(),
             deadline,
             negotiated: NegotiatedSession {
+                peer_max_subscriptions: Some(16),
                 version: 1,
                 peer_max_body_bytes: 1024,
                 peer_max_in_flight: 1,

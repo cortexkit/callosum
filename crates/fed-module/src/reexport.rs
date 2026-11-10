@@ -259,7 +259,7 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     // declarations, and a forwarded fabrication reads identically to a verified
     // one. Federated binds are forced untrusted by consumers on the `fed:`
     // module-id prefix (aft's harness_forces_untrusted), never on a tier claim.
-    ModuleManifest::builder(module_id, module.module_version.clone())
+    let mut manifest = ModuleManifest::builder(module_id, module.module_version.clone())
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         // These are the local re-export's scope contracts, not claims about
         // capabilities of the module on the other computer.
@@ -274,7 +274,16 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
             must_never_reach: vec![],
         }))
         .provides(provides)
-        .build()
+        .build();
+    for (name, delivery) in &module.operation_delivery {
+        if delivery == "watch" {
+            manifest.operation_delivery.insert(
+                name.clone(),
+                subc_protocol::manifest::OperationDelivery::Watch,
+            );
+        }
+    }
+    manifest
 }
 
 #[cfg(test)]
@@ -374,8 +383,8 @@ fn management_provider_role(
 mod tests {
     use super::*;
     use fed_core::catalog::{
-        translate_snapshot, ManagementOp, ManagementSurface, RemoteModule, RemoteTool,
-        WireConcurrency, WireExecutionMode, WireOpKind,
+        translate_snapshot, CatalogNegotiation, ManagementOp, ManagementSurface, RemoteModule,
+        RemoteTool, WireConcurrency, WireExecutionMode, WireOpKind,
     };
     use serde_json::json;
     use subc_protocol::manifest::ManagementOperationKind;
@@ -408,16 +417,19 @@ mod tests {
     }
 
     #[test]
-    fn remote_watch_catalog_reexports_only_unary_operations() {
+    fn remote_watch_catalog_reexports_only_negotiated_watch_queries() {
         let body = json!({"modules": [{
             "module_id": "quota", "module_version": "1",
             "management": {"operations": [
                 {"name": "usage.get", "kind": "query"},
                 {"name": "usage.watch", "kind": "query", "delivery": "watch"},
-                {"name": "usage.future", "kind": "query", "delivery": "future"}
+                {"name": "usage.future", "kind": "query", "delivery": "future"},
+                {"name": "usage.bad", "kind": "query", "delivery": false},
+                {"name": "usage.mutate", "kind": "mutate", "delivery": "watch"}
             ]}
         }]});
-        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap(), false).unwrap();
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let modules = translate_snapshot(&bytes, CatalogNegotiation::default()).unwrap();
         assert_eq!(modules.len(), 1);
         let manifest = reexport_manifest("abc123", &modules[0]);
         assert_eq!(manifest.module_id, "fed:abc123:quota");
@@ -431,6 +443,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["usage.get"],
             "remote delivery-marked operations must not be re-exported"
+        );
+        let modules = translate_snapshot(
+            &bytes,
+            CatalogNegotiation {
+                subscriptions: true,
+                deferred_v1: false,
+            },
+        )
+        .unwrap();
+        let manifest = reexport_manifest("abc123", &modules[0]);
+        let ProviderRole::ManagementSurface { operations, .. } = &manifest.provides[0] else {
+            panic!("management surface");
+        };
+        assert_eq!(
+            operations
+                .iter()
+                .map(|op| op.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["usage.get", "usage.watch"]
+        );
+        assert_eq!(manifest.operation_delivery.len(), 1);
+        assert_eq!(
+            manifest.operation_delivery["usage.watch"],
+            subc_protocol::manifest::OperationDelivery::Watch
         );
     }
 
@@ -498,6 +534,7 @@ mod tests {
 
     fn tool_module() -> RemoteModule {
         RemoteModule {
+            operation_delivery: Default::default(),
             module_id: "aft".to_string(),
             module_version: "1.2.3".to_string(),
             concurrency: Some(WireConcurrency::StatelessParallel),
@@ -514,6 +551,7 @@ mod tests {
 
     fn management_only_module() -> RemoteModule {
         RemoteModule {
+            operation_delivery: Default::default(),
             module_id: "quota".to_string(),
             module_version: "9.9.9".to_string(),
             concurrency: None,
@@ -755,7 +793,7 @@ mod tests {
         }))
         .unwrap();
 
-        let translated = translate_snapshot(&body, false).unwrap();
+        let translated = translate_snapshot(&body, CatalogNegotiation::default()).unwrap();
         assert_eq!(translated.len(), 1);
         assert!(translated.iter().all(|module| !reexportable(false, module)));
     }

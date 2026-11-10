@@ -42,7 +42,7 @@ use cortexkit_store::StoreError;
 use fed_core::time::now_ms as unix_now_ms;
 use fed_core::{
     catalog::{
-        build_snapshot_with_exposure, translate_snapshot, RemoteModule, WireExecutionMode,
+        build_snapshot_with_exposure, CatalogNegotiation, RemoteModule, WireExecutionMode,
         WireOpKind,
     },
     frame::{
@@ -1078,6 +1078,7 @@ type TestDormantDialAttempts = mpsc::UnboundedSender<oneshot::Sender<Option<RawC
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
     changed: Arc<Notify>,
+    origin_subscriptions: Arc<StdMutex<HashMap<u64, Arc<origin_subscriptions::OriginSession>>>>,
     #[cfg(test)]
     after_snapshot: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -1957,6 +1958,7 @@ struct ProviderServeTask<F> {
 }
 
 struct ProviderEntry {
+    operation_delivery: std::collections::BTreeMap<String, String>,
     modules_hash: u64,
     module_version: String,
     handle: Box<dyn ProviderModuleHandle>,
@@ -2058,7 +2060,8 @@ impl RouteClaims {
 }
 
 /// The ModuleHandler for one re-export provider: a local consumer's request
-/// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1).
+/// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1), or `subscribe`
+/// for a negotiated management watch (§8.9).
 struct ReexportHandler {
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
@@ -2079,6 +2082,7 @@ struct ReexportHandler {
     /// Operation kinds for re-exported management calls, copied from the
     /// peer's translated export snapshot.
     ops_modes: HashMap<String, WireOpKind>,
+    watch_ops: HashSet<String>,
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
     provider_generation: u64,
@@ -2107,6 +2111,7 @@ mod tests {
     include!("runtime/tests_13_tests.rs");
     include!("runtime/tests_14_tests.rs");
     include!("runtime/federated_claim_regression_tests.rs");
+    include!("runtime/origin_watch_tests.rs");
     include!("runtime/away_tests.rs");
 
     mod catalog_device_class_tests {
@@ -2284,6 +2289,7 @@ mod session_preparation;
 #[cfg(test)]
 use session_preparation::*;
 
+mod origin_subscriptions;
 mod subscriptions;
 use subscriptions::*;
 
@@ -2327,6 +2333,7 @@ source_files!(
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
         "runtime/subscriptions.rs",
+        "runtime/origin_subscriptions.rs",
     ],
     tests: [
         "runtime/away_tests.rs",
@@ -2391,6 +2398,7 @@ source_files!(
         "runtime/tests_13_tests.rs",
         "runtime/tests_14_tests.rs",
         "runtime/federated_claim_regression_tests.rs",
+        "runtime/origin_watch_tests.rs",
         "runtime/sharing_tests.rs",
         "runtime/sharing_offload_tests.rs",
         "runtime/tombstone_durability_tests.rs",

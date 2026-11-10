@@ -59,6 +59,12 @@ needs no question. Everything under "Ask first" does.
   Never edit the files of a published tag. Update `SHA256SUMS` and the pin in
   `test-vectors/scan-vendored-ids.py`.
 - **Sibling repositories:** read them, read-only.
+- **Tests beside fenced code:** add tests to the existing test file of a module
+  you're fenced to edit (`foo_tests.rs` next to `foo.rs`), even when the test
+  file isn't in your fence. List it in your report.
+- **One-field plumbing for a new field:** pass a field your slice adds through
+  the production struct literal or constructor outside your fence that must carry
+  it, with nothing else changed there. List the file and line in your report.
 
 ## Ask first
 

@@ -4020,6 +4020,7 @@ mod tests {
         ];
         // Keepalives and staleness are far beyond the test's lifetime.
         let negotiated = NegotiatedSession {
+            peer_max_subscriptions: Some(16),
             version: 1,
             peer_max_body_bytes: PEER_MAX_BODY_BYTES,
             peer_max_in_flight: 64,

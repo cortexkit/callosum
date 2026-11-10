@@ -3762,18 +3762,33 @@ pub(super) fn provider_reconcile_retry_delay(attempt: usize) -> Duration {
 /// to a 1 MiB body, so callers run it on the blocking pool.
 pub(super) fn translate_and_validate_catalog(
     body: &[u8],
-    peer_deferred_v1: bool,
+    negotiation: CatalogNegotiation,
 ) -> Result<Vec<RemoteModule>, CatalogRejection> {
     #[cfg(test)]
     CATALOG_TRANSLATIONS_ON_THREAD.with(|count| count.set(count.get() + 1));
-    let modules = translate_snapshot(body, peer_deferred_v1)
+    let mut modules = fed_core::catalog::translate_snapshot(body, negotiation)
         .map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
+    for module in &mut modules {
+        if let Some(management) = module.management.as_mut() {
+            management.operations.retain(|operation| {
+                !crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS
+                    .contains(&operation.name.as_str())
+            });
+            module
+                .operation_delivery
+                .retain(|name, _| management.operations.iter().any(|op| op.name == *name));
+            if management.operations.is_empty() {
+                module.management = None;
+            }
+        }
+    }
+    modules.retain(|module| !module.tools.is_empty() || module.management.is_some());
     validate_class_a(&modules).map_err(CatalogRejection::ClassA)?;
     Ok(modules)
 }
 
 pub(super) enum CatalogSource {
-    Session { deferred_v1: bool },
+    Session(CatalogNegotiation),
     Stored,
 }
 
@@ -3788,7 +3803,15 @@ pub(super) fn translate_and_validate_stored_catalog(
         .map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
     let deferred_v1 =
         snapshot.get(STORED_CATALOG_DEFERRED_V1) == Some(&serde_json::Value::Bool(true));
-    translate_and_validate_catalog(body, deferred_v1)
+    // Catalogs restored from storage have no serving session. A subscription-capable peer
+    // must republish its catalog before watch operations can be re-exported.
+    translate_and_validate_catalog(
+        body,
+        CatalogNegotiation {
+            subscriptions: false,
+            deferred_v1,
+        },
+    )
 }
 
 /// An away restore has no hello, so persist which marks the session allowed.

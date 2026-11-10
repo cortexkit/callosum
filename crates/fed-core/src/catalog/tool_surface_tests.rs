@@ -92,7 +92,7 @@ fn tools_without_a_concurrency_class_are_not_advertised() {
 
     // What goes out is a snapshot the receiving side accepts as sent.
     let bytes = serde_json::to_vec(&with_operations).unwrap();
-    let translated = translate_snapshot(&bytes, false).unwrap();
+    let translated = translate_snapshot(&bytes, CatalogNegotiation::default()).unwrap();
     assert_eq!(translated.len(), 1);
     assert!(translated[0].tools.is_empty());
 }

@@ -123,6 +123,8 @@ pub struct RemoteModule {
     pub concurrency: Option<WireConcurrency>,
     pub tools: Vec<RemoteTool>,
     pub management: Option<ManagementSurface>,
+    /// Watch deliveries accepted for this negotiated session; absent entries are unary.
+    pub operation_delivery: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -370,14 +372,21 @@ pub fn build_snapshot_with_exposure(
     json!({ "modules": modules })
 }
 
+/// Negotiated receive-side features that may be retained in a peer catalog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CatalogNegotiation {
+    pub subscriptions: bool,
+    pub deferred_v1: bool,
+}
+
 /// Receiving side (§7.2 before-typed-decode): parse, filter, and translate a
 /// peer's snapshot body.
 ///
 /// Drop rules (fed-wire §7.1–§7.2):
 /// - unknown FIELDS anywhere → ignored (additive evolution),
 /// - unknown `execution_mode` / non-string name / bad identifier → drop TOOL,
-/// - unknown `kind` / non-string name / bad operation name / any `delivery`
-///   field → drop OPERATION (this receiver does not subscribe to peer watches),
+/// - unknown `kind` / non-string name / bad operation name / unsupported
+///   `delivery` → drop OPERATION (watch queries require subscriptions),
 /// - `confirm` present with a value other than true → drop OPERATION (true is
 ///   accepted but not retained),
 /// - unknown `concurrency` / bad module_id / invalid conditional tool shape /
@@ -386,7 +395,7 @@ pub fn build_snapshot_with_exposure(
 ///   more than 256 surviving operations → drop MODULE, never the snapshot.
 pub fn translate_snapshot(
     body: &[u8],
-    peer_deferred_v1: bool,
+    negotiation: CatalogNegotiation,
 ) -> Result<Vec<RemoteModule>, CatalogError> {
     let doc = strict_json::parse(body).map_err(CatalogError::Json)?;
     let modules_raw = doc
@@ -480,7 +489,7 @@ pub fn translate_snapshot(
                     description,
                     execution_mode,
                     schema,
-                    deferrable: peer_deferred_v1
+                    deferrable: negotiation.deferred_v1
                         && tool_obj.get("deferrable") == Some(&Value::Bool(true)),
                 });
             }
@@ -494,6 +503,7 @@ pub fn translate_snapshot(
             (None, Vec::new())
         };
 
+        let mut operation_delivery = BTreeMap::new();
         let management = if let Some(raw_management) = obj.get("management") {
             if let Some(management_obj) = raw_management.as_object() {
                 if let Some(operations_raw) =
@@ -515,7 +525,18 @@ pub fn translate_snapshot(
                             log::warn!("catalog: dropping module {module_id}: duplicate operation name {name}");
                             continue 'module;
                         }
-                        if operation_obj.contains_key("delivery") {
+                        let watch = match operation_obj.get("delivery") {
+                            None => false,
+                            Some(Value::String(delivery))
+                                if negotiation.subscriptions && delivery == "watch" =>
+                            {
+                                true
+                            }
+                            Some(_) => continue,
+                        };
+                        if watch
+                            && operation_obj.get("kind").and_then(Value::as_str) != Some("query")
+                        {
                             continue;
                         }
                         if operation_obj
@@ -534,9 +555,12 @@ pub fn translate_snapshot(
                         operations.push(ManagementOp {
                             name: name.to_string(),
                             kind,
-                            deferrable: peer_deferred_v1
+                            deferrable: negotiation.deferred_v1
                                 && operation_obj.get("deferrable") == Some(&Value::Bool(true)),
                         });
+                        if watch {
+                            operation_delivery.insert(name.to_string(), "watch".to_string());
+                        }
                     }
                     if operations.len() > 256 {
                         log::warn!(
@@ -576,6 +600,7 @@ pub fn translate_snapshot(
             concurrency,
             tools,
             management,
+            operation_delivery,
         });
     }
     Ok(modules)
@@ -840,9 +865,14 @@ mod tests {
                     snapshot["modules"][0]["management"]["operations"][0]["deferrable"] =
                         value.clone();
                 }
-                let translated =
-                    translate_snapshot(&serde_json::to_vec(&snapshot).unwrap(), negotiated)
-                        .unwrap();
+                let translated = translate_snapshot(
+                    &serde_json::to_vec(&snapshot).unwrap(),
+                    CatalogNegotiation {
+                        subscriptions: false,
+                        deferred_v1: negotiated,
+                    },
+                )
+                .unwrap();
                 assert_eq!(translated.len(), 1);
                 assert_eq!(translated[0].tools.len(), 1);
                 let operations = &translated[0].management.as_ref().unwrap().operations;
@@ -880,7 +910,14 @@ mod tests {
             true,
             true,
         );
-        let translated = translate_snapshot(&serde_json::to_vec(&snapshot).unwrap(), true).unwrap();
+        let translated = translate_snapshot(
+            &serde_json::to_vec(&snapshot).unwrap(),
+            CatalogNegotiation {
+                subscriptions: false,
+                deferred_v1: true,
+            },
+        )
+        .unwrap();
         assert!(translated[0].tools[0].deferrable);
         assert!(!translated[0].tools[1].deferrable);
         let operations = &translated[0].management.as_ref().unwrap().operations;
@@ -1016,9 +1053,14 @@ mod tests {
                     crate::session::deferred_negotiated(&hello.features, &hello.features)))
                 }
                 "catalog_deferrable" => {
-                    let modules =
-                        translate_snapshot(&serde_json::to_vec(&row["body"]).unwrap(), true)
-                            .unwrap();
+                    let modules = translate_snapshot(
+                        &serde_json::to_vec(&row["body"]).unwrap(),
+                        CatalogNegotiation {
+                            subscriptions: false,
+                            deferred_v1: true,
+                        },
+                    )
+                    .unwrap();
                     assert!(modules[0].tools[0].deferrable);
                     assert!(modules[0].management.as_ref().unwrap().operations[1].deferrable);
                 }
@@ -1253,7 +1295,8 @@ mod tests {
         let snapshot = build_snapshot(&local_catalog(), &peer, true, true, false);
         let body = serde_json::to_vec(&snapshot).unwrap();
 
-        let translated = translate_snapshot(&body, false).expect("own snapshot translates");
+        let translated = translate_snapshot(&body, CatalogNegotiation::default())
+            .expect("own snapshot translates");
         assert_eq!(translated.len(), 3);
         assert_eq!(translated[0].module_id, "stub");
         assert_eq!(
@@ -1578,7 +1621,11 @@ mod tests {
                 {"name": "reset", "kind": "mutate", "confirm": false}
             ]}
         }]});
-        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap(), false).unwrap();
+        let modules = translate_snapshot(
+            &serde_json::to_vec(&body).unwrap(),
+            CatalogNegotiation::default(),
+        )
+        .unwrap();
         assert_eq!(modules.len(), 1);
         assert_eq!(
             modules[0].management.as_ref().unwrap().operations,
@@ -1613,7 +1660,11 @@ mod tests {
                 {"name": "changes", "kind": "query", "delivery": "watch"}
             ]}
         }]});
-        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap(), false).unwrap();
+        let modules = translate_snapshot(
+            &serde_json::to_vec(&body).unwrap(),
+            CatalogNegotiation::default(),
+        )
+        .unwrap();
         assert_eq!(modules.len(), 1);
         assert_eq!(
             modules[0].management.as_ref().unwrap().operations,
@@ -1635,7 +1686,7 @@ mod tests {
           }]
         }"#;
 
-        assert!(translate_snapshot(body, false)
+        assert!(translate_snapshot(body, CatalogNegotiation::default())
             .expect("catalog with a malformed module still translates")
             .is_empty());
     }
@@ -1651,7 +1702,7 @@ mod tests {
           }]
         }"#;
 
-        assert!(translate_snapshot(body, false)
+        assert!(translate_snapshot(body, CatalogNegotiation::default())
             .expect("catalog with a malformed module still translates")
             .is_empty());
     }
@@ -1756,8 +1807,8 @@ mod tests {
           "future_top_level_field": "ignored"
         }"#;
 
-        let translated =
-            translate_snapshot(body, false).expect("future vocabulary must not fail decode");
+        let translated = translate_snapshot(body, CatalogNegotiation::default())
+            .expect("future vocabulary must not fail decode");
 
         // `modern` survives with the v1-understandable tool and management
         // subset; `quota` survives as management-only; the rest drop.
@@ -1806,7 +1857,9 @@ mod tests {
              "tools": [{"name": "b", "execution_mode": "pure", "schema": {}}]}
           ]
         }"#;
-        assert!(translate_snapshot(body, false).unwrap().is_empty());
+        assert!(translate_snapshot(body, CatalogNegotiation::default())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1820,7 +1873,9 @@ mod tests {
              ]}
           ]
         }"#;
-        assert!(translate_snapshot(body, false).unwrap().is_empty());
+        assert!(translate_snapshot(body, CatalogNegotiation::default())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1840,7 +1895,9 @@ mod tests {
             }
           ]
         }"#;
-        assert!(translate_snapshot(body, false).unwrap().is_empty());
+        assert!(translate_snapshot(body, CatalogNegotiation::default())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1864,9 +1921,11 @@ mod tests {
                   }}]
                 }}"#
             );
-            assert!(translate_snapshot(body.as_bytes(), false)
-                .unwrap()
-                .is_empty());
+            assert!(
+                translate_snapshot(body.as_bytes(), CatalogNegotiation::default())
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -1882,7 +1941,7 @@ mod tests {
           ]
         }"#;
         assert!(matches!(
-            translate_snapshot(body, false),
+            translate_snapshot(body, CatalogNegotiation::default()),
             Err(CatalogError::Json(StrictJsonError::DuplicateKey { .. }))
         ));
     }
@@ -1890,7 +1949,7 @@ mod tests {
     #[test]
     fn missing_modules_array_is_rejected() {
         assert_eq!(
-            translate_snapshot(br#"{"not_modules": []}"#, false),
+            translate_snapshot(br#"{"not_modules": []}"#, CatalogNegotiation::default()),
             Err(CatalogError::MissingModules)
         );
     }

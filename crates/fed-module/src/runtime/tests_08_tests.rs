@@ -196,6 +196,7 @@
     #[cfg(test)]
     fn provider_reconcile_test_module() -> RemoteModule {
         RemoteModule {
+            operation_delivery: Default::default(),
             module_id: "registration-race".to_string(),
             module_version: "1".to_string(),
             concurrency: Some(fed_core::catalog::WireConcurrency::Serial),

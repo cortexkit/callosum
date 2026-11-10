@@ -1,0 +1,631 @@
+struct OriginWatchModule(Arc<ReexportHandler>);
+
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for OriginWatchModule {
+    async fn handle(
+        &self,
+        ctx: subc_client_rs::RequestCtx,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        subc_client_rs::ModuleHandler::handle(self.0.as_ref(), ctx, body).await
+    }
+    async fn on_bind(
+        &self,
+        request: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        subc_client_rs::ModuleHandler::on_bind(self.0.as_ref(), request).await
+    }
+}
+
+fn origin_watch_handler(harness: &Harness) -> Arc<ReexportHandler> {
+    let mut handler = harness.provider_handler(30_000);
+    let handler_mut = Arc::get_mut(&mut handler).unwrap();
+    handler_mut.remote_module = "fixture-module".into();
+    handler_mut.watch_ops.insert("fixture.watch".into());
+    handler_mut
+        .ops_modes
+        .insert("fixture.watch".into(), WireOpKind::Query);
+    handler
+}
+
+fn origin_watch_bind(route: subc_client_rs::RouteHandle) -> subc_client_rs::RouteBindRequest {
+    subc_client_rs::RouteBindRequest::new(
+        route,
+        subc_protocol::RouteTarget::ManagementSurface {
+            module_id: "fed:peer:fixture-module".into(),
+        },
+        subc_protocol::BindIdentity::new("local", "local"),
+    )
+}
+
+fn origin_watch_body() -> Vec<u8> {
+    br#"{"method":"fixture.watch","params":{"cursor":"one"}}"#.to_vec()
+}
+
+async fn origin_watch_send(harness: &mut Harness, header: serde_json::Value, body: &[u8]) {
+    let bytes = encode_frame(&serde_json::to_vec(&header).unwrap(), body).unwrap();
+    harness
+        .peer_noise
+        .send_all(&mut harness.peer_stream, &bytes)
+        .await
+        .unwrap();
+}
+
+async fn origin_watch_open(harness: &mut Harness) -> u64 {
+    let frame = harness.next_peer_non_keepalive().await;
+    let FedHeader::Subscribe { id, module, op } = frame.header else {
+        panic!("expected subscribe, got {:?}", frame.header);
+    };
+    assert_eq!(module, "fixture-module");
+    assert_eq!(op, "fixture.watch");
+    assert_eq!(frame.body, br#"{"cursor":"one"}"#);
+    origin_watch_send(harness, serde_json::json!({"type":"open","id":id}), &[]).await;
+    id
+}
+
+#[tokio::test]
+async fn origin_watch_relays_notices_and_waits_for_single_end_on_cancel() {
+    use subc_protocol::FrameType;
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let handler = origin_watch_handler(&harness);
+    let pump = harness.spawn_origin_pump();
+    let mut local =
+        subc_client_rs::test_support::ModuleHarness::start(|_| OriginWatchModule(handler), [])
+            .await;
+    let route = local
+        .bind_route(origin_watch_bind(subc_client_rs::RouteHandle::detached(
+            12, 1,
+        )))
+        .await;
+    let corr = local.send_request(route, origin_watch_body()).await;
+    let id = origin_watch_open(&mut harness).await;
+    for notice in [b"  {\"snapshot\":1} \n".to_vec(), vec![0, 255, 7]] {
+        origin_watch_send(
+            &mut harness,
+            serde_json::json!({"type":"notice","id":id}),
+            &notice,
+        )
+        .await;
+        let frame = timeout(Duration::from_secs(30), local.next_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.header.ty, FrameType::StreamData);
+        assert_eq!(frame.body, notice);
+    }
+    local.cancel_request(route, corr).await;
+    assert_eq!(
+        harness.next_peer_non_keepalive().await.header,
+        FedHeader::Unsubscribe { id }
+    );
+    assert!(
+        timeout(Duration::from_millis(50), local.next_frame())
+            .await
+            .is_err(),
+        "no local terminal before remote end"
+    );
+    origin_watch_send(
+        &mut harness,
+        serde_json::json!({"type":"end","id":id,"reason":"unsubscribed"}),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        timeout(Duration::from_secs(30), local.read_reply(route, corr))
+            .await
+            .unwrap()
+            .header
+            .ty,
+        FrameType::StreamEnd
+    );
+    assert!(
+        timeout(Duration::from_millis(50), local.next_frame())
+            .await
+            .is_err(),
+        "exactly one local terminal"
+    );
+    assert!(
+        harness.no_peer_frame_for(Duration::from_millis(50)).await,
+        "no resubscribe or duplicate unsubscribe"
+    );
+    local.shutdown().await;
+    pump.abort();
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn origin_watch_session_drop_ends_locally_without_resubscribe() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let handler = origin_watch_handler(&harness);
+    let _pump = harness.spawn_origin_pump();
+    let route = subc_client_rs::RouteHandle::detached(12, 1);
+    subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &origin_watch_bind(route)).await;
+    let task = tokio::spawn(async move {
+        handler
+            .handle_attested_request(route, CancellationToken::new(), origin_watch_body())
+            .await
+    });
+    origin_watch_open(&mut harness).await;
+    harness.send_peer_bye("fed_rekey").await;
+    assert_eq!(
+        timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        origin_subscriptions::end_outcome("session_closed", &[])
+    );
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn origin_watch_cap_counts_pending_across_providers_and_sends_nothing_at_cap() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    harness.negotiated.peer_max_subscriptions = Some(1);
+    let first = origin_watch_handler(&harness);
+    let second = origin_watch_handler(&harness);
+    let pump = harness.spawn_origin_pump();
+    let route = subc_client_rs::RouteHandle::detached(12, 1);
+    for handler in [&first, &second] {
+        subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &origin_watch_bind(route)).await;
+    }
+    let first_task = tokio::spawn(async move {
+        first
+            .handle_attested_request(route, CancellationToken::new(), origin_watch_body())
+            .await
+    });
+    let frame = harness.next_peer_non_keepalive().await;
+    let FedHeader::Subscribe { id, .. } = frame.header else {
+        panic!("subscribe");
+    };
+    let refusal = second
+        .handle_attested_request(route, CancellationToken::new(), origin_watch_body())
+        .await;
+    assert!(
+        matches!(refusal, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_subscription_limit")
+    );
+    assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+    origin_watch_send(
+        &mut harness,
+        serde_json::json!({"type":"subscription_refused","id":id,"code":"fed_not_exposed"}),
+        &[],
+    )
+    .await;
+    assert!(
+        matches!(timeout(Duration::from_secs(30), first_task).await.unwrap().unwrap(), subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_exposed")
+    );
+    pump.abort();
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn origin_watch_claimed_scope_and_derive_error_refuse_before_send() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let handler = origin_watch_handler(&harness);
+    let route = subc_client_rs::RouteHandle::detached(12, 1);
+    let mut bind = fed_claim_test_bind_request(route, subc_protocol::scope::ScopeKind::Head);
+    bind.target = origin_watch_bind(route).target;
+    subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &bind).await;
+    assert!(
+        matches!(handler.handle_attested_request(route, CancellationToken::new(), origin_watch_body()).await,
+        subc_client_rs::HandlerOutcome::Error { code, message } if code == "fed_claim_unsupported" && message == "watches don't carry claims yet")
+    );
+    bind.scope.as_mut().unwrap().attributes = subc_protocol::scope::ScopeAttributes::new();
+    let decision = subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &bind).await;
+    assert_ne!(
+        format!("{decision:?}"),
+        format!("{:?}", subc_client_rs::BindDecision::accept())
+    );
+    assert!(
+        matches!(handler.handle_attested_request(route, CancellationToken::new(), origin_watch_body()).await,
+        subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_claim_unsupported")
+    );
+    assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn origin_watch_vault_bind_and_request_require_reserved_claustrum() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let mut handler = origin_watch_handler(&harness);
+    Arc::get_mut(&mut handler).unwrap().remote_module = "claustrum".into();
+    let route = subc_client_rs::RouteHandle::detached(12, 1);
+    let mut bind = origin_watch_bind(route);
+    bind.principal = Some(subc_protocol::Principal::Direct);
+    let decision = subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &bind).await;
+    assert!(format!("{decision:?}").contains("fed_not_authorized"));
+    assert!(
+        matches!(handler.handle_attested_request(route, CancellationToken::new(), origin_watch_body()).await,
+        subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+    );
+    bind.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "claustrum".into(),
+    });
+    subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &bind).await;
+    let other_epoch = subc_client_rs::RouteHandle::detached(12, 2);
+    assert!(
+        matches!(handler.handle_attested_request(other_epoch, CancellationToken::new(), origin_watch_body()).await,
+        subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+    );
+    assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+    harness.cleanup();
+}
+
+macro_rules! origin_watch_end_test {
+    ($name:ident, $reason:literal, $clean:expr) => {
+        #[test]
+        fn $name() {
+            let outcome = origin_subscriptions::end_outcome($reason, &[]);
+            if $clean { assert_eq!(outcome, subc_client_rs::HandlerOutcome::Streamed); }
+            else { assert!(matches!(outcome, subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } if code == "fed_subscription_ended" && detail == serde_json::json!({"reason":$reason}))); }
+        }
+    }
+}
+origin_watch_end_test!(origin_watch_end_completed, "completed", true);
+origin_watch_end_test!(origin_watch_end_unsubscribed, "unsubscribed", true);
+origin_watch_end_test!(origin_watch_end_lagged, "lagged", false);
+origin_watch_end_test!(origin_watch_end_module_restarted, "module_restarted", false);
+origin_watch_end_test!(origin_watch_end_not_exposed, "not_exposed", false);
+origin_watch_end_test!(origin_watch_end_revoked, "revoked", false);
+origin_watch_end_test!(origin_watch_end_rotating, "rotating", false);
+origin_watch_end_test!(origin_watch_end_draining, "draining", false);
+origin_watch_end_test!(origin_watch_end_session_closed, "session_closed", false);
+origin_watch_end_test!(origin_watch_end_future, "future_reason", false);
+
+#[test]
+fn origin_watch_end_module_error_preserves_code_message_detail() {
+    assert_eq!(
+        origin_subscriptions::end_outcome(
+            "module_error",
+            br#"{"code":"denied","message":"private","detail":{"scope":"a"}}"#
+        ),
+        subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code: "denied".into(),
+            message: "private".into(),
+            detail: serde_json::json!({"scope":"a"}),
+        }
+    );
+    assert_eq!(
+        origin_subscriptions::end_outcome("module_error", br#"{"code":"denied"}"#),
+        subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code: "denied".into(),
+            message: String::new(),
+            detail: serde_json::Value::Null,
+        }
+    );
+}
+
+#[tokio::test]
+async fn origin_watch_peer_without_serving_cap_refuses_without_subscribe() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    harness.negotiated.peer_max_subscriptions = None;
+    let handler = origin_watch_handler(&harness);
+    let pump = harness.spawn_origin_pump();
+    let route = subc_client_rs::RouteHandle::detached(12, 1);
+    subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &origin_watch_bind(route)).await;
+    assert!(
+        matches!(handler.handle_attested_request(route, CancellationToken::new(), origin_watch_body()).await,
+        subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_limits_unsupported")
+    );
+    assert!(
+        harness.no_peer_frame_for(Duration::from_millis(50)).await,
+        "a local watch refusal must send neither subscribe nor bye"
+    );
+    pump.abort();
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn origin_watch_manifest_requires_nonzero_serving_cap() {
+    let body = serde_json::to_vec(&serde_json::json!({"modules": [{
+        "module_id": "fixture-module", "module_version": "1",
+        "management": {"operations": [
+            {"name": "fixture.get", "kind": "query"},
+            {"name": "fixture.watch", "kind": "query", "delivery": "watch"}
+        ]}
+    }]}))
+    .unwrap();
+    for cap in [None, Some(1)] {
+        let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+        harness.negotiated.peer_max_subscriptions = cap;
+        let generation = harness.admission.pure_facts().unwrap().session_generation;
+        let registration = origin_subscriptions::SessionRegistration::new(
+            &harness.link_handle,
+            generation,
+            harness.handle.clone(),
+            &harness.negotiated,
+        );
+        let session = harness.link_handle.origin_session(generation).unwrap();
+        let modules = translate_and_validate_catalog(
+            &body,
+            CatalogNegotiation {
+                subscriptions: session.supported(),
+                deferred_v1: false,
+            },
+        )
+        .unwrap();
+        let manifest = crate::reexport::reexport_manifest("peer", &modules[0]);
+        let subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } =
+            &manifest.provides[0]
+        else {
+            panic!("management");
+        };
+        let expected = if cap.is_some() {
+            vec!["fixture.get", "fixture.watch"]
+        } else {
+            vec!["fixture.get"]
+        };
+        assert_eq!(
+            operations
+                .iter()
+                .map(|op| op.name.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "peer serving cap {cap:?}"
+        );
+        assert_eq!(
+            manifest.operation_delivery.contains_key("fixture.watch"),
+            cap.is_some(),
+            "peer serving cap {cap:?}"
+        );
+        drop(registration);
+        harness.cleanup();
+    }
+}
+
+#[test]
+fn origin_watch_never_federate_operations_are_not_reexported() {
+    let forbidden = crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS;
+    let mut operations = forbidden
+        .iter()
+        .map(|op| serde_json::json!({"name":op,"kind":"query","delivery":"watch"}))
+        .collect::<Vec<_>>();
+    operations.push(serde_json::json!({"name":"fixture.watch","kind":"query","delivery":"watch"}));
+    let body = serde_json::to_vec(&serde_json::json!({"modules":[{"module_id":"fixture-module","module_version":"1","management":{"operations":operations}}]})).unwrap();
+    let modules = translate_and_validate_catalog(
+        &body,
+        CatalogNegotiation {
+            subscriptions: true,
+            deferred_v1: false,
+        },
+    )
+    .unwrap();
+    let manifest = crate::reexport::reexport_manifest("peer", &modules[0]);
+    assert_eq!(
+        manifest.operation_delivery.keys().collect::<Vec<_>>(),
+        vec!["fixture.watch"]
+    );
+    let subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } =
+        &manifest.provides[0]
+    else {
+        panic!("management");
+    };
+    assert_eq!(
+        operations
+            .iter()
+            .map(|op| op.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["fixture.watch"]
+    );
+}
+
+async fn origin_watch_assert_inbound_gate(
+    module: &str,
+    op: &str,
+    exposed: bool,
+    class: Option<DeviceClass>,
+    expected: bool,
+) {
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let exposure: Vec<ExposeEntry> = if exposed {
+        vec![ExposeEntry::Operation {
+            module: module.into(),
+            operation: op.into(),
+        }]
+    } else {
+        vec![]
+    };
+    let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _events, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+    // Model a previously approved exposure whose peer class can change at runtime.
+    // Profile loading rejects consumed-service exposure to a non-computer earlier.
+    harness.admission.lock_state().static_expose = exposure.into();
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = class;
+    let snapshot = harness.admission.authority_snapshot();
+    assert_eq!(
+        harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                module,
+                op,
+                &snapshot
+            )
+            .is_some(),
+        expected,
+        "unary gate"
+    );
+    assert_eq!(
+        harness
+            .admission
+            .subscription_still_exposed(session.peer(), module, op, &snapshot),
+        expected,
+        "watch gate"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn origin_watch_consumed_service_requires_computer_just_like_unary() {
+    for class in [Some(DeviceClass::Phone), None, Some(DeviceClass::Computer)] {
+        origin_watch_assert_inbound_gate(
+            "claustrum",
+            "federation.remote_watch",
+            true,
+            class,
+            class == Some(DeviceClass::Computer),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn origin_watch_live_exposure_refuses_hidden_operation_just_like_unary() {
+    origin_watch_assert_inbound_gate(
+        "fixture-module",
+        "fixture.watch",
+        false,
+        Some(DeviceClass::Computer),
+        false,
+    )
+    .await;
+    origin_watch_assert_inbound_gate(
+        "fixture-module",
+        "fixture.watch",
+        true,
+        Some(DeviceClass::Computer),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn origin_watch_never_federate_gate_refuses_even_when_exposed_just_like_unary() {
+    origin_watch_assert_inbound_gate(
+        "callosum",
+        crate::forwarder::PEER_KEYS_READ_OPERATION,
+        true,
+        Some(DeviceClass::Computer),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn origin_watch_local_vectors_match_production_relay_and_sdk() {
+    use sha2::{Digest, Sha256};
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    harness.negotiated.peer_max_subscriptions = Some(1);
+    let handler = origin_watch_handler(&harness);
+    let pump = harness.spawn_origin_pump();
+    let mut local =
+        subc_client_rs::test_support::ModuleHarness::start(|_| OriginWatchModule(handler), [])
+            .await;
+    let route = local
+        .bind_route(origin_watch_bind(subc_client_rs::RouteHandle::detached(
+            12, 1,
+        )))
+        .await;
+    let mut rows = Vec::new();
+    fn row(case: &str, frame: &subc_protocol::frame::Frame) -> serde_json::Value {
+        serde_json::json!({"case":case,"module_id":"fixture-module","frame_type":format!("{:?}",frame.header.ty),
+            "body_hex":hex::encode(&frame.body),"body_json":serde_json::from_slice::<serde_json::Value>(&frame.body).ok()})
+    }
+    for (index, reason) in [
+        "completed",
+        "unsubscribed",
+        "module_error",
+        "lagged",
+        "module_restarted",
+        "not_exposed",
+        "revoked",
+        "rotating",
+        "draining",
+        "future_reason",
+        "session_closed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let corr = local.send_request(route, origin_watch_body()).await;
+        let id = if index == 0 {
+            let frame = harness.next_peer_non_keepalive().await;
+            let FedHeader::Subscribe { id, .. } = frame.header else {
+                panic!("subscribe");
+            };
+            let capped = local.send_request(route, origin_watch_body()).await;
+            let frame = timeout(Duration::from_secs(30), local.read_reply(route, capped))
+                .await
+                .unwrap();
+            assert_eq!(frame.header.ty, subc_protocol::FrameType::Error);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["code"],
+                "fed_subscription_limit"
+            );
+            rows.push(row("cap_refusal", &frame));
+            origin_watch_send(
+                &mut harness,
+                serde_json::json!({"type":"open","id":id}),
+                &[],
+            )
+            .await;
+            assert!(timeout(Duration::from_millis(50), local.next_frame())
+                .await
+                .is_err());
+            rows.push(serde_json::json!({"case":"open","module_id":"fixture-module","local_frames":[],"request":serde_json::from_slice::<serde_json::Value>(&origin_watch_body()).unwrap()}));
+            let notice = b" {\"snapshot\":1}\n";
+            origin_watch_send(
+                &mut harness,
+                serde_json::json!({"type":"notice","id":id}),
+                notice,
+            )
+            .await;
+            let frame = timeout(Duration::from_secs(30), local.next_frame())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.body, notice);
+            rows.push(row("notice", &frame));
+            id
+        } else {
+            origin_watch_open(&mut harness).await
+        };
+        if reason == "session_closed" {
+            harness.send_peer_bye("fed_rekey").await;
+        } else {
+            let body = if reason == "module_error" {
+                br#"{"code":"denied","message":"private","detail":{"scope":"a"}}"#.as_slice()
+            } else if reason == "future_reason" {
+                b"opaque future body".as_slice()
+            } else {
+                &[]
+            };
+            origin_watch_send(
+                &mut harness,
+                serde_json::json!({"type":"end","id":id,"reason":reason}),
+                body,
+            )
+            .await;
+        }
+        let frame = timeout(Duration::from_secs(30), local.read_reply(route, corr))
+            .await
+            .unwrap();
+        rows.push(row(reason, &frame));
+    }
+    local.shutdown().await;
+    pump.abort();
+    harness.cleanup();
+    let bytes = serde_json::to_vec_pretty(&rows).unwrap();
+    let checksum = format!("{:x}  local.json\n", Sha256::digest(&bytes));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/fed-reexport-watch-v1");
+    if std::env::var_os("CK_GENERATE_REEXPORT_WATCH_VECTORS").is_some() {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("local.json"), &bytes).unwrap();
+        std::fs::write(root.join("SHA256SUMS"), checksum).unwrap();
+    } else {
+        assert_eq!(std::fs::read(root.join("local.json")).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
+            checksum
+        );
+    }
+}

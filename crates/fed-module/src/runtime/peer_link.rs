@@ -104,6 +104,7 @@ impl From<SessionSendError> for PeerLinkSendError {
 impl PeerLinkHandle {
     pub(super) fn new() -> Self {
         Self {
+            origin_subscriptions: Arc::default(),
             state: Arc::new(StdMutex::new(PeerLinkState::Down)),
             changed: Arc::new(Notify::new()),
             #[cfg(test)]
@@ -787,8 +788,8 @@ impl PeerLink {
         run_blocking("catalog translation", move || {
             let _parse_permit = parse_permit;
             match source {
-                CatalogSource::Session { deferred_v1 } => {
-                    translate_and_validate_catalog(&body, deferred_v1)
+                CatalogSource::Session(negotiation) => {
+                    translate_and_validate_catalog(&body, negotiation)
                 }
                 CatalogSource::Stored => translate_and_validate_stored_catalog(&body),
             }
@@ -837,12 +838,17 @@ impl PeerLink {
     ) -> Result<(), String> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
+        let subscriptions = self
+            .session
+            .origin_session(session_generation)
+            .is_some_and(|session| session.supported());
         let translated = self
             .translate_catalog(
                 body,
-                CatalogSource::Session {
+                CatalogSource::Session(CatalogNegotiation {
+                    subscriptions,
                     deferred_v1: peer_deferred_v1,
-                },
+                }),
             )
             .await;
         let modules = match translated {

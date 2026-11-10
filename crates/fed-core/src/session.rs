@@ -136,6 +136,8 @@ pub struct NegotiatedSession {
     pub peer_max_body_bytes: u64,
     /// The peer's advertised in-flight cap: our send-side admission bound.
     pub peer_max_in_flight: u64,
+    /// The peer's optional serving watch cap; absent means it cannot serve watches.
+    pub peer_max_subscriptions: Option<u64>,
     /// The peer's keepalive cadence promise: drives OUR staleness window.
     pub peer_keepalive_interval_ms: u64,
     pub peer_incarnation: String,
@@ -894,6 +896,10 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
             version,
             peer_max_body_bytes: theirs.max_body_bytes,
             peer_max_in_flight: theirs.max_in_flight,
+            peer_max_subscriptions: theirs
+                .max_subscriptions
+                .as_ref()
+                .and_then(serde_json::Value::as_u64),
             peer_keepalive_interval_ms: theirs.keepalive_interval_ms,
             peer_incarnation: theirs.incarnation,
             peer_ledger_epoch: theirs.ledger_epoch,
@@ -2057,11 +2063,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             {
                 Dispatch::Close(CloseReason::Violation {
                     what: "subscription frame without subscribe-v1".into(),
-                })
-            }
-            header if !header.subscription_direction_allowed(true) => {
-                Dispatch::Close(CloseReason::Violation {
-                    what: "received serving-only subscription frame".into(),
                 })
             }
             FedHeader::Subscribe { id, .. } => {
