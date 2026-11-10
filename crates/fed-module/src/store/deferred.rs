@@ -89,6 +89,22 @@ pub struct DeferredStatus {
     pub result_binary: bool,
 }
 
+/// Immutable terminal data used to reconstruct identical delivery bytes after
+/// retries and restarts. Display names are captured with the terminal result,
+/// rather than read from the live roster.
+#[derive(Debug)]
+pub(crate) struct DeferredDelivery {
+    pub status: DeferredStatus,
+    pub admission_context: String,
+    pub machine_fingerprint: String,
+    pub machine_name: String,
+    pub module: String,
+    pub name: String,
+    pub created_ms: u64,
+}
+
+pub(crate) const DEFERRED_DELIVERY_TTL_MS: u64 = 86_400_000;
+
 #[derive(Clone, Debug)]
 pub(crate) struct DeferredQueued {
     pub request_id: String,
@@ -273,7 +289,107 @@ fn queued_terminal_conn(
     Ok(())
 }
 
+fn delivery_ack_conn(tx: &Connection, id: &str) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM deferred_outbox WHERE request_id = ?1", [id])?;
+    tx.execute(
+        "UPDATE deferred_calls SET outbox_pending = 0 WHERE request_id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 impl FedStore {
+    pub(crate) fn deferred_delivery_next(
+        &self,
+        now: u64,
+    ) -> Result<Option<DeferredDelivery>, StoreError> {
+        core::with_write_transaction(self, |tx| {
+            let row = tx
+                .query_row(
+                    "SELECT c.request_id, c.admission_context, c.target_fingerprint,
+                 c.machine_name, c.module, c.name, o.created_ms
+                 FROM deferred_outbox o JOIN deferred_calls c USING (request_id)
+                 WHERE o.not_before_ms <= ?1 OR (?1 >= ?3 AND o.created_ms <= ?2)
+                 ORDER BY o.created_ms, o.rowid LIMIT 1",
+                    params![
+                        sql_seq(now, "delivery time")?,
+                        sql_seq(
+                            now.saturating_sub(DEFERRED_DELIVERY_TTL_MS),
+                            "delivery cutoff"
+                        )?,
+                        DEFERRED_DELIVERY_TTL_MS
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                id,
+                admission_context,
+                machine_fingerprint,
+                machine_name,
+                module,
+                name,
+                created_ms,
+            )) = row
+            else {
+                return Ok(None);
+            };
+            Ok(Some(DeferredDelivery {
+                status: status_conn(tx, &id, None)?.ok_or(rusqlite::Error::InvalidQuery)?,
+                admission_context,
+                machine_fingerprint,
+                machine_name,
+                module,
+                name,
+                created_ms,
+            }))
+        })
+    }
+
+    /// Acknowledgement and permanent rejection retire only delivery state. The
+    /// terminal result remains available to callers of call_status.
+    pub(crate) fn deferred_delivery_ack(&self, id: &str) -> Result<(), StoreError> {
+        core::with_write_transaction(self, |tx| delivery_ack_conn(tx, id))
+    }
+
+    pub(crate) fn deferred_delivery_retry(&self, id: &str, now: u64) -> Result<(), StoreError> {
+        core::with_write_transaction(self, |tx| {
+            let row = tx
+                .query_row(
+                    "SELECT created_ms, attempts FROM deferred_outbox WHERE request_id = ?1",
+                    [id],
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u32>(1)?)),
+                )
+                .optional()?;
+            let Some((created, attempts)) = row else {
+                return Ok(());
+            };
+            if now >= created.saturating_add(DEFERRED_DELIVERY_TTL_MS) {
+                return delivery_ack_conn(tx, id);
+            }
+            let delay = (30_000_u64 << attempts.min(5)).min(600_000);
+            tx.execute(
+                "UPDATE deferred_outbox SET attempts = attempts + 1,
+                not_before_ms = ?2 WHERE request_id = ?1",
+                params![
+                    id,
+                    sql_seq(now.saturating_add(delay), "delivery retry time")?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Retirement is already committed before this independent cleanup runs.
     /// A failure here never rolls back revocation; a later scan repeats it.
     pub(crate) fn deferred_reduce(

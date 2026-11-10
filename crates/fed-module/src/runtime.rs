@@ -2230,6 +2230,7 @@ use audit_retention::*;
 mod authority;
 mod away;
 pub(crate) mod deferred_activation;
+mod deferred_delivery;
 pub(crate) mod deferred_reducer;
 pub mod deferred_tools;
 
@@ -2323,6 +2324,7 @@ source_files!(
         "runtime/away.rs",
         "runtime/deferred_tools.rs",
         "runtime/deferred_activation.rs",
+        "runtime/deferred_delivery.rs",
         "runtime/deferred_reducer.rs",
         "runtime/catalog.rs",
         "runtime/federated.rs",
