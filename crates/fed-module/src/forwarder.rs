@@ -91,6 +91,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PUSH_SUBMIT_OPERATION,
     PEER_KEYS_READ_OPERATION,
     crate::PAIRED_DEVICES_READ_OPERATION,
+    crate::PAIRED_DEVICES_WATCH_OPERATION,
 ];
 
 /// Health-report key of the Busy gauge this module declares in its manifest.
@@ -9432,6 +9433,7 @@ mod tests {
     #[tokio::test]
     async fn federated_devices_read_and_watch_are_refused_even_when_exposed() {
         for op in [
+            crate::PAIRED_DEVICES_WATCH_OPERATION,
             crate::device_approvals::READ,
             crate::device_approvals::ANSWER,
             crate::DEVICES_READ_OPERATION,

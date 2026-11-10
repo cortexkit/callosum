@@ -1421,8 +1421,11 @@ trust epoch, so established transport sessions are not fenced.
 
 Every `devices_read.devices[]` row includes `shares`, ordered by module and id:
 `[{module, share, label, enabled, needs_review}]`. It lists the live switches
-available to that row's current class, including disabled ones. `needs_review`
-is true only for an enabled switch whose live set includes operations absent
+available to that row's current class, including disabled ones.
+`enabled` here records the operator's approval, even if its effective grant is
+empty; the vault's `paired_devices_read` projection instead reports effective
+authority.
+`needs_review` is true only for an enabled switch whose live set includes operations absent
 from its approval. An unavailable/malformed declaration contributes no switches
 and no grant. `devices_watch` emits when these fields change.
 
@@ -1445,6 +1448,10 @@ Approvals are Trust state (`peer_sharing` in `TRUST_TABLES`), and the one-way
 built-in retirement is a trust-exported migration marker. Unpair removes approval
 rows with the other peer projections; journal replay also removes them, so an
 older backup cannot restore a retired peer's sharing authority.
+Pairing grants nothing: every new pairing identity clears the peer's switches
+in the pairing transaction. An attest-only QR window records release-build proof
+for an already paired phone without granting a new pairing; it keeps the pairing
+identity and its switches.
 
 ### Watching the inventory: `callosum.devices_watch`
 
@@ -1875,6 +1882,7 @@ peer exposure list names it.
 | `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.paired_devices_read` | `reserved:claustrum` only; returns paired devices and this computer's serving static public key in `self` | Never federated |
+| `callosum.paired_devices_watch` | `reserved:claustrum` only; watches the same caller-scoped pairing inventory | Never federated |
 
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
@@ -1898,7 +1906,8 @@ call is refused with `fed_not_exposed`, even when the operation is exposed.
 
 The reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
 "devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
-"pairing_id":"<opaque string>"},...]}`, with devices sorted by fingerprint.
+"pairing_id":"<opaque string>","shares":[{"share":"<id>","enabled":false}]},...]}`,
+with devices sorted by fingerprint.
 `self.static_public_key_hex` is the X25519 Noise static public key served by
 this computer and pinned by peers at pairing. Its computer fingerprint is the
 first 16 bytes of SHA-256 over the decoded 32-byte key, encoded as 32 lowercase
@@ -1912,6 +1921,14 @@ dissolved and tombstoned peers are excluded, including durable and transient
 tombstones. Roster eligibility, class and pairing stamp are read from a fresh
 store snapshot on every request, without waiting for the roster poller; an
 unpair is reflected on the next call. No result is cached.
+
+Each device's `shares` lists only the caller module's live switches available
+to the device's current class, ordered by share id, including disabled switches.
+For `reserved:claustrum` these are claustrum's switches; another module's switches
+never appear. `enabled` is true only when the switch is enabled and has a
+non-empty effective grant, using the same live computation as `devices_read`.
+The vault reconciles its standard member grants from these switches at startup
+and on every snapshot, rather than receiving pushed grant changes.
 
 `pairing_id` is an opaque string, compared by **equality only**, built as
 `<fed_identity incarnation>:<ceremony_counter>` using the store's existing
@@ -1931,6 +1948,30 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
 in `test-vectors/paired-devices/cases.json`.
+
+### Watching pairing identities: `callosum.paired_devices_watch`
+
+Subscribe to the local management query with
+`{"method":"callosum.paired_devices_watch","params":{}}`. Its manifest delivery
+is `watch` on the `module_managed` management surface, not `serial`. Caller
+authorization, params validation and refusals follow `paired_devices_read` in
+the same order: empty-object params are required, then only `reserved:claustrum`
+is admitted, then startup readiness and the inventory are checked. Federation
+always receives `fed_not_exposed`.
+
+The first notice is the complete `paired_devices_read` reply at once. A fresh
+full snapshot follows when a device is added or removed, its `pairing_id` or
+class changes, or its caller-scoped `shares` change. A serving identity change
+also produces a snapshot. As with `devices_watch`, the inventory is re-read
+off the async workers once a second while the watch is open; notices are at
+least one second apart, changes coalesce, and identical snapshots are suppressed.
+Changes to another module's switches do not produce a notice.
+
+Unsubscribe, daemon drain and shutdown end the watch with `StreamEnd`, never
+`Response`; loss of the route or connection stops it without a terminal frame.
+A failed re-read ends with the same refusal as `paired_devices_read` so the vault
+can subscribe again. Generated initial snapshots and refusals are included in
+the paired-devices vectors.
 
 ## Local producer operation: `callosum.push_submit`
 

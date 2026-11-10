@@ -413,7 +413,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/rendezvous/README.md",
     },
     "test-vectors/paired-devices/cases.json": {
-        "sha256": "0f96177ffd63fceaacd5253f39fe5e2bc61818bf6d8f4d336655acea4e324228",
+        "sha256": "9bf5afa89ce776252e8a0e7bbadefe83799bda111da97748dce6349414f30901",
         "source_repo": "callosum (production-generated paired-devices vectors)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },

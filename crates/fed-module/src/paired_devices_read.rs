@@ -1,10 +1,13 @@
-use crate::{runtime::RendezvousRuntime, store::FedStore, PAIRED_DEVICES_READ_OPERATION};
+use crate::{
+    runtime::RendezvousRuntime, store::FedStore, PAIRED_DEVICES_READ_OPERATION,
+    PAIRED_DEVICES_WATCH_OPERATION,
+};
 use cortexkit_store::StoreError;
 use fed_core::identity::{DeviceKeypair, PublicKey};
 use serde::Serialize;
 use serde_json::Value;
-use std::sync::Arc;
-use subc_client_rs::HandlerOutcome;
+use std::{future::Future, sync::Arc, time::Duration};
+use subc_client_rs::{HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
 
 #[derive(Debug, Serialize)]
@@ -12,6 +15,13 @@ pub(crate) struct PairedDevice {
     fingerprint: String,
     class: &'static str,
     pairing_id: String,
+    shares: Vec<PairedShare>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PairedShare {
+    pub(crate) share: String,
+    pub(crate) enabled: bool,
 }
 
 /// Only the daemon-attested vault module may read pairing identities.
@@ -21,37 +31,62 @@ pub async fn handle_value(
     caller: Option<&Principal>,
     value: &Value,
 ) -> HandlerOutcome {
-    if value["method"] != PAIRED_DEVICES_READ_OPERATION
+    let module_id = match check_request(caller, value, PAIRED_DEVICES_READ_OPERATION) {
+        Ok(module_id) => module_id,
+        Err(refusal) => return refusal,
+    };
+    match read_reply(runtime, keypair, module_id).await {
+        Ok(reply) => HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap()),
+        Err(refusal) => refusal,
+    }
+}
+
+fn check_request<'a>(
+    caller: Option<&'a Principal>,
+    value: &Value,
+    operation: &str,
+) -> Result<&'a str, HandlerOutcome> {
+    if value["method"] != operation
         || !value["params"]
             .as_object()
             .is_some_and(|params| params.is_empty())
     {
-        return HandlerOutcome::Error {
+        return Err(HandlerOutcome::Error {
             code: "fed_bad_request".into(),
-            message: "callosum.paired_devices_read requires empty object params".into(),
-        };
+            message: format!("{operation} requires empty object params"),
+        });
     }
-    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "claustrum") {
-        return HandlerOutcome::Error {
+    match caller {
+        Some(Principal::Reserved { module_id }) if module_id == "claustrum" => Ok(module_id),
+        _ => Err(HandlerOutcome::Error {
             code: "fed_not_authorized".into(),
-            message: "callosum.paired_devices_read requires reserved:claustrum".into(),
-        };
+            message: format!("{operation} requires reserved:claustrum"),
+        }),
     }
+}
+
+async fn read_reply(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    keypair: Option<&DeviceKeypair>,
+    module_id: &str,
+) -> Result<Value, HandlerOutcome> {
     let Some(runtime) = runtime.cloned() else {
-        return HandlerOutcome::Error {
+        return Err(HandlerOutcome::Error {
             code: "fed_not_ready".into(),
             message: "peer runtimes are not ready yet".into(),
-        };
+        });
     };
     let Some(keypair) = keypair else {
-        return HandlerOutcome::Error {
+        return Err(HandlerOutcome::Error {
             code: "fed_not_ready".into(),
             message: "device identity is not available".into(),
-        };
+        });
     };
-    let read =
-        crate::blocking::run_blocking("paired devices read", move || runtime.paired_devices_read())
-            .await;
+    let module_id = module_id.to_string();
+    let read = crate::blocking::run_blocking("paired devices read", move || {
+        runtime.paired_devices_read(&module_id)
+    })
+    .await;
     let read = match read {
         Ok(Ok(devices)) => Ok(devices),
         Ok(Err(error)) => {
@@ -64,22 +99,68 @@ pub async fn handle_value(
         }
     };
     match read {
-        Ok(devices) => HandlerOutcome::Response(
-            serde_json::to_vec(&serde_json::json!({
-                "devices": devices,
-                "self": {"static_public_key_hex": keypair.public().to_hex()},
-            }))
-            .unwrap(),
-        ),
-        Err(()) => HandlerOutcome::Error {
+        Ok(devices) => Ok(serde_json::json!({
+            "devices": devices,
+            "self": {"static_public_key_hex": keypair.public().to_hex()},
+        })),
+        Err(()) => Err(HandlerOutcome::Error {
             code: "fed_target_unavailable".into(),
             message: "could not read paired devices".into(),
-        },
+        }),
     }
+}
+
+/// Watch the vault's caller-scoped inventory with the operator inventory's
+/// cadence, coalescing and cancellation behavior.
+pub async fn handle_watch_value(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    keypair: Option<&DeviceKeypair>,
+    caller: Option<&Principal>,
+    value: &Value,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    serve_watch(
+        runtime,
+        keypair,
+        caller,
+        value,
+        |notice| async move { ctx.emit(notice).await.is_ok() },
+        crate::devices_watch::until_ended(runtime, ctx),
+        crate::devices_watch::NOTICE_INTERVAL,
+    )
+    .await
+}
+
+pub(crate) async fn serve_watch<E, EF>(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    keypair: Option<&DeviceKeypair>,
+    caller: Option<&Principal>,
+    value: &Value,
+    emit: E,
+    ended: impl Future<Output = ()>,
+    interval: Duration,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    let module_id = match check_request(caller, value, PAIRED_DEVICES_WATCH_OPERATION) {
+        Ok(module_id) => module_id,
+        Err(refusal) => return refusal,
+    };
+    crate::devices_watch::run(
+        || read_reply(runtime, keypair, module_id),
+        emit,
+        ended,
+        interval,
+    )
+    .await
 }
 
 pub(crate) fn read_devices(
     store: &FedStore,
+    sharing: &crate::runtime::SharingRegistry,
+    module_id: &str,
     transiently_tombstoned: impl Fn(PublicKey) -> bool,
 ) -> Result<Vec<PairedDevice>, StoreError> {
     let mut devices = Vec::new();
@@ -96,6 +177,12 @@ pub(crate) fn read_devices(
             fingerprint,
             class,
             pairing_id: format!("{}:{}", store.incarnation(), state.ceremony_counter),
+            shares: sharing.module_switches(
+                store,
+                state.key,
+                state.entry.device_class,
+                module_id,
+            )?,
         });
     }
     devices.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));

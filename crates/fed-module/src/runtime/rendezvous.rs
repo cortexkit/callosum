@@ -1450,10 +1450,14 @@ impl RendezvousRuntime {
     /// Fresh durable eligibility and pairing identities for the vault's local identity checks.
     pub(crate) fn paired_devices_read(
         &self,
+        module_id: &str,
     ) -> Result<Vec<crate::paired_devices_read::PairedDevice>, StoreError> {
-        crate::paired_devices_read::read_devices(&self.shared.store, |key| {
-            self.router.transiently_tombstoned(key)
-        })
+        crate::paired_devices_read::read_devices(
+            &self.shared.store,
+            &self.shared.sharing,
+            module_id,
+            |key| self.router.transiently_tombstoned(key),
+        )
     }
 
     /// Build from the live roster so pending and unverified peers remain visible;
