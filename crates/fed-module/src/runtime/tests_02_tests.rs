@@ -1760,6 +1760,120 @@
     }
 
     #[tokio::test]
+    async fn deferred_source_not_authorized_ends_before_attempt() {
+        use super::deferred_activation::{self, Activation};
+        for mutating in [true, false] {
+            let features = &[
+                FEATURE_MGMT_V1,
+                FEATURE_EFFECTS_V1,
+                FEATURE_EFFECTS_V2,
+                fed_core::session::FEATURE_ON_BEHALF_V1,
+                fed_core::session::FEATURE_DEFERRED_V1,
+            ];
+            let mut h = Harness::new_with_phone_hello(
+                features,
+                false,
+                PhoneHello::Params(params("peer", INC_B, features, 60_000)),
+            )
+            .await;
+            let path = h.root.join("store.db");
+            crate::store::rdv_cli_begin_pairing_ceremony(&path, h.peer_public, i64::MAX as u64)
+                .unwrap();
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                &path,
+                h.peer_public,
+                None,
+                "computer",
+            )
+            .unwrap();
+            let worker = Arc::new(Activation::default());
+            let endpoint = worker.register(h.provider_handler(30_000));
+            let now = unix_now_ms();
+            let id = uuid::Uuid::parse_str(&format!(
+                "{:08x}-{:04x}-7000-8000-000000000001",
+                now >> 16,
+                now & 0xffff
+            ))
+            .unwrap();
+            let mut source = deferred_activation::tests::source(format!("fed:{}:remote", h.peer_fp));
+            source.principal = subc_protocol::Principal::Reserved {
+                module_id: "deferred-caller".into(),
+            };
+            assert!(matches!(
+                h.store
+                    .deferred_admit(&crate::store::DeferredAdmission {
+                        request_id: "request".into(),
+                        client_request_id: id,
+                        namespace: "agent:sage".into(),
+                        admission_context: serde_json::to_value(&source).unwrap(),
+                        target_fingerprint: h.peer_fp.clone(),
+                        machine_name: "peer".into(),
+                        pairing_id: format!(
+                            "{}:{}",
+                            h.store.incarnation(),
+                            h.store
+                                .roster_ceremony_counter(h.peer_public)
+                                .unwrap()
+                                .unwrap()
+                        ),
+                        surface: "tool".into(),
+                        module: "remote".into(),
+                        name: if mutating { "mutate" } else { "pure" }.into(),
+                        mutating,
+                        request_body: call_body(if mutating { "mutate" } else { "pure" }),
+                        deadline_ms: now + 600_000,
+                        digest: [1; 32],
+                    })
+                    .unwrap(),
+                crate::store::DeferredAdmitOutcome::Admitted(_)
+            ));
+            let authorizer = Arc::new(deferred_activation::tests::Fake::answer(
+                subc_protocol::scope::RouteAuthorizeOutcome::NotAuthorized,
+                None,
+            ));
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(Arc::clone(&worker).run(
+                Arc::clone(&h.store),
+                authorizer.clone(),
+                shutdown.clone(),
+            ));
+            let status = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let status = h.store.deferred_status("request", None).unwrap().unwrap();
+                    if status.state != "queued" {
+                        break status;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("D11 NotAuthorized did not end the queued request");
+            assert_eq!(status.state, "source_gone");
+            assert_eq!(status.outcome_kind.as_deref(), Some("never_ran"));
+            assert_eq!(status.outcome_code.as_deref(), Some("source_gone"));
+            assert!(authorizer.0.lock().unwrap().is_empty());
+            let attempts: u64 = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap()
+            .query_row("SELECT count(*) FROM send_log", [], |row| row.get(0))
+            .unwrap();
+            assert_eq!(attempts, 0, "revoked source allocated an attempt");
+            assert!(h.lane.try_lock().is_ok());
+            assert!(h.no_call_for(Duration::from_millis(50)).await);
+            shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(endpoint);
+            drop(worker);
+            h.cleanup();
+        }
+    }
+
+    #[tokio::test]
     async fn deferred_source_lane_recheck_releases_without_effect_on_change_or_old_session() {
         use super::deferred_activation::{self, Authorizer};
         for case in ["version", "scope", "session", "pass"] {

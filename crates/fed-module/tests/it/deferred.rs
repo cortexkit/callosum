@@ -266,6 +266,9 @@ impl Rig {
             )
             .unwrap();
         fed_module::store::roster_cli_set_class(&store, key, version, None, "computer").unwrap();
+        // Scope observation can wait for the next roster refresh. Release HELLO
+        // as soon as classification is stored, before that wait can time it out.
+        first_hello.add_permits(1);
         let reference = super::federated_scopes::scope_ref_for(key, &store);
         let (observer, observer_task) =
             super::federated_scopes::observer_at(&daemon.connection_file).await;
@@ -274,7 +277,6 @@ impl Rig {
         })
         .await;
         observer_task.abort();
-        first_hello.add_permits(1);
         peer.wait_for("deferred peer hello", |log| hello_session(log, 0).is_some())
             .await;
         let target = format!("fed:{}:{REMOTE}", keys.peer_fp);
@@ -530,7 +532,8 @@ async fn deferred_e2e_carrier_removed() {
     };
     assert_eq!(rig.peer.only_open_session(), reconnected);
     let status = rig.terminal(&request, "source_gone").await;
-    assert_eq!(status["outcome_kind"], "source_gone");
+    // The state and code explain why it ended; the kind says no attempt ran.
+    assert_eq!(status["outcome_kind"], "never_ran");
     assert_eq!(status["outcome_code"], "source_gone");
     assert!(
         calls(&rig.peer.log()).is_empty(),
