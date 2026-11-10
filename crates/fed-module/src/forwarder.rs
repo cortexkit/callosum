@@ -8959,6 +8959,10 @@ mod tests {
             vec!["fed_claim_mismatch"; 3],
             "a pending original can still execute, so changed claims must never answer not sent"
         );
+        drop(fwd);
+        drop(dispatch);
+        drop(rx);
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9024,6 +9028,11 @@ mod tests {
             assert!(
                 matches!(store.ledger_lookup("fp",&effect).unwrap(),crate::store::LedgerAnswer::Recorded {body,..} if body==b"executed")
             );
+            drop(frame);
+            drop(fwd);
+            drop(dispatch);
+            drop(rx);
+            drop(store);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -9108,6 +9117,11 @@ mod tests {
                 "fed_busy"
             );
             assert_eq!(dispatch.preparations.load(Ordering::SeqCst), 1);
+            drop(frame);
+            drop(fwd);
+            drop(dispatch);
+            drop(inner);
+            drop(rx);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -9153,6 +9167,10 @@ mod tests {
             "response"
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        drop(fwd);
+        drop(dispatch);
+        drop(rx);
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9205,6 +9223,10 @@ mod tests {
             b"executed"
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        drop(fwd);
+        drop(dispatch);
+        drop(rx);
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
