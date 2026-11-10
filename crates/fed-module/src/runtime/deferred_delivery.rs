@@ -573,7 +573,7 @@ mod tests {
         assert!(call.get("result").is_none());
         assert!(call.get("result_base64").is_none());
         assert_eq!(call["result_size"], result_size);
-        assert_eq!(call["status_tool"], "federation.call_status");
+        assert_eq!(call["status_tool"], "federation_call_status");
         assert!(serde_json::to_vec(&over).unwrap().len() <= 16_384);
     }
 

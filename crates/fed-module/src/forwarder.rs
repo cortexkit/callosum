@@ -2069,7 +2069,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         };
         if matches!(
             canonical.name.as_str(),
-            "federation.call_when_online" | "federation.call_status" | "federation.call_cancel"
+            "federation_call_when_online" | "federation_call_status" | "federation_call_cancel"
         ) {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,

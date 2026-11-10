@@ -3,9 +3,9 @@ use super::*;
 #[tokio::test]
 async fn deferred_access_tools_never_federate_whatever_the_exposure() {
     for name in [
-        "federation.call_when_online",
-        "federation.call_status",
-        "federation.call_cancel",
+        "federation_call_when_online",
+        "federation_call_status",
+        "federation_call_cancel",
     ] {
         for exposed in [false, true] {
             let mut profile = profile_with_expose("");
