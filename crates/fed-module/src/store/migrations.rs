@@ -1181,4 +1181,70 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 CHECK (deferred_settled_bytes >= 0);
         ",
     },
+    Migration {
+        version: 66,
+        statements: "
+            CREATE TABLE deferred_calls (
+                request_id TEXT PRIMARY KEY,
+                namespace TEXT NOT NULL,
+                client_request_id TEXT NOT NULL,
+                admission_context TEXT NOT NULL,
+                target_fingerprint TEXT NOT NULL,
+                pairing_id TEXT NOT NULL,
+                surface TEXT NOT NULL CHECK (surface IN ('tool', 'management')),
+                module TEXT NOT NULL,
+                name TEXT NOT NULL,
+                mutability TEXT NOT NULL CHECK (mutability IN ('pure', 'mutating')),
+                request_body BLOB NULL,
+                admitted_ms INTEGER NOT NULL,
+                deadline_ms INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN (
+                    'queued', 'dispatching', 'sent', 'outcome_pending',
+                    'settled', 'never_ran', 'expired', 'cancelled', 'target_gone',
+                    'source_gone', 'refused_before_send', 'outcome_unknown')),
+                stop_requested INTEGER NOT NULL DEFAULT 0 CHECK (stop_requested IN (0, 1)),
+                stop_reason TEXT NULL CHECK (stop_reason IN ('cancelled', 'source_gone', 'target_gone')),
+                current_attempt_id TEXT NULL,
+                charged_attempts INTEGER NOT NULL DEFAULT 0 CHECK (charged_attempts >= 0),
+                not_before_ms INTEGER NOT NULL,
+                last_transient_reason TEXT NULL,
+                current_effect_id TEXT NULL,
+                content_version INTEGER NULL,
+                outcome_kind TEXT NULL,
+                outcome_code TEXT NULL,
+                result_body BLOB NULL,
+                result_size INTEGER NULL CHECK (result_size >= 0),
+                result_binary INTEGER NOT NULL DEFAULT 0 CHECK (result_binary IN (0, 1)),
+                terminal_ms INTEGER NULL,
+                machine_name TEXT NULL,
+                outbox_pending INTEGER NOT NULL DEFAULT 0 CHECK (outbox_pending IN (0, 1))
+            );
+            CREATE INDEX deferred_calls_target ON deferred_calls(target_fingerprint, state, terminal_ms);
+            CREATE INDEX deferred_calls_namespace ON deferred_calls(namespace, state, terminal_ms);
+            CREATE TABLE deferred_receipts (
+                namespace TEXT NOT NULL,
+                client_request_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                digest BLOB NOT NULL CHECK (length(digest) = 32),
+                client_timestamp_ms INTEGER NOT NULL,
+                inserted_ms INTEGER NOT NULL,
+                PRIMARY KEY (namespace, client_request_id)
+            );
+            CREATE INDEX deferred_receipts_age ON deferred_receipts(inserted_ms);
+            CREATE TABLE deferred_retirement_boundary (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                retired_through_ms INTEGER NOT NULL
+            );
+            CREATE TABLE deferred_outbox (
+                request_id TEXT PRIMARY KEY REFERENCES deferred_calls(request_id),
+                created_ms INTEGER NOT NULL,
+                not_before_ms INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0)
+            );
+            ALTER TABLE send_log ADD COLUMN outcome_code TEXT NULL;
+            ALTER TABLE send_log ADD COLUMN deferred_request_id TEXT NULL;
+            CREATE INDEX send_log_deferred ON send_log(deferred_request_id)
+                WHERE deferred_request_id IS NOT NULL;
+        ",
+    },
 ];

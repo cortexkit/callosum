@@ -8,6 +8,8 @@ use serde_json::json;
 
 fn recorded_row(body: Vec<u8>) -> SendLogRow {
     SendLogRow {
+        outcome_code: None,
+        deferred_request_id: None,
         incarnation: "origin-incarnation".to_string(),
         seq: 7,
         peer_fp: "peer".to_string(),

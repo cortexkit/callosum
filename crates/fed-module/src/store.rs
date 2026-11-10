@@ -321,6 +321,10 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
 ];
 
 const NEVER_RESTORE_TABLES: &[&str] = &[
+    "deferred_calls",
+    "deferred_receipts",
+    "deferred_retirement_boundary",
+    "deferred_outbox",
     "dedup_ledger",
     "send_log",
     "ledger_meta",
@@ -1220,6 +1224,10 @@ pub struct SendLogRow {
     pub name: String,
     pub mutating: bool,
     pub outcome_kind: Option<String>,
+    pub outcome_code: Option<String>,
+    /// Retained until the durable settlement has been applied to the linked
+    /// deferred request, so recovery can reconcile the winning outcome.
+    pub deferred_request_id: Option<String>,
     pub outcome_body: Option<Vec<u8>>,
     pub created_ms: u64,
     pub settled_ms: Option<u64>,
@@ -1853,6 +1861,9 @@ mod send_log;
 #[cfg(test)]
 use send_log::*;
 
+mod deferred;
+pub use deferred::*;
+
 mod trust;
 #[cfg(test)]
 pub(crate) use trust::arm_pairing_before_commit_fault;
@@ -1888,6 +1899,7 @@ source_files!(
         "store/authority.rs",
         "store/core.rs",
         "store/cpair.rs",
+        "store/deferred.rs",
         "store/ledger.rs",
         "store/migrations.rs",
         "store/pairing.rs",

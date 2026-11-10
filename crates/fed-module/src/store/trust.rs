@@ -1336,6 +1336,17 @@ pub fn import_trust_document(
     store_directory: &Path,
     local_machine_id: Option<&MachineId>,
 ) -> Result<TrustImportReceipt, StoreError> {
+    import_trust_document_with_clock(raw_document, store_directory, local_machine_id, now_unix_ms)
+}
+
+// An explicit clock lets receipt tests cover an import behind the old store's
+// last admission without changing the computer's clock.
+pub(super) fn import_trust_document_with_clock(
+    raw_document: &[u8],
+    store_directory: &Path,
+    local_machine_id: Option<&MachineId>,
+    clock: impl FnOnce() -> u64,
+) -> Result<TrustImportReceipt, StoreError> {
     let document: TrustDocument = serde_json::from_slice(raw_document)
         .map_err(|error| trust_error(format!("parse trust document: {error}")))?;
     validate_trust_document(&document)?;
@@ -1443,7 +1454,7 @@ pub fn import_trust_document(
         transaction.execute(
             "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET applied_ms = excluded.applied_ms",
-            rusqlite::params![TRUST_IMPORT_MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
+            rusqlite::params![TRUST_IMPORT_MARKER, sql_seq(clock(), "trust import time")?],
         )?;
         transaction.commit()?;
         Ok((reapplied, retired_keys))
