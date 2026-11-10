@@ -28,6 +28,8 @@ fn peer_exposing_tool_and_operation() -> Peer {
 
 fn module_without_concurrency(management: bool) -> LocalModule {
     LocalModule {
+        operation_deferral: Default::default(),
+        scope_federated: false,
         module_id: "quota".into(),
         module_version: "1.0.0".into(),
         concurrency: None,
@@ -39,6 +41,7 @@ fn module_without_concurrency(management: bool) -> LocalModule {
         }],
         management: management.then(|| ManagementSurface {
             operations: vec![ManagementOp {
+                deferrable: false,
                 name: "usage.get".into(),
                 kind: WireOpKind::Query,
             }],
@@ -62,6 +65,7 @@ fn snapshot(local: &[LocalModule], peer: &Peer) -> Value {
         false,
         false,
         true,
+        false,
     )
 }
 
@@ -88,7 +92,7 @@ fn tools_without_a_concurrency_class_are_not_advertised() {
 
     // What goes out is a snapshot the receiving side accepts as sent.
     let bytes = serde_json::to_vec(&with_operations).unwrap();
-    let translated = translate_snapshot(&bytes).unwrap();
+    let translated = translate_snapshot(&bytes, false).unwrap();
     assert_eq!(translated.len(), 1);
     assert!(translated[0].tools.is_empty());
 }

@@ -5,6 +5,40 @@ fn module(id: &str) -> Value {
     provider_catalog_module(id.to_string(), json!({"type": "object"}))
 }
 
+#[test]
+fn deferred_catalog_away_copy_retains_only_marks_negotiated_when_observed() {
+    let body = serde_json::to_vec(&json!({"modules":[{
+        "module_id":"provider", "module_version":"1", "concurrency":"serial",
+        "tools":[{"name":"read", "execution_mode":"pure", "schema":{}, "deferrable":true}],
+        "management":{"operations":[{"name":"usage.get", "kind":"query", "deferrable":true}]}
+    }]}))
+    .unwrap();
+    for negotiated in [false, true] {
+        let stored = catalog_body_for_storage(&body, negotiated);
+        // Away restoration trusts only a stamp written from local negotiation.
+        let restored = translate_and_validate_stored_catalog(&stored).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].tools.len(), 1);
+        assert_eq!(restored[0].tools[0].deferrable, negotiated);
+        let operations = &restored[0].management.as_ref().unwrap().operations;
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].deferrable, negotiated);
+    }
+    let legacy = translate_and_validate_stored_catalog(&body).unwrap();
+    assert!(!legacy[0].tools[0].deferrable);
+    assert!(!legacy[0].management.as_ref().unwrap().operations[0].deferrable);
+    let mut forged: Value = serde_json::from_slice(&body).unwrap();
+    forged["$callosum.store.peer_catalog.deferred-v1"] = json!(true);
+    let stored = catalog_body_for_storage(&serde_json::to_vec(&forged).unwrap(), false);
+    let restored = translate_and_validate_stored_catalog(&stored).unwrap();
+    assert!(!restored[0].tools[0].deferrable);
+    assert!(!restored[0].management.as_ref().unwrap().operations[0].deferrable);
+    assert!(serde_json::from_slice::<Value>(&stored)
+        .unwrap()
+        .get("$callosum.store.peer_catalog.deferred-v1")
+        .is_none());
+}
+
 fn defects() -> Vec<Vec<Value>> {
     let mut invalid = module("bad");
     invalid["module_id"] = json!("fed:bad");

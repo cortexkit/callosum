@@ -52,6 +52,7 @@
                 module_version: "1".to_string(),
                 concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
                 tools: vec![fed_core::catalog::RemoteTool {
+                    deferrable: false,
                     name: "read".to_string(),
                     description: None,
                     execution_mode: WireExecutionMode::Pure,
@@ -59,6 +60,7 @@
                 }],
                 management: Some(fed_core::catalog::ManagementSurface {
                     operations: vec![fed_core::catalog::ManagementOp {
+                        deferrable: false,
                         name: "admin.write".to_string(),
                         kind,
                     }],

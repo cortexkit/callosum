@@ -380,6 +380,7 @@
     ) -> FedFrame {
         FedFrame {
             header: FedHeader::Call {
+                deferred: None,
                 on_behalf_of: None,
                 effect,
                 module: module.to_string(),
@@ -1567,6 +1568,7 @@
     fn startup_call_event(seq: u64, body_len: usize) -> SessionEvent {
         SessionEvent::Frame(FedFrame {
             header: FedHeader::Call {
+                deferred: None,
                 on_behalf_of: None,
                 effect: EffectRef {
                     incarnation: INC_B.to_string(),

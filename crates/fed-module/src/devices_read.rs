@@ -345,6 +345,8 @@ pub(crate) mod fixture {
                 sharing: Default::default(),
                 generation: 1,
                 modules: vec![LocalModule {
+                    operation_deferral: Default::default(),
+                    scope_federated: false,
                     module_id: "inventory".into(),
                     module_version: "1".into(),
                     concurrency: None,
@@ -352,14 +354,17 @@ pub(crate) mod fixture {
                     management: Some(ManagementSurface {
                         operations: vec![
                             ManagementOp {
+                                deferrable: false,
                                 name: "watch".into(),
                                 kind: WireOpKind::Query,
                             },
                             ManagementOp {
+                                deferrable: false,
                                 name: "mutate".into(),
                                 kind: WireOpKind::Mutate,
                             },
                             ManagementOp {
+                                deferrable: false,
                                 name: "unary".into(),
                                 kind: WireOpKind::Query,
                             },

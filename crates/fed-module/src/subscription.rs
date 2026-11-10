@@ -2532,6 +2532,8 @@ mod tests {
 
     fn module(id: &str, ops: &[(&str, Option<&str>)], concurrency: WireConcurrency) -> LocalModule {
         LocalModule {
+            operation_deferral: Default::default(),
+            scope_federated: false,
             module_id: id.to_string(),
             module_version: "1.0.0".to_string(),
             concurrency: None,
@@ -2540,6 +2542,7 @@ mod tests {
                 operations: ops
                     .iter()
                     .map(|(name, _)| ManagementOp {
+                        deferrable: false,
                         name: name.to_string(),
                         kind: WireOpKind::Query,
                     })

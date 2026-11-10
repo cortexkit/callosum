@@ -566,6 +566,11 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
     }
 
     let module_id = entry.module_id;
+    let scope_federated = entry.capabilities.as_ref().is_some_and(|caps| {
+        caps.provides
+            .iter()
+            .any(|cap| cap == subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY)
+    });
     let module_version = entry.module_version.unwrap_or_else(|| {
         // `None` means an older daemon predates the module-version field.
         "unversioned".to_string()
@@ -663,6 +668,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
                         continue;
                     }
                     operations.push(ManagementOp {
+                        deferrable: false,
                         name: operation.name,
                         kind: map_operation_kind(operation.kind),
                     });
@@ -683,6 +689,8 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
     }
 
     Some(LocalModule {
+        operation_deferral: entry.operation_deferral.unwrap_or_default(),
+        scope_federated,
         module_id,
         module_version,
         concurrency,

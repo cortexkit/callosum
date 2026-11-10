@@ -3762,13 +3762,86 @@ pub(super) fn provider_reconcile_retry_delay(attempt: usize) -> Duration {
 /// to a 1 MiB body, so callers run it on the blocking pool.
 pub(super) fn translate_and_validate_catalog(
     body: &[u8],
+    peer_deferred_v1: bool,
 ) -> Result<Vec<RemoteModule>, CatalogRejection> {
     #[cfg(test)]
     CATALOG_TRANSLATIONS_ON_THREAD.with(|count| count.set(count.get() + 1));
-    let modules =
-        translate_snapshot(body).map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
+    let modules = translate_snapshot(body, peer_deferred_v1)
+        .map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
     validate_class_a(&modules).map_err(CatalogRejection::ClassA)?;
     Ok(modules)
+}
+
+pub(super) enum CatalogSource {
+    Session { deferred_v1: bool },
+    Stored,
+}
+
+// A store-only namespace, not a fed-wire catalog member. Never trust a peer's
+// copy: saving always replaces or removes it using the session's negotiation.
+const STORED_CATALOG_DEFERRED_V1: &str = "$callosum.store.peer_catalog.deferred-v1";
+
+pub(super) fn translate_and_validate_stored_catalog(
+    body: &[u8],
+) -> Result<Vec<RemoteModule>, CatalogRejection> {
+    let snapshot = fed_core::strict_json::parse(body)
+        .map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
+    let deferred_v1 =
+        snapshot.get(STORED_CATALOG_DEFERRED_V1) == Some(&serde_json::Value::Bool(true));
+    translate_and_validate_catalog(body, deferred_v1)
+}
+
+/// An away restore has no hello, so persist which marks the session allowed.
+/// Legacy rows have no stamp and restore without deferrable marks. The final
+/// hop still checks the provider, so this keeps cached state honest rather than
+/// granting authority. Run on the blocking pool with the store write; the body
+/// has already passed strict catalog validation.
+pub(super) fn catalog_body_for_storage(body: &[u8], peer_deferred_v1: bool) -> Vec<u8> {
+    let mut snapshot = fed_core::strict_json::parse(body).expect("validated catalog is JSON");
+    let object = snapshot
+        .as_object_mut()
+        .expect("validated catalog is an object");
+    let mut stripped = object.remove(STORED_CATALOG_DEFERRED_V1).is_some();
+    if peer_deferred_v1 {
+        object.insert(
+            STORED_CATALOG_DEFERRED_V1.into(),
+            serde_json::Value::Bool(true),
+        );
+        return serde_json::to_vec(&snapshot).expect("catalog serialization cannot fail");
+    }
+    if let Some(modules) = snapshot
+        .get_mut("modules")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for module in modules {
+            if let Some(tools) = module
+                .get_mut("tools")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for tool in tools {
+                    if let Some(tool) = tool.as_object_mut() {
+                        stripped |= tool.remove("deferrable").is_some();
+                    }
+                }
+            }
+            if let Some(operations) = module
+                .get_mut("management")
+                .and_then(|management| management.get_mut("operations"))
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for operation in operations {
+                    if let Some(operation) = operation.as_object_mut() {
+                        stripped |= operation.remove("deferrable").is_some();
+                    }
+                }
+            }
+        }
+    }
+    if stripped {
+        serde_json::to_vec(&snapshot).expect("catalog serialization cannot fail")
+    } else {
+        body.to_vec()
+    }
 }
 
 #[derive(Debug)]

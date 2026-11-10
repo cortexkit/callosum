@@ -296,7 +296,7 @@ impl PeerLink {
 
     async fn restore_away_catalog_body(&self, body: &[u8], since: u64) -> Result<(), String> {
         let modules = self
-            .translate_catalog(body)
+            .translate_catalog(body, CatalogSource::Stored)
             .await
             .map_err(|error| error.to_string())?;
         let _processing = self.catalog_processing.lock().await;

@@ -770,6 +770,7 @@ impl PeerLink {
     pub(super) async fn translate_catalog(
         &self,
         body: &[u8],
+        source: CatalogSource,
     ) -> Result<Vec<RemoteModule>, CatalogRejection> {
         // The caller holds the body credit until this returns. Parse
         // concurrency is a separate bound on transient DOMs, and provider
@@ -785,7 +786,12 @@ impl PeerLink {
         let body = body.to_vec();
         run_blocking("catalog translation", move || {
             let _parse_permit = parse_permit;
-            translate_and_validate_catalog(&body)
+            match source {
+                CatalogSource::Session { deferred_v1 } => {
+                    translate_and_validate_catalog(&body, deferred_v1)
+                }
+                CatalogSource::Stored => translate_and_validate_stored_catalog(&body),
+            }
         })
         .await
         .map_err(|error| {
@@ -800,7 +806,7 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
     ) -> Result<(), String> {
-        self.accept_catalog(session_generation, generation, body)
+        self.accept_catalog(session_generation, generation, body, false)
             .await
     }
 
@@ -810,12 +816,13 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
         credit: CatalogCredit,
+        peer_deferred_v1: bool,
     ) -> Result<(), String> {
         if !credit.is_held() {
             return Err("catalog body credit missing before translation".to_string());
         }
         let result = self
-            .accept_catalog(session_generation, generation, body)
+            .accept_catalog(session_generation, generation, body, peer_deferred_v1)
             .await;
         drop(credit);
         result
@@ -826,10 +833,18 @@ impl PeerLink {
         session_generation: u64,
         generation: u64,
         body: &[u8],
+        peer_deferred_v1: bool,
     ) -> Result<(), String> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
-        let translated = self.translate_catalog(body).await;
+        let translated = self
+            .translate_catalog(
+                body,
+                CatalogSource::Session {
+                    deferred_v1: peer_deferred_v1,
+                },
+            )
+            .await;
         let modules = match translated {
             Ok(modules) => modules,
             Err(error) => {
@@ -862,6 +877,7 @@ impl PeerLink {
                 let store = Arc::clone(store);
                 let body = body.to_vec();
                 run_blocking("persist peer catalog", move || {
+                    let body = catalog_body_for_storage(&body, peer_deferred_v1);
                     store.save_peer_catalog(peer, version, &body, unix_now_ms())
                 })
                 .await

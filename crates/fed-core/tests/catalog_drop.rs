@@ -38,7 +38,7 @@ fn translate_with_warnings(snapshot: &Value) -> (Vec<RemoteModule>, Vec<String>)
         log::set_max_level(log::LevelFilter::Warn);
     });
     WARNINGS.with(|warnings| warnings.borrow_mut().clear());
-    let modules = translate_snapshot(&serde_json::to_vec(snapshot).unwrap())
+    let modules = translate_snapshot(&serde_json::to_vec(snapshot).unwrap(), false)
         .expect("an unusable module must not reject its snapshot");
     let warnings = WARNINGS.with(|warnings| std::mem::take(&mut *warnings.borrow_mut()));
     (modules, warnings)
@@ -191,7 +191,7 @@ fn whole_frame_errors_still_reject() {
         br#"{"modules":{}}"#,
         br#"{"modules":null}"#,
     ] {
-        assert!(translate_snapshot(body).is_err(), "body: {body:?}");
+        assert!(translate_snapshot(body, false).is_err(), "body: {body:?}");
     }
     for header in [
         r#"{"type":null,"generation":1}"#,

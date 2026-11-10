@@ -53,6 +53,8 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
             sharing: Default::default(),
         generation: 1,
         modules: vec![LocalModule {
+            operation_deferral: Default::default(),
+            scope_federated: false,
             module_id: "upload".to_string(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: [("chunk".to_string(), limit)].into(),
@@ -64,10 +66,12 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
             management: Some(fed_core::catalog::ManagementSurface {
                 operations: vec![
                     ManagementOp {
+                        deferrable: false,
                         name: "chunk".to_string(),
                         kind,
                     },
                     ManagementOp {
+                        deferrable: false,
                         name: "plain".to_string(),
                         kind,
                     },

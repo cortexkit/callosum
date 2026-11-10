@@ -1651,13 +1651,15 @@ fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
         sharing: Default::default(), generation: 2,
         modules: vec![fed_core::catalog::LocalModule {
+            operation_deferral: Default::default(),
+            scope_federated: false,
             module_id: module.into(), module_version: "1.0.0".into(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: limit.map(|n| [("messages.send".into(), n)].into()).unwrap_or_default(),
             confirm_operations: Default::default(), operation_delivery: Default::default(),
             concurrency: None, tools: Vec::new(),
             management: Some(fed_core::catalog::ManagementSurface {
-                operations: vec![fed_core::catalog::ManagementOp { name: "messages.send".into(), kind: fed_core::catalog::WireOpKind::Mutate }],
+                operations: vec![fed_core::catalog::ManagementOp { deferrable: false, name: "messages.send".into(), kind: fed_core::catalog::WireOpKind::Mutate }],
                 config_schema: serde_json::json!({}),
             }),
         }],

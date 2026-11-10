@@ -487,6 +487,7 @@ async fn federated_claim_regression_rotation_classifies_replays_before_busy() {
             };
             let frame = FedFrame {
                 header: FedHeader::Call {
+                    deferred: None,
                     effect: if case == "fresh" {
                         EffectRef {
                             seq: 2,
@@ -611,6 +612,7 @@ async fn federated_claim_regression_rotation_withholds_matching_outcome_without_
             .on_frame(
                 FedFrame {
                     header: FedHeader::Call {
+                        deferred: None,
                         effect: effect.clone(),
                         on_behalf_of: claim,
                         module: "remote".into(),

@@ -417,7 +417,7 @@ mod tests {
                 {"name": "usage.future", "kind": "query", "delivery": "future"}
             ]}
         }]});
-        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let modules = translate_snapshot(&serde_json::to_vec(&body).unwrap(), false).unwrap();
         assert_eq!(modules.len(), 1);
         let manifest = reexport_manifest("abc123", &modules[0]);
         assert_eq!(manifest.module_id, "fed:abc123:quota");
@@ -502,6 +502,7 @@ mod tests {
             module_version: "1.2.3".to_string(),
             concurrency: Some(WireConcurrency::StatelessParallel),
             tools: vec![RemoteTool {
+                deferrable: false,
                 name: "read".to_string(),
                 description: Some("Read a file".to_string()),
                 execution_mode: WireExecutionMode::Pure,
@@ -519,6 +520,7 @@ mod tests {
             tools: vec![],
             management: Some(ManagementSurface {
                 operations: vec![ManagementOp {
+                    deferrable: false,
                     name: "usage.get".to_string(),
                     kind: WireOpKind::Query,
                 }],
@@ -753,7 +755,7 @@ mod tests {
         }))
         .unwrap();
 
-        let translated = translate_snapshot(&body).unwrap();
+        let translated = translate_snapshot(&body, false).unwrap();
         assert_eq!(translated.len(), 1);
         assert!(translated.iter().all(|module| !reexportable(false, module)));
     }

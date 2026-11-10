@@ -5485,6 +5485,8 @@ mod tests {
             sharing: Default::default(),
             generation,
             modules: vec![LocalModule {
+                operation_deferral: Default::default(),
+                scope_federated: false,
                 module_id: "stub".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -5508,6 +5510,8 @@ mod tests {
             sharing: Default::default(),
             generation,
             modules: vec![LocalModule {
+                operation_deferral: Default::default(),
+                scope_federated: false,
                 module_id: "quota".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -5518,6 +5522,7 @@ mod tests {
                 tools: Vec::new(),
                 management: Some(fed_core::catalog::ManagementSurface {
                     operations: vec![ManagementOp {
+                        deferrable: false,
                         name: "usage.set".to_string(),
                         kind,
                     }],
