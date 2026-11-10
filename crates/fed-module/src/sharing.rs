@@ -1,11 +1,51 @@
 //! Module-owned named sharing switches. Declarations never confer authority
-//! until a direct operator approves their exact operation set for one peer.
+//! until approved for one peer. Computer pairing approves all declared vault
+//! operations; other shares require approval of their exact operation set.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use subc_control::CatalogEntry;
 
 pub const OPERATION: &str = "callosum.sharing_set";
 pub const ROLE: &str = "peer-sharing/v1";
+
+pub fn is_vault_share(module: &str, share: &str) -> bool {
+    module == "claustrum" && share == "vault"
+}
+
+/// Vault approval follows its declaration, so adding an operation cannot leave
+/// a stale snapshot behind. Explicit off rows distinguish opt-out from unset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    Snapshot(BTreeSet<String>),
+    AllDeclared,
+    Off,
+}
+
+impl Approval {
+    pub fn enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn needs_review(&self, share: &Share) -> bool {
+        matches!(self, Self::Snapshot(ops) if !share.operations.is_subset(ops))
+    }
+
+    pub fn effective_operations(&self, share: &Share) -> BTreeSet<String> {
+        match self {
+            Self::Snapshot(ops) => share.operations.intersection(ops).cloned().collect(),
+            Self::AllDeclared => share.operations.clone(),
+            Self::Off => BTreeSet::new(),
+        }
+    }
+
+    pub fn on(module: &str, share: &Share) -> Self {
+        if is_vault_share(module, &share.id) {
+            Self::AllDeclared
+        } else {
+            Self::Snapshot(share.operations.clone())
+        }
+    }
+}
 pub const VAULT_OPERATIONS: &[&str] = &[
     "federation.remote_token",
     "federation.report_auth_failure",

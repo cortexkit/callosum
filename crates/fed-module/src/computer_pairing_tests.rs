@@ -5,13 +5,15 @@ use super::*;
 use crate::devices_read::fixture::InventoryFixture;
 use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
 use crate::runtime::qr_pairing_tests::Fixture;
+use crate::sharing;
 use crate::DEVICES_WATCH_OPERATION;
 use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v2";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v3";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -470,17 +472,30 @@ async fn devices_pairing_fields_preserve_shares_and_tunnel_time() {
 }
 
 #[test]
-fn devices_pairing_repair_resets_evidence_and_rejects_old_results() {
+fn vault_default_cpair_enables_all_declared_operations() {
+    let source = Fixture::new();
+    synced_registry(&source);
+    let peer = available();
+    assert!(source.store.sharing_approvals(peer).unwrap().is_empty());
+    grant_inventory_peer(&source, peer);
+    assert_eq!(
+        source.store.sharing_approvals(peer).unwrap(),
+        BTreeMap::from([(
+            ("claustrum".into(), "vault".into()),
+            sharing::Approval::AllDeclared
+        ),])
+    );
+}
+
+#[test]
+fn vault_default_repair_resets_evidence_and_rejects_old_results() {
     let source = Fixture::new();
     synced_registry(&source);
     let peer = available();
     let first = grant_inventory_peer(&source, peer);
-    let approved = ["federation.remote_token".to_string()]
-        .into_iter()
-        .collect();
     assert!(source
         .store
-        .sharing_set(peer, "claustrum", "vault", Some(&approved))
+        .sharing_set(peer, "claustrum", "vault", None)
         .unwrap());
     let counter = source.store.roster_ceremony_counter(peer).unwrap();
     assert!(source
@@ -497,9 +512,10 @@ fn devices_pairing_repair_resets_evidence_and_rejects_old_results() {
     source.store.roster_upsert(peer, entry).unwrap();
     let second = grant_inventory_peer(&source, peer);
     assert_ne!(source.store.roster_ceremony_counter(peer).unwrap(), counter);
-    assert!(
-        source.store.sharing_approvals(peer).unwrap().is_empty(),
-        "computer re-pair must clear every switch"
+    assert_eq!(
+        source.store.sharing_approvals(peer).unwrap()[&("claustrum".into(), "vault".into())],
+        sharing::Approval::AllDeclared,
+        "computer re-pair enables the vault again after opt-out"
     );
     assert_ne!(first.id, second.id);
     assert!(!source
@@ -986,7 +1002,7 @@ async fn sharing_cases() -> Vec<Case> {
     );
     cases.push(
         run_devices_watch(
-            "devices_shares_needs_review",
+            "devices_shares_added_vault_operation",
             &f.runtime,
             &direct(),
             json!({"method":DEVICES_WATCH_OPERATION,"params":{}}),
@@ -1162,7 +1178,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v2",
+            version: "computer-pairing-ops-v3",
             cases,
         })
         .unwrap()
@@ -1213,8 +1229,8 @@ async fn vectors_match_production() {
     );
     let document: Value = serde_json::from_str(&committed).unwrap();
     let cases = document["cases"].as_array().unwrap();
-    // The old version stays immutable; the new one adds away_since_ms to the
-    // device snapshot without changing any operation's request or case order.
+    // Earlier versions stay immutable. Vault sharing changes only the later
+    // sharing cases; the inventory prefix and its operation order stay fixed.
     let previous: Value = serde_json::from_slice(
         &std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))

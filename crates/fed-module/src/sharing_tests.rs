@@ -154,7 +154,10 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
         HandlerOutcome::Response(_)
     ));
     assert_eq!(share(&f)["enabled"], false);
-    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+    assert_eq!(
+        f.shared.store.sharing_approvals(peer).unwrap()[&("claustrum".into(), "vault".into())],
+        Approval::Off
+    );
 }
 
 /// A platform the daemon says has no prompt lets the direct caller's own "on"
@@ -335,6 +338,81 @@ fn sharing_declarations_require_verified_own_management_operations_and_well_form
         .is_empty());
 }
 
+#[tokio::test]
+async fn vault_default_follows_added_operations_but_other_shares_hold_for_review() {
+    let peer = PublicKey::from_hex(&"58".repeat(32)).unwrap();
+    let f = setup(peer);
+    let first = ["read"];
+    install(
+        &f,
+        &[
+            entry("claustrum", &first, Some(declaration(&first)), true),
+            entry("another", &first, Some(declaration(&first)), true),
+        ],
+    );
+    for module in ["claustrum", "another"] {
+        let mut value = request(peer, true);
+        value["params"]["module"] = json!(module);
+        assert!(matches!(
+            set_with(
+                Some(f.runtime.clone()),
+                Some(&Principal::Direct),
+                &value,
+                |_| async { Ok(()) }
+            )
+            .await,
+            HandlerOutcome::Response(_)
+        ));
+    }
+    let added = ["read", "watch"];
+    install(
+        &f,
+        &[
+            entry("claustrum", &added, Some(declaration(&added)), true),
+            entry("another", &added, Some(declaration(&added)), true),
+        ],
+    );
+    let devices = f.runtime.devices_read().unwrap();
+    let shares = devices["devices"][0]["shares"].as_array().unwrap();
+    let vault = shares
+        .iter()
+        .find(|row| row["module"] == "claustrum")
+        .unwrap();
+    let other = shares
+        .iter()
+        .find(|row| row["module"] == "another")
+        .unwrap();
+    assert_eq!(vault["enabled"], true);
+    assert_eq!(vault["needs_review"], false);
+    assert_eq!(other["enabled"], true);
+    assert_eq!(other["needs_review"], true);
+    let approvals = f.shared.store.sharing_approvals(peer).unwrap();
+    let declarations = Declarations::from_catalog(&[
+        entry("claustrum", &added, Some(declaration(&added)), true),
+        entry("another", &added, Some(declaration(&added)), true),
+    ]);
+    for (module, expected) in [
+        ("claustrum", BTreeSet::from(["read".into(), "watch".into()])),
+        ("another", BTreeSet::from(["read".into()])),
+    ] {
+        let key = (module.into(), "vault".into());
+        assert_eq!(
+            approvals[&key].effective_operations(&declarations.shares[&key]),
+            expected
+        );
+    }
+    f.shared
+        .store
+        .sharing_set(peer, "claustrum", "vault", None)
+        .unwrap();
+    install(
+        &f,
+        &[entry("claustrum", &added, Some(declaration(&added)), true)],
+    );
+    assert_eq!(share(&f)["enabled"], false);
+    assert_eq!(share(&f)["needs_review"], false);
+}
+
 #[test]
 fn sharing_builtin_retires_durably_even_for_malformed_declarations() {
     let peer = PublicKey::from_hex(&"46".repeat(32)).unwrap();
@@ -404,9 +482,9 @@ async fn sharing_unpair_and_retirement_journal_remove_approvals_from_old_backups
     crate::store::import_trust_document(&artifact.bytes, &copied, None).unwrap();
     let copy = open_store(&copied);
     assert_eq!(
-        copy.sharing_approvals(peer).unwrap()[&("claustrum".into(), "vault".into())].len(),
-        6,
-        "restore retains the approved set, not a new approval"
+        copy.sharing_approvals(peer).unwrap()[&("claustrum".into(), "vault".into())],
+        Approval::AllDeclared,
+        "restore retains the all-declared vault approval"
     );
     drop(copy);
     assert_eq!(

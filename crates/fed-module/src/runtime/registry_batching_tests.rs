@@ -1,5 +1,72 @@
 use super::*;
 
+#[tokio::test]
+async fn vault_default_pairing_refreshes_an_existing_peers_live_grants() {
+    use crate::sharing::{
+        tests::{declaration, entry},
+        Declarations,
+    };
+    let (root, shared, registry) = test_registry("vault-default-live-pair");
+    let (peer, runtime) = idle_peer(&registry);
+    let op = "federation.remote_token";
+    shared
+        .sharing
+        .catalog(
+            &shared.store,
+            &Declarations::from_catalog(&[entry(
+                "claustrum",
+                &[op],
+                Some(declaration(&[op])),
+                true,
+            )]),
+        )
+        .unwrap();
+    let path = shared.store.data_dir().join("store.db");
+    let mid = subc_protocol::MachineId::from_bytes([0x81; 16]);
+    let pair = || {
+        crate::store::rdv_cli_begin_pairing_ceremony_for_machine(
+            &path,
+            peer,
+            crate::qr_pairing::now_ms() + 30_000,
+            Some(&mid),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                &path,
+                peer,
+                Some(&mid),
+                "computer"
+            )
+            .unwrap(),
+            crate::store::RdvPairingConfirmationOutcome::Granted
+        );
+    };
+    let exposed = || {
+        runtime.admission.authority_snapshot().static_expose.iter().any(|exposure| matches!(exposure, ExposeEntry::Operation { module, operation } if module == "claustrum" && operation == op))
+    };
+    assert!(!exposed());
+    pair();
+    registry.refresh_roster_entry_from_store(peer).await;
+    assert!(
+        exposed(),
+        "pairing must update an admission created before the grant"
+    );
+    let target = registry
+        .sharing_target(&peer.fingerprint(), "claustrum", "vault")
+        .unwrap();
+    registry.sharing_commit(target, false).unwrap();
+    assert!(!exposed());
+    pair();
+    registry.refresh_roster_from_store().await;
+    assert!(
+        exposed(),
+        "re-pairing must replace cached off as well as the durable row"
+    );
+    drop((runtime, registry));
+    finish(root, shared);
+}
+
 fn test_registry(label: &str) -> (PathBuf, Arc<Shared>, RendezvousRuntime) {
     let (root, shared) = catalog_test_shared(label, vec![]);
     let registry = RendezvousRuntime::new(
@@ -86,9 +153,12 @@ async fn snapshot_evaluates_every_reenrollment_requirement_in_one_blocking_pass(
     let before = reenrollment_passes();
     assert!(
         registry
-            .apply_registry_snapshot(&[snapshot_registry_row(
-                DeviceKeypair::generate().unwrap().public()
-            )], 2)
+            .apply_registry_snapshot(
+                &[snapshot_registry_row(
+                    DeviceKeypair::generate().unwrap().public()
+                )],
+                2
+            )
             .await
     );
     assert_eq!(reenrollment_passes() - before, 0);

@@ -1,10 +1,119 @@
 use super::*;
-use std::{
-    sync::mpsc,
-    thread,
-    time::Duration,
-};
+use std::{sync::mpsc, thread, time::Duration};
 
+#[test]
+fn vault_default_trust_restore_preserves_on_off_and_rollout_marker() {
+    let source = temp_dir("vault-default-trust");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let [on, off] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for peer in [on, off] {
+        store.store.with_conn(|conn| {
+            conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, 'local_verified', 1, '0', 'computer')", [peer.to_hex()])?;
+            Ok(())
+        }).unwrap();
+    }
+    store
+        .sharing_set(
+            on,
+            "claustrum",
+            "vault",
+            Some(&BTreeSet::from(["old".into()])),
+        )
+        .unwrap();
+    store.sharing_set(off, "claustrum", "vault", None).unwrap();
+    drop(store);
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let target = temp_dir("vault-default-restored");
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    let vault = ("claustrum".into(), "vault".into());
+    assert_eq!(
+        restored.sharing_approvals(on).unwrap()[&vault],
+        crate::sharing::Approval::AllDeclared
+    );
+    assert_eq!(
+        restored.sharing_approvals(off).unwrap()[&vault],
+        crate::sharing::Approval::Off
+    );
+    drop(restored);
+    let exported = export_trust_document(&target.join("store.db")).unwrap();
+    let original: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    let roundtrip: TrustDocument = serde_json::from_slice(&exported.bytes).unwrap();
+    assert_eq!(
+        original.tables["peer_sharing"],
+        roundtrip.tables["peer_sharing"]
+    );
+    assert!(roundtrip.tables["fed_migration_markers"]
+        .iter()
+        .any(|row| row.get("name")
+            == Some(&TrustSqlValue::Text("peer_sharing_vault_default_v1".into()))));
+    for dir in [source, target] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn vault_default_pre67_trust_import_enables_verified_computers_once() {
+    let source = temp_dir("vault-default-old-trust");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let [computer, unset, phone] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    store.store.with_conn(|conn| {
+        for (peer, class) in [(computer, "computer"), (unset, "computer"), (phone, "phone")] {
+            conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, 'local_verified', 1, '0', ?2)", rusqlite::params![peer.to_hex(), class])?;
+        }
+        Ok(())
+    }).unwrap();
+    store
+        .sharing_set(
+            computer,
+            "claustrum",
+            "vault",
+            Some(&BTreeSet::from(["old".into()])),
+        )
+        .unwrap();
+    drop(store);
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    document.schema_version = 66;
+    for row in document.tables.get_mut("peer_sharing").unwrap() {
+        row.remove("approval_kind");
+    }
+    document
+        .tables
+        .get_mut("fed_migration_markers")
+        .unwrap()
+        .retain(|row| {
+            row.get("name") != Some(&TrustSqlValue::Text("peer_sharing_vault_default_v1".into()))
+        });
+    document.digest = trust_digest(&document).unwrap();
+    let target = temp_dir("vault-default-old-restored");
+    import_trust_document(&serde_json::to_vec(&document).unwrap(), &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    let vault = ("claustrum".into(), "vault".into());
+    assert_eq!(
+        restored.sharing_approvals(computer).unwrap()[&vault],
+        crate::sharing::Approval::AllDeclared
+    );
+    assert_eq!(
+        restored.sharing_approvals(unset).unwrap()[&vault],
+        crate::sharing::Approval::AllDeclared
+    );
+    assert!(restored.sharing_approvals(phone).unwrap().is_empty());
+    restored
+        .sharing_set(computer, "claustrum", "vault", None)
+        .unwrap();
+    drop(restored);
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(
+        restored.sharing_approvals(computer).unwrap()[&vault],
+        crate::sharing::Approval::Off
+    );
+    drop(restored);
+    for dir in [source, target] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
 fn exported_empty_trust_document(tag: &str) -> (std::path::PathBuf, Vec<u8>) {
     let source = temp_dir(tag);
     drop(FedStore::open(&descriptor(&source)).unwrap());
@@ -85,7 +194,8 @@ fn trust_import_serializes_pairing_across_check_and_commit() {
     ));
 
     let import_target = target.clone();
-    let import_thread = thread::spawn(move || import_trust_document(&document, &import_target, None));
+    let import_thread =
+        thread::spawn(move || import_trust_document(&document, &import_target, None));
     checked_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("import must reach its empty-target check");
@@ -158,7 +268,10 @@ fn trust_import_serializes_pairing_across_check_and_commit() {
         import_result.is_ok(),
         "the import must verify and commit before pairing can add its row: {import_result:?}"
     );
-    assert!(pair_result.is_ok(), "serialized pairing should commit: {pair_result:?}");
+    assert!(
+        pair_result.is_ok(),
+        "serialized pairing should commit: {pair_result:?}"
+    );
 
     let store = FedStore::open(&descriptor(&target)).unwrap();
     let rows = store
@@ -217,7 +330,10 @@ fn racing_journal_creator_is_treated_as_success() {
     })
     .unwrap();
 
-    assert!(result.is_none(), "a competing creator already ensured the file");
+    assert!(
+        result.is_none(),
+        "a competing creator already ensured the file"
+    );
     assert!(journal_path.exists());
     std::fs::remove_dir_all(dir).ok();
 }
@@ -350,7 +466,11 @@ fn a_failed_pairing_confirmation_leaves_its_window_and_ceremony() {
     let store_path = dir.join("store.db");
     rdv_cli_begin_pairing_ceremony(&store_path, peer, now_unix_ms() + 600_000).unwrap();
     let before = pairing_rows(&store);
-    assert_eq!(before.len(), 2, "a window and its ceremony must both be open");
+    assert_eq!(
+        before.len(),
+        2,
+        "a window and its ceremony must both be open"
+    );
 
     arm_pairing_before_commit_fault();
     let failed = rdv_cli_confirm_pairing_ceremony(&store_path, peer).unwrap_err();

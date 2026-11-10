@@ -1,7 +1,7 @@
 use super::*;
-use crate::sharing::{Declarations, Grant, Share};
+use crate::sharing::{Approval, Declarations, Grant, Share};
 
-type Approvals = BTreeMap<(String, String), BTreeSet<String>>;
+type Approvals = BTreeMap<(String, String), Approval>;
 
 #[derive(Default)]
 struct RegistryState {
@@ -26,14 +26,10 @@ fn grants(declarations: &BTreeMap<(String, String), Share>, approvals: &Approval
             Some(Grant {
                 module: module.clone(),
                 peer_classes: share.peer_classes.clone(),
-                operations: effective_operations(share, approved),
+                operations: approved.effective_operations(share),
             })
         })
         .collect()
-}
-
-fn effective_operations(share: &Share, approved: &BTreeSet<String>) -> BTreeSet<String> {
-    share.operations.intersection(approved).cloned().collect()
 }
 
 impl SharingRegistry {
@@ -108,12 +104,15 @@ impl SharingRegistry {
         #[cfg(test)]
         self.run_work_hook("register");
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let approvals = store.sharing_approvals(peer)?;
-        admission.set_named_shares(grants(&state.declarations, &approvals));
+        let approvals = store.sharing_approvals(peer);
+        // A re-pair may have replaced every switch. A failed reload must not
+        // retain authority from the previous pairing while trust is published.
+        let loaded = approvals.as_ref().cloned().unwrap_or_default();
+        admission.set_named_shares(grants(&state.declarations, &loaded));
         state
             .peers
-            .insert(peer, (Arc::downgrade(admission), approvals));
-        Ok(())
+            .insert(peer, (Arc::downgrade(admission), loaded));
+        approvals.map(|_| ())
     }
 
     #[cfg(test)]
@@ -141,7 +140,7 @@ impl SharingRegistry {
     ) -> Result<Vec<serde_json::Value>, StoreError> {
         self.available_with(store, peer, class, |module, id, share, approved| {
             Some(serde_json::json!({"module": module, "share": id, "label": share.label,
-                "enabled": approved.is_some(), "needs_review": approved.is_some_and(|ops| !share.operations.is_subset(ops))}))
+                "enabled": approved.is_some_and(Approval::enabled), "needs_review": approved.is_some_and(|approval| approval.needs_review(share))}))
         })
     }
 
@@ -156,8 +155,9 @@ impl SharingRegistry {
             (module == caller_module).then(|| crate::paired_devices_read::PairedShare {
                 share: id.to_string(),
                 // The vault reconciles authority, not the operator's approval
-                // indicator: use the same intersection as dispatch grants.
-                enabled: approved.is_some_and(|ops| !effective_operations(share, ops).is_empty()),
+                // indicator: use the same effective operations as dispatch grants.
+                enabled: approved
+                    .is_some_and(|approval| !approval.effective_operations(share).is_empty()),
             })
         })
     }
@@ -167,7 +167,7 @@ impl SharingRegistry {
         store: &FedStore,
         peer: PublicKey,
         class: Option<DeviceClass>,
-        mut project: impl FnMut(&str, &str, &Share, Option<&BTreeSet<String>>) -> Option<T>,
+        mut project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
     ) -> Result<Vec<T>, StoreError> {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let approvals = store.sharing_approvals(peer)?;
@@ -364,14 +364,15 @@ impl RendezvousRuntime {
                 "device is no longer paired",
             ));
         }
-        // Mutate the cached approved set only after the durable write succeeds.
+        // Mutate cached approval only after the durable write succeeds.
         let declarations = state.declarations.clone();
         if let Some((admission, approvals)) = state.peers.get_mut(&target.peer) {
-            let key = (target.module, target.share.id);
+            let key = (target.module, target.share.id.clone());
             if enabled {
-                approvals.insert(key, target.share.operations);
+                let approval = Approval::on(&key.0, &target.share);
+                approvals.insert(key, approval);
             } else {
-                approvals.remove(&key);
+                approvals.insert(key, Approval::Off);
             }
             if let Some(admission) = admission.upgrade() {
                 admission.set_named_shares(grants(&declarations, approvals));

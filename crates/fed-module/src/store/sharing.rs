@@ -28,18 +28,28 @@ impl FedStore {
     pub fn sharing_approvals(
         &self,
         peer: PublicKey,
-    ) -> Result<BTreeMap<(String, String), BTreeSet<String>>, StoreError> {
+    ) -> Result<BTreeMap<(String, String), crate::sharing::Approval>, StoreError> {
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT module, share, approved_operations, approved_digest FROM peer_sharing WHERE peer_pubkey_hex = ?1")?;
-            let rows = stmt.query_map([peer.to_hex()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?;
+            let mut stmt = conn.prepare("SELECT module, share, approved_operations, approved_digest, approval_kind FROM peer_sharing WHERE peer_pubkey_hex = ?1")?;
+            let rows = stmt.query_map([peer.to_hex()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)))?;
             let mut approvals = BTreeMap::new();
             for row in rows {
-                let (module, share, json, digest) = row?;
-                // Corrupt or inconsistent approval data is never authority.
-                if let Ok(ops) = serde_json::from_str::<BTreeSet<String>>(&json) {
-                    if crate::sharing::operation_digest(&ops) == digest {
-                        approvals.insert((module, share), ops);
-                    }
+                let (module, share, json, digest, kind) = row?;
+                let approval = match kind.as_str() {
+                    "off" => Some(crate::sharing::Approval::Off),
+                    "all_declared" if crate::sharing::is_vault_share(&module, &share) => Some(crate::sharing::Approval::AllDeclared),
+                    // A corrupt or inconsistent snapshot never grants authority.
+                    "snapshot" => serde_json::from_str::<BTreeSet<String>>(&json).ok()
+                        .filter(|ops| crate::sharing::operation_digest(ops) == digest)
+                        .map(|ops| if crate::sharing::is_vault_share(&module, &share) {
+                            crate::sharing::Approval::AllDeclared
+                        } else {
+                            crate::sharing::Approval::Snapshot(ops)
+                        }),
+                    _ => None,
+                };
+                if let Some(approval) = approval {
+                    approvals.insert((module, share), approval);
                 }
             }
             Ok(approvals)
@@ -59,15 +69,33 @@ impl FedStore {
             if roster::roster_entry_conn(&tx, &peer.to_hex())?.is_none() {
                 return Ok(false);
             }
-            if let Some(operations) = operations {
-                let json = serde_json::to_string(operations).expect("operation set");
-                tx.execute("INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET approved_operations = excluded.approved_operations, approved_digest = excluded.approved_digest",
-                    rusqlite::params![peer.to_hex(), module, share, json, crate::sharing::operation_digest(operations)])?;
-            } else {
-                tx.execute("DELETE FROM peer_sharing WHERE peer_pubkey_hex = ?1 AND module = ?2 AND share = ?3", rusqlite::params![peer.to_hex(), module, share])?;
-            }
+            let kind = match operations {
+                None => "off",
+                Some(_) if crate::sharing::is_vault_share(module, share) => "all_declared",
+                Some(_) => "snapshot",
+            };
+            let empty = BTreeSet::new();
+            let operations = operations.unwrap_or(&empty);
+            let json = serde_json::to_string(operations).expect("operation set");
+            tx.execute("INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET approved_operations = excluded.approved_operations, approved_digest = excluded.approved_digest, approval_kind = excluded.approval_kind",
+                rusqlite::params![peer.to_hex(), module, share, json, crate::sharing::operation_digest(operations), kind])?;
             tx.commit()?;
             Ok(true)
         })
     }
+}
+
+/// Pairing approval includes vault sharing, even before the vault is installed.
+/// Call after `roster_cli_compare_and_grant_tx` clears the previous switches.
+pub(super) fn enable_paired_vault_tx(
+    tx: &rusqlite::Transaction<'_>,
+    peer: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+         VALUES (?1, 'claustrum', 'vault', '[]', '', 'all_declared')
+         ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET approval_kind = 'all_declared', approved_operations = '[]', approved_digest = ''",
+        [peer],
+    )?;
+    Ok(())
 }

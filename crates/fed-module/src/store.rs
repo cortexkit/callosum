@@ -187,7 +187,7 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         order_by: "peer_pubkey_hex",
     },
     // Switch approvals are local trust, not session state. Restoring them must
-    // preserve the approved set rather than approve a module's newer operations.
+    // preserve snapshot approvals, all-declared vault approvals and explicit off.
     // Listed after the roster they belong to.
     TrustTableSpec {
         name: "peer_sharing",
@@ -197,6 +197,7 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "share",
             "approved_operations",
             "approved_digest",
+            "approval_kind",
         ],
         order_by: "peer_pubkey_hex, module, share",
     },

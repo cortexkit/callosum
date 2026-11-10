@@ -3773,6 +3773,17 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get(&pubkey)
             .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+        if let Some((admission, _)) = target.as_ref() {
+            // Pairing replaces switches in the roster transaction. Refresh the
+            // live projection before publishing the new pairing's trust.
+            if let Err(error) = self
+                .shared
+                .sharing
+                .register(&self.shared.store, pubkey, admission)
+            {
+                tracing::error!(target: "runtime", "sharing approvals could not be refreshed: {error}");
+            }
+        }
         if entry.effective_verified() {
             self.router.confirm_roster_grant(pubkey);
             if let Some((admission, control)) = target {

@@ -1363,8 +1363,12 @@ whose `expose_profile` names it.
 
 ### Named sharing switches: `callosum.sharing_set` and `peer-sharing/v1`
 
-Pairing a computer grants nothing. A direct operator can enable a module-owned
-switch without editing `fed-profile.json`:
+Pairing or re-pairing a computer turns on `claustrum/vault` in the same store
+transaction as its verified roster grant. Pairing already carries the operator's
+approval, so this default needs no separate Touch ID confirmation. Phone, sim and
+unknown-class pairing do not enable it, nor does a later class edit. No other
+sharing switch is enabled by pairing. A direct operator can also enable a
+module-owned switch without editing `fed-profile.json`:
 
 ```json
 {"method":"callosum.sharing_set","params":{"fingerprint":"<peer fingerprint>","module":"claustrum","share":"vault","enabled":true}}
@@ -1423,10 +1427,23 @@ The first verified claustrum declaration, even malformed, durably retires this
 built-in. Missing declarations and downgrades never restore it, and the built-in
 and module declaration are never combined.
 
-Each enabled switch persists the canonical approved operation set and its BLAKE3
-digest. Its effective grant is the intersection of that approved set with the
-live declaration. Removed operations stop immediately; new operations stay held
-until the operator enables the switch again. Grants add to the peer's existing
+For `claustrum/vault` only, an enabled switch persists an **all-declared** approval:
+every operation in its current live declaration is effective immediately,
+including newly added watch operations, without a review hold. Removed operations
+stop immediately. The declaration's `peer_classes` gate still applies, as do the
+computer-only consumed-service rules below. An explicit off is durable across
+restarts and vault updates; re-pairing a computer turns the vault switch on again.
+Migration 67 enables the vault once for already-paired verified computers. Its
+durable rollout marker and explicit off rows travel with trust exports and are
+not cleared on import, so a later off is not undone. Importing a pre-67 backup
+applies the same one-time default to its verified computers. The vault separately
+enforces its own opt-out (`ck auth federation sharing off`); callosum does not
+read that setting.
+
+Every other enabled switch persists the canonical approved operation set and its
+BLAKE3 digest. Its effective grant is the intersection of that approved set with
+the live declaration. Removed operations stop immediately; new operations stay
+held until the operator enables the switch again. Grants add to the peer's existing
 exposure without changing the org-grant/static fallback rule. Overlapping grants
 survive disabling another switch. Catalog construction and final dispatch apply
 the current roster class, never-federate list and consumed-service rules: ordinary
@@ -1440,8 +1457,9 @@ available to that row's current class, including disabled ones.
 `enabled` here records the operator's approval, even if its effective grant is
 empty; the vault's `paired_devices_read` projection instead reports effective
 authority.
-`needs_review` is true only for an enabled switch whose live set includes operations absent
-from its approval. An unavailable/malformed declaration contributes no switches
+`needs_review` is always false for `claustrum/vault`; for other switches it is true
+only when enabled and the live set includes operations absent from its approval.
+An unavailable/malformed declaration contributes no switches
 and no grant. `devices_watch` emits when these fields change.
 
 Rows may also include `platform`, the advisory string from the account's signed
@@ -1463,8 +1481,9 @@ Approvals are Trust state (`peer_sharing` in `TRUST_TABLES`), and the one-way
 built-in retirement is a trust-exported migration marker. Unpair removes approval
 rows with the other peer projections; journal replay also removes them, so an
 older backup cannot restore a retired peer's sharing authority.
-Pairing grants nothing: every new pairing identity clears the peer's switches
-in the pairing transaction. An attest-only QR window records release-build proof
+Every new pairing identity clears the peer's old switches in the pairing
+transaction, then enables `claustrum/vault` for a computer. An attest-only QR
+window records release-build proof
 for an already paired phone without granting a new pairing; it keeps the pairing
 identity and its switches.
 

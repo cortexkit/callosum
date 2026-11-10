@@ -664,6 +664,7 @@ impl FedStore {
                 "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
                 [&hex],
             )?;
+            sharing::enable_paired_vault_tx(tx, &hex)?;
             // Replacing the local grant also replaces its evidence. A result
             // from an older session must never confirm a later pairing.
             tx.execute(

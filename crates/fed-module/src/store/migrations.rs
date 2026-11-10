@@ -1298,4 +1298,22 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 WHERE deferred_request_id IS NOT NULL;
         ",
     },
+    Migration {
+        version: 67,
+        statements: "
+            ALTER TABLE peer_sharing ADD COLUMN approval_kind TEXT NOT NULL DEFAULT 'snapshot'
+                CHECK (approval_kind IN ('snapshot', 'all_declared', 'off')
+                    AND (approval_kind != 'all_declared' OR (module = 'claustrum' AND share = 'vault')));
+            UPDATE peer_sharing SET approval_kind = 'all_declared'
+                WHERE module = 'claustrum' AND share = 'vault';
+            INSERT OR IGNORE INTO peer_sharing
+                (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+                SELECT peer_pubkey_hex, 'claustrum', 'vault', '[]', '', 'all_declared'
+                FROM roster WHERE device_class = 'computer' AND provenance IN ('local_verified', 'org_member')
+                AND NOT EXISTS (SELECT 1 FROM fed_migration_markers
+                    WHERE name = 'peer_sharing_vault_default_v1');
+            INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms)
+                VALUES ('peer_sharing_vault_default_v1', 0);
+        ",
+    },
 ];

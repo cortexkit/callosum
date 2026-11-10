@@ -277,6 +277,8 @@ fn export_table_rows(
     let roster_unbound =
         spec.name == "roster" && !table_has_column(conn, "roster", "peer_machine_id")?;
     let class_missing = spec.name == "roster" && !table_has_column(conn, "roster", "device_class")?;
+    let approval_missing =
+        spec.name == "peer_sharing" && !table_has_column(conn, "peer_sharing", "approval_kind")?;
     let mut attest_missing = Vec::new();
     if spec.name == "roster" {
         for column in ["attest_public_key", "attest_counter", "build_class"] {
@@ -289,7 +291,9 @@ fn export_table_rows(
         .columns
         .iter()
         .map(|column| {
-            if (roster_unbound && *column == "peer_machine_id")
+            if approval_missing && *column == "approval_kind" {
+                "'snapshot'"
+            } else if (roster_unbound && *column == "peer_machine_id")
                 || (class_missing && *column == "device_class")
                 || attest_missing.contains(column)
             {
@@ -417,18 +421,21 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             )));
         };
         for (row_index, row) in rows.iter().enumerate() {
-            // Older documents omit the subsequently added roster bindings.
-            // Missing bindings import as NULL; every other column stays exact.
+            // Older documents omit newer roster bindings or approval kinds.
+            // Bindings import as NULL; pre-67 sharing is upgraded after validation.
             let optional = |column: &str| {
-                spec.name == "roster"
-                    && matches!(
-                        column,
-                        "peer_machine_id"
-                            | "device_class"
-                            | "attest_public_key"
-                            | "attest_counter"
-                            | "build_class"
-                    )
+                (spec.name == "peer_sharing"
+                    && column == "approval_kind"
+                    && document.schema_version < 67)
+                    || spec.name == "roster"
+                        && matches!(
+                            column,
+                            "peer_machine_id"
+                                | "device_class"
+                                | "attest_public_key"
+                                | "attest_counter"
+                                | "build_class"
+                        )
             };
             let expected_len = spec
                 .columns
@@ -656,6 +663,62 @@ fn prepared_trust_rows(
         prepared.insert(spec.name.to_string(), rows);
     }
     Ok(prepared)
+}
+
+/// Old backups predate explicit opt-out. Give their verified computers the same
+/// one-time vault default as an upgraded store, before preparing and verifying
+/// the imported rows. New backups retain both their off rows and rollout marker.
+fn upgrade_trust_sharing(document: &mut TrustDocument) {
+    if document.schema_version >= 67 {
+        return;
+    }
+    let text = |value: &str| TrustSqlValue::Text(value.to_string());
+    let peers: Vec<_> = document.tables["roster"]
+        .iter()
+        .filter(|row| {
+            matches!(row.get("provenance"), Some(TrustSqlValue::Text(provenance)) if matches!(provenance.as_str(), "local_verified" | "org_member"))
+                && matches!(row.get("device_class"), Some(TrustSqlValue::Text(class)) if class == "computer" || (class == "mac" && document.schema_version < DEVICE_CLASS_COMPUTER_SCHEMA))
+        })
+        .filter_map(|row| row.get("peer_pubkey_hex").cloned())
+        .collect();
+    let rows = document.tables.entry("peer_sharing".into()).or_default();
+    for row in rows.iter_mut() {
+        let vault = row.get("module") == Some(&text("claustrum"))
+            && row.get("share") == Some(&text("vault"));
+        row.insert(
+            "approval_kind".into(),
+            text(if vault { "all_declared" } else { "snapshot" }),
+        );
+    }
+    for peer in peers {
+        if !rows.iter().any(|row| {
+            row.get("peer_pubkey_hex") == Some(&peer)
+                && row.get("module") == Some(&text("claustrum"))
+                && row.get("share") == Some(&text("vault"))
+        }) {
+            rows.push(TrustRow::from([
+                ("peer_pubkey_hex".into(), peer),
+                ("module".into(), text("claustrum")),
+                ("share".into(), text("vault")),
+                ("approved_operations".into(), text("[]")),
+                ("approved_digest".into(), text("")),
+                ("approval_kind".into(), text("all_declared")),
+            ]));
+        }
+    }
+    let markers = document
+        .tables
+        .get_mut("fed_migration_markers")
+        .expect("validated trust markers");
+    if !markers
+        .iter()
+        .any(|row| row.get("name") == Some(&text("peer_sharing_vault_default_v1")))
+    {
+        markers.push(TrustRow::from([
+            ("name".into(), text("peer_sharing_vault_default_v1")),
+            ("applied_ms".into(), TrustSqlValue::Integer(0)),
+        ]));
+    }
 }
 
 fn insert_trust_tables(
@@ -1347,10 +1410,11 @@ pub(super) fn import_trust_document_with_clock(
     local_machine_id: Option<&MachineId>,
     clock: impl FnOnce() -> u64,
 ) -> Result<TrustImportReceipt, StoreError> {
-    let document: TrustDocument = serde_json::from_slice(raw_document)
+    let mut document: TrustDocument = serde_json::from_slice(raw_document)
         .map_err(|error| trust_error(format!("parse trust document: {error}")))?;
     validate_trust_document(&document)?;
     check_trust_document_machine(document.machine_id.as_ref(), local_machine_id)?;
+    upgrade_trust_sharing(&mut document);
     let prepared = prepared_trust_rows(&document)?;
     fs::create_dir_all(store_directory).map_err(|error| {
         trust_error(format!(

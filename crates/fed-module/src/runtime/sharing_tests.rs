@@ -81,10 +81,10 @@ async fn origin_watch_sharing_approved_set_and_live_switch_match_unary_gates() {
         )],
     );
     assert!(
-        !allowed(watch),
-        "a newly declared watch needs approval, just like a unary operation"
+        allowed(watch),
+        "vault approval includes newly declared watch operations immediately"
     );
-    toggle(&f, peer, true).await;
+    assert_eq!(share(&f)["needs_review"], false);
     assert!(allowed(watch));
     toggle(&f, peer, false).await;
     assert!(
@@ -167,7 +167,7 @@ async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the
             true,
         )],
     );
-    assert_eq!(share(&f)["needs_review"], true);
+    assert_eq!(share(&f)["needs_review"], false);
     let held = harness.admission.authority_snapshot();
     assert!(harness
         .admission
@@ -178,7 +178,7 @@ async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the
             "federation.new_operation",
             &held
         )
-        .is_none());
+        .is_some());
     assert!(harness
         .admission
         .final_start(
@@ -204,10 +204,9 @@ async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the
             .as_array()
             .unwrap()
             .len(),
-        6,
-        "catalog must hold the added operation too"
+        7,
+        "catalog must publish the added vault operation immediately"
     );
-    toggle(&f, peer, true).await;
     assert_eq!(share(&f)["needs_review"], false);
     let reapproved = harness.admission.authority_snapshot();
     assert!(harness
@@ -220,15 +219,6 @@ async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the
             &reapproved
         )
         .is_some());
-    session.send_snapshot(&local, &mut last_sent).await;
-    assert_eq!(
-        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"][0]["management"]
-            ["operations"]
-            .as_array()
-            .unwrap()
-            .len(),
-        7
-    );
     install(
         &f,
         &[entry(

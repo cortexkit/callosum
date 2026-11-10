@@ -275,6 +275,10 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
     let fixture = Fixture::new();
     let peer = key(21);
     fixture.pair(peer, Some(DeviceClass::Computer));
+    fixture
+        .store
+        .sharing_set(peer, "claustrum", "vault", None)
+        .unwrap();
     let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
     let (send, mut received) = tokio::sync::mpsc::channel(16);
     let ended = CancellationToken::new();
@@ -305,6 +309,7 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
             .unwrap()
     }
     let initial = next(&mut received).await;
+    assert_eq!(initial["devices"][0]["shares"][2]["enabled"], false);
     assert_eq!(
         initial,
         response(
@@ -339,7 +344,7 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
         repaired["devices"][0]["pairing_id"],
         enabled["devices"][0]["pairing_id"]
     );
-    assert_eq!(repaired["devices"][0]["shares"][2]["enabled"], false);
+    assert_eq!(repaired["devices"][0]["shares"][2]["enabled"], true);
     fixture.pair(peer, Some(DeviceClass::Phone));
     let phone = next(&mut received).await;
     assert_eq!(phone["devices"][0]["class"], "phone");
@@ -718,7 +723,7 @@ fn pairing_id_changes_on_repair_and_survives_reopen() {
 }
 
 #[test]
-fn cli_repair_clears_only_that_peers_switches() {
+fn cli_repair_clears_only_that_peers_other_switches_and_enables_vault() {
     let fixture = Fixture::new();
     let peer = key(17);
     let other = key(18);
@@ -739,9 +744,15 @@ fn cli_repair_clears_only_that_peers_switches() {
     let before = fixture.store.roster_ceremony_counter(peer).unwrap();
     fixture.pair(peer, Some(DeviceClass::Computer));
     assert_ne!(fixture.store.roster_ceremony_counter(peer).unwrap(), before);
-    assert!(
-        fixture.store.sharing_approvals(peer).unwrap().is_empty(),
-        "a new pairing must start with every switch off"
+    let approvals = fixture.store.sharing_approvals(peer).unwrap();
+    assert_eq!(
+        approvals.len(),
+        1,
+        "other switches must not survive re-pairing"
+    );
+    assert_eq!(
+        approvals[&("claustrum".into(), "vault".into())],
+        crate::sharing::Approval::AllDeclared
     );
     assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 2);
 }

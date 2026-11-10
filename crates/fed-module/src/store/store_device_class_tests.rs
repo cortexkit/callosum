@@ -1,5 +1,102 @@
 use super::*;
 
+#[test]
+fn vault_default_backfill_runs_once_and_preserves_explicit_off() {
+    let dir = temp_dir("vault-default-upgrade");
+    let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+    legacy.migrate("fed", &MIGRATIONS[..66]).unwrap();
+    let [computer, pending, phone, sim, unknown] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    legacy.with_conn(|conn| {
+        for (peer, class, provenance) in [
+            (computer, Some("computer"), "local_verified"),
+            (pending, Some("computer"), "local_pending"),
+            (phone, Some("phone"), "local_verified"),
+            (sim, Some("sim"), "local_verified"),
+            (unknown, None, "local_verified"),
+        ] {
+            conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, ?2, 1, '0', ?3)", rusqlite::params![peer.to_hex(), provenance, class])?;
+        }
+        Ok(())
+    }).unwrap();
+    drop(legacy);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let vault = ("claustrum".into(), "vault".into());
+    assert_eq!(
+        store.sharing_approvals(computer).unwrap()[&vault],
+        crate::sharing::Approval::AllDeclared
+    );
+    for peer in [pending, phone, sim, unknown] {
+        assert!(store.sharing_approvals(peer).unwrap().is_empty());
+    }
+    store
+        .sharing_set(computer, "claustrum", "vault", None)
+        .unwrap();
+    drop(store);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(
+        store.sharing_approvals(computer).unwrap()[&vault],
+        crate::sharing::Approval::Off
+    );
+    store.store.with_conn(|conn| {
+        let markers: i64 = conn.query_row("SELECT COUNT(*) FROM fed_migration_markers WHERE name = 'peer_sharing_vault_default_v1'", [], |row| row.get(0))?;
+        assert_eq!(markers, 1);
+        Ok(())
+    }).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn vault_default_legacy_computer_pair_and_repair_but_not_phone_or_reclass() {
+    let dir = temp_dir("vault-default-legacy-pair");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [computer, phone, unknown] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let mid = MachineId::from_bytes([0x77; 16]);
+    let pair = |peer, class, machine_id| {
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, now_unix_ms() + 30_000, machine_id)
+            .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, machine_id, class).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    };
+    pair(computer, "computer", Some(&mid));
+    pair(phone, "phone", None);
+    rdv_cli_begin_pairing_ceremony(&path, unknown, now_unix_ms() + 30_000).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony(&path, unknown).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let vault = ("claustrum".into(), "vault".into());
+    assert_eq!(
+        store.sharing_approvals(computer).unwrap()[&vault],
+        crate::sharing::Approval::AllDeclared
+    );
+    assert!(store.sharing_approvals(phone).unwrap().is_empty());
+    store
+        .sharing_set(computer, "claustrum", "vault", None)
+        .unwrap();
+    let row = store.roster_entry(unknown).unwrap().unwrap();
+    roster_cli_set_class(&path, unknown, row.roster_version, None, "computer").unwrap();
+    assert!(
+        store.sharing_approvals(unknown).unwrap().is_empty(),
+        "a class edit is not pairing approval"
+    );
+    drop(store);
+    pair(computer, "computer", Some(&mid));
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(
+        store.sharing_approvals(computer).unwrap()[&vault],
+        crate::sharing::Approval::AllDeclared
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // The device class for a paired computer was stored as `mac` up to schema 47
 // and is `computer` from schema 49. These tests pin both ways an old spelling
 // can reach a current store: a store opened after an upgrade, and a trust

@@ -408,6 +408,26 @@ pub(super) fn rdv_cli_confirm_pairing_ceremony_with_clock(
                                 StoreError::Backend(format!("write paired device_class: {error}"))
                             })?;
                     }
+                    let paired_computer = if table_has_column(
+                        &transaction,
+                        "roster",
+                        "device_class",
+                    )? {
+                        transaction.query_row(
+                            "SELECT device_class IS 'computer' FROM roster WHERE peer_pubkey_hex = ?1",
+                            [peer_pubkey_hex],
+                            |row| row.get(0),
+                        ).map_err(|error| StoreError::Backend(format!("read paired device class: {error}")))?
+                    } else {
+                        false
+                    };
+                    if paired_computer {
+                        sharing::enable_paired_vault_tx(&transaction, peer_pubkey_hex).map_err(
+                            |error| {
+                                StoreError::Backend(format!("enable paired vault share: {error}"))
+                            },
+                        )?;
+                    }
                     RdvPairingConfirmationOutcome::Granted
                 } else {
                     RdvPairingConfirmationOutcome::Stale
@@ -821,7 +841,8 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         0
     };
     if changed == 1 {
-        // Pairing grants nothing, so a new pairing starts with every switch off.
+        // Clear the previous pairing's switches. Computer pairing enables the
+        // vault after recording the newly confirmed class, in this transaction.
         if table_exists(transaction, "peer_sharing")
             .map_err(|error| StoreError::Backend(format!("inspect peer sharing table: {error}")))?
         {

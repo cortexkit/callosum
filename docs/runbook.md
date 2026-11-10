@@ -263,6 +263,16 @@ authority. A NULL class on a legacy row is stamped `fed-unknown:`.
 
 ### Enable a sharing switch
 
+Computer pairing and re-pairing turn on `claustrum/vault` automatically, with no
+separate Touch ID prompt. An upgrade enables it once for already-paired verified
+computers (including computers restored from a pre-67 trust backup). A later
+`off` survives restarts, trust restore and vault updates until the next re-pair.
+Phone, sim and unknown-class pairing, and later class edits, do not turn it on.
+While on, the vault switch follows every currently declared vault operation,
+including new watch operations; `needs_review` stays false. Other modules' switches
+still hold added operations for review. The vault's separate
+`ck auth federation sharing off` opt-out remains enforced by the vault itself.
+
 To enable a named sharing switch for a paired computer, use its full 32-hex
 fingerprint from `ck callosum devices`:
 
@@ -276,8 +286,8 @@ Names can repeat or change: an ambiguous name is refused without changing
 sharing, and the error lists every match with its fingerprint. An exact
 fingerprint always takes precedence over a name match; prefixes are not
 accepted. The operator confirmation for enabling a switch shows both the
-display-safe peer name and its full fingerprint. Pairing alone grants no sharing
-access, and disabling needs no operator prompt.
+display-safe peer name and its full fingerprint. Pairing enables only the vault
+switch, and disabling needs no operator prompt.
 
 ### Backfill a legacy peer's device class
 
