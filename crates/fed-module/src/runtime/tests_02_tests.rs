@@ -1478,6 +1478,7 @@
                 namespace: "agent:sage".into(),
                 admission_context: serde_json::to_value(&source).unwrap(),
                 target_fingerprint: h.peer_fp.clone(),
+                machine_name: "peer".into(),
                 pairing_id: format!(
                     "{}:{}",
                     h.store.incarnation(),
@@ -1640,6 +1641,7 @@
                 namespace: "agent:sage".into(),
                 admission_context: serde_json::to_value(&source).unwrap(),
                 target_fingerprint: h.peer_fp.clone(),
+                machine_name: "peer".into(),
                 pairing_id: format!(
                     "{}:{}",
                     h.store.incarnation(),
@@ -1801,6 +1803,7 @@
                 namespace: "agent:sage".into(),
                 admission_context: serde_json::to_value(&source).unwrap(),
                 target_fingerprint: h.peer_fp.clone(),
+                machine_name: "peer".into(),
                 pairing_id: format!(
                     "{}:{}",
                     h.store.incarnation(),
@@ -1906,6 +1909,7 @@
                 namespace: "agent:sage".into(),
                 admission_context: serde_json::to_value(&source).unwrap(),
                 target_fingerprint: h.peer_fp.clone(),
+                machine_name: "peer".into(),
                 pairing_id: format!(
                     "{}:{}",
                     h.store.incarnation(),

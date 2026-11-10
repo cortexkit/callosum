@@ -651,6 +651,11 @@ startup sweep repeats the cleanup after a crash between these steps. A recorded
 or not-sent durable winner is preserved. Suspension with the same roster pairing
 holds queued work and does not retire unsettled links.
 
+Deferred result notices use the computer name shown by local away notices,
+captured when the request is submitted. A static profile name does not require
+an account-registry row. The fingerprint is used only when no name is available;
+later renames do not change stored results or notice retries.
+
 - One loopback provider connection per (peer, remote module), module id `fed:<fp>:<module_id>`, one HELLO each, under the P2 `fed:` prefix reservation (owner nonce = the fed-module's own launch nonce). Unverified peers build **no** loopback providers even if they advertise a non-empty catalog.
 - `concurrency` is copied through (role fidelity). `trust_tier` on the re-exported manifest is **locally decided**: v0 stamps `untrusted` (conservative; a phase-2 profile knob may raise it). The remote's own trust claims are never copied.
 - Snapshot diff against current state: new module → connect + HELLO; removed module → GOODBYE + close that connection (consumers get connection-granular GOODBYE); provides-list change → P1 `catalog.update` on that module's connection; a change to a P1-frozen field (`concurrency`) → drain + re-HELLO that connection (P1 would reject it, by design).

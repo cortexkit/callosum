@@ -1131,7 +1131,7 @@ mod lifecycle_tests {
             write_log(
                 "data/cortexkit/callosum/logs/callosum.2026-01-01.log",
                 "callosum",
-                300,
+                500,
             );
             write_log("data/cortexkit/run/logs/subc.2026-01-01.log", "subc", 300);
             write_log(
@@ -1182,7 +1182,7 @@ mod lifecycle_tests {
                 "report must list the rig's live process {pid}:\n{report}"
             );
             for wanted in [
-                "callosum line 0299",
+                "callosum line 0499",
                 "callosum line 0100",
                 "subc line 0299",
                 "module stderr line 0004",
@@ -1193,7 +1193,7 @@ mod lifecycle_tests {
                     "report must contain {wanted:?}:\n{report}"
                 );
             }
-            // Bounded: only the last 200 lines of a fleet log.
+            // Callosum keeps 400 lines so session loss and grace expiry survive.
             assert!(
                 !report.contains("callosum line 0099"),
                 "report must be bounded:\n{report}"

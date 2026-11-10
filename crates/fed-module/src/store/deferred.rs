@@ -24,6 +24,7 @@ pub struct DeferredAdmission {
     pub namespace: String,
     pub admission_context: serde_json::Value,
     pub target_fingerprint: String,
+    pub machine_name: String,
     pub pairing_id: String,
     pub surface: String,
     pub module: String,
@@ -90,7 +91,7 @@ pub struct DeferredStatus {
 }
 
 /// Immutable terminal data used to reconstruct identical delivery bytes after
-/// retries and restarts. Display names are captured with the terminal result,
+/// retries and restarts. Display names are captured at admission,
 /// rather than read from the live roster.
 #[derive(Debug)]
 pub(crate) struct DeferredDelivery {
@@ -225,23 +226,6 @@ pub(super) fn deferred_fault(point: DeferredFault) -> Result<(), StoreError> {
     })
 }
 
-fn machine_name_conn(tx: &Connection, fingerprint: &str) -> rusqlite::Result<String> {
-    for (peer, _) in super::roster::roster_entries_conn(tx)? {
-        if peer.fingerprint() == fingerprint {
-            return Ok(tx
-                .query_row(
-                    "SELECT registry_name FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1",
-                    [peer.to_hex()],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten()
-                .unwrap_or_else(|| fingerprint.to_owned()));
-        }
-    }
-    Ok(fingerprint.to_owned())
-}
-
 fn outbox_conn(tx: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO deferred_outbox (request_id, created_ms, not_before_ms)
@@ -262,29 +246,12 @@ fn queued_terminal_conn(
     code: &str,
     now: u64,
 ) -> rusqlite::Result<()> {
-    let Some(fingerprint): Option<String> = tx
-        .query_row(
-            "SELECT target_fingerprint FROM deferred_calls WHERE request_id = ?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
-        return Ok(());
-    };
-    let machine_name = machine_name_conn(tx, &fingerprint)?;
     let changed = tx.execute(
         "UPDATE deferred_calls SET state = ?2, outcome_kind = 'never_ran',
          outcome_code = ?3, terminal_ms = ?4, request_body = NULL, result_size = 0,
-         machine_name = ?5, outbox_pending = 1, capacity_refusals = 0
+         outbox_pending = 1, capacity_refusals = 0
          WHERE request_id = ?1 AND state = 'queued'",
-        params![
-            id,
-            state,
-            code,
-            sql_seq(now, "terminal time")?,
-            machine_name
-        ],
+        params![id, state, code, sql_seq(now, "terminal time")?,],
     )?;
     if changed != 0 {
         outbox_conn(tx, id, now)?;
@@ -347,7 +314,7 @@ impl FedStore {
             let row = tx
                 .query_row(
                     "SELECT c.request_id, c.admission_context, c.target_fingerprint,
-                 c.machine_name, c.module, c.name, o.created_ms
+                  COALESCE(c.machine_name, c.target_fingerprint), c.module, c.name, o.created_ms
                  FROM deferred_outbox o JOIN deferred_calls c USING (request_id)
                  WHERE o.not_before_ms <= ?1 OR (?1 >= ?3 AND o.created_ms <= ?2)
                  ORDER BY o.created_ms, o.rowid LIMIT 1",
@@ -559,14 +526,13 @@ impl FedStore {
                         binary,
                     } => {
                         let body = body.filter(|b| b.len() <= 1_048_576);
-                        let machine_name = machine_name_conn(tx, &fingerprint)?;
                         tx.execute("UPDATE deferred_calls SET state = ?4, outcome_kind = ?5, outcome_code = ?6,
-                            result_body = ?7, result_size = ?8, machine_name = ?9, terminal_ms = ?10,
-                            request_body = NULL, outbox_pending = 1, capacity_refusals = 0, result_binary = ?11
+                            result_body = ?7, result_size = ?8, terminal_ms = ?9,
+                            request_body = NULL, outbox_pending = 1, capacity_refusals = 0, result_binary = ?10
                             WHERE request_id = ?1 AND current_attempt_id = ?2 AND current_effect_id = ?3
                             AND state IN ('dispatching', 'sent', 'outcome_pending')",
                             params![id, input.attempt.attempt_id, effect, state, kind, code, body, size,
-                                machine_name, sql_seq(now, "terminal time")?, binary])?;
+                                sql_seq(now, "terminal time")?, binary])?;
                         outbox_conn(tx, &id, now)?;
                         prune_terminals_conn(tx, now)?;
                         // Result bytes are not reserved at admission. If all
@@ -1050,8 +1016,8 @@ impl FedStore {
                 "INSERT INTO deferred_calls
                  (request_id, namespace, client_request_id, admission_context,
                   target_fingerprint, pairing_id, surface, module, name, mutability,
-                  request_body, admitted_ms, deadline_ms, state, not_before_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?12)",
+                   request_body, admitted_ms, deadline_ms, state, not_before_ms, machine_name)
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?12, ?14)",
                 params![
                     admission.request_id,
                     admission.namespace,
@@ -1070,6 +1036,7 @@ impl FedStore {
                     admission.request_body,
                     sql_seq(now_ms, "deferred admitted_ms")?,
                     sql_seq(admission.deadline_ms, "deferred deadline_ms")?,
+                    admission.machine_name,
                 ],
             )?;
             tx.execute(
@@ -1315,6 +1282,7 @@ mod tests {
             namespace: "agent:sage".into(),
             admission_context: serde_json::json!({"scope_ref":"head", "epoch":1}),
             target_fingerprint: "peer".into(),
+            machine_name: "Study computer".into(),
             pairing_id: "pairing".into(),
             surface: "tool".into(),
             module: "messages".into(),
@@ -1828,7 +1796,7 @@ mod tests {
             .with_conn(|tx| {
                 tx.execute(
                     "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms, registry_name)
-                     VALUES (?1, 'computer', ?2, 'Study computer')",
+                     VALUES (?1, 'computer', ?2, 'Registry computer')",
                     params![peer.to_hex(), NOW],
                 )?;
                 Ok(())
@@ -1885,6 +1853,66 @@ mod tests {
             })
             .unwrap();
         assert_eq!(saved, "Study computer");
+    }
+
+    #[test]
+    fn deferred_admission_name_survives_terminal_paths_and_reopen_without_registry() {
+        for outcome in [
+            "settled",
+            "cancelled",
+            "expired",
+            "source_gone",
+            "target_gone",
+        ] {
+            let f = Fixture::new();
+            let row = activation_row(&f, true);
+            let f = f.reopen();
+            let registry_rows: u64 = f
+                .store
+                .store
+                .with_conn(|tx| {
+                    tx.query_row("SELECT count(*) FROM rdv_registry_platform", [], |r| {
+                        r.get(0)
+                    })
+                })
+                .unwrap();
+            assert_eq!(registry_rows, 0);
+            let now = match outcome {
+                "settled" => {
+                    let attempt = activate(&f.store, &row, 1, NOW);
+                    f.store
+                        .send_log_settle(&attempt.effect, "response", br#"{"ok":true}"#)
+                        .unwrap();
+                    reduce(&f.store, false, NOW);
+                    NOW
+                }
+                "cancelled" => {
+                    f.store.deferred_cancel(&row.request_id, None).unwrap();
+                    now_unix_ms()
+                }
+                "expired" => {
+                    let now = NOW + 3_600_000;
+                    f.store.deferred_expiry_sweep(now).unwrap();
+                    now
+                }
+                "source_gone" => {
+                    f.store
+                        .deferred_end_queued(&row.request_id, outcome, outcome, NOW)
+                        .unwrap();
+                    NOW
+                }
+                "target_gone" => {
+                    retire(&f);
+                    reduce(&f.store, false, NOW);
+                    NOW
+                }
+                _ => unreachable!(),
+            };
+            let f = f.reopen();
+            assert_eq!(state(&f.store, &row.request_id), outcome);
+            let delivery = f.store.deferred_delivery_next(now).unwrap().unwrap();
+            assert_eq!(delivery.machine_name, "Study computer", "{outcome}");
+        }
     }
 
     #[test]
@@ -2483,7 +2511,7 @@ mod tests {
             Some(row.request_id.as_str())
         );
         let kept: bool = f.store.store.with_conn(|tx| tx.query_row("SELECT request_body IS NOT NULL
-            AND machine_name IS NULL AND terminal_ms IS NULL AND outbox_pending = 0 FROM deferred_calls", [], |r| r.get(0))).unwrap();
+            AND machine_name = 'Study computer' AND terminal_ms IS NULL AND outbox_pending = 0 FROM deferred_calls", [], |r| r.get(0))).unwrap();
         assert!(kept);
         f.store
             .store

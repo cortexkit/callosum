@@ -2,7 +2,11 @@
 //! Deferred-call integration through real daemon connections. The inbox fixture
 //! checks callosum's posts; owning-head routing for ended workers belongs to core.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::common::{
     self,
@@ -33,6 +37,37 @@ const WAIT: Duration = Duration::from_secs(30);
 const CORE: &str = "prefrontal-core";
 const CALLER: &str = "deferred-caller";
 const REMOTE: &str = "deferred-target";
+
+fn origin_profile(keys: &ScriptedOriginKeys, address: &str) -> PathBuf {
+    // The carrier-removal scenario must reach away before its 30 s hang guard;
+    // production's 90 s reconnect grace intentionally lasts longer than that.
+    keys.write_origin_profile(
+        address,
+        json!({"keepalive_interval_ms":1000,"reconnect_grace_ms":1000}),
+    )
+}
+
+#[test]
+fn deferred_rig_reconnect_grace_fits_away_guard() {
+    let keys = ScriptedOriginKeys::new("deferred-profile");
+    let path = origin_profile(&keys, "127.0.0.1:7841");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    // Serve migrates the legacy pairing flag into the roster before parsing.
+    config["peers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("verified");
+    let profile = fed_core::profile::Profile::parse(
+        &config.to_string(),
+        fed_core::identity::PublicKey::from_hex(&keys.origin_pub).unwrap(),
+    )
+    .unwrap();
+    let grace = Duration::from_millis(profile.peers[0].reconnect_grace_ms);
+    assert!(
+        grace < WAIT,
+        "reconnect grace {grace:?} outlasts away guard {WAIT:?}"
+    );
+}
 
 fn reserved(id: &str) -> Principal {
     Principal::Reserved {
@@ -212,10 +247,7 @@ impl Rig {
         // The class update can invalidate the dial already parked at HELLO.
         // Publish on every successor rather than commanding the first dial.
         peer.catalog_on_hello(json!({"modules":[entry]}));
-        let profile = keys.write_origin_profile(
-            &peer.address().to_string(),
-            json!({"keepalive_interval_ms":1000}),
-        );
+        let profile = origin_profile(&keys, &peer.address().to_string());
         let launcher = super::federated_scopes::fixture();
         let mut config = common::callosum_daemon_config(&profile);
         config["scope_authority_owners"] = json!([CORE]);

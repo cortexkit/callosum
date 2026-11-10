@@ -20,7 +20,9 @@ use std::{
 /// only carries the reports that cannot go there (a logging failure, a panic).
 pub(crate) const DAEMON_STDERR_FILE: &str = "subc-core.stderr";
 
-/// Lines kept from a fleet log: callosum's or the daemon's dated segment.
+/// Keep session loss and grace-expiry events together in callosum's log tail.
+const CALLOSUM_LOG_LINES: usize = 400;
+/// Lines kept from the daemon's dated segment.
 const FLEET_LOG_LINES: usize = 200;
 /// Lines kept from a captured stderr file or any other log.
 const OTHER_LOG_LINES: usize = 100;
@@ -135,10 +137,10 @@ pub(crate) fn failure_report(rig: &Path, processes: Option<&str>) -> String {
         let _ = writeln!(report, "---- no log files under the rig ----");
     }
     for path in logs.iter().take(MAX_FILES) {
-        let lines = if log_rank(path) < 2 {
-            FLEET_LOG_LINES
-        } else {
-            OTHER_LOG_LINES
+        let lines = match log_rank(path) {
+            0 => CALLOSUM_LOG_LINES,
+            1 => FLEET_LOG_LINES,
+            _ => OTHER_LOG_LINES,
         };
         let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
         let shown = path.strip_prefix(rig).unwrap_or(path);
@@ -304,6 +306,36 @@ fn clip(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callosum_post_mortem_keeps_peer_session_events_in_last_400_lines() {
+        let rig = super::super::TempDir::new("callosum-peer-post-mortem");
+        let logs = rig.join("data/cortexkit/callosum/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let mut lines: Vec<_> = (0..450).map(|i| format!("runtime event {i:04}")).collect();
+        lines[50] = "session with scripted closed: TransportEof".into();
+        lines[100] = "scripted entered dormancy; reconnect grace 1000ms".into();
+        lines[449] = "scripted reconnect grace elapsed; marking catalog away".into();
+        std::fs::write(logs.join("callosum.2026-11-10.log"), lines.join("\n")).unwrap();
+        std::fs::write(
+            logs.join("callosum.2026-11-09.log"),
+            "hello with scripted settled\n",
+        )
+        .unwrap();
+        let report = failure_report(&rig, None);
+        for event in [
+            &lines[50],
+            &lines[100],
+            &lines[449],
+            "hello with scripted settled",
+        ] {
+            assert!(report.contains(event), "missing {event:?}: {report}");
+        }
+        assert!(
+            !report.contains("runtime event 0049"),
+            "tail exceeded 400 lines"
+        );
+    }
 
     #[test]
     fn callosum_inventory_names_both_roots_and_reports_missing_or_unreadable() {

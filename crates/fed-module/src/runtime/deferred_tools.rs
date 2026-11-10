@@ -150,6 +150,7 @@ fn identity(caller: &Caller) -> Option<(String, Value)> {
 #[derive(Clone)]
 struct Target {
     pairing_id: String,
+    machine_name: String,
     deferrable: bool,
     mutating: bool,
 }
@@ -266,6 +267,11 @@ impl Targets for RendezvousRuntime {
         let (deferrable, mutating) = operation.unwrap_or((false, true));
         Ok(Some(Target {
             pairing_id,
+            machine_name: self.shared.health.peer_snapshot(peer)["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&params.machine_fingerprint)
+                .to_owned(),
             deferrable,
             mutating,
         }))
@@ -361,6 +367,7 @@ async fn submit(
         namespace,
         admission_context: serde_json::to_value(source).unwrap(),
         target_fingerprint: prepared.params.machine_fingerprint,
+        machine_name: target.machine_name,
         pairing_id: target.pairing_id,
         surface: prepared.params.surface,
         module: prepared.params.module,
@@ -616,6 +623,7 @@ mod tests {
         async fn lookup(&self, _: &Submit) -> Result<Option<Target>, HandlerOutcome> {
             Ok(self.present.load(Ordering::SeqCst).then(|| Target {
                 pairing_id: "pairing".into(),
+                machine_name: "Profile computer".into(),
                 deferrable: self.marked.load(Ordering::SeqCst),
                 mutating: true,
             }))
@@ -659,6 +667,48 @@ mod tests {
     }
     async fn send(f: &Fixture, p: Value, fake: &Fake) -> HandlerOutcome {
         submit(Arc::clone(&f.store), &caller("sage"), p, fake, fake).await
+    }
+
+    #[tokio::test]
+    async fn deferred_submit_keeps_profile_name_without_registry_in_row_and_notice() {
+        let f = Fixture::new();
+        let fake = Fake::new(RouteAuthorizeOutcome::Authorized);
+        let queued = value(send(&f, params(), &fake).await);
+        let id = queued["request_id"].as_str().unwrap();
+        assert_eq!(
+            f.conn()
+                .query_row("SELECT count(*) FROM rdv_registry_platform", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        f.store.deferred_cancel(id, None).unwrap();
+        let stored: String = f
+            .conn()
+            .query_row(
+                "SELECT machine_name FROM deferred_calls WHERE request_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let row = f
+            .store
+            .deferred_delivery_next(super::super::unix_now_ms())
+            .unwrap()
+            .unwrap();
+        let notice: Value = serde_json::from_slice(
+            &super::super::deferred_delivery::post_body(&row)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                stored.as_str(),
+                notice["params"]["notice"]["content"]["deferred_call"]["machine_name"].as_str()
+            ),
+            ("Profile computer", Some("Profile computer"))
+        );
     }
 
     #[tokio::test]
