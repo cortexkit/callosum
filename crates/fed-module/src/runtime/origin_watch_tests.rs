@@ -307,10 +307,63 @@ async fn origin_watch_peer_without_serving_cap_refuses_without_subscribe() {
         subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_limits_unsupported")
     );
     assert!(
-        matches!(harness.next_peer_non_keepalive().await.header, FedHeader::Bye { code, .. } if code == "fed_limits_unsupported")
+        harness.no_peer_frame_for(Duration::from_millis(50)).await,
+        "a local watch refusal must send neither subscribe nor bye"
     );
     pump.abort();
     harness.cleanup();
+}
+
+#[tokio::test]
+async fn origin_watch_manifest_requires_nonzero_serving_cap() {
+    let body = serde_json::to_vec(&serde_json::json!({"modules": [{
+        "module_id": "fixture-module", "module_version": "1",
+        "management": {"operations": [
+            {"name": "fixture.get", "kind": "query"},
+            {"name": "fixture.watch", "kind": "query", "delivery": "watch"}
+        ]}
+    }]}))
+    .unwrap();
+    for cap in [None, Some(1)] {
+        let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+        harness.negotiated.peer_max_subscriptions = cap;
+        let generation = harness.admission.pure_facts().unwrap().session_generation;
+        let registration = origin_subscriptions::SessionRegistration::new(
+            &harness.link_handle,
+            generation,
+            harness.handle.clone(),
+            &harness.negotiated,
+        );
+        let session = harness.link_handle.origin_session(generation).unwrap();
+        let modules =
+            translate_and_validate_catalog_with_subscriptions(&body, session.supported()).unwrap();
+        let manifest = crate::reexport::reexport_manifest("peer", &modules[0]);
+        let subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } =
+            &manifest.provides[0]
+        else {
+            panic!("management");
+        };
+        let expected = if cap.is_some() {
+            vec!["fixture.get", "fixture.watch"]
+        } else {
+            vec!["fixture.get"]
+        };
+        assert_eq!(
+            operations
+                .iter()
+                .map(|op| op.name.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "peer serving cap {cap:?}"
+        );
+        assert_eq!(
+            manifest.operation_delivery.contains_key("fixture.watch"),
+            cap.is_some(),
+            "peer serving cap {cap:?}"
+        );
+        drop(registration);
+        harness.cleanup();
+    }
 }
 
 #[test]

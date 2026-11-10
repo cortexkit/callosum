@@ -180,7 +180,7 @@ pub(super) fn end_outcome(reason: &str, body: &[u8]) -> HandlerOutcome {
 
 impl OriginSession {
     pub(super) fn supported(&self) -> bool {
-        self.negotiated
+        self.negotiated && self.cap > 0
     }
 
     async fn open(
@@ -198,7 +198,7 @@ impl OriginSession {
             if self.closed.is_cancelled() || self.handle.is_closed() {
                 return Err(end_outcome("session_closed", &[]));
             }
-            if !self.supported() || self.cap == 0 {
+            if !self.supported() {
                 return Err(refusal(
                     "fed_subscription_unsupported",
                     "peer cannot serve subscriptions on this session",
@@ -326,8 +326,7 @@ impl ReexportHandler {
         let Some(session) = self.session.origin_session(permit.facts.session_generation) else {
             return end_outcome("session_closed", &[]);
         };
-        if session.supported() && session.cap == 0 {
-            let _ = session.handle.bye("fed_limits_unsupported").await;
+        if session.negotiated && session.cap == 0 {
             return refusal(
                 "fed_limits_unsupported",
                 "peer omitted its serving subscription cap",
