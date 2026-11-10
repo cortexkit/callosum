@@ -351,6 +351,10 @@ impl ProviderSet {
             .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
+        self.shared.dispatch.deferred_activation.catalog(
+            &self.fingerprint,
+            incoming.values().map(|module| (*module).clone()).collect(),
+        );
         let mut manifests = match manifest_preflight_outcome(
             preflight_manifests(
                 &mut self.manifest_cache,
@@ -606,6 +610,7 @@ impl ProviderSet {
             spawned.registration.commit();
         }
         catalog_reservation.commit(self.providers.len());
+        self.shared.dispatch.deferred_activation.wake.notify_one();
         self.shared.health.set_catalog_refusal_for_peer(
             self.admission
                 .health
@@ -687,7 +692,7 @@ impl ProviderSet {
             });
         }
 
-        let handler = ReexportHandler {
+        let handler = Arc::new(ReexportHandler {
             session: self.session.clone(),
             admission: Arc::clone(&self.admission),
             health: Arc::clone(&self.shared.health),
@@ -713,13 +718,23 @@ impl ProviderSet {
             provider_generation: authority_generation,
             #[cfg(test)]
             metadata_parse_count: AtomicU64::new(0),
-        };
+        });
+        let activation_endpoint = self
+            .shared
+            .dispatch
+            .deferred_activation
+            .register(Arc::clone(&handler));
 
-        let (handle, serve_future) =
-            match serve_with_handle(&self.shared.connection_file, manifest, handler).await {
-                Ok(provider) => provider,
-                Err(error) => return Err(error.to_string()),
-            };
+        let (handle, serve_future) = match serve_with_handle(
+            &self.shared.connection_file,
+            manifest,
+            reexport::DeferredProviderHandler(handler),
+        )
+        .await
+        {
+            Ok(provider) => provider,
+            Err(error) => return Err(error.to_string()),
+        };
         if !self
             .admission
             .local_membership
@@ -733,6 +748,7 @@ impl ProviderSet {
         };
         let task = tokio::spawn(ProviderServeTask::new(
             async move {
+                let _activation_endpoint = activation_endpoint;
                 if let Err(e) = serve_future.await {
                     tracing::warn!(target: "runtime", "re-export provider serve loop ended: {e}");
                 }

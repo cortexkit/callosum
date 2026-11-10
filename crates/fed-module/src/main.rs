@@ -968,6 +968,7 @@ async fn run_module() -> Result<Stop, String> {
     let roster_poller = rendezvous_runtime.spawn_roster_poller();
     let assertion_grace_sweeper = rendezvous_runtime.spawn_assertion_grace_sweeper();
     let exposure_recovery = rendezvous_runtime.spawn_exposure_recovery();
+    let deferred_activation = rendezvous_runtime.spawn_deferred_activation(handle.clone());
 
     // Three ways this process ends. The daemon closes the registration
     // connection, which is how the module supervisor stops or restarts it. The
@@ -1018,6 +1019,7 @@ async fn run_module() -> Result<Stop, String> {
     let teardown_started = std::time::Instant::now();
     tracing::info!(target: "callosum", "tearing down: {cause}");
     shutdown.cancel();
+    let _ = deferred_activation.await;
     assertion_grace_sweeper.abort();
     let tasks = ServeTasks {
         listener: listener_task,

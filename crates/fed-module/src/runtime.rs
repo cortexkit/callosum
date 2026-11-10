@@ -1157,6 +1157,7 @@ pub(crate) struct SessionFacts {
     pub peer_ledger_epoch: String,
     pub peer_effects_v1: bool,
     pub peer_on_behalf_v1: bool,
+    pub peer_deferred_v1: bool,
     pub peer_max_body: u64,
 }
 
@@ -1507,6 +1508,7 @@ struct TransmitToken {
     generation: u64,
 }
 
+#[derive(Clone)]
 struct ExactSession {
     handle: SessionHandle,
     generation: u64,
@@ -2227,6 +2229,7 @@ use audit_retention::*;
 
 mod authority;
 mod away;
+pub(crate) mod deferred_activation;
 pub mod deferred_tools;
 
 mod catalog;
@@ -2318,6 +2321,7 @@ source_files!(
         "runtime/authority.rs",
         "runtime/away.rs",
         "runtime/deferred_tools.rs",
+        "runtime/deferred_activation.rs",
         "runtime/catalog.rs",
         "runtime/federated.rs",
         "runtime/sharing.rs",

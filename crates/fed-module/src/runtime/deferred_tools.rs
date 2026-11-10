@@ -466,7 +466,7 @@ pub async fn handle(
     let Some(name) = value["name"].as_str() else {
         return refusal("invalid_params");
     };
-    match name {
+    let outcome = match name {
         CALL_WHEN_ONLINE_TOOL => {
             // Params and claim failures take precedence even before the runtime
             // starts. A missing runtime otherwise behaves as an unknown target.
@@ -485,7 +485,13 @@ pub async fn handle(
         CALL_STATUS_TOOL => access(store, caller, value["arguments"].clone(), false).await,
         CALL_CANCEL_TOOL => access(store, caller, value["arguments"].clone(), true).await,
         _ => refusal("invalid_params"),
+    };
+    if matches!(name, CALL_WHEN_ONLINE_TOOL | CALL_CANCEL_TOOL) {
+        if let Some(runtime) = runtime {
+            runtime.wake_deferred_activation();
+        }
     }
+    outcome
 }
 
 pub fn provider_role() -> subc_protocol::manifest::ProviderRole {
