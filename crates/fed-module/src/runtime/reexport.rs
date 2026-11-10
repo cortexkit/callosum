@@ -1025,6 +1025,15 @@ impl ReexportHandler {
     }
 
     pub(super) async fn handle_deferred(&self, dispatch: deferred_activation::Dispatch) {
+        if !self.admission.local_membership.allows_new() {
+            deferred_activation::hold(
+                Arc::clone(&self.store),
+                dispatch.row.request_id,
+                "local_membership_suspended",
+            )
+            .await;
+            return;
+        }
         if self.admission.lock_state().tombstoned {
             let store = Arc::clone(&self.store);
             let id = dispatch.row.request_id;
@@ -1291,7 +1300,7 @@ impl ReexportHandler {
                     return match reply {
                         OutboundReply::Terminal(terminal) => {
                             let observation = crate::store::DeferredObservation::Received {
-                                kind: terminal.kind, body: terminal.body.clone(), omitted: terminal.body_omitted,
+                                kind: terminal.kind, body: terminal.body.clone(), omitted: terminal.body_omitted, binary: terminal.binary,
                             };
                             if let Some(schedule) = deferred_schedule.as_ref() {
                                 let mut schedule = schedule.lock().unwrap_or_else(|p| p.into_inner());
@@ -1322,11 +1331,12 @@ impl ReexportHandler {
                                 .expect("only mutating waiters receive recovery settlements");
                             admission.guard.accept_recovery_settlement();
                             match settlement {
-                                RecoverySettlement::Recorded { kind, body } => {
+                                RecoverySettlement::Recorded { kind, body, binary } => {
                                     terminal_to_handler_outcome(OutboundTerminal {
                                         kind,
                                         body,
                                         body_omitted: false,
+                                        binary,
                                     })
                                 }
                                 RecoverySettlement::NotSent => self.ambiguous_error(
@@ -1559,6 +1569,7 @@ impl ReexportHandler {
         let durable_effect = effect.clone();
         let disposition = Self::ledgered_terminal_disposition(effect, terminal);
         let kind = terminal.kind;
+        let binary = terminal.binary;
         let body = terminal.body.clone();
         let received_code = serde_json::from_slice::<subc_protocol::ErrorBody>(&body)
             .ok()
@@ -1572,9 +1583,12 @@ impl ReexportHandler {
                     .fault_hooks()
                     .check(FaultPoint::AfterTerminalBeforeSettle);
                 let transition = match disposition {
-                    LedgeredTerminalDisposition::Recorded => {
-                        store.send_log_settle(&durable_effect, kind.as_str(), &body)
-                    }
+                    LedgeredTerminalDisposition::Recorded => store.send_log_settle_with_binary(
+                        &durable_effect,
+                        kind.as_str(),
+                        &body,
+                        binary,
+                    ),
                     LedgeredTerminalDisposition::NotSent => {
                         store.deferred_settle_not_sent(&durable_effect, received_code.as_deref())
                     }

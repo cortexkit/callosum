@@ -76,13 +76,23 @@ impl FedStore {
         outcome_kind: &str,
         outcome_body: &[u8],
     ) -> Result<SettlementTransition, StoreError> {
+        self.send_log_settle_with_binary(effect, outcome_kind, outcome_body, false)
+    }
+
+    pub fn send_log_settle_with_binary(
+        &self,
+        effect: &EffectRef,
+        outcome_kind: &str,
+        outcome_body: &[u8],
+        binary: bool,
+    ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
         let incoming_digest = send_log_body_digest(outcome_body);
         let result = self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4,
-                     settled_ms = ?5, body_digest = ?6, body_compacted = 0
+                      settled_ms = ?5, body_digest = ?6, body_compacted = 0, outcome_binary = ?7
                  WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
                 rusqlite::params![
                     effect.incarnation,
@@ -91,6 +101,7 @@ impl FedStore {
                     outcome_body,
                     sql_seq(settled_ms, "send-log settled_ms")?,
                     incoming_digest.as_slice(),
+                    binary,
                 ],
             )?;
             if changed == 1 {
@@ -190,7 +201,7 @@ impl FedStore {
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
                          created_ms, settled_ms, body_compacted, body_digest,
-                         outcome_code, deferred_request_id
+                         outcome_code, deferred_request_id, outcome_binary
                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
                  WHERE mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY peer_fp ASC, incarnation ASC, seq ASC",
@@ -212,7 +223,7 @@ impl FedStore {
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
                          created_ms, settled_ms, body_compacted, body_digest,
-                         outcome_code, deferred_request_id
+                         outcome_code, deferred_request_id, outcome_binary
                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
                  WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY seq ASC",
@@ -652,7 +663,7 @@ pub(super) fn send_log_get_conn(
         "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                 state, module, name, mutating, outcome_kind, outcome_body,
                 created_ms, settled_ms, body_compacted, body_digest,
-                outcome_code, deferred_request_id
+                outcome_code, deferred_request_id, outcome_binary
          FROM send_log
          WHERE incarnation = ?1 AND seq = ?2",
         rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?],
@@ -687,6 +698,7 @@ fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
         body_digest: row.get(14)?,
         outcome_code: row.get(15)?,
         deferred_request_id: row.get(16)?,
+        outcome_binary: row.get(17)?,
     })
 }
 

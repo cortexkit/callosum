@@ -86,7 +86,7 @@ impl Dispatch {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .answer(&answer);
-        matches!(answer, SourceAnswer::Authorized(version) if version == self.version)
+        matches!(answer, SourceAnswer::Authorized(Some(version)) if self.version.as_ref() == Some(&version))
     }
 }
 
@@ -107,11 +107,13 @@ pub(crate) fn classify_observation(
 ) -> ObservationClass {
     match observation {
         crate::store::DeferredObservation::Received {
+            binary,
             kind,
             body,
             omitted,
         } => {
             let terminal = OutboundTerminal {
+                binary: *binary,
                 kind: *kind,
                 body: body.clone(),
                 body_omitted: *omitted,
@@ -743,7 +745,7 @@ pub(super) mod tests {
             (RouteAuthorizeOutcome::ScopeEnded, Some("0012"), false),
             (RouteAuthorizeOutcome::TargetAbsent, Some("0012"), false),
         ] {
-            let dispatch = Dispatch {
+            let mut dispatch = Dispatch {
                 row: crate::store::DeferredQueued {
                     request_id: "request".into(),
                     admission_context: "{}".into(),
@@ -765,11 +767,18 @@ pub(super) mod tests {
                 _pure_slot: None,
             };
             assert_eq!(dispatch.recheck().await, accepted);
+            dispatch.version = None;
+            dispatch.authorizer = Arc::new(Fake::answer(RouteAuthorizeOutcome::Authorized, None));
+            assert!(
+                !dispatch.recheck().await,
+                "missing versions cannot prove an unchanged source"
+            );
         }
     }
 
     fn received(code: &str) -> crate::store::DeferredObservation {
         crate::store::DeferredObservation::Received {
+            binary: false,
             kind: CallFrameKind::Error,
             body: serde_json::to_vec(&json!({"code":code, "message":"test"})).unwrap(),
             omitted: false,

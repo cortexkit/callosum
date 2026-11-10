@@ -1764,6 +1764,13 @@ already removed, and calling unpair again finishes the retirement. Retiring the
 row also drops the peer's registry name until the next registry sync, so the
 computer can be missing from `pairing_candidates_read` until then.
 
+Deferred-call cleanup follows roster retirement in a separate transaction; it
+is not atomic with unpair. The reducer ends queued requests as `target_gone` and
+marks only still-unsettled linked send-log attempts ambiguous. Already-settled
+outcomes remain authoritative. A startup sweep repeats this cleanup if a crash
+lands between roster retirement and reduction. Reversible membership suspension
+does not count as unpair.
+
 ## Local computer pairing ceremony: `callosum.pairing_computer_open`, `pairing_computer_watch`, `pairing_computer_confirm`, `pairing_cancel`
 
 These run the fed-wire §3.8 ceremony from the local side. All four require the
@@ -2152,6 +2159,8 @@ Each takes exactly `{request_id}`. Status returns
 If a result of at most 1 MiB was kept, it is `result` as a strict-JSON value when
 not sent binary; otherwise it is `result_base64` as standard base64 bytes.
 The stored binary flag decides even when binary bytes happen to look like JSON.
+Recovery status replies do not carry a binary declaration, so recovered response
+bytes without that proof are treated as binary and returned as base64.
 If the result was not kept, `result_size` reports its size instead.
 
 Cancel returns `{request_id, state, stop_requested}`. A queued request ends

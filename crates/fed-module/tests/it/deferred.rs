@@ -145,7 +145,6 @@ struct Rig {
     daemon: DaemonRig,
     peer: ListeningPeer,
     consumer: Arc<SubcConsumer>,
-    session: u64,
     target: String,
     journal: TempDir,
     keys: ScriptedOriginKeys,
@@ -208,6 +207,11 @@ impl Rig {
         // Classification is roster authority, not a claim the peer may put in
         // HELLO. Set it before allowing the first session to negotiate.
         let first_hello = peer.hold_successor_hello();
+        let mut entry = ListeningPeer::catalog_entry(REMOTE, true, false);
+        entry["tools"][0]["deferrable"] = json!(true);
+        // The class update can invalidate the dial already parked at HELLO.
+        // Publish on every successor rather than commanding the first dial.
+        peer.catalog_on_hello(json!({"modules":[entry]}));
         let profile = keys.write_origin_profile(
             &peer.address().to_string(),
             json!({"keepalive_interval_ms":1000}),
@@ -239,10 +243,8 @@ impl Rig {
         .await;
         observer_task.abort();
         first_hello.add_permits(1);
-        let log = peer
-            .wait_for("deferred peer hello", |log| hello_session(log, 0).is_some())
+        peer.wait_for("deferred peer hello", |log| hello_session(log, 0).is_some())
             .await;
-        let session = hello_session(&log, 0).unwrap();
         let target = format!("fed:{}:{REMOTE}", keys.peer_fp);
         let rig = Self {
             consumer: Arc::new(
@@ -252,22 +254,15 @@ impl Rig {
             ),
             daemon,
             peer,
-            session,
             target,
             journal,
             keys,
         };
-        rig.catalog(session);
         wait_module(&rig.daemon, &rig.target, None).await;
         wait_module(&rig.daemon, CORE, None).await;
         wait_module(&rig.daemon, CALLER, None).await;
+        rig.peer.only_open_session();
         rig
-    }
-
-    fn catalog(&self, session: u64) {
-        let mut entry = ListeningPeer::catalog_entry(REMOTE, true, false);
-        entry["tools"][0]["deferrable"] = json!(true);
-        self.peer.catalog(session, 1, &json!({"modules":[entry]}));
     }
 
     async fn submit_result(&self, record: &ScopeRecord, client: &str) -> Result<Value, CallError> {
@@ -461,7 +456,8 @@ async fn deferred_e2e_carrier_removed() {
     let record = source("carrier-source", ScopeKind::Head, &rig.target);
     sync(&rig.consumer, CORE, 1, vec![record.clone()]).await;
     let reconnect = rig.peer.hold_successor_hello();
-    rig.peer.drop_stream(rig.session);
+    let previous = rig.peer.only_open_session();
+    rig.peer.drop_stream(previous);
     let deadline = Instant::now() + WAIT;
     loop {
         let away: bool = store_connection(&rig)
@@ -486,10 +482,13 @@ async fn deferred_e2e_carrier_removed() {
     let log = rig
         .peer
         .wait_for("peer reconnect after carrier removal", |log| {
-            hello_session(log, rig.session).is_some()
+            hello_session(log, previous).is_some()
         })
         .await;
-    rig.catalog(hello_session(&log, rig.session).unwrap());
+    assert_eq!(
+        rig.peer.only_open_session(),
+        hello_session(&log, previous).unwrap()
+    );
     let status = rig.terminal(&request, "source_gone").await;
     assert_eq!(status["outcome_kind"], "source_gone");
     assert_eq!(status["outcome_code"], "source_gone");

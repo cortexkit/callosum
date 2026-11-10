@@ -34,6 +34,16 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              ALTER TABLE qr_pairing_windows DROP COLUMN attest_target_pubkey;
              DROP TABLE cpair_windows;
              DROP TABLE peer_sharing;
+             DROP TABLE deferred_outbox;
+             DROP TABLE deferred_calls;
+             DROP TABLE deferred_receipts;
+             DROP TABLE deferred_retirement_boundary;
+             DROP TABLE deferred_terminal_usage;
+             DROP TABLE deferred_terminal_stack;
+             DROP INDEX send_log_deferred;
+             ALTER TABLE send_log DROP COLUMN deferred_request_id;
+             ALTER TABLE send_log DROP COLUMN outcome_code;
+             ALTER TABLE send_log DROP COLUMN outcome_binary;
              DROP TABLE rdv_own_registry_name;
              DROP TABLE cpair_peer_evidence;
               DROP TABLE federated_scope_epochs;

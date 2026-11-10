@@ -1,4 +1,5 @@
 
+
     #[cfg(test)]
     #[tokio::test]
     async fn failed_version_replacement_does_not_cache_upgraded_snapshot() {
@@ -1311,6 +1312,7 @@
         assert_eq!(vector["module_error"]["code"], "fed_busy");
         assert_eq!(vector["terminal"]["kind"], "error");
         let terminal = OutboundTerminal {
+            binary: false,
             kind: CallFrameKind::Error,
             body: serde_json::to_vec(&vector["terminal"]["body"])
                 .expect("vector terminal body must serialize"),
@@ -1351,6 +1353,7 @@
             seq: 7,
         };
         let terminal = OutboundTerminal {
+            binary: false,
             kind: CallFrameKind::Error,
             body: serde_json::to_vec(&subc_protocol::ErrorBody::new(
                 fed_core::rdv::FED_SUSPENDED_TERMINAL.to_string(),
@@ -1379,6 +1382,7 @@
         // Control: a code on neither list settles normally, so neither assertion
         // above is satisfied by a classifier that answers Ambiguous to everything.
         let tool_error = OutboundTerminal {
+            binary: false,
             kind: CallFrameKind::Error,
             body: serde_json::to_vec(&subc_protocol::ErrorBody::new(
                 "tool_specific_failure".to_string(),
@@ -1401,6 +1405,7 @@
             seq: 1,
         };
         let terminal = OutboundTerminal {
+            binary: false,
             kind: CallFrameKind::Error,
             body: serde_json::to_vec(&subc_protocol::ErrorBody::new(
                 "fed_duplicate_effect".to_string(),

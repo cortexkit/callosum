@@ -156,6 +156,9 @@ struct Target {
 
 #[async_trait::async_trait]
 trait Targets: Send + Sync {
+    fn allows_new(&self) -> bool {
+        true
+    }
     async fn lookup(&self, params: &Submit) -> Result<Option<Target>, HandlerOutcome>;
 }
 #[async_trait::async_trait]
@@ -177,6 +180,9 @@ impl Authorizer for ModuleHandle {
 
 #[async_trait::async_trait]
 impl Targets for RendezvousRuntime {
+    fn allows_new(&self) -> bool {
+        self.shared.local_membership.allows_new()
+    }
     async fn lookup(&self, params: &Submit) -> Result<Option<Target>, HandlerOutcome> {
         let candidate = {
             let peers = crate::lock_poison::lock_or_refuse(&self.peers)
@@ -315,6 +321,9 @@ async fn submit(
         Ok(Ok(DeferredReceiptLookup::Refused(reason))) => return refusal(reason.code()),
         _ => return refusal("authorization_unavailable"),
     }
+    if !targets.allows_new() {
+        return refusal("authorization_unavailable");
+    }
     let target = match targets.lookup(&prepared.params).await {
         Ok(Some(target)) => target,
         Ok(None) => return refusal("target_unknown"),
@@ -370,7 +379,7 @@ async fn submit(
     }
 }
 
-fn status_reply(row: Option<DeferredStatus>, request_id: &str, cancel: bool) -> Value {
+pub(super) fn status_reply(row: Option<DeferredStatus>, request_id: &str, cancel: bool) -> Value {
     let Some(row) = row else {
         return json!({"request_id":request_id,"state":"unknown"});
     };
@@ -578,6 +587,7 @@ mod tests {
         json!({"machine_fingerprint":"0123456789abcdef0123456789abcdef","surface":"tool","module":"messages","name":"send","arguments":{"text":"hello"},"expires_in":3600,"client_request_id":client_id()})
     }
     struct Fake {
+        allows_new: AtomicBool,
         present: AtomicBool,
         marked: AtomicBool,
         outcome: RouteAuthorizeOutcome,
@@ -588,6 +598,7 @@ mod tests {
     impl Fake {
         fn new(outcome: RouteAuthorizeOutcome) -> Self {
             Self {
+                allows_new: AtomicBool::new(true),
                 present: AtomicBool::new(true),
                 marked: AtomicBool::new(true),
                 outcome,
@@ -599,6 +610,9 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Targets for Fake {
+        fn allows_new(&self) -> bool {
+            self.allows_new.load(Ordering::SeqCst)
+        }
         async fn lookup(&self, _: &Submit) -> Result<Option<Target>, HandlerOutcome> {
             Ok(self.present.load(Ordering::SeqCst).then(|| Target {
                 pairing_id: "pairing".into(),
@@ -645,6 +659,20 @@ mod tests {
     }
     async fn send(f: &Fixture, p: Value, fake: &Fake) -> HandlerOutcome {
         submit(Arc::clone(&f.store), &caller("sage"), p, fake, fake).await
+    }
+
+    #[tokio::test]
+    async fn deferred_audit_submit_local_suspension_writes_nothing() {
+        let f = Fixture::new();
+        let fake = Fake::new(RouteAuthorizeOutcome::Authorized);
+        fake.allows_new.store(false, Ordering::SeqCst);
+        assert_eq!(
+            code(send(&f, params(), &fake).await),
+            "authorization_unavailable"
+        );
+        assert_eq!(f.counts(), (0, 0));
+        fake.allows_new.store(true, Ordering::SeqCst);
+        assert_eq!(value(send(&f, params(), &fake).await)["state"], "queued");
     }
 
     #[tokio::test]

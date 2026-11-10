@@ -1233,6 +1233,7 @@ pub struct SendLogRow {
     /// deferred request, so recovery can reconcile the winning outcome.
     pub deferred_request_id: Option<String>,
     pub outcome_body: Option<Vec<u8>>,
+    pub outcome_binary: bool,
     pub created_ms: u64,
     pub settled_ms: Option<u64>,
     /// Explicit compaction marker; never infer compaction from a missing body.

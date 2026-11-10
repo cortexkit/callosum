@@ -156,13 +156,26 @@ fn v48_upgrade_reads_existing_outcomes_as_non_binary() {
              VALUES ('peer', 'origin', 1, 'recorded', 'response', X'00ff', 0),
                     ('peer', 'origin', 2, 'recorded', 'error', X'7b7d', 0);",
         )
-    }).unwrap();
+    })
+    .unwrap();
     drop(old);
     let upgraded = FedStore::open(&descriptor(&dir)).unwrap();
     for (seq, kind, body) in [(1, "response", vec![0, 255]), (2, "error", b"{}".to_vec())] {
         assert_eq!(
-            upgraded.ledger_lookup("peer", &EffectRef { incarnation: "origin".into(), seq }).unwrap(),
-            LedgerAnswer::Recorded { kind: kind.into(), body, binary: false },
+            upgraded
+                .ledger_lookup(
+                    "peer",
+                    &EffectRef {
+                        incarnation: "origin".into(),
+                        seq
+                    }
+                )
+                .unwrap(),
+            LedgerAnswer::Recorded {
+                kind: kind.into(),
+                body,
+                binary: false
+            },
             "existing outcomes must default to binary=false"
         );
     }
@@ -209,6 +222,21 @@ fn all_send_log_statements_keep_their_plans_without_redundant_indexes() {
         );
     }
     let (_dir, store) = v45_store("send-log-all-plans");
+    store.migrate("fed", MIGRATIONS).unwrap();
+    // Exercise current statements against current columns, with the two
+    // redundant indexes restored only for the before/after plan comparison.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE INDEX account_standing_by_org ON account_standing(org);
+         CREATE INDEX send_log_compaction_eligible_by_age
+         ON send_log(peer_fp, settled_ms, peer_ledger_epoch)
+         WHERE state = 'recorded' AND body_compacted = 0
+         AND outcome_body IS NOT NULL AND settled_ms IS NOT NULL
+         AND peer_ledger_epoch IS NOT NULL;",
+            )
+        })
+        .unwrap();
     store
         .with_conn(|conn| {
             conn.execute_batch(
@@ -230,7 +258,7 @@ fn all_send_log_statements_keep_their_plans_without_redundant_indexes() {
         .into_iter()
         .filter(|sql| sql.contains("send_log"))
         .collect::<Vec<_>>();
-    assert_eq!(queries.len(), 21, "update the send-log statement inventory");
+    assert_eq!(queries.len(), 25, "update the send-log statement inventory");
     let plans = |conn: &Connection| {
         queries
             .iter()
@@ -258,7 +286,13 @@ fn all_send_log_statements_keep_their_plans_without_redundant_indexes() {
             .collect::<Vec<_>>()
     };
     let before = store.with_conn(|conn| Ok(plans(conn))).unwrap();
-    store.migrate("fed", MIGRATIONS).unwrap();
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+        "DROP INDEX account_standing_by_org; DROP INDEX send_log_compaction_eligible_by_age;"
+    )
+        })
+        .unwrap();
     let after = store.with_conn(|conn| Ok(plans(conn))).unwrap();
     assert_eq!(
         after, before,

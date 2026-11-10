@@ -577,6 +577,7 @@ struct SettlementHold {
 }
 
 struct ListeningState {
+    hello_catalog: Option<Value>,
     log: Vec<WireRecord>,
     sessions: HashMap<u64, mpsc::UnboundedSender<SessionCommand>>,
     next_id: u64,
@@ -617,6 +618,7 @@ impl ListeningPeer {
         let origin = PublicKey::from_hex(origin_key_hex).expect("pinned origin key");
         hello.keepalive_interval_ms = LISTENING_T.as_millis() as u64;
         let state = Arc::new(Mutex::new(ListeningState {
+            hello_catalog: None,
             log: Vec::new(),
             sessions: HashMap::new(),
             next_id: 0,
@@ -663,6 +665,23 @@ impl ListeningPeer {
 
     pub(crate) fn log(&self) -> Vec<WireRecord> {
         self.state.lock().unwrap().log.clone()
+    }
+
+    /// Re-export fixtures must republish their catalog after a real reconnect.
+    /// Conformance peers leave this disabled to retain scripted wire control.
+    pub(crate) fn catalog_on_hello(&self, catalog: Value) {
+        self.state.lock().unwrap().hello_catalog = Some(catalog);
+    }
+
+    pub(crate) fn only_open_session(&self) -> u64 {
+        let state = self.state.lock().unwrap();
+        assert_eq!(
+            state.sessions.len(),
+            1,
+            "expected one live wire session: {:?}",
+            state.sessions.keys()
+        );
+        *state.sessions.keys().next().unwrap()
     }
 
     /// A bounded event barrier, rather than a sleep that assumes scheduling order.
@@ -899,6 +918,13 @@ async fn serve_session(
     }
     let (tx, mut rx) = mpsc::unbounded_channel();
     state.lock().unwrap().sessions.insert(id, tx.clone());
+    if let Some(catalog) = &state.lock().unwrap().hello_catalog {
+        tx.send(SessionCommand::Frame(
+            catalog_header(1),
+            serde_json::to_vec(catalog).unwrap(),
+        ))
+        .expect("new session command channel");
+    }
     // Hello is the fixture's readiness barrier. Register the command channel
     // before waking callers that may immediately send a catalog on this session.
     record(&state, &changed, id, WireEvent::Hello);

@@ -1,4 +1,5 @@
 
+
     #[cfg(test)]
     fn mark_domain_fixture_fresh(authority: &AuthorityDomains, device_present: bool) {
         assert!(authority.mark_local_fresh(DOMAIN_TEST_ORG, DOMAIN_TEST_LOCAL_GENERATION));
@@ -522,7 +523,7 @@
                 catalog: CatalogClient::new(&root.join("missing-connection.json")),
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
-        sharing: Default::default(),
+                sharing: Default::default(),
                 catalog_hub_wake: Default::default(),
                 dispatch: ConsumerDispatchShared::disconnected(),
                 relay_control: None,
@@ -1584,6 +1585,179 @@
     }
 
     #[tokio::test]
+    async fn deferred_audit_binary_wire_reply_survives_restart() {
+        use super::deferred_activation::{self, Authorizer};
+        for mutating in [true, false] {
+            let features = &[
+                FEATURE_MGMT_V1,
+                FEATURE_EFFECTS_V1,
+                FEATURE_EFFECTS_V2,
+                fed_core::session::FEATURE_ON_BEHALF_V1,
+                fed_core::session::FEATURE_DEFERRED_V1,
+            ];
+            let mut h = Harness::new_with_phone_hello(
+                features,
+                false,
+                PhoneHello::Params(params("peer", INC_B, features, 60_000)),
+            )
+            .await;
+            let path = h.root.join("store.db");
+            crate::store::rdv_cli_begin_pairing_ceremony(&path, h.peer_public, i64::MAX as u64)
+                .unwrap();
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                &path,
+                h.peer_public,
+                None,
+                "computer",
+            )
+            .unwrap();
+            let (session, mut events, dispatch, _link) = h.peer_session(None, None);
+            h.outbound = Arc::clone(&session.link.outbound);
+            let (session, forwarder, retention, mut outputs) = serving_parts(session, dispatch);
+            let pump = tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    if let SessionEvent::Frame(frame) = event {
+                        session
+                            .on_frame(frame, &forwarder, &retention, &mut outputs)
+                            .await;
+                    }
+                }
+            });
+            let dispatch = ConsumerDispatchShared::disconnected();
+            let mut handler = h.provider_handler(30_000);
+            Arc::get_mut(&mut handler).unwrap().claim_names = Some(dispatch);
+            let now = unix_now_ms();
+            let id = uuid::Uuid::parse_str(&format!(
+                "{:08x}-{:04x}-7000-8000-000000000001",
+                now >> 16,
+                now & 0xffff
+            ))
+            .unwrap();
+            let source = deferred_activation::tests::source(format!("fed:{}:remote", h.peer_fp));
+            let admission = crate::store::DeferredAdmission {
+                request_id: "request".into(),
+                client_request_id: id,
+                namespace: "agent:sage".into(),
+                admission_context: serde_json::to_value(&source).unwrap(),
+                target_fingerprint: h.peer_fp.clone(),
+                pairing_id: format!(
+                    "{}:{}",
+                    h.store.incarnation(),
+                    h.store
+                        .roster_ceremony_counter(h.peer_public)
+                        .unwrap()
+                        .unwrap()
+                ),
+                surface: "tool".into(),
+                module: "remote".into(),
+                name: if mutating {
+                    "mutate".into()
+                } else {
+                    "pure".into()
+                },
+                mutating,
+                request_body: call_body(if mutating { "mutate" } else { "pure" }),
+                deadline_ms: now + 600_000,
+                digest: [1; 32],
+            };
+            assert!(matches!(
+                h.store.deferred_admit(&admission).unwrap(),
+                crate::store::DeferredAdmitOutcome::Admitted(_)
+            ));
+            let row = h.store.deferred_queued(unix_now_ms()).unwrap().remove(0);
+            let authorizer: Arc<dyn Authorizer> =
+                Arc::new(deferred_activation::tests::Fake::answer(
+                    subc_protocol::scope::RouteAuthorizeOutcome::Authorized,
+                    Some("0012"),
+                ));
+            let task = tokio::spawn(async move {
+                handler
+                    .handle_deferred(deferred_activation::Dispatch {
+                        row,
+                        source,
+                        version: Some("0012".into()),
+                        authorizer,
+                        operation: Some((true, mutating)),
+                        schedule: Default::default(),
+                        pass_deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+                        _pure_slot: None,
+                    })
+                    .await;
+            });
+            let frame = h.next_peer_call_frame(Duration::from_secs(30)).await;
+            let effect = match frame.header {
+                FedHeader::Call {
+                    effect,
+                    deferred,
+                    on_behalf_of,
+                    ..
+                } => {
+                    assert_eq!(deferred, Some(json!(true)));
+                    assert!(on_behalf_of.is_some());
+                    effect
+                }
+                other => panic!("expected deferred call: {other:?}"),
+            };
+            let body = br#"{"binary":"valid-json"}"#.to_vec();
+            let header = fed_core::session::call_frame_header(
+                &effect.incarnation,
+                effect.seq,
+                "response",
+                true,
+                true,
+                false,
+            );
+            let frame = encode_frame(&header, &body).unwrap();
+            h.peer_noise
+                .send_all(&mut h.peer_stream, &frame)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap();
+            // Reopen before reduction: observations and the mutation winner must
+            // retain the declaration independently of the live session.
+            pump.abort();
+            let _ = pump.await;
+            drop(_link);
+            let (root, _cleanup) = h.finish_for_restart();
+            let reopened = FedStore::open(&descriptor(&root)).unwrap();
+            reopened
+                .deferred_reduce(true, unix_now_ms(), deferred_reducer::decide)
+                .unwrap();
+            let row = reopened.deferred_status("request", None).unwrap().unwrap();
+            assert_eq!(row.state, "settled");
+            assert!(row.result_binary, "mutating={mutating}");
+            let status = deferred_tools::status_reply(Some(row), "request", false);
+            assert_eq!(
+                status["result_base64"],
+                json!(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &body
+                ))
+            );
+            assert!(status.get("result").is_none());
+            let notice = deferred_delivery::post_body(
+                &reopened
+                    .deferred_delivery_next(unix_now_ms())
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            let notice: serde_json::Value = serde_json::from_slice(&notice).unwrap();
+            assert_eq!(
+                notice["params"]["notice"]["content"]["deferred_call"]["result_base64"],
+                status["result_base64"]
+            );
+            assert!(notice["params"]["notice"]["content"]["deferred_call"]
+                .get("result")
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn deferred_source_lane_recheck_releases_without_effect_on_change_or_old_session() {
         use super::deferred_activation::{self, Authorizer};
         for case in ["version", "scope", "session", "pass"] {
@@ -1681,6 +1855,125 @@
                 "queued",
                 "{case}"
             );
+            assert!(h.store.send_log_unsettled().unwrap().is_empty(), "{case}");
+            assert!(h.lane.try_lock().is_ok(), "{case}");
+            assert!(h.no_call_for(Duration::from_millis(50)).await, "{case}");
+            h.cleanup();
+        }
+    }
+    #[tokio::test]
+    async fn deferred_audit_activation_holds_local_suspension_before_effect() {
+        use super::deferred_activation::{self, Authorizer};
+        for mutating in [true, false] {
+            let case = "local";
+            let mut features = vec![
+                FEATURE_MGMT_V1,
+                FEATURE_EFFECTS_V1,
+                FEATURE_EFFECTS_V2,
+                fed_core::session::FEATURE_ON_BEHALF_V1,
+            ];
+            if case != "session" {
+                features.push(fed_core::session::FEATURE_DEFERRED_V1);
+            }
+            let mut h = Harness::new_with_phone_hello(
+                &features,
+                false,
+                PhoneHello::Params(params("peer", INC_B, &features, 60_000)),
+            )
+            .await;
+            let path = h.root.join("store.db");
+            crate::store::rdv_cli_begin_pairing_ceremony(&path, h.peer_public, i64::MAX as u64)
+                .unwrap();
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                &path,
+                h.peer_public,
+                None,
+                "computer",
+            )
+            .unwrap();
+            let handler = h.provider_handler(30_000);
+            let now = unix_now_ms();
+            let id = uuid::Uuid::parse_str(&format!(
+                "{:08x}-{:04x}-7000-8000-000000000001",
+                now >> 16,
+                now & 0xffff
+            ))
+            .unwrap();
+            let source = deferred_activation::tests::source(format!("fed:{}:remote", h.peer_fp));
+            let admission = crate::store::DeferredAdmission {
+                request_id: "request".into(),
+                client_request_id: id,
+                namespace: "agent:sage".into(),
+                admission_context: serde_json::to_value(&source).unwrap(),
+                target_fingerprint: h.peer_fp.clone(),
+                pairing_id: format!(
+                    "{}:{}",
+                    h.store.incarnation(),
+                    h.store
+                        .roster_ceremony_counter(h.peer_public)
+                        .unwrap()
+                        .unwrap()
+                ),
+                surface: "tool".into(),
+                module: "remote".into(),
+                name: "mutate".into(),
+                mutating,
+                request_body: call_body("mutate"),
+                deadline_ms: now + 600_000,
+                digest: [1; 32],
+            };
+            h.store.deferred_admit(&admission).unwrap();
+            let row = h.store.deferred_queued(unix_now_ms()).unwrap().remove(0);
+            let outcome = if case == "scope" {
+                subc_protocol::scope::RouteAuthorizeOutcome::ScopeEnded
+            } else {
+                subc_protocol::scope::RouteAuthorizeOutcome::Authorized
+            };
+            let authorizer: Arc<dyn Authorizer> =
+                Arc::new(deferred_activation::tests::Fake::answer(
+                    outcome,
+                    Some(if case == "version" { "12" } else { "0012" }),
+                ));
+            handler
+                .admission
+                .local_membership
+                .latch_downgrade(RosterEntry::local(LocalTrust::Pending, 9), false)
+                .unwrap();
+            handler
+                .handle_deferred(deferred_activation::Dispatch {
+                    row,
+                    source,
+                    version: Some("0012".into()),
+                    authorizer,
+                    operation: Some((true, mutating)),
+                    schedule: Default::default(),
+                    pass_deadline: tokio::time::Instant::now()
+                        + if case == "pass" {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(60)
+                        },
+                    _pure_slot: None,
+                })
+                .await;
+            assert_eq!(
+                h.store
+                    .deferred_status("request", None)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "queued",
+                "{case}"
+            );
+            let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+            let reason: String = conn
+                .query_row(
+                    "SELECT last_transient_reason FROM deferred_calls",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(reason, "local_membership_suspended");
             assert!(h.store.send_log_unsettled().unwrap().is_empty(), "{case}");
             assert!(h.lane.try_lock().is_ok(), "{case}");
             assert!(h.no_call_for(Duration::from_millis(50)).await, "{case}");
@@ -2122,6 +2415,7 @@
                                 if let Some(entry) = entry {
                                     let _ = entry.reply.send(OutboundReply::Terminal(
                                         OutboundTerminal {
+                                            binary: false,
                                             kind,
                                             body: frame.body,
                                             body_omitted,
@@ -2457,5 +2751,15 @@
         /// only marks the end of a test's use of the harness.
         fn cleanup(self) {
             drop(self);
+        }
+
+        fn finish_for_restart(mut self) -> (PathBuf, StoreDirectoryCleanup) {
+            let root = self.root.clone();
+            let cleanup = std::mem::replace(
+                &mut self._directory_cleanup,
+                StoreDirectoryCleanup(PathBuf::new()),
+            );
+            drop(self);
+            (root, cleanup)
         }
     }

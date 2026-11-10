@@ -138,6 +138,7 @@ pub(crate) enum DeferredObservation {
         kind: fed_core::frame::CallFrameKind,
         body: Vec<u8>,
         omitted: bool,
+        binary: bool,
     },
     TransportLost,
     PurePostDispatchError,
@@ -170,6 +171,7 @@ pub(crate) struct DeferredReductionInput {
     pub observation_code: Option<String>,
     pub body: Option<Vec<u8>>,
     pub size: Option<u64>,
+    pub binary: bool,
     pub winner: Option<SendLogRow>,
     pub retired: bool,
     pub recovering: bool,
@@ -191,6 +193,7 @@ pub(crate) enum DeferredDecision {
         code: Option<String>,
         body: Option<Vec<u8>>,
         size: Option<u64>,
+        binary: bool,
     },
 }
 
@@ -298,6 +301,43 @@ fn delivery_ack_conn(tx: &Connection, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Usage includes young and outbox-pinned terminals: they consume room even
+/// though eviction cannot reclaim it. Eviction leaves submission receipts in
+/// place so a repeated client request can still discover the pruned result.
+fn prune_terminals_conn(tx: &Connection, now: u64) -> rusqlite::Result<()> {
+    if now < DEFERRED_YOUNG_TERMINAL_MS {
+        return Ok(());
+    }
+    loop {
+        let candidate: Option<String> = tx
+            .query_row(
+                "SELECT c.request_id FROM deferred_calls c
+             JOIN deferred_terminal_usage p ON p.target_fingerprint = c.target_fingerprint
+             CROSS JOIN deferred_terminal_stack s
+             WHERE c.terminal_ms IS NOT NULL AND c.terminal_ms <= ?1
+             AND c.state NOT IN ('queued', 'dispatching', 'sent', 'outcome_pending')
+             AND c.outbox_pending = 0
+             AND (c.terminal_ms <= ?2 OR p.row_count > 256 OR s.row_count > 4096
+                  OR s.body_bytes > 67108864)
+             ORDER BY c.terminal_ms, c.request_id LIMIT 1",
+                params![
+                    sql_seq(
+                        now.saturating_sub(DEFERRED_YOUNG_TERMINAL_MS),
+                        "young cutoff"
+                    )?,
+                    now.checked_sub(7 * DEFERRED_YOUNG_TERMINAL_MS)
+                        .map(|cutoff| sql_seq(cutoff, "age cutoff"))
+                        .transpose()?
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = candidate else { break };
+        tx.execute("DELETE FROM deferred_calls WHERE request_id = ?1", [id])?;
+    }
+    Ok(())
+}
+
 impl FedStore {
     pub(crate) fn deferred_delivery_next(
         &self,
@@ -401,7 +441,11 @@ impl FedStore {
         let (terminalized, finished) = core::with_write_transaction(self, |tx| {
             let mut pairings = HashMap::new();
             for (peer, entry) in super::roster::roster_entries_conn(tx)? {
-                if entry.effective_verified() && !rdv_is_tombstoned_conn(tx, &peer.to_hex())? {
+                if !matches!(
+                    entry.provenance,
+                    crate::roster::Provenance::OrgGrant(crate::roster::OrgMembership::Tombstoned)
+                ) && !rdv_is_tombstoned_conn(tx, &peer.to_hex())?
+                {
                     let counter: u64 = tx.query_row(
                         "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
                         [peer.to_hex()],
@@ -462,7 +506,7 @@ impl FedStore {
                 }
                 let mut input = tx.query_row("SELECT current_attempt_id, current_effect_id, mutability = 'mutating',
                     stop_reason, deadline_ms, charged_attempts, capacity_refusals, outcome_kind, outcome_code,
-                    result_body, result_size FROM deferred_calls WHERE request_id = ?1", [&id], |r| {
+                    result_body, result_size, result_binary FROM deferred_calls WHERE request_id = ?1", [&id], |r| {
                     let encoded: String = r.get(1)?;
                     let effect: serde_json::Value = serde_json::from_str(&encoded)
                         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
@@ -474,7 +518,7 @@ impl FedStore {
                         mutating: r.get(2)?, stop_reason: r.get(3)?,
                         deadline_ms: r.get(4)?, charged_attempts: r.get(5)?, capacity_refusals: r.get(6)?,
                         observation_kind: r.get(7)?, observation_code: r.get(8)?, body: r.get(9)?, size: r.get(10)?,
-                        winner: None, retired, recovering, now,
+                        binary: r.get(11)?, winner: None, retired, recovering, now,
                     })
                 })?;
                 if input.mutating {
@@ -500,7 +544,7 @@ impl FedStore {
                         tx.execute("UPDATE deferred_calls SET state = 'queued', charged_attempts = ?4,
                             capacity_refusals = ?5, not_before_ms = ?6, last_transient_reason = ?7,
                             current_attempt_id = NULL, current_effect_id = NULL, outcome_kind = NULL,
-                            outcome_code = NULL, result_body = NULL, result_size = NULL
+                             outcome_code = NULL, result_body = NULL, result_size = NULL, result_binary = 0
                             WHERE request_id = ?1 AND current_attempt_id = ?2 AND current_effect_id = ?3
                             AND state IN ('dispatching', 'sent', 'outcome_pending')",
                             params![id, input.attempt.attempt_id, effect, charged_attempts, capacity_refusals,
@@ -512,26 +556,26 @@ impl FedStore {
                         code,
                         body,
                         size,
+                        binary,
                     } => {
-                        let used: u64 = tx.query_row(
-                            "SELECT COALESCE(SUM(LENGTH(result_body)), 0) FROM deferred_calls
-                            WHERE terminal_ms IS NOT NULL AND request_id != ?1",
-                            [&id],
-                            |r| r.get(0),
-                        )?;
-                        let body = body.filter(|b| {
-                            b.len() <= 1_048_576
-                                && used.saturating_add(b.len() as u64) <= 64 * 1024 * 1024
-                        });
+                        let body = body.filter(|b| b.len() <= 1_048_576);
                         let machine_name = machine_name_conn(tx, &fingerprint)?;
                         tx.execute("UPDATE deferred_calls SET state = ?4, outcome_kind = ?5, outcome_code = ?6,
                             result_body = ?7, result_size = ?8, machine_name = ?9, terminal_ms = ?10,
-                            request_body = NULL, outbox_pending = 1, capacity_refusals = 0
+                            request_body = NULL, outbox_pending = 1, capacity_refusals = 0, result_binary = ?11
                             WHERE request_id = ?1 AND current_attempt_id = ?2 AND current_effect_id = ?3
                             AND state IN ('dispatching', 'sent', 'outcome_pending')",
                             params![id, input.attempt.attempt_id, effect, state, kind, code, body, size,
-                                machine_name, sql_seq(now, "terminal time")?])?;
+                                machine_name, sql_seq(now, "terminal time")?, binary])?;
                         outbox_conn(tx, &id, now)?;
+                        prune_terminals_conn(tx, now)?;
+                        // Result bytes are not reserved at admission. If all
+                        // older space is pinned, keep the outcome without bytes.
+                        tx.execute(
+                            "UPDATE deferred_calls SET result_body = NULL WHERE request_id = ?1
+                            AND (SELECT body_bytes FROM deferred_terminal_stack) > 67108864",
+                            [&id],
+                        )?;
                         terminalized = true;
                     }
                 }
@@ -548,6 +592,7 @@ impl FedStore {
                 )?;
                 finished.push(input.attempt.effect);
             }
+            prune_terminals_conn(tx, now)?;
             Ok((terminalized, finished))
         })?;
         #[cfg(test)]
@@ -636,6 +681,7 @@ impl FedStore {
                     .unwrap_or("expired");
                 queued_terminal_conn(tx, &id, state, code, now)?;
             }
+            prune_terminals_conn(tx, now)?;
             Ok(())
         })
     }
@@ -663,9 +709,15 @@ impl FedStore {
                 return Ok(None);
             };
             let mut pairing_id = None;
+            let mut verified = false;
             for (peer, entry) in super::roster::roster_entries_conn(tx)? {
                 if peer.fingerprint() == row.target_fingerprint
-                    && entry.effective_verified()
+                    && !matches!(
+                        entry.provenance,
+                        crate::roster::Provenance::OrgGrant(
+                            crate::roster::OrgMembership::Tombstoned
+                        )
+                    )
                     && !rdv_is_tombstoned_conn(tx, &peer.to_hex())?
                 {
                     let counter: u64 = tx.query_row(
@@ -674,6 +726,7 @@ impl FedStore {
                         |r| r.get(0),
                     )?;
                     pairing_id = Some(format!("{}:{}", self.incarnation(), counter));
+                    verified = entry.effective_verified();
                     break;
                 }
             }
@@ -684,6 +737,8 @@ impl FedStore {
                 Some(("expired", "expired"))
             } else if pairing_id.as_deref() != Some(row.pairing_id.as_str()) {
                 Some(("target_gone", "target_gone"))
+            } else if !verified {
+                return Ok(None);
             } else if facts
                 .operation
                 .is_some_and(|(deferrable, mutating)| !deferrable || mutating != row.mutating)
@@ -728,7 +783,7 @@ impl FedStore {
             tx.execute(
                 "UPDATE deferred_calls SET state = 'dispatching', current_attempt_id = ?2,
                 current_effect_id = ?3, content_version = ?4, outcome_kind = NULL, outcome_code = NULL,
-                result_body = NULL, result_size = NULL WHERE request_id = ?1",
+                result_body = NULL, result_size = NULL, result_binary = 0 WHERE request_id = ?1",
                 params![
                     row.request_id,
                     attempt.attempt_id,
@@ -815,11 +870,12 @@ impl FedStore {
         observation: &DeferredObservation,
     ) -> Result<(), StoreError> {
         core::with_write_transaction(self, |tx| {
-            let (kind, body, code) = match observation {
+            let (kind, body, code, binary) = match observation {
                 DeferredObservation::Received {
                     kind,
                     body,
                     omitted,
+                    binary,
                 } => {
                     let code = serde_json::from_slice::<subc_protocol::ErrorBody>(body)
                         .ok()
@@ -834,19 +890,19 @@ impl FedStore {
                             _ => "received_advisory",
                         }
                     };
-                    (kind, Some(body.as_slice()), code)
+                    (kind, Some(body.as_slice()), code, *binary)
                 }
-                DeferredObservation::TransportLost => ("transport_lost", None, None),
+                DeferredObservation::TransportLost => ("transport_lost", None, None, false),
                 DeferredObservation::PurePostDispatchError => {
-                    ("pure_post_dispatch_error", None, None)
+                    ("pure_post_dispatch_error", None, None, false)
                 }
             };
             tx.execute("UPDATE deferred_calls SET outcome_kind = ?4, outcome_code = ?5,
-                result_body = ?6, result_size = ?7 WHERE request_id = ?1 AND current_attempt_id = ?2
+                result_body = ?6, result_size = ?7, result_binary = ?8 WHERE request_id = ?1 AND current_attempt_id = ?2
                 AND current_effect_id = ?3 AND state IN ('dispatching', 'sent', 'outcome_pending')
                 AND (outcome_kind IS NULL OR outcome_kind IN ('transport_lost', 'received_advisory', 'pure_post_dispatch_error'))",
                 params![attempt.request_id, attempt.attempt_id, deferred_effect_id(&attempt.effect),
-                    kind, code, body.filter(|body| body.len() <= 1_048_576), body.map(|body| body.len() as u64)])?;
+                    kind, code, body.filter(|body| body.len() <= 1_048_576), body.map(|body| body.len() as u64), binary])?;
             Ok(())
         })
     }
@@ -1171,9 +1227,9 @@ fn capacity_full_conn(
     )?;
     conn.query_row(&format!(
         "SELECT
-            SUM(CASE WHEN target_fingerprint = ?1 AND (state IN ({ACTIVE_STATES}) OR terminal_ms IS NULL OR terminal_ms > ?3) THEN 1 ELSE 0 END) >= 256
-         OR SUM(CASE WHEN namespace = ?2 AND (state IN ({ACTIVE_STATES}) OR terminal_ms IS NULL OR terminal_ms > ?3) THEN 1 ELSE 0 END) >= 64
-         OR SUM(CASE WHEN state IN ({ACTIVE_STATES}) OR terminal_ms IS NULL OR terminal_ms > ?3 THEN 1 ELSE 0 END) >= 4096
+            SUM(CASE WHEN target_fingerprint = ?1 AND (state IN ({ACTIVE_STATES}) OR terminal_ms IS NULL OR terminal_ms > ?3 OR outbox_pending = 1) THEN 1 ELSE 0 END) >= 256
+         OR SUM(CASE WHEN namespace = ?2 AND (state IN ({ACTIVE_STATES}) OR terminal_ms IS NULL OR terminal_ms > ?3 OR outbox_pending = 1) THEN 1 ELSE 0 END) >= 64
+         OR SUM(CASE WHEN state IN ({ACTIVE_STATES}) OR terminal_ms IS NULL OR terminal_ms > ?3 OR outbox_pending = 1 THEN 1 ELSE 0 END) >= 4096
          OR SUM(CASE WHEN state IN ({ACTIVE_STATES}) THEN 1 ELSE 0 END) >= 1024
          OR COALESCE(SUM(CASE WHEN target_fingerprint = ?1 AND state IN ({ACTIVE_STATES}) THEN length(request_body) ELSE 0 END), 0) + ?4 > 16777216
          OR COALESCE(SUM(CASE WHEN state IN ({ACTIVE_STATES}) THEN length(request_body) ELSE 0 END), 0) + ?4 > 67108864
@@ -1371,6 +1427,7 @@ mod tests {
 
     fn error_observation(code: &str) -> DeferredObservation {
         DeferredObservation::Received {
+            binary: false,
             kind: fed_core::frame::CallFrameKind::Error,
             body: serde_json::to_vec(&serde_json::json!({"code": code, "message": "test reply"}))
                 .unwrap(),
@@ -1380,6 +1437,7 @@ mod tests {
 
     fn response_observation() -> DeferredObservation {
         DeferredObservation::Received {
+            binary: false,
             kind: fed_core::frame::CallFrameKind::Response,
             body: b"{\"ok\":true}".to_vec(),
             omitted: false,
@@ -1414,6 +1472,281 @@ mod tests {
                 )
             })
             .unwrap()
+    }
+
+    #[test]
+    fn deferred_audit_multiday_ring_keeps_receipts() {
+        let f = Fixture::new();
+        for day in 0..3 {
+            let now = NOW + day * DEFERRED_YOUNG_TERMINAL_MS + day;
+            for n in 0..200 {
+                let mut request = admission(now, day * 200 + n);
+                request.namespace = format!("namespace-{}", n % 4);
+                admitted(admit(&f.store, &request, now));
+                f.store
+                    .deferred_end_queued(&request.request_id, "cancelled", "cancelled", now)
+                    .unwrap();
+                f.store.deferred_delivery_ack(&request.request_id).unwrap();
+            }
+            f.store.deferred_expiry_sweep(now).unwrap();
+        }
+        assert_eq!(counts(&f.store), (256, 600));
+        let usage: (u64, u64) = f
+            .store
+            .store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT row_count, body_bytes FROM deferred_terminal_stack",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(usage, (256, 0));
+        let first = admission(NOW, 0);
+        assert_eq!(
+            f.store
+                .deferred_receipt_lookup_at(
+                    "namespace-0",
+                    first.client_request_id,
+                    &first.digest,
+                    NOW + 3 * DEFERRED_YOUNG_TERMINAL_MS
+                )
+                .unwrap(),
+            DeferredReceiptLookup::Hit(DeferredReceipt {
+                request_id: first.request_id,
+                state: "pruned".into()
+            })
+        );
+    }
+
+    fn retention_seed(store: &FedStore, count: u64, same_peer: bool, bytes: usize) {
+        core::with_write_transaction(store, |tx| {
+            for n in 0..count {
+                tx.execute("INSERT INTO deferred_calls (request_id, namespace, client_request_id,
+                    admission_context, target_fingerprint, pairing_id, surface, module, name,
+                    mutability, admitted_ms, deadline_ms, state, not_before_ms, terminal_ms, result_body)
+                    VALUES (?1, 'seed', ?1, '{}', ?2, 'pair', 'tool', 'm', 'n', 'pure', ?3, ?3,
+                    'settled', ?3, ?3, ?4)", params![format!("old-{n:05}"),
+                    if same_peer { "peer".into() } else { format!("peer-{n}") }, NOW + n,
+                    vec![0_u8; bytes]])?;
+            }
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn deferred_audit_prune_stack_age_and_protected_rows() {
+        let f = Fixture::new();
+        retention_seed(&f.store, 4100, false, 0);
+        f.store.store.with_conn(|c| {
+            c.execute("UPDATE deferred_calls SET outbox_pending = 1 WHERE request_id = 'old-00000'", [])?;
+            c.execute("UPDATE deferred_calls SET terminal_ms = ?1 WHERE request_id = 'old-00001'", [NOW + 2 * DEFERRED_YOUNG_TERMINAL_MS])?;
+            c.execute("UPDATE deferred_calls SET state = 'queued', terminal_ms = NULL, deadline_ms = ?1 WHERE request_id = 'old-00002'", [NOW + 9 * DEFERRED_YOUNG_TERMINAL_MS])?;
+            Ok(())
+        }).unwrap();
+        f.store
+            .deferred_expiry_sweep(NOW + 2 * DEFERRED_YOUNG_TERMINAL_MS)
+            .unwrap();
+        assert!(f
+            .store
+            .deferred_status("old-00003", None)
+            .unwrap()
+            .is_none());
+        assert!(f
+            .store
+            .deferred_status("old-00000", None)
+            .unwrap()
+            .is_some());
+        assert_eq!(state(&f.store, "old-00002"), "queued");
+        assert!(f
+            .store
+            .deferred_status("old-00001", None)
+            .unwrap()
+            .is_some());
+        assert!(f
+            .store
+            .deferred_status("old-00002", None)
+            .unwrap()
+            .is_some());
+        f.store
+            .deferred_expiry_sweep(NOW + 8 * DEFERRED_YOUNG_TERMINAL_MS)
+            .unwrap();
+        assert!(f
+            .store
+            .deferred_status("old-04099", None)
+            .unwrap()
+            .is_none());
+        assert!(f
+            .store
+            .deferred_status("old-00000", None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn deferred_audit_prune_recovers_bytes_before_new_result() {
+        let f = Fixture::new();
+        let row = activation_row(&f, false);
+        let attempt = activate(&f.store, &row, 1, NOW);
+        retention_seed(&f.store, 64, false, 1_048_576);
+        let observation = response_observation();
+        f.store.deferred_observe(&attempt, &observation).unwrap();
+        reduce(&f.store, false, NOW + 2 * DEFERRED_YOUNG_TERMINAL_MS);
+        let status = f
+            .store
+            .deferred_status(&row.request_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.result_body.as_deref(),
+            Some(b"{\"ok\":true}".as_slice())
+        );
+        assert_eq!(counts(&f.store).0, 64);
+        let usage: (u64, u64) = f
+            .store
+            .store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT row_count, body_bytes FROM deferred_terminal_stack",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(usage, (64, 63 * 1_048_576 + 11));
+    }
+
+    #[test]
+    fn deferred_audit_concurrent_completions_respect_ring() {
+        let f = Fixture::new();
+        retention_seed(&f.store, 256, true, 0);
+        let now = NOW + 2 * DEFERRED_YOUNG_TERMINAL_MS;
+        for n in 0..8 {
+            admitted(admit(&f.store, &admission(now, n), now));
+        }
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let store = &f.store;
+                scope.spawn(move || {
+                    store
+                        .deferred_end_queued(&format!("request-{n}"), "cancelled", "cancelled", now)
+                        .unwrap();
+                    store
+                        .deferred_delivery_ack(&format!("request-{n}"))
+                        .unwrap();
+                    store.deferred_expiry_sweep(now).unwrap();
+                });
+            }
+        });
+        assert_eq!(counts(&f.store).0, 256);
+        assert!(f
+            .store
+            .deferred_status("old-00007", None)
+            .unwrap()
+            .is_none());
+        assert!(f
+            .store
+            .deferred_status("old-00008", None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn deferred_audit_old_pinned_terminals_reserve_admission_room() {
+        let f = Fixture::new();
+        retention_seed(&f.store, 256, true, 0);
+        f.store
+            .store
+            .with_conn(|c| {
+                c.execute("UPDATE deferred_calls SET outbox_pending = 1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let now = NOW + 2 * DEFERRED_YOUNG_TERMINAL_MS;
+        refused(
+            admit(&f.store, &admission(now, 1), now),
+            DeferredSubmitRefusal::CapacityFull,
+        );
+        f.store.deferred_delivery_ack("old-00000").unwrap();
+        f.store.deferred_expiry_sweep(now).unwrap();
+        admitted(admit(&f.store, &admission(now, 1), now));
+    }
+
+    #[test]
+    fn deferred_audit_suspension_preserves_pairing_and_unsettled_mutation() {
+        let f = Fixture::new();
+        let row = activation_row(&f, true);
+        let attempt = activate(&f.store, &row, 1, NOW);
+        let peer = f.store.roster_entries().unwrap().remove(0).0;
+        let mut queued = admission(NOW, 2);
+        queued.target_fingerprint = row.target_fingerprint.clone();
+        queued.pairing_id = row.pairing_id.clone();
+        admitted(admit(&f.store, &queued, NOW));
+        let queued = f.store.deferred_queued(NOW).unwrap().remove(0);
+        let mut entry = f.store.paired_device_snapshot(peer).unwrap().unwrap().entry;
+        entry.provenance =
+            crate::roster::Provenance::OrgGrant(crate::roster::OrgMembership::Suspended);
+        f.store.roster_upsert(peer, entry.clone()).unwrap();
+        reduce(&f.store, false, NOW + 1);
+        assert_eq!(state(&f.store, &queued.request_id), "queued");
+        assert_eq!(
+            f.store
+                .send_log_get(&attempt.effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "intent"
+        );
+        assert!(f
+            .store
+            .deferred_activate(
+                &queued,
+                &activation_facts(true),
+                activation_effect(2),
+                NOW + 2
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(state(&f.store, &queued.request_id), "queued");
+        entry.provenance =
+            crate::roster::Provenance::OrgGrant(crate::roster::OrgMembership::Member);
+        f.store.roster_upsert(peer, entry).unwrap();
+        assert_eq!(
+            format!(
+                "{}:{}",
+                f.store.incarnation(),
+                f.store
+                    .paired_device_snapshot(peer)
+                    .unwrap()
+                    .unwrap()
+                    .ceremony_counter
+            ),
+            row.pairing_id
+        );
+        activate(&f.store, &queued, 2, NOW + 3);
+        f.store
+            .send_log_settle(&attempt.effect, "response", b"{}")
+            .unwrap();
+        reduce(&f.store, false, NOW + 4);
+        assert_eq!(state(&f.store, &row.request_id), "settled");
+    }
+
+    #[test]
+    fn deferred_audit_snapshot_pairing_survives_first_reduce_and_activation() {
+        let f = Fixture::new();
+        let mut row = activation_row(&f, false);
+        let peer = f.store.roster_entries().unwrap().remove(0).0;
+        let snapshot = f.store.paired_device_snapshot(peer).unwrap().unwrap();
+        assert_eq!(
+            snapshot.ceremony_counter,
+            u64::try_from(f.store.roster_ceremony_counter(peer).unwrap().unwrap()).unwrap()
+        );
+        row.pairing_id = format!("{}:{}", f.store.incarnation(), snapshot.ceremony_counter);
+        reduce(&f.store, false, NOW);
+        assert_eq!(state(&f.store, &row.request_id), "queued");
+        activate(&f.store, &row, 1, NOW);
+        assert_eq!(state(&f.store, &row.request_id), "dispatching");
     }
 
     #[test]
@@ -1468,6 +1801,7 @@ mod tests {
             DeferredObservation::TransportLost,
             DeferredObservation::PurePostDispatchError,
             DeferredObservation::Received {
+                binary: false,
                 kind: fed_core::frame::CallFrameKind::Error,
                 body: br#"{"code":"fed_busy","message":"omitted"}"#.to_vec(),
                 omitted: true,
@@ -2487,6 +2821,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let observation = DeferredObservation::Received {
+                binary: false,
                 kind: fed_core::frame::CallFrameKind::Error,
                 body: br#"{"code":"fed_deferred_quota_full","message":"full"}"#.to_vec(),
                 omitted: false,

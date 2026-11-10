@@ -156,6 +156,7 @@ async fn dropped_recovery_holds_its_permit_until_the_store_unit_finishes() {
 
 fn recorded_row(outcome_kind: Option<&str>, outcome_body: Option<&[u8]>) -> SendLogRow {
     SendLogRow {
+        outcome_binary: false,
         outcome_code: None,
         deferred_request_id: None,
         incarnation: "origin-incarnation".to_string(),
@@ -206,10 +207,7 @@ fn undeliverable_owned_row_is_logged_with_its_effect_and_reason() {
         2,
         "each undeliverable row must be logged once, by effect: {text}"
     );
-    assert!(
-        text.contains("outcome kind Some(\"unknown\")"),
-        "{text}"
-    );
+    assert!(text.contains("outcome kind Some(\"unknown\")"), "{text}");
     assert!(text.contains("has no outcome body"), "{text}");
 }
 

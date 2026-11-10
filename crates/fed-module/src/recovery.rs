@@ -123,7 +123,11 @@ pub(crate) enum ReconcileResult {
 
 #[derive(Debug)]
 pub(crate) enum RecoverySettlement {
-    Recorded { kind: CallFrameKind, body: Vec<u8> },
+    Recorded {
+        kind: CallFrameKind,
+        body: Vec<u8>,
+        binary: bool,
+    },
     NotSent,
     Ambiguous,
 }
@@ -543,7 +547,11 @@ fn owned_row_action(effect: &EffectRef, row: Option<SendLogRow>) -> OwnedRowActi
                 );
                 return OwnedRowAction::Stop;
             };
-            OwnedRowAction::Deliver(RecoverySettlement::Recorded { kind, body })
+            OwnedRowAction::Deliver(RecoverySettlement::Recorded {
+                kind,
+                body,
+                binary: row.outcome_binary,
+            })
         }
         "not_sent" => OwnedRowAction::Deliver(RecoverySettlement::NotSent),
         "ambiguous" => OwnedRowAction::Deliver(RecoverySettlement::Ambiguous),
@@ -630,7 +638,11 @@ fn apply_recovery_answer(
                 ..
             } => (
                 settle_recorded(store, admission, effect, kind, &body),
-                RecoverySettlement::Recorded { kind, body },
+                RecoverySettlement::Recorded {
+                    kind,
+                    body,
+                    binary: kind == CallFrameKind::Response,
+                },
             ),
             StatusQueryAnswer::Recorded {
                 body_omitted: true, ..
@@ -741,7 +753,14 @@ fn settle_recorded(
     kind: CallFrameKind,
     body: &[u8],
 ) -> bool {
-    match store.send_log_settle(effect, kind.as_str(), body) {
+    // Effect-status replies carry no binary declaration. Response bytes without
+    // that proof must remain opaque; errors are defined as JSON by the wire.
+    match store.send_log_settle_with_binary(
+        effect,
+        kind.as_str(),
+        body,
+        kind == CallFrameKind::Response,
+    ) {
         Ok(SettlementTransition::Applied) => {
             admission.record_origin_terminal(effect, body.len() as u64);
             true

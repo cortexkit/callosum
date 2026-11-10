@@ -16,9 +16,10 @@ use tokio_util::sync::CancellationToken;
 const MAX_NOTICE_BYTES: usize = 16_384;
 const POST_DEADLINE: Duration = Duration::from_secs(2);
 
-fn post_body(row: &DeferredDelivery) -> Result<Option<Vec<u8>>, serde_json::Error> {
+pub(super) fn post_body(row: &DeferredDelivery) -> Result<Option<Vec<u8>>, serde_json::Error> {
     let source: Source = serde_json::from_str(&row.admission_context)?;
     if !matches!(source.expected.kind, ScopeKind::Head | ScopeKind::Worker)
+        || !matches!(&source.scope.owner, subc_protocol::Principal::Reserved { module_id } if module_id == "prefrontal-core")
         || source.expected.flow_id.is_some()
         || source.expected.run_id.is_some()
     {
@@ -217,6 +218,33 @@ mod tests {
     };
 
     const NOW: u64 = 1_800_000_000_000;
+
+    #[tokio::test]
+    async fn deferred_audit_notice_owner_is_part_of_destination() {
+        for owner in ["prefrontal-core", "another-owner"] {
+            let f = Fixture::new();
+            f.seed("same-ref", ScopeKind::Worker, ScopeAttributes::default());
+            let mut row = f.row(NOW).unwrap();
+            let mut source: Source = serde_json::from_str(&row.admission_context).unwrap();
+            source.scope.owner = Principal::Reserved {
+                module_id: owner.into(),
+            };
+            row.admission_context = serde_json::to_string(&source).unwrap();
+            let core = Core::new(vec![Answer::Accept]);
+            f.conn()
+                .execute(
+                    "UPDATE deferred_calls SET admission_context = ?1",
+                    [&row.admission_context],
+                )
+                .unwrap();
+            deliver_one(Arc::clone(&f.store), &core, NOW, &CancellationToken::new()).await;
+            assert_eq!(
+                core.posts.lock().unwrap().len(),
+                usize::from(owner == "prefrontal-core")
+            );
+            f.assert_readable();
+        }
+    }
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -282,7 +310,7 @@ mod tests {
                 ),
                 expected: RouteAuthorizeExpected::new(kind, &attributes),
                 claim: json!({"kind":"agent", "agent_id":"submitter-secret"}),
-                target: "fed:peer:messages".into(),
+                target: ["fed", "peer", "messages"].join(":"),
             };
             let conn = self.conn();
             conn.execute(

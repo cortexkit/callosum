@@ -851,6 +851,7 @@
         assert!(entry
             .reply
             .send(OutboundReply::Terminal(OutboundTerminal {
+                binary: false,
                 kind: CallFrameKind::Response,
                 body: b"successor".to_vec(),
                 body_omitted: false,
@@ -1113,6 +1114,7 @@
         assert!(entry
             .reply
             .send(OutboundReply::Terminal(OutboundTerminal {
+                binary: false,
                 kind: CallFrameKind::Response,
                 body: b"successor".to_vec(),
                 body_omitted: false,
@@ -1228,6 +1230,7 @@
         assert!(terminal
             .reply
             .send(OutboundReply::Terminal(OutboundTerminal {
+                binary: false,
                 kind: CallFrameKind::Response,
                 body: b"real terminal".to_vec(),
                 body_omitted: false,
@@ -1536,7 +1539,7 @@
 
         assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
         match reply_rx.await.unwrap() {
-            OutboundReply::Recovery(RecoverySettlement::Recorded {
+            OutboundReply::Recovery(RecoverySettlement::Recorded { binary: true,
                 kind: CallFrameKind::Response,
                 body: recovered,
             }) => assert_eq!(recovered, body),

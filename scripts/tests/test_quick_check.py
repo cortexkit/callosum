@@ -190,7 +190,8 @@ if name == "cargo" and "--ignored" in args:
         result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
-        self.assertEqual(len(calls), 18)
+        self.assertEqual(len(calls), 19)
+        self.assertIn("deferred::", [call[-1] for call in calls])
         self.assertIn("federated_scopes::", [call[-1] for call in calls])
         self.assertIn("share_coexistence::", [call[-1] for call in calls])
         self.assertIn("qr_pairing::", [call[-1] for call in calls])

@@ -4155,6 +4155,7 @@ mod tests {
     #[test]
     fn local_effect_status_reads_compaction_from_the_durable_marker() {
         let recorded_without_a_body = |body_compacted| SendLogRow {
+            outcome_binary: false,
             outcome_code: None,
             deferred_request_id: None,
             incarnation: "origin-incarnation".to_string(),
@@ -4321,6 +4322,7 @@ mod tests {
     fn local_effect_status_row_mappings_are_unchanged() {
         let incarnation = "origin-incarnation";
         let row = |state: &str| SendLogRow {
+            outcome_binary: false,
             outcome_code: None,
             deferred_request_id: None,
             incarnation: incarnation.to_string(),

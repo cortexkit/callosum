@@ -1222,6 +1222,54 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
             CREATE INDEX deferred_calls_target ON deferred_calls(target_fingerprint, state, terminal_ms);
             CREATE INDEX deferred_calls_namespace ON deferred_calls(namespace, state, terminal_ms);
+            CREATE INDEX deferred_calls_terminal_age ON deferred_calls(terminal_ms, request_id)
+                WHERE terminal_ms IS NOT NULL;
+            CREATE TABLE deferred_terminal_usage (
+                target_fingerprint TEXT PRIMARY KEY,
+                row_count INTEGER NOT NULL CHECK (row_count >= 0),
+                body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0)
+            );
+            CREATE TABLE deferred_terminal_stack (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                row_count INTEGER NOT NULL CHECK (row_count >= 0),
+                body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0)
+            );
+            INSERT INTO deferred_terminal_stack VALUES (1, 0, 0);
+            CREATE TRIGGER deferred_terminal_insert AFTER INSERT ON deferred_calls
+                WHEN NEW.terminal_ms IS NOT NULL BEGIN
+                INSERT INTO deferred_terminal_usage VALUES
+                    (NEW.target_fingerprint, 1, COALESCE(LENGTH(NEW.result_body), 0))
+                    ON CONFLICT(target_fingerprint) DO UPDATE SET row_count = row_count + 1,
+                    body_bytes = body_bytes + COALESCE(LENGTH(NEW.result_body), 0);
+                UPDATE deferred_terminal_stack SET row_count = row_count + 1,
+                    body_bytes = body_bytes + COALESCE(LENGTH(NEW.result_body), 0);
+            END;
+            CREATE TRIGGER deferred_terminal_delete AFTER DELETE ON deferred_calls
+                WHEN OLD.terminal_ms IS NOT NULL BEGIN
+                UPDATE deferred_terminal_usage SET row_count = row_count - 1,
+                    body_bytes = body_bytes - COALESCE(LENGTH(OLD.result_body), 0)
+                    WHERE target_fingerprint = OLD.target_fingerprint;
+                DELETE FROM deferred_terminal_usage WHERE row_count = 0;
+                UPDATE deferred_terminal_stack SET row_count = row_count - 1,
+                    body_bytes = body_bytes - COALESCE(LENGTH(OLD.result_body), 0);
+            END;
+            CREATE TRIGGER deferred_terminal_update AFTER UPDATE OF terminal_ms, result_body, target_fingerprint
+                ON deferred_calls BEGIN
+                UPDATE deferred_terminal_usage SET row_count = row_count - 1,
+                    body_bytes = body_bytes - COALESCE(LENGTH(OLD.result_body), 0)
+                    WHERE target_fingerprint = OLD.target_fingerprint AND OLD.terminal_ms IS NOT NULL;
+                UPDATE deferred_terminal_stack SET row_count = row_count - 1,
+                    body_bytes = body_bytes - COALESCE(LENGTH(OLD.result_body), 0)
+                    WHERE OLD.terminal_ms IS NOT NULL;
+                INSERT INTO deferred_terminal_usage SELECT NEW.target_fingerprint, 1,
+                    COALESCE(LENGTH(NEW.result_body), 0) WHERE NEW.terminal_ms IS NOT NULL
+                    ON CONFLICT(target_fingerprint) DO UPDATE SET row_count = row_count + 1,
+                    body_bytes = body_bytes + COALESCE(LENGTH(NEW.result_body), 0);
+                DELETE FROM deferred_terminal_usage WHERE row_count = 0;
+                UPDATE deferred_terminal_stack SET row_count = row_count + 1,
+                    body_bytes = body_bytes + COALESCE(LENGTH(NEW.result_body), 0)
+                    WHERE NEW.terminal_ms IS NOT NULL;
+            END;
             CREATE TABLE deferred_receipts (
                 namespace TEXT NOT NULL,
                 client_request_id TEXT NOT NULL,
@@ -1244,6 +1292,8 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
             ALTER TABLE send_log ADD COLUMN outcome_code TEXT NULL;
             ALTER TABLE send_log ADD COLUMN deferred_request_id TEXT NULL;
+            ALTER TABLE send_log ADD COLUMN outcome_binary INTEGER NOT NULL DEFAULT 0
+                CHECK (outcome_binary IN (0, 1));
             CREATE INDEX send_log_deferred ON send_log(deferred_request_id)
                 WHERE deferred_request_id IS NOT NULL;
         ",

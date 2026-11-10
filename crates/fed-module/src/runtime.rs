@@ -1839,6 +1839,7 @@ struct OutboundEffect {
 
 struct OutboundTerminal {
     kind: CallFrameKind,
+    binary: bool,
     body: Vec<u8>,
     body_omitted: bool,
 }

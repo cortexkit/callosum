@@ -44,6 +44,7 @@ fn observed(input: &DeferredReductionInput) -> Option<ObservationClass> {
             kind,
             body,
             omitted: false,
+            binary: input.binary,
         },
     ))
 }
@@ -120,6 +121,14 @@ pub(crate) fn decide(input: &DeferredReductionInput) -> DeferredDecision {
         code,
         body,
         size,
+        binary: if input.mutating {
+            input
+                .winner
+                .as_ref()
+                .is_some_and(|winner| winner.outcome_binary)
+        } else {
+            input.binary
+        },
     };
     match event {
         ObservationClass::Recorded => terminal(

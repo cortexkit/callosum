@@ -2003,6 +2003,7 @@
             ("fed_claim_mismatch", LedgeredTerminalDisposition::Ambiguous),
         ] {
             let terminal = OutboundTerminal {
+                binary: false,
                 kind: CallFrameKind::Error,
                 body: serde_json::to_vec(&serde_json::json!({"code":code,"message":"claim refused"}))
                     .unwrap(),

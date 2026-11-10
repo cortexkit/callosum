@@ -1,4 +1,5 @@
 
+
     #[cfg(test)]
     #[tokio::test]
     async fn pure_calls_bypass_mutating_lane_and_can_both_be_in_flight() {
@@ -1070,6 +1071,7 @@
             .deliver(
                 &effect,
                 RecoverySettlement::Recorded {
+                    binary: false,
                     kind: CallFrameKind::Response,
                     body: body.clone(),
                 },
@@ -1077,7 +1079,7 @@
             .await;
         assert!(matches!(
             reply_rx.await,
-            Ok(OutboundReply::Recovery(RecoverySettlement::Recorded {
+            Ok(OutboundReply::Recovery(RecoverySettlement::Recorded { binary: false,
                 kind: CallFrameKind::Response,
                 body: delivered,
             })) if delivered == body

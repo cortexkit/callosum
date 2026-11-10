@@ -55,7 +55,7 @@ async fn fed_claim_test_drive_origin(
         frame=harness.next_peer_call_frame(Duration::from_secs(30))=>{
             let FedHeader::Call {effect,on_behalf_of,..}=frame.header else {panic!("expected call")};
             let entry=outbound.lock().await.remove(&effect).unwrap();
-            assert!(entry.reply.send(OutboundReply::Terminal(OutboundTerminal {
+            assert!(entry.reply.send(OutboundReply::Terminal(OutboundTerminal { binary: false,
                 kind:CallFrameKind::Response,body:b"ok".to_vec(),body_omitted:false,
             })).is_ok());
             (caller.await.unwrap(),on_behalf_of)
@@ -116,15 +116,18 @@ async fn federated_claim_regression_poisoned_attribution_refuses_binds_and_reque
             )
         )
     );
-    let (outcome, _) =
-        fed_claim_test_drive_origin(&mut harness, Arc::clone(&handler), route).await;
+    let (outcome, _) = fed_claim_test_drive_origin(&mut harness, Arc::clone(&handler), route).await;
     assert!(
         matches!(outcome, subc_client_rs::HandlerOutcome::Error { ref code, ref message }
             if code == "fed_claim_unsupported" && !message.contains("[effect:")),
         "poisoned attribution must refuse before admission: {outcome:?}"
     );
     handler.on_route_gone(&route).await;
-    assert!(!handler.route_surfaces.lock().unwrap().contains_key(&route.channel));
+    assert!(!handler
+        .route_surfaces
+        .lock()
+        .unwrap()
+        .contains_key(&route.channel));
     harness.cleanup();
 }
 
@@ -279,6 +282,7 @@ async fn federated_claim_regression_derived_claim_cannot_strip_on_successor() {
         assert!(entry
             .reply
             .send(OutboundReply::Terminal(OutboundTerminal {
+                binary: false,
                 kind: CallFrameKind::Response,
                 body: b"ok".to_vec(),
                 body_omitted: false,

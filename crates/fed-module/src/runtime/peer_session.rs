@@ -1970,6 +1970,7 @@ impl PeerSession {
                 effect,
                 kind,
                 body_omitted,
+                binary,
                 ..
             } => {
                 // Phase 1: unary only — push/stream frames before the
@@ -1997,6 +1998,7 @@ impl PeerSession {
                     kind,
                     body: frame.body,
                     body_omitted,
+                    binary,
                 }));
             }
             FedHeader::Catalog { generation } => {
