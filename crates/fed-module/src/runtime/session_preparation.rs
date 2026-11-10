@@ -297,19 +297,7 @@ impl SessionPreparation {
             return None;
         }
 
-        // One line per completed hello, so an operator can match a peer's own
-        // record of a session (by time and fingerprint) to what this side
-        // settled. The features are the ones the runtime acts on, not the raw
-        // lists either hello carried.
-        tracing::info!(target: "runtime",
-            "hello with {} ({}) settled features [{}]; {}; attempt ours={} theirs={}",
-            peer.name,
-            &peer.public_key.fingerprint()[..8],
-            settled_features(&negotiated).join(", "),
-            raw.remote_endpoint,
-            raw.local_attempt_id.as_deref().unwrap_or("-"),
-            negotiated.peer_connection_attempt_id.as_deref().unwrap_or("-"),
-        );
+        log_settled_hello(peer, &negotiated, &ours, &raw.remote_endpoint);
 
         if !self.admission.new_session_allowed() {
             return None;

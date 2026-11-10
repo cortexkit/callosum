@@ -486,6 +486,7 @@
                 peer_incarnation: INC_B.to_string(),
                 peer_ledger_epoch: "peer-ledger-epoch".to_string(),
                 peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
+                peer_offered_features: vec![FEATURE_EFFECTS_V1.to_string()],
                 peer_connection_attempt_id: None,
                 peer_announcement: HelloAnnouncement::default(),
                 peer_session_kind: Default::default(),

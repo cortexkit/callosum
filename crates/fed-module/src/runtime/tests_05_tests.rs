@@ -1746,6 +1746,7 @@
             peer_incarnation: incarnation.to_string(),
             peer_ledger_epoch: "peer-ledger-epoch".to_string(),
             peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
+            peer_offered_features: vec![FEATURE_EFFECTS_V1.to_string()],
             peer_connection_attempt_id: None,
             peer_announcement: HelloAnnouncement::default(),
             peer_session_kind: Default::default(),
@@ -1802,6 +1803,64 @@
             vec![FEATURE_MGMT_V1, on_behalf]
         );
         assert_eq!(with(&[on_behalf]), Vec::<&str>::new());
+        let deferred = fed_core::session::FEATURE_DEFERRED_V1;
+        assert_eq!(
+            with(&[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, on_behalf, deferred]),
+            vec![FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, on_behalf, deferred]
+        );
+        assert_eq!(with(&[deferred]), Vec::<&str>::new());
+    }
+    #[cfg(test)]
+    #[test]
+    fn hello_log_shows_settled_and_both_offered_feature_lists() {
+        let mut peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        peer.name = "hello-offer-diagnostic".into();
+        let mut ours = params("local", INC_B, &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1], 1_000);
+        ours.connection_attempt_id = Some("local-attempt".into());
+        let mut negotiated = negotiated_for_incarnation(INC_B);
+        negotiated.peer_features = ours.features.clone();
+        negotiated.peer_offered_features = vec![
+            FEATURE_MGMT_V1.into(),
+            FEATURE_EFFECTS_V1.into(),
+            fed_core::session::FEATURE_ON_BEHALF_V1.into(),
+            fed_core::session::FEATURE_DEFERRED_V1.into(),
+            "future-\u{200b}feature\n".into(),
+        ];
+        let endpoint = RemoteEndpoint::Outbound("192.168.1.33:7841".parse().unwrap());
+        let mark = crate::rdv_control::install_test_logger();
+        log_settled_hello(&peer, &negotiated, &ours, &endpoint);
+        let matching: Vec<_> = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|r| r.message.contains(&peer.name))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].level, tracing::Level::INFO);
+        assert_eq!(matching[0].target, "runtime");
+        assert_eq!(matching[0].message, format!(
+            "hello with hello-offer-diagnostic ({}) settled features [mgmt-v1, effects-v1]; to 192.168.1.33:7841; attempt ours=local-attempt theirs=-; offered ours [\"mgmt-v1\", \"effects-v1\"]; theirs [\"mgmt-v1\", \"effects-v1\", \"on-behalf-v1\", \"deferred-v1\", \"future-feature\"]",
+            &peer.public_key.fingerprint()[..8],
+        ));
+
+        ours.features = [
+            FEATURE_MGMT_V1,
+            FEATURE_EFFECTS_V1,
+            fed_core::session::FEATURE_ON_BEHALF_V1,
+            fed_core::session::FEATURE_DEFERRED_V1,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        negotiated.peer_features = ours.features.clone();
+        negotiated.peer_offered_features = ours.features.clone();
+        let mark = crate::rdv_control::install_test_logger();
+        log_settled_hello(&peer, &negotiated, &ours, &endpoint);
+        let line = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .find(|r| r.message.contains(&peer.name))
+            .unwrap();
+        assert!(line.message.contains(
+            "settled features [mgmt-v1, effects-v1, on-behalf-v1, deferred-v1]"
+        ), "{}", line.message);
     }
     #[cfg(test)]
     fn outbound_catalog(generation: u64) -> OutboundFrame {

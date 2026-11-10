@@ -144,7 +144,37 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_on_behalf() {
         features.push(fed_core::session::FEATURE_ON_BEHALF_V1);
     }
+    if negotiated.peer_supports_deferred() {
+        features.push(fed_core::session::FEATURE_DEFERRED_V1);
+    }
     features
+}
+
+/// Keep the offers alongside the outcome so a missing feature can be traced
+/// to the side that omitted it, even when negotiation filters the peer's list.
+pub(super) fn log_settled_hello(
+    peer: &Peer,
+    negotiated: &NegotiatedSession,
+    ours: &HelloParams,
+    remote_endpoint: &RemoteEndpoint,
+) {
+    let display_features = |features: &[String]| -> Vec<String> {
+        features
+            .iter()
+            .map(|feature| fed_core::pairing::display_safe(feature))
+            .collect()
+    };
+    tracing::info!(target: "runtime",
+        "hello with {} ({}) settled features [{}]; {}; attempt ours={} theirs={}; offered ours {:?}; theirs {:?}",
+        fed_core::pairing::display_safe(&peer.name),
+        &peer.public_key.fingerprint()[..8],
+        settled_features(negotiated).join(", "),
+        remote_endpoint,
+        ours.connection_attempt_id.as_deref().unwrap_or("-"),
+        negotiated.peer_connection_attempt_id.as_deref().unwrap_or("-"),
+        display_features(&ours.features),
+        display_features(&negotiated.peer_offered_features),
+    );
 }
 
 /// Record a closing `bye` that did not reach the peer. The session is closing

@@ -143,6 +143,9 @@ pub struct NegotiatedSession {
     pub peer_incarnation: String,
     pub peer_ledger_epoch: String,
     pub peer_features: Vec<String>,
+    /// The validated peer hello's offers before mutual-negotiation filtering.
+    /// Retained for diagnostics; runtime feature checks use `peer_features`.
+    pub peer_offered_features: Vec<String>,
     /// Optional fed-wire r5 attempt id advertised by the peer's hello.
     pub peer_connection_attempt_id: Option<String>,
     /// The peer's validated identity fields (`machine_id`, `key_record`,
@@ -921,6 +924,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
                 })
                 .cloned()
                 .collect(),
+            peer_offered_features: theirs.features,
             peer_connection_attempt_id: theirs.connection_attempt_id,
             peer_announcement,
             peer_session_kind,
@@ -8012,6 +8016,45 @@ mod tests {
                 matches!(*event, SessionEvent::Frame(FedFrame { header: FedHeader::Call { deferred: Some(decoded), .. }, .. }) if decoded == value)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hello_preserves_peer_offers_before_negotiation_filters() {
+        let mut offered: Vec<String> = [
+            FEATURE_MGMT_V1,
+            FEATURE_EFFECTS_V1,
+            FEATURE_EFFECTS_V2,
+            FEATURE_SUBSCRIBE_V1,
+            FEATURE_FRAMED_CALLS_V1,
+            FEATURE_ON_BEHALF_V1,
+            FEATURE_DEFERRED_V1,
+            "future-\u{200b}feature\n",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        offered.extend((offered.len()..64).map(|i| format!("unknown-{i}")));
+        let references: Vec<_> = offered.iter().map(String::as_str).collect();
+        let ((_, _, local), (_, _, remote)) = establish_pair_with_params(
+            CarrierKind::Tcp,
+            params_with_features("alice", INC_A, &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1]),
+            params_with_features("bob", INC_B, &references),
+        )
+        .await;
+        assert_eq!(local.peer_offered_features, offered);
+        assert_eq!(
+            remote.peer_offered_features,
+            [FEATURE_MGMT_V1, FEATURE_EFFECTS_V1]
+        );
+        assert!(!local.peer_supports_effects_v2());
+        assert!(!local.peer_supports_subscriptions());
+        assert!(!local.peer_supports_framed_calls());
+        assert!(!local.peer_supports_on_behalf());
+        assert!(!local.peer_supports_deferred());
+        assert!(local
+            .peer_features
+            .iter()
+            .any(|f| f == "future-\u{200b}feature\n"));
     }
 
     #[tokio::test]
