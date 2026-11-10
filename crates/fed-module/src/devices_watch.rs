@@ -50,23 +50,6 @@ pub async fn handle_value(
     lan_addrs: impl FnMut() -> Option<Vec<String>>,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
-    let shutdown = runtime
-        .map(|runtime| runtime.shutdown_signal())
-        .unwrap_or_default();
-    let drain = runtime.map(|runtime| runtime.serving_drain());
-    let ended = async {
-        let draining = async {
-            match &drain {
-                Some(drain) => drain.draining().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            _ = ctx.cancelled() => {}
-            _ = shutdown.cancelled() => {}
-            () = draining => {}
-        }
-    };
     serve(
         runtime,
         caller,
@@ -74,10 +57,28 @@ pub async fn handle_value(
         listen_addr,
         lan_addrs,
         |notice| async move { ctx.emit(notice).await.is_ok() },
-        ended,
+        until_ended(runtime, ctx),
         NOTICE_INTERVAL,
     )
     .await
+}
+
+pub(crate) async fn until_ended(runtime: Option<&Arc<RendezvousRuntime>>, ctx: &RequestCtx) {
+    let shutdown = runtime
+        .map(|runtime| runtime.shutdown_signal())
+        .unwrap_or_default();
+    let drain = runtime.map(|runtime| runtime.serving_drain());
+    let draining = async {
+        match &drain {
+            Some(drain) => drain.draining().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = ctx.cancelled() => {}
+        _ = shutdown.cancelled() => {}
+        () = draining => {}
+    }
 }
 
 /// [`handle_value`] with the notice sink and the end signal passed in, so
@@ -148,7 +149,7 @@ fn check_request(caller: Option<&Principal>, value: &Value) -> Result<(), Handle
 /// A failed read ends the watch with the same typed refusal
 /// `callosum.devices_read` would answer; the client can subscribe again.
 /// Every other end is `Streamed`, which the SDK turns into `StreamEnd`.
-async fn run<R, RF, E, EF>(
+pub(crate) async fn run<R, RF, E, EF>(
     mut read: R,
     mut emit: E,
     ended: impl Future<Output = ()>,

@@ -37,6 +37,7 @@ pub const PAIRING_CANCEL_OPERATION: &str = "callosum.pairing_cancel";
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
 pub const PAIRED_DEVICES_READ_OPERATION: &str = "callosum.paired_devices_read";
+pub const PAIRED_DEVICES_WATCH_OPERATION: &str = "callosum.paired_devices_watch";
 
 /// Local management operation that submits a sealed push through rendezvous.
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";

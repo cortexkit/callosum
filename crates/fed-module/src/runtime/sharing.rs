@@ -26,10 +26,14 @@ fn grants(declarations: &BTreeMap<(String, String), Share>, approvals: &Approval
             Some(Grant {
                 module: module.clone(),
                 peer_classes: share.peer_classes.clone(),
-                operations: share.operations.intersection(approved).cloned().collect(),
+                operations: effective_operations(share, approved),
             })
         })
         .collect()
+}
+
+fn effective_operations(share: &Share, approved: &BTreeSet<String>) -> BTreeSet<String> {
+    share.operations.intersection(approved).cloned().collect()
 }
 
 impl SharingRegistry {
@@ -135,14 +139,49 @@ impl SharingRegistry {
         peer: PublicKey,
         class: Option<DeviceClass>,
     ) -> Result<Vec<serde_json::Value>, StoreError> {
+        self.available_with(store, peer, class, |module, id, share, approved| {
+            Some(serde_json::json!({"module": module, "share": id, "label": share.label,
+                "enabled": approved.is_some(), "needs_review": approved.is_some_and(|ops| !share.operations.is_subset(ops))}))
+        })
+    }
+
+    pub(crate) fn module_switches(
+        &self,
+        store: &FedStore,
+        peer: PublicKey,
+        class: Option<DeviceClass>,
+        caller_module: &str,
+    ) -> Result<Vec<crate::paired_devices_read::PairedShare>, StoreError> {
+        self.available_with(store, peer, class, |module, id, share, approved| {
+            (module == caller_module).then(|| crate::paired_devices_read::PairedShare {
+                share: id.to_string(),
+                // The vault reconciles authority, not the operator's approval
+                // indicator: use the same intersection as dispatch grants.
+                enabled: approved.is_some_and(|ops| !effective_operations(share, ops).is_empty()),
+            })
+        })
+    }
+
+    fn available_with<T>(
+        &self,
+        store: &FedStore,
+        peer: PublicKey,
+        class: Option<DeviceClass>,
+        mut project: impl FnMut(&str, &str, &Share, Option<&BTreeSet<String>>) -> Option<T>,
+    ) -> Result<Vec<T>, StoreError> {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let approvals = store.sharing_approvals(peer)?;
-        Ok(state.declarations.iter().filter(|(_, share)| class.is_some_and(|class| share.peer_classes.contains(class.as_str())))
-            .map(|((module, id), share)| {
+        Ok(state
+            .declarations
+            .iter()
+            .filter(|(_, share)| {
+                class.is_some_and(|class| share.peer_classes.contains(class.as_str()))
+            })
+            .filter_map(|((module, id), share)| {
                 let approved = approvals.get(&(module.clone(), id.clone()));
-                serde_json::json!({"module": module, "share": id, "label": share.label,
-                    "enabled": approved.is_some(), "needs_review": approved.is_some_and(|ops| !share.operations.is_subset(ops))})
-            }).collect())
+                project(module, id, share, approved)
+            })
+            .collect())
     }
 }
 

@@ -475,6 +475,14 @@ fn devices_pairing_repair_resets_evidence_and_rejects_old_results() {
     synced_registry(&source);
     let peer = available();
     let first = grant_inventory_peer(&source, peer);
+    let approved = ["federation.remote_token".to_string()]
+        .into_iter()
+        .collect();
+    assert!(source
+        .store
+        .sharing_set(peer, "claustrum", "vault", Some(&approved))
+        .unwrap());
+    let counter = source.store.roster_ceremony_counter(peer).unwrap();
     assert!(source
         .store
         .cpair_record_peer_granted(peer, first.id, first.generation, "inventory")
@@ -488,6 +496,11 @@ fn devices_pairing_repair_resets_evidence_and_rejects_old_results() {
     let entry = RosterEntry::local(LocalTrust::Pending, 1);
     source.store.roster_upsert(peer, entry).unwrap();
     let second = grant_inventory_peer(&source, peer);
+    assert_ne!(source.store.roster_ceremony_counter(peer).unwrap(), counter);
+    assert!(
+        source.store.sharing_approvals(peer).unwrap().is_empty(),
+        "computer re-pair must clear every switch"
+    );
     assert_ne!(first.id, second.id);
     assert!(!source
         .store

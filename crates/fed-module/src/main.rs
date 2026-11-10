@@ -38,7 +38,7 @@ use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
     cli, computer_pairing, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
     DEVICES_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION,
-    PAIRING_CANCEL_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
+    PAIRED_DEVICES_WATCH_OPERATION, PAIRING_CANCEL_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
     PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
     PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
     PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
@@ -419,6 +419,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: PAIRED_DEVICES_WATCH_OPERATION.to_string(),
+                    description: Some("Watches paired identities and module-owned sharing switches for claustrum; local only.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: device_approvals::READ.to_string(),
                     description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -505,6 +510,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     for watch in [
         PAIRING_QR_WATCH_OPERATION,
         DEVICES_WATCH_OPERATION,
+        PAIRED_DEVICES_WATCH_OPERATION,
         PAIRING_COMPUTER_WATCH_OPERATION,
     ] {
         manifest.operation_delivery.insert(
@@ -1405,6 +1411,28 @@ impl ModuleHandler for FedModuleHandler {
                             .await
                     }
                 }
+            }
+            PAIRED_DEVICES_WATCH_OPERATION => {
+                let keypair = self
+                    .state
+                    .device_keypair
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                paired_devices_read::handle_watch_value(
+                    runtime.as_ref(),
+                    keypair.as_deref(),
+                    caller.as_ref(),
+                    &request.value,
+                    &ctx,
+                )
+                .await
             }
             DEVICES_WATCH_OPERATION => {
                 let runtime = self
@@ -2769,6 +2797,25 @@ mod tests {
         assert!(manifest.is_watch_operation(DEVICES_WATCH_OPERATION));
         // A held watch request needs the surface to run requests concurrently;
         // a serial surface would block every other management call behind it.
+        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
+    }
+
+    #[test]
+    fn paired_devices_watch_manifest_is_a_module_managed_watch_query() {
+        let manifest = local_manifest("callosum");
+        let wire = serde_json::to_value(&manifest).unwrap();
+        let operation = wire["provides"][0]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["name"] == PAIRED_DEVICES_WATCH_OPERATION)
+            .unwrap();
+        assert_eq!(operation["kind"], "query");
+        assert_eq!(
+            wire["operation_delivery"][PAIRED_DEVICES_WATCH_OPERATION],
+            "watch"
+        );
+        assert!(manifest.is_watch_operation(PAIRED_DEVICES_WATCH_OPERATION));
         assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
     }
 

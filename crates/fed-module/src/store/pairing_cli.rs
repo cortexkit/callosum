@@ -821,6 +821,19 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         0
     };
     if changed == 1 {
+        // Pairing grants nothing, so a new pairing starts with every switch off.
+        if table_exists(transaction, "peer_sharing")
+            .map_err(|error| StoreError::Backend(format!("inspect peer sharing table: {error}")))?
+        {
+            transaction
+                .execute(
+                    "DELETE FROM peer_sharing WHERE peer_pubkey_hex = ?1",
+                    [peer_pubkey_hex],
+                )
+                .map_err(|error| {
+                    StoreError::Backend(format!("clear re-paired sharing switches: {error}"))
+                })?;
+        }
         // Older daemon stores have no proof columns to clear. Where they exist,
         // erase the previous enrollment's proof in the roster grant transaction.
         if table_has_column(transaction, "roster", "attest_public_key")? {

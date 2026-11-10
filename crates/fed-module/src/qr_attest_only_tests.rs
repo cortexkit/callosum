@@ -260,6 +260,12 @@ async fn pending_window(f: &Fixture, id: i64) {
 async fn attest_confirm_records_only_the_proof() {
     let f = Fixture::new();
     paired_phone(&f);
+    let approved = ["federation.secret_use".to_string()].into_iter().collect();
+    assert!(f
+        .store
+        .sharing_set(f.phone, "claustrum", "vault", Some(&approved))
+        .unwrap());
+    let switches = f.store.sharing_approvals(f.phone).unwrap();
     let profile = f.dir.join("profile.json");
     std::fs::write(
         &profile,
@@ -292,6 +298,7 @@ async fn attest_confirm_records_only_the_proof() {
         "class, keys and journal unchanged"
     );
     assert_eq!(f.store.roster_ceremony_counter(f.phone).unwrap(), counter);
+    assert_eq!(f.store.sharing_approvals(f.phone).unwrap(), switches);
     assert_eq!(
         std::fs::read(&profile).unwrap(),
         b"{\"not\":\"read by an attest-only confirmation\"}",

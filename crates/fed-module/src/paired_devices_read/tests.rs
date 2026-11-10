@@ -101,6 +101,13 @@ impl Fixture {
     }
 
     fn runtime(&self) -> Arc<RendezvousRuntime> {
+        self.runtime_with_sharing(Default::default())
+    }
+
+    fn runtime_with_sharing(
+        &self,
+        sharing: crate::runtime::SharingRegistry,
+    ) -> Arc<RendezvousRuntime> {
         let keypair = Arc::clone(&self.keypair);
         let profile = Profile::parse(
             r#"{"device_key_path":"unused","peers":[]}"#,
@@ -117,7 +124,7 @@ impl Fixture {
             catalog: CatalogClient::new(&self.root.join("missing.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
-            sharing: Default::default(),
+            sharing,
             catalog_hub_wake: Default::default(),
             dispatch: ConsumerDispatchShared::disconnected(),
             relay_control: None,
@@ -134,7 +141,7 @@ impl Fixture {
     }
 
     fn devices(&self) -> Vec<PairedDevice> {
-        read_devices(&self.store, |_| false).unwrap()
+        read_devices(&self.store, &Default::default(), "claustrum", |_| false).unwrap()
     }
 }
 
@@ -169,6 +176,291 @@ fn caller() -> Principal {
 
 fn request() -> Value {
     json!({"method": PAIRED_DEVICES_READ_OPERATION, "params": {}})
+}
+
+fn watch_request() -> Value {
+    json!({"method": PAIRED_DEVICES_WATCH_OPERATION, "params": {}})
+}
+
+fn vault_registry(fixture: &Fixture) -> crate::runtime::SharingRegistry {
+    use crate::sharing::{tests::entry, Declarations};
+    let sharing = crate::runtime::SharingRegistry::default();
+    sharing.catalog(&fixture.store, &Declarations::from_catalog(&[
+        entry("claustrum", &["federation.remote_token", "new_operation"], Some(json!({"shares": [
+            {"id":"vault", "label":"Vault", "operations":["federation.remote_token"], "peer_classes":["computer"]},
+            {"id":"alpha", "label":"Disabled", "operations":["federation.remote_token"], "peer_classes":["computer"]},
+            {"id":"stale", "label":"Changed operations", "operations":["new_operation"], "peer_classes":["computer"]},
+            {"id":"phone_only", "label":"Phone", "operations":["new_operation"], "peer_classes":["phone"]}
+        ]})), true),
+        entry("other", &["files_read"], Some(json!({"shares":[
+            {"id":"files", "label":"Files", "operations":["files_read"], "peer_classes":["computer"]}
+        ]})), true),
+    ])).unwrap();
+    sharing
+}
+
+fn approve(fixture: &Fixture, peer: PublicKey, module: &str, share: &str, operation: &str) {
+    let operations = [operation.to_string()].into_iter().collect();
+    assert!(fixture
+        .store
+        .sharing_set(peer, module, share, Some(&operations))
+        .unwrap());
+}
+
+#[tokio::test]
+async fn shares_are_caller_scoped_class_filtered_sorted_and_effective() {
+    let fixture = Fixture::new();
+    let peer = key(20);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    approve(
+        &fixture,
+        peer,
+        "claustrum",
+        "vault",
+        "federation.remote_token",
+    );
+    approve(&fixture, peer, "claustrum", "stale", "old_operation");
+    approve(&fixture, peer, "other", "files", "files_read");
+    let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
+    let read = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        read["devices"][0]["shares"],
+        json!([
+            {"share":"alpha", "enabled":false},
+            {"share":"stale", "enabled":false},
+            {"share":"vault", "enabled":true}
+        ])
+    );
+    fixture
+        .store
+        .sharing_set(peer, "claustrum", "vault", None)
+        .unwrap();
+    let read = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(read["devices"][0]["shares"][2]["enabled"], false);
+    fixture.pair(peer, Some(DeviceClass::Phone));
+    let read = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        read["devices"][0]["shares"],
+        json!([{"share":"phone_only", "enabled":false}])
+    );
+}
+
+#[tokio::test]
+async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_poll() {
+    use tokio_util::sync::CancellationToken;
+    let fixture = Fixture::new();
+    let peer = key(21);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
+    let (send, mut received) = tokio::sync::mpsc::channel(16);
+    let ended = CancellationToken::new();
+    let cancel = ended.clone();
+    let serving = Arc::clone(&runtime);
+    let keypair = Arc::clone(&fixture.keypair);
+    let task = tokio::spawn(async move {
+        serve_watch(
+            Some(&serving),
+            Some(&keypair),
+            Some(&caller()),
+            &watch_request(),
+            |bytes| {
+                std::future::ready(
+                    send.try_send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                        .is_ok(),
+                )
+            },
+            cancel.cancelled(),
+            Duration::from_millis(25),
+        )
+        .await
+    });
+    async fn next(received: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), received.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let initial = next(&mut received).await;
+    assert_eq!(
+        initial,
+        response(
+            handle_value(
+                Some(&runtime),
+                Some(&fixture.keypair),
+                Some(&caller()),
+                &request()
+            )
+            .await
+        )
+    );
+    approve(&fixture, peer, "other", "files", "files_read");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), received.recv())
+            .await
+            .is_err(),
+        "another module's switches never change the snapshot"
+    );
+    approve(
+        &fixture,
+        peer,
+        "claustrum",
+        "vault",
+        "federation.remote_token",
+    );
+    let enabled = next(&mut received).await;
+    assert_eq!(enabled["devices"][0]["shares"][2]["enabled"], true);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    let repaired = next(&mut received).await;
+    assert_ne!(
+        repaired["devices"][0]["pairing_id"],
+        enabled["devices"][0]["pairing_id"]
+    );
+    assert_eq!(repaired["devices"][0]["shares"][2]["enabled"], false);
+    fixture.pair(peer, Some(DeviceClass::Phone));
+    let phone = next(&mut received).await;
+    assert_eq!(phone["devices"][0]["class"], "phone");
+    assert_eq!(
+        phone["devices"][0]["shares"],
+        json!([{"share":"phone_only", "enabled":false}])
+    );
+    fixture.store.roster_delete(peer).unwrap();
+    assert_eq!(next(&mut received).await["devices"], json!([]));
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    assert_eq!(
+        next(&mut received).await["devices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+async fn watch_once(
+    fixture: &Fixture,
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    principal: Option<&Principal>,
+    value: &Value,
+) -> Value {
+    let mut notices = Vec::new();
+    let outcome = serve_watch(
+        runtime,
+        Some(&fixture.keypair),
+        principal,
+        value,
+        |bytes| {
+            notices.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+            std::future::ready(false)
+        },
+        std::future::pending(),
+        crate::devices_watch::NOTICE_INTERVAL,
+    )
+    .await;
+    match outcome {
+        HandlerOutcome::Streamed => json!({"notices": notices}),
+        refusal => {
+            assert!(notices.is_empty(), "refusals must precede any notice");
+            response(refusal)
+        }
+    }
+}
+
+#[tokio::test]
+async fn watch_initial_snapshot_equals_read_and_checks_the_same_refusals_in_order() {
+    let fixture = Fixture::new();
+    fixture.pair(key(19), Some(DeviceClass::Computer));
+    let runtime = fixture.runtime();
+    let read = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        watch_once(&fixture, Some(&runtime), Some(&caller()), &watch_request()).await,
+        json!({"notices": [read]})
+    );
+    for principal in [
+        None,
+        Some(Principal::Direct),
+        Some(Principal::Unverified),
+        Some(Principal::Reserved {
+            module_id: "occipital".into(),
+        }),
+        Some(Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+    ] {
+        let mut forged = watch_request();
+        forged["caller"] = json!("reserved:claustrum");
+        assert_eq!(
+            watch_once(&fixture, Some(&runtime), principal.as_ref(), &forged).await["code"],
+            "fed_not_authorized"
+        );
+        forged["params"] = json!({"extra": true});
+        assert_eq!(
+            watch_once(&fixture, None, principal.as_ref(), &forged).await["code"],
+            "fed_bad_request"
+        );
+    }
+    for params in [
+        json!(null),
+        json!([]),
+        json!(""),
+        json!(0),
+        json!(false),
+        json!({"extra":1}),
+    ] {
+        let mut bad = watch_request();
+        bad["params"] = params;
+        assert_eq!(
+            watch_once(&fixture, Some(&runtime), Some(&caller()), &bad).await["code"],
+            "fed_bad_request"
+        );
+    }
+    assert_eq!(
+        watch_once(&fixture, None, Some(&caller()), &watch_request()).await["code"],
+        "fed_not_ready"
+    );
+    let missing_identity = serve_watch(
+        Some(&runtime),
+        None,
+        Some(&caller()),
+        &watch_request(),
+        |_| async { panic!("no notice without identity") },
+        std::future::pending(),
+        crate::devices_watch::NOTICE_INTERVAL,
+    )
+    .await;
+    assert_eq!(response(missing_identity)["code"], "fed_not_ready");
 }
 
 fn response(outcome: HandlerOutcome) -> Value {
@@ -345,7 +637,10 @@ fn only_effectively_verified_non_tombstoned_peers_are_included() {
             issued_at_ms: DecimalString::from(1),
         })
         .unwrap();
-    let devices = read_devices(&fixture.store, |peer| peer == key(9)).unwrap();
+    let devices = read_devices(&fixture.store, &Default::default(), "claustrum", |peer| {
+        peer == key(9)
+    })
+    .unwrap();
     let mut expected = vec![key(1).fingerprint(), key(2).fingerprint()];
     expected.sort();
     assert_eq!(
@@ -420,6 +715,85 @@ fn pairing_id_changes_on_repair_and_survives_reopen() {
     fixture.store.roster_delete(peer).unwrap();
     fixture.pair(peer, Some(DeviceClass::Computer));
     assert_ne!(fixture.devices()[0].pairing_id, third);
+}
+
+#[test]
+fn cli_repair_clears_only_that_peers_switches() {
+    let fixture = Fixture::new();
+    let peer = key(17);
+    let other = key(18);
+    let approved = ["federation.remote_token".to_string()]
+        .into_iter()
+        .collect();
+    for key in [peer, other] {
+        fixture.pair(key, Some(DeviceClass::Computer));
+        assert!(fixture
+            .store
+            .sharing_set(key, "claustrum", "vault", Some(&approved))
+            .unwrap());
+        assert!(fixture
+            .store
+            .sharing_set(key, "other", "files", Some(&approved))
+            .unwrap());
+    }
+    let before = fixture.store.roster_ceremony_counter(peer).unwrap();
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    assert_ne!(fixture.store.roster_ceremony_counter(peer).unwrap(), before);
+    assert!(
+        fixture.store.sharing_approvals(peer).unwrap().is_empty(),
+        "a new pairing must start with every switch off"
+    );
+    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 2);
+}
+
+#[test]
+fn qr_repair_clears_switches_in_the_counter_bumping_grant() {
+    use crate::{
+        qr_pairing::now_ms, runtime::qr_pairing_tests::Fixture as QrFixture, store::qr_cli_confirm,
+    };
+    let fixture = QrFixture::new();
+    let words = "river apple cloud lamp";
+    let pair = || {
+        let id = fixture.open();
+        assert!(fixture
+            .store
+            .qr_claim(id, fixture.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        assert!(fixture
+            .store
+            .qr_pending(id, &fed_core::pairing::typed_words_audit_hash(words))
+            .unwrap());
+        assert_eq!(
+            qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    };
+    pair();
+    let approved = ["federation.secret_use".to_string()].into_iter().collect();
+    assert!(fixture
+        .store
+        .sharing_set(fixture.phone, "claustrum", "vault", Some(&approved))
+        .unwrap());
+    let counter = fixture
+        .store
+        .roster_ceremony_counter(fixture.phone)
+        .unwrap();
+    pair();
+    assert_ne!(
+        fixture
+            .store
+            .roster_ceremony_counter(fixture.phone)
+            .unwrap(),
+        counter
+    );
+    assert!(
+        fixture
+            .store
+            .sharing_approvals(fixture.phone)
+            .unwrap()
+            .is_empty(),
+        "QR re-pair must clear every switch"
+    );
 }
 
 #[test]
@@ -513,7 +887,7 @@ async fn each_read_observes_unpair_and_repair_without_a_roster_poll() {
 #[tokio::test]
 async fn vectors_match_production() {
     let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
-    let runtime = fixture.runtime();
+    let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
     let mut cases = Vec::new();
     cases.push(json!({
         "name": "empty", "request": request(),
@@ -529,6 +903,15 @@ async fn vectors_match_production() {
         fixture.pair(key(byte), class);
         peers.push(json!({"public_key_hex": key(byte).to_hex()}));
     }
+    approve(
+        &fixture,
+        key(3),
+        "claustrum",
+        "vault",
+        "federation.remote_token",
+    );
+    approve(&fixture, key(3), "claustrum", "stale", "old_operation");
+    approve(&fixture, key(3), "other", "files", "files_read");
     cases.push(json!({
         "name": "all_classes", "request": request(), "peers": peers,
         "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await),
@@ -556,6 +939,46 @@ async fn vectors_match_production() {
         cases.push(json!({"name": name, "request": value,
             "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), principal.as_ref(), &value).await)}));
     }
+    for (name, principal, value) in [
+        ("watch_initial", Some(caller()), watch_request()),
+        (
+            "watch_wrong_caller",
+            Some(Principal::Direct),
+            watch_request(),
+        ),
+        ("watch_occipital", Some(occipital), watch_request()),
+        ("watch_missing_caller", None, watch_request()),
+        (
+            "watch_nonempty_params",
+            Some(caller()),
+            json!({"method":PAIRED_DEVICES_WATCH_OPERATION,"params":{"extra":1}}),
+        ),
+        (
+            "watch_missing_params",
+            Some(caller()),
+            json!({"method":PAIRED_DEVICES_WATCH_OPERATION}),
+        ),
+        (
+            "watch_bad_params_before_caller",
+            Some(Principal::Direct),
+            json!({"method":PAIRED_DEVICES_WATCH_OPERATION,"params":null}),
+        ),
+    ] {
+        let reply = watch_once(&fixture, Some(&runtime), principal.as_ref(), &value).await;
+        let mut case = json!({"name": name, "request": value, "reply": reply});
+        if let Some(principal) = principal {
+            case["caller"] = match principal {
+                Principal::Reserved { module_id } => json!(format!("reserved:{module_id}")),
+                Principal::Direct => json!("direct"),
+                _ => unreachable!(),
+            };
+        } else {
+            case["caller"] = Value::Null;
+        }
+        cases.push(case);
+    }
+    cases.push(json!({"name":"watch_not_ready", "request":watch_request(),
+        "reply":watch_once(&fixture, None, Some(&caller()), &watch_request()).await}));
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(
@@ -566,9 +989,49 @@ async fn vectors_match_production() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/paired-devices/cases.json");
     if std::env::var_os("UPDATE_PAIRED_DEVICES_VECTORS").is_some() {
-        std::fs::write(&path, &generated).unwrap();
-        println!("{generated}");
+        use sha2::{Digest, Sha256};
+        // Build checkouts keep tracked files read-only; return generated bytes
+        // from an untracked output directory instead.
+        let output = std::env::var_os("PAIRED_DEVICES_VECTOR_OUTPUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.parent().unwrap().to_path_buf());
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &generated).unwrap();
+        let readme = std::fs::read(path.with_file_name("README.md")).unwrap();
+        let sums = format!(
+            "{}  README.md\n{}  cases.json\n",
+            hex::encode(Sha256::digest(readme)),
+            hex::encode(Sha256::digest(generated.as_bytes()))
+        );
+        std::fs::write(output.join("SHA256SUMS"), sums).unwrap();
+        return;
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), generated,
         "regenerate with UPDATE_PAIRED_DEVICES_VECTORS=1 cargo test -p fed-module --lib paired_devices_read::tests::vectors_match_production -- --exact --nocapture");
+}
+
+#[test]
+fn vector_checksums() {
+    use sha2::{Digest, Sha256};
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/paired-devices");
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    let mut names = Vec::new();
+    for line in sums.lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(root.join(name)).unwrap())),
+            digest,
+            "{name}"
+        );
+        names.push(name.to_string());
+    }
+    names.sort();
+    let mut files: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "SHA256SUMS")
+        .collect();
+    files.sort();
+    assert_eq!(names, files);
 }
