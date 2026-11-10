@@ -70,6 +70,7 @@ pub(crate) struct FederatedScopes {
     roster: Arc<RosterAuthority>,
     owner: Principal,
     providers: Arc<StdRwLock<HashMap<String, Option<Principal>>>>,
+    deferred_providers: Arc<StdRwLock<crate::subc::DeferredProviders>>,
     state: Mutex<ScopeState>,
     dispatch: Weak<ConsumerDispatchShared>,
     windows: Arc<ModuleWindows>,
@@ -498,6 +499,7 @@ impl RendezvousRuntime {
                 module_id: self.shared.own_module_id.clone(),
             },
             providers: Arc::clone(&self.shared.catalog.federated_providers),
+            deferred_providers: Arc::clone(&self.shared.catalog.deferred_providers),
             dispatch: Arc::downgrade(&self.shared.dispatch),
             windows: Arc::default(),
             route_changed: Arc::default(),
@@ -929,6 +931,51 @@ impl FederatedScopes {
             max_claims,
             module_window,
             false,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) fn check_deferred(
+        &self,
+        module: &str,
+        surface: CallSurfaceKind,
+        name: &str,
+    ) -> Result<(), &'static str> {
+        let providers = self.deferred_providers.read().map_err(|_| "fed_busy")?;
+        let declarations = providers.get(module).ok_or("fed_busy")?;
+        let surface = match surface {
+            CallSurfaceKind::Tool => "tool",
+            CallSurfaceKind::Management => "management",
+        };
+        if declarations.get(&format!("{surface}:{name}")) == Some(&true) {
+            Ok(())
+        } else {
+            Err("fed_not_deferrable")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_deferred_claim(
+        &self,
+        peer: PublicKey,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: subc_protocol::BindIdentity,
+        claim: Option<&serde_json::Value>,
+        max_claims: usize,
+        module_window: usize,
+    ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+        self.prepare_route(
+            peer,
+            module,
+            surface,
+            identity,
+            claim,
+            max_claims,
+            module_window,
+            false,
+            true,
         )
         .await
     }
@@ -972,16 +1019,20 @@ impl FederatedScopes {
         max_claims: usize,
         _module_window: usize,
         watch: bool,
+        deferred: bool,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
         let claim = claim
             .map(crate::claims::Claim::parse)
             .transpose()
             .map_err(|_| "fed_bad_call")?;
         let declares = self.declares_claims(module);
-        if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !declares {
+        if deferred && claim.is_none() {
+            return Err("fed_bad_call");
+        }
+        if !deferred && claim.as_ref().is_some_and(|claim| claim.requires_support()) && !declares {
             return Err("fed_claim_unsupported");
         }
-        if !declares {
+        if !deferred && !declares {
             // Agent and worker claims use the legacy route when the provider
             // does not declare scope-federated/v1; there is no claim to place.
             return Ok(crate::forwarder::PreparedDispatch::default());
@@ -1009,8 +1060,18 @@ impl FederatedScopes {
         .await
         .map_err(|_| "fed_busy")?;
         let mut pins = Vec::new();
-        let selector = if let Some(claim) = claim.filter(|_| declares) {
-            let key = (peer, claim.canonical_value().to_string());
+        let selector = if let Some(claim) = claim.filter(|_| deferred || declares) {
+            // Deferred routes cannot reuse an ordinary scope: their binds must
+            // fail closed if the provider loses federated-scope support.
+            let identity = claim.canonical_value().to_string();
+            let key = (
+                peer,
+                if deferred {
+                    format!("deferred:{identity}")
+                } else {
+                    identity
+                },
+            );
             if state
                 .needs_claim_creation(&key, now)
                 .map_err(|_| "fed_busy")?
@@ -1035,13 +1096,14 @@ impl FederatedScopes {
                 {
                     return Err("fed_busy");
                 }
-                let attributes = base
+                let mut attributes = base
                     .record
                     .attributes
                     .federated
                     .clone()
                     .expect("base facts")
                     .with_remote_claim(Some(claim.remote_claim()));
+                attributes.stamp_required = deferred;
                 let record = ScopeRecord::new(
                     format!("fed-claim:{}", uuid::Uuid::new_v4()),
                     1,

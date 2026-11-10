@@ -179,6 +179,7 @@
     #[cfg(test)]
     fn pure_inbound(effect: EffectRef, peer: &Peer) -> InboundCall {
         InboundCall {
+            deferred: None,
             on_behalf_of: None,
             effect,
             module: "remote".to_string(),

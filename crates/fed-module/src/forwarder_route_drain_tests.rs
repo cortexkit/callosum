@@ -49,10 +49,8 @@ async fn management_queries_complete_after_restart(resend: bool) {
     let (consumer, mut daemon) =
         scripted_daemon::start_with_manual_route_opens("management-restart").await;
     consumer.spawn_control_push_logger();
-    let identity = subc_protocol::BindIdentity::new(
-        "fed".to_string(),
-        "management-restart-test".to_string(),
-    );
+    let identity =
+        subc_protocol::BindIdentity::new("fed".to_string(), "management-restart-test".to_string());
     let dispatch = Arc::new(crate::subc::PeerDispatch::new(
         Arc::clone(&consumer),
         identity,
@@ -264,8 +262,7 @@ async fn proof_forwarder(
 ) {
     let (consumer, daemon) =
         scripted_daemon::start_with_version("non-dispatch", false, version).await;
-    let identity =
-        subc_protocol::BindIdentity::new("fed", "proof-test");
+    let identity = subc_protocol::BindIdentity::new("fed", "proof-test");
     let dispatch = Arc::new(crate::subc::PeerDispatch::new(consumer, identity));
     let (store, dir) = temp_store("non-dispatch");
     let (fwd, rx) = ledger_forwarder(
@@ -321,6 +318,126 @@ async fn route_open_refusal_extracts_the_sdk_whole_call_proof() {
         store.ledger_lookup("fp", &effect(1)).unwrap(),
         LedgerAnswer::NotDispatched
     );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+struct StampRefusalDispatch(crate::subc::PeerDispatch);
+
+#[async_trait::async_trait]
+impl LocalDispatch for StampRefusalDispatch {
+    fn check_deferred(
+        &self,
+        _module: &str,
+        _surface: CallSurfaceKind,
+        _name: &str,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    async fn prepare_deferred_claim(
+        &self,
+        _module: &str,
+        _surface: CallSurfaceKind,
+        _claim: Option<&Value>,
+        _max_claims: usize,
+        _module_window: usize,
+    ) -> Result<PreparedDispatch, &'static str> {
+        Ok(PreparedDispatch {
+            selector: Some(subc_protocol::scope::ScopeSelector::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "callosum".into(),
+                },
+                "deferred-test-scope",
+                Some(1),
+            )),
+            ..Default::default()
+        })
+    }
+
+    async fn call_prepared(
+        &self,
+        effect: &EffectRef,
+        module: &str,
+        surface: CallSurfaceKind,
+        body: Vec<u8>,
+        framed: bool,
+        prepared: PreparedDispatch,
+    ) -> DispatchOutcome {
+        self.0
+            .call_prepared(effect, module, surface, body, framed, prepared)
+            .await
+    }
+
+    async fn call(
+        &self,
+        effect: &EffectRef,
+        module: &str,
+        surface: CallSurfaceKind,
+        body: Vec<u8>,
+        framed: bool,
+    ) -> DispatchOutcome {
+        self.0.call(effect, module, surface, body, framed).await
+    }
+    async fn cancel(&self, effect: &EffectRef) {
+        self.0.cancel(effect).await;
+    }
+}
+
+#[tokio::test]
+async fn deferred_not_dispatched_stamp_required_bind_refusal_is_durable_and_fenced() {
+    let (consumer, mut daemon) =
+        scripted_daemon::start_with_version("deferred-stamp-refusal", false, "0.44.5").await;
+    let dispatch = Arc::new(StampRefusalDispatch(crate::subc::PeerDispatch::new(
+        consumer,
+        subc_protocol::BindIdentity::new("fed", "stamp-refusal"),
+    )));
+    let (store, dir) = temp_store("deferred-stamp-refusal");
+    let (fwd, mut rx) = ledger_forwarder_with_cap(
+        dispatch,
+        store.clone(),
+        4,
+        64,
+        u64::MAX,
+        Duration::from_secs(30),
+        2 * 1024 * 1024,
+    );
+    let mut call = proof_call(1, true);
+    call.deferred = Some(json!(true));
+    call.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+    call.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+    fwd.on_call(&proof_profile().peers[0], call.clone()).await;
+    let open = next_route_open(&mut daemon).await;
+    let control: Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(control["scope"]["ref"], "deferred-test-scope");
+    assert_eq!(
+        store.ledger_deferred_usage("fp").unwrap().reserved_bytes,
+        crate::store::DEFERRED_REPLY_CAP_BYTES
+    );
+    daemon.send(reply(
+        FrameType::Error,
+        0,
+        0,
+        open.header.corr,
+        serde_json::to_vec(
+            &json!({"code":"federated_stamp_required", "message":"provider capability changed"}),
+        )
+        .unwrap(),
+    ));
+    let terminal = proof_terminal(&mut rx).await;
+    assert_eq!(error_code(&terminal), "fed_target_unavailable");
+    assert_eq!(
+        store.ledger_lookup("fp", &effect(1)).unwrap(),
+        LedgerAnswer::NotDispatched
+    );
+    assert_eq!(store.ledger_quota_usage("fp").unwrap(), (1, 0));
+    let usage = store.ledger_deferred_usage("fp").unwrap();
+    assert_eq!(
+        (usage.row_count, usage.reserved_bytes, usage.settled_bytes),
+        (1, 0, 0)
+    );
+    call.deferred = Some(json!(false));
+    fwd.on_call(&proof_profile().peers[0], call).await;
+    assert_eq!(error_code(&proof_terminal(&mut rx).await), "fed_seq_fenced");
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -586,13 +703,24 @@ async fn marked_refusals_require_every_attempt_unforwarded() {
 async fn unsupported_daemon_versions_are_refused_before_route_open() {
     for version in ["0.37.14", "0.38.0", "test", "0.39.0-rc.1", "0.39.0+build"] {
         let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(version).await;
-        fwd.on_call(&proof_profile().peers[0], proof_call(1, true)).await;
+        fwd.on_call(&proof_profile().peers[0], proof_call(1, true))
+            .await;
         // The SDK's compatibility error has no whole-call non-dispatch proof.
-        assert_eq!(error_code(&proof_terminal(&mut rx).await), FED_DISPATCH_AMBIGUOUS);
-        assert_eq!(store.ledger_orphans("fp", INC).unwrap(), [1].into_iter().collect());
+        assert_eq!(
+            error_code(&proof_terminal(&mut rx).await),
+            FED_DISPATCH_AMBIGUOUS
+        );
+        assert_eq!(
+            store.ledger_orphans("fp", INC).unwrap(),
+            [1].into_iter().collect()
+        );
         daemon.send(reply(FrameType::Ping, 0, 0, 998, Vec::new()));
         assert_eq!(
-            daemon.next_of_any(&[FrameType::Request, FrameType::Pong]).await.header.ty,
+            daemon
+                .next_of_any(&[FrameType::Request, FrameType::Pong])
+                .await
+                .header
+                .ty,
             FrameType::Pong,
             "unsupported daemon {version} must receive no route.open or data request"
         );

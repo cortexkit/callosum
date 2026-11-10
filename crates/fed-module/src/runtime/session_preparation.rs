@@ -218,13 +218,10 @@ impl SessionPreparation {
             features: SUPPORTED_FEATURES
                 .iter()
                 .map(|feature| (*feature).to_string())
-                .chain(
-                    self.shared
-                        .dispatch
-                        .federated_scopes
-                        .get()
-                        .map(|_| fed_core::session::FEATURE_ON_BEHALF_V1.to_string()),
-                )
+                .chain(identity_features(
+                    self.shared.dispatch.federated_scopes.get().is_some(),
+                    self.shared.catalog.supports_deferred_calls(),
+                ))
                 .chain(
                     self.shared
                         .store
@@ -419,4 +416,35 @@ pub(super) fn hostname() -> String {
         .map(|h| h.to_string_lossy().into_owned())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "unknown-device".to_string())
+}
+fn identity_features(on_behalf: bool, deferred_daemon: bool) -> impl Iterator<Item = String> {
+    [
+        on_behalf.then_some(fed_core::session::FEATURE_ON_BEHALF_V1),
+        (on_behalf && deferred_daemon).then_some(fed_core::session::FEATURE_DEFERRED_V1),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_string)
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_feature_requires_on_behalf_and_supported_daemon() {
+    for on_behalf in [false, true] {
+        for daemon in [false, true] {
+            let features: Vec<_> = identity_features(on_behalf, daemon).collect();
+            assert_eq!(
+                features
+                    .iter()
+                    .any(|s| s == fed_core::session::FEATURE_ON_BEHALF_V1),
+                on_behalf
+            );
+            assert_eq!(
+                features
+                    .iter()
+                    .any(|s| s == fed_core::session::FEATURE_DEFERRED_V1),
+                on_behalf && daemon
+            );
+        }
+    }
 }

@@ -45,6 +45,8 @@ pub struct CatalogClient {
     next_corr: std::sync::atomic::AtomicU64,
     pub(crate) federated_providers:
         Arc<std::sync::RwLock<HashMap<String, Option<subc_protocol::Principal>>>>,
+    pub(crate) deferred_providers: Arc<std::sync::RwLock<DeferredProviders>>,
+    deferred_daemon: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -78,6 +80,8 @@ impl CatalogClient {
             stream: Mutex::new(None),
             next_corr: std::sync::atomic::AtomicU64::new(1),
             federated_providers: Default::default(),
+            deferred_providers: Default::default(),
+            deferred_daemon: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -90,6 +94,8 @@ impl CatalogClient {
             stream: Mutex::new(None),
             next_corr: std::sync::atomic::AtomicU64::new(1),
             federated_providers: Default::default(),
+            deferred_providers: Default::default(),
+            deferred_daemon: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -212,6 +218,10 @@ impl CatalogClient {
 
         let sharing = crate::sharing::Declarations::from_catalog(&modules);
         *self
+            .deferred_providers
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = deferred_provider_declarations(&modules);
+        *self
             .federated_providers
             .write()
             .unwrap_or_else(|p| p.into_inner()) = federated_provider_principals(&modules);
@@ -245,7 +255,16 @@ impl CatalogClient {
         authenticate_client(&mut stream, &conn, Duration::from_secs(2))
             .await
             .map_err(|e| CatalogClientError::Connect(e.to_string()))?;
+        self.deferred_daemon.store(
+            daemon_supports_deferred(&conn.daemon_ver),
+            std::sync::atomic::Ordering::Release,
+        );
         Ok(stream)
+    }
+
+    pub(crate) fn supports_deferred_calls(&self) -> bool {
+        self.deferred_daemon
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Refuse org-member reach unless this daemon advertises the semantic
@@ -379,6 +398,131 @@ fn has_federated_scope_capability(capabilities: &[String]) -> bool {
     capabilities
         .iter()
         .any(|capability| capability == subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY)
+}
+
+pub(crate) type DeferredProviders = HashMap<String, std::collections::BTreeMap<String, bool>>;
+
+fn deferred_provider_declarations(entries: &[CatalogEntry]) -> DeferredProviders {
+    entries
+        .iter()
+        .map(|entry| {
+            let supports = entry
+                .capabilities
+                .as_ref()
+                .is_some_and(|caps| has_federated_scope_capability(&caps.provides));
+            (
+                entry.module_id.clone(),
+                if supports {
+                    entry.operation_deferral.clone().unwrap_or_default()
+                } else {
+                    Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+fn daemon_supports_deferred(version: &str) -> bool {
+    let release = version.split('+').next().unwrap_or("");
+    let (release, prerelease) = release
+        .split_once('-')
+        .map_or((release, false), |(release, _)| (release, true));
+    let parts: Option<Vec<u64>> = release.split('.').map(|part| part.parse().ok()).collect();
+    let Some(parts) = parts else {
+        return false;
+    };
+    let [major, minor, patch] = parts.as_slice() else {
+        return false;
+    };
+    (*major, *minor, *patch) > (0, 44, 5) || ((*major, *minor, *patch) == (0, 44, 5) && !prerelease)
+}
+
+#[cfg(test)]
+mod deferred_version_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_final_hop_registry_requires_scope_support_and_exact_surface_opt_in() {
+        let mut entry = CatalogEntry::new("stub", vec![], vec![]);
+        entry.operation_deferral = Some(std::collections::BTreeMap::from([
+            ("tool:echo".into(), true),
+            ("management:echo".into(), false),
+        ]));
+        let registry = deferred_provider_declarations(&[entry.clone()]);
+        assert!(
+            registry["stub"].is_empty(),
+            "registered legacy provider must remain distinguishable from an absent provider"
+        );
+        entry.capabilities = Some(
+            serde_json::from_value(serde_json::json!({
+                "provides":[subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY], "requires":[]
+            }))
+            .unwrap(),
+        );
+        let registry = deferred_provider_declarations(&[entry]);
+        assert_eq!(registry["stub"].get("tool:echo"), Some(&true));
+        assert_eq!(registry["stub"].get("management:echo"), Some(&false));
+        assert!(!registry.contains_key("restarting"));
+    }
+
+    #[tokio::test]
+    async fn deferred_feature_reads_authenticated_daemon_version() {
+        for (version, expected) in [
+            ("0.44.4", false),
+            ("0.44.5", true),
+            ("0.45.0", true),
+            ("0.44.5-rc.1", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let root =
+                std::env::temp_dir().join(format!("fed-deferred-version-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("connection.json");
+            let key = vec![7; connection_file::MIN_KEY_LEN];
+            let id = [0; connection_file::DAEMON_ID_LEN];
+            connection_file::write_atomic(
+                &path,
+                &connection_file::ConnectionInfo {
+                    schema: connection_file::SCHEMA_VERSION,
+                    wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+                    endpoints: vec![connection_file::Endpoint {
+                        host: "127.0.0.1".into(),
+                        port,
+                    }],
+                    key: key.clone(),
+                    daemon_id: id,
+                    pid: std::process::id(),
+                    daemon_ver: version.into(),
+                },
+            )
+            .unwrap();
+            let task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                subc_transport::authenticate_server(
+                    &mut stream,
+                    &key,
+                    &id,
+                    "test",
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            });
+            let client = CatalogClient::new(&path);
+            assert!(!client.supports_deferred_calls());
+            let stream = client.connect().await.unwrap();
+            assert_eq!(client.supports_deferred_calls(), expected, "{version}");
+            drop(stream);
+            task.await.unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        for invalid in ["", "unknown", "0.44", "0.44.5.1"] {
+            assert!(!daemon_supports_deferred(invalid));
+        }
+    }
 }
 
 /// Mint a channel-0 correlation while skipping its reserved zero value.
@@ -2283,6 +2427,44 @@ impl Drop for PendingCancelGuard {
 
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
+    fn check_deferred(
+        &self,
+        module: &str,
+        surface: CallSurfaceKind,
+        name: &str,
+    ) -> Result<(), &'static str> {
+        self.inner
+            .federated_scopes
+            .get()
+            .ok_or("fed_busy")?
+            .check_deferred(module, surface, name)
+    }
+
+    async fn prepare_deferred_claim(
+        &self,
+        module: &str,
+        surface: CallSurfaceKind,
+        claim: Option<&serde_json::Value>,
+        max_claims: usize,
+        module_window: usize,
+    ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+        match (self.federated_peer, self.inner.federated_scopes.get()) {
+            (Some(peer), Some(scopes)) => {
+                scopes
+                    .prepare_deferred_claim(
+                        peer,
+                        module,
+                        surface,
+                        (self.identity)(),
+                        claim,
+                        max_claims,
+                        module_window,
+                    )
+                    .await
+            }
+            _ => Err("fed_busy"),
+        }
+    }
     async fn prepare_claim(
         &self,
         module: &str,
