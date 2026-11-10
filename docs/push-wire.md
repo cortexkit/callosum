@@ -1367,8 +1367,9 @@ Pairing or re-pairing a computer turns on `claustrum/vault` in the same store
 transaction as its verified roster grant. Pairing already carries the operator's
 approval, so this default needs no separate Touch ID confirmation. Phone, sim and
 unknown-class pairing do not enable it, nor does a later class edit. No other
-sharing switch is enabled by pairing. A direct operator can also enable a
-module-owned switch without editing `fed-profile.json`:
+sharing switch is enabled by pairing. The operator, through the `ck` command or
+the desktop app (the daemon's direct caller), can also enable a module-owned
+switch without editing `fed-profile.json`:
 
 ```json
 {"method":"callosum.sharing_set","params":{"fingerprint":"<peer fingerprint>","module":"claustrum","share":"vault","enabled":true}}

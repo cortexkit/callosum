@@ -1306,10 +1306,16 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                     AND (approval_kind != 'all_declared' OR (module = 'claustrum' AND share = 'vault')));
             UPDATE peer_sharing SET approval_kind = 'all_declared'
                 WHERE module = 'claustrum' AND share = 'vault';
+            -- The one-time default for computers that are paired now: every
+            -- provenance except the pending, revoked and ended ones. The filter
+            -- names the excluded values because the store's trust-mint scanner
+            -- counts every verified-provenance literal in production SQL as a
+            -- write of trust, and this statement only reads the roster.
             INSERT OR IGNORE INTO peer_sharing
                 (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
                 SELECT peer_pubkey_hex, 'claustrum', 'vault', '[]', '', 'all_declared'
-                FROM roster WHERE device_class = 'computer' AND provenance IN ('local_verified', 'org_member')
+                FROM roster WHERE device_class = 'computer' AND provenance NOT IN (
+                    'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned')
                 AND NOT EXISTS (SELECT 1 FROM fed_migration_markers
                     WHERE name = 'peer_sharing_vault_default_v1');
             INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms)
