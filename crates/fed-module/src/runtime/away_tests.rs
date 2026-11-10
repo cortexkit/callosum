@@ -36,6 +36,108 @@ fn away_test_scope(index: usize) -> subc_protocol::scope::ScopeStamp {
 }
 
 #[tokio::test]
+async fn away_catalog_accept_retries_a_racing_roster_rename() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "rename-race".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let generation = harness.admission.session_generation().unwrap();
+    let parse_permits = Arc::clone(&link.catalog_parse_permits)
+        .acquire_many_owned(link.catalog_parse_permits.available_permits() as u32)
+        .await
+        .unwrap();
+    let mut accept = Box::pin(link.process_catalog(generation, 1, &body));
+    // Translation waits after acceptance has sampled the old roster version.
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(accept.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    conn.execute(
+        "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms, registry_name)
+                 VALUES (?1, 'computer', 1, 'Renamed computer') ON CONFLICT(peer_pubkey_hex)
+                 DO UPDATE SET registry_name=excluded.registry_name",
+        [harness.peer_public.to_hex()],
+    )
+    .unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE roster SET roster_version=roster_version+1 WHERE peer_pubkey_hex=?1",
+            [harness.peer_public.to_hex()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    let renamed = harness
+        .store
+        .roster_entry(harness.peer_public)
+        .unwrap()
+        .unwrap();
+    assert!(renamed.roster_version > entry.roster_version);
+    harness.admission.publish_roster_entry(renamed);
+    drop(parse_permits);
+    accept.await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(link.provider_snapshot().len(), 1);
+    assert_eq!(link.provider_snapshot()[0].0, "rename-race");
+    assert_eq!(
+        harness
+            .store
+            .peer_catalog(harness.peer_public)
+            .unwrap()
+            .map(|saved| saved.0),
+        Some(body),
+        "the stored catalog must match the live re-export after a rename race"
+    );
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn away_catalog_accepted_before_computer_classification_is_persisted() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "class-race".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    link.process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    let live = link.provider_snapshot();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].0, "class-race");
+    assert!(harness
+        .store
+        .peer_catalog(harness.peer_public)
+        .unwrap()
+        .is_none());
+
+    let computer = away_test_computer(&harness);
+    link.invalidate_roster(computer).await;
+    assert_eq!(link.provider_snapshot(), live);
+    assert_eq!(
+        harness
+            .store
+            .peer_catalog(harness.peer_public)
+            .unwrap()
+            .map(|saved| saved.0),
+        Some(body),
+        "classification must persist the already-live catalog without a new snapshot"
+    );
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn deferred_away_hint_uses_persisted_catalog_after_restart_and_preserves_detail() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let entry = away_test_computer(&harness);

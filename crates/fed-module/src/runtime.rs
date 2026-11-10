@@ -1571,9 +1571,16 @@ thread_local! {
     static CATALOG_TRANSLATIONS_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+struct AcceptedPeerCatalog {
+    session_generation: u64,
+    generation: u64,
+    body: Vec<u8>,
+    peer_deferred_v1: bool,
+}
+
 struct PeerLink {
     shared: Arc<Shared>,
-    catalog_observation: Arc<Mutex<Option<(u64, u64)>>>,
+    catalog_observation: Arc<Mutex<Option<AcceptedPeerCatalog>>>,
     peer_fp: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,

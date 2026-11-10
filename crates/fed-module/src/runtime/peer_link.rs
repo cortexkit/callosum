@@ -857,6 +857,7 @@ impl PeerLink {
                 if matches!(error, CatalogRejection::ClassA(_))
                     && self.admission.reject_computer_catalog(session_generation)
                 {
+                    *latest = None;
                     self.clear_pending_provider_reconcile();
                     let link = Arc::clone(self);
                     tokio::spawn(async move {
@@ -870,30 +871,67 @@ impl PeerLink {
                 return Err(error.to_string());
             }
         };
-        if self.admission.catalog_session_current(session_generation)
-            && self.admission.is_computer()
-        {
-            if latest.is_some_and(|(session, accepted)| {
-                session == session_generation && accepted >= generation
+        if self.admission.catalog_session_current(session_generation) {
+            if latest.as_ref().is_some_and(|accepted| {
+                accepted.session_generation == session_generation
+                    && accepted.generation >= generation
             }) {
                 return Ok(());
             }
-            if let Some((peer, store)) = self.admission.exposure_context.as_ref() {
-                let peer = *peer;
-                let store = Arc::clone(store);
-                let body = body.to_vec();
-                run_blocking("persist peer catalog", move || {
-                    let body = catalog_body_for_storage(&body, peer_deferred_v1);
-                    store.save_peer_catalog(peer, version, &body, unix_now_ms())
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
+            let accepted = AcceptedPeerCatalog {
+                session_generation,
+                generation,
+                body: body.to_vec(),
+                peer_deferred_v1,
+            };
+            if self.admission.is_computer() {
+                self.persist_catalog(&accepted, version).await?;
             }
-            *latest = Some((session_generation, generation));
+            // Classification can arrive after the catalog. Retain one accepted
+            // body so that promotion to computer can persist it without a replay.
+            *latest = Some(accepted);
         }
         self.enqueue_provider_reconcile(session_generation, generation, modules);
         Ok(())
+    }
+
+    async fn persist_catalog(
+        &self,
+        accepted: &AcceptedPeerCatalog,
+        mut version: u64,
+    ) -> Result<(), String> {
+        let Some((peer, store)) = self.admission.exposure_context.as_ref() else {
+            return Ok(());
+        };
+        let peer = *peer;
+        let store = Arc::clone(store);
+        let body = accepted.body.clone();
+        let peer_deferred_v1 = accepted.peer_deferred_v1;
+        run_blocking("persist peer catalog", move || {
+            let body = catalog_body_for_storage(&body, peer_deferred_v1);
+            for _ in 0..3 {
+                if store.save_peer_catalog(peer, version, &body, unix_now_ms())? {
+                    return Ok(());
+                }
+                // A rename or pairing update can supersede the sampled version.
+                // Keep the store's verification, class and tombstone checks on
+                // every attempt; a demoted peer no longer needs a saved catalog.
+                let Some(entry) = store.roster_entry(peer)? else {
+                    return Ok(());
+                };
+                if !entry.effective_verified() || entry.device_class != Some(DeviceClass::Computer)
+                {
+                    return Ok(());
+                }
+                version = entry.roster_version;
+            }
+            Err(StoreError::Backend(
+                "peer roster kept changing while persisting catalog".into(),
+            ))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
     }
 
     pub(super) fn enqueue_provider_reconcile(
@@ -1191,8 +1229,24 @@ impl PeerLink {
     }
 
     pub(super) async fn invalidate_roster(&self, entry: RosterEntry) {
-        if !entry.effective_verified() || entry.device_class != Some(DeviceClass::Computer) {
-            self.forget_catalog().await;
+        {
+            // Serialize class changes with acceptance so neither can miss the
+            // other's snapshot when a peer becomes a computer.
+            let mut latest = self.catalog_observation.lock().await;
+            if !entry.effective_verified() || entry.device_class != Some(DeviceClass::Computer) {
+                if !entry.effective_verified() {
+                    *latest = None;
+                }
+                self.forget_catalog().await;
+            } else if let Some(accepted) = latest.as_ref().filter(|accepted| {
+                self.admission
+                    .catalog_session_current(accepted.session_generation)
+            }) {
+                if let Err(error) = self.persist_catalog(accepted, entry.roster_version).await {
+                    tracing::error!(target: "runtime", "catalog persistence after roster update failed: {error}");
+                    self.shared.shutdown.cancel();
+                }
+            }
         }
         let _peer_reconcile = self.catalog_processing.lock().await;
         let mut providers = ProviderSetLease::take(&self.providers);
