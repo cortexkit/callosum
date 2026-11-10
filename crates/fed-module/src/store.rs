@@ -1324,6 +1324,7 @@ pub enum LedgerAdmitDecision {
     LedgerFull {
         reservation_driven: bool,
     },
+    DeferredQuotaFull,
     Busy,
 }
 
@@ -1364,6 +1365,10 @@ pub struct PeerLedgerMeta {
     pub incarnation: String,
     pub meta: LedgerMeta,
 }
+
+/// Deferred mutations reserve this many reply bytes in the main serving-ledger
+/// quota and its deferred sub-quota.
+pub const DEFERRED_REPLY_CAP_BYTES: u64 = 1024 * 1024;
 
 /// Transactional per-peer serving-ledger usage across every origin incarnation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1479,13 +1484,16 @@ struct RelayRetentionSchedule {
 
 const NONE_SEQ: i64 = -1;
 
-type LedgerRowState = (String, Option<String>, Option<Vec<u8>>, i64, bool);
+type LedgerRowState = (String, Option<String>, Option<Vec<u8>>, i64, bool, bool);
 
 #[derive(Clone, Copy, Default)]
 struct LedgerUsageRow {
     row_count: i64,
     reserved_bytes: i64,
     settled_bytes: i64,
+    deferred_row_count: i64,
+    deferred_reserved_bytes: i64,
+    deferred_settled_bytes: i64,
     superseded_through_generation: u64,
 }
 
@@ -1508,6 +1516,9 @@ struct PrunedLedgerRows {
     charged_row_count: u64,
     charged_reserved_bytes: u64,
     charged_settled_bytes: u64,
+    deferred_row_count: u64,
+    deferred_reserved_bytes: u64,
+    deferred_settled_bytes: u64,
 }
 
 #[derive(Debug, Clone)]

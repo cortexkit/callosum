@@ -410,6 +410,91 @@ impl LedgerAdmission {
     fn admit_pure(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
         self.lookup(peer_fp, call, false)
     }
+
+    /// Admit a deferred mutation only after the receiver verifies that the local
+    /// provider marks the operation deferrable and supports federated scopes,
+    /// for a new effect on a session that negotiated `deferred-v1`. Replay
+    /// classification still runs inside the transaction; this grants no authority.
+    pub fn admit_deferred_ledgered(
+        &self,
+        peer_fp: &str,
+        call: &CallMeta,
+        try_acquire: &mut dyn FnMut() -> bool,
+    ) -> Result<TypedAdmissionResult, String> {
+        self.admit_ledgered_with_deferred(peer_fp, call, 0, try_acquire, true)
+    }
+
+    fn admit_ledgered_with_deferred(
+        &self,
+        peer_fp: &str,
+        call: &CallMeta,
+        reservation_bytes: u64,
+        try_acquire: &mut dyn FnMut() -> bool,
+        deferred: bool,
+    ) -> Result<TypedAdmissionResult, String> {
+        let admit = |delta| {
+            if deferred {
+                self.store.ledger_admit_deferred_claim(
+                    peer_fp,
+                    &call.effect,
+                    self.max_rows_per_peer,
+                    self.max_bytes_per_peer,
+                    delta,
+                    call.confirmed_watermark.as_ref(),
+                    try_acquire,
+                    call.on_behalf_of.as_ref(),
+                )
+            } else {
+                self.store.ledger_admit_claim(
+                    peer_fp,
+                    &call.effect,
+                    reservation_bytes,
+                    self.max_rows_per_peer,
+                    self.max_bytes_per_peer,
+                    delta,
+                    call.confirmed_watermark.as_ref(),
+                    try_acquire,
+                    call.on_behalf_of.as_ref(),
+                )
+            }
+        };
+        let result = self
+            .reachability
+            .accrue_within_committed(admit, |result| result.committed)
+            .map_err(|error| {
+                format!(
+                    "serving ledger admission transaction failed for {}:{}: {error}",
+                    call.effect.incarnation, call.effect.seq
+                )
+            })?;
+
+        let decision = match result.decision {
+            LedgerAdmitDecision::LedgerFull { reservation_driven } => {
+                if reservation_driven {
+                    if let Some(observer) = &self.quota_observer {
+                        observer.observe_reservation_driven_full();
+                    }
+                }
+                AdmissionDecision::Refuse {
+                    code: "fed_ledger_full",
+                    message: "serving ledger quota is exhausted for this peer".to_string(),
+                }
+            }
+            LedgerAdmitDecision::DeferredQuotaFull => AdmissionDecision::Refuse {
+                code: "fed_deferred_quota_full",
+                message: "deferred serving ledger quota is exhausted for this peer".to_string(),
+            },
+            LedgerAdmitDecision::Busy => AdmissionDecision::Refuse {
+                code: "fed_busy",
+                message: "max_in_flight reached".to_string(),
+            },
+            decision => admission_decision(decision),
+        };
+        Ok(TypedAdmissionResult {
+            decision,
+            committed: result.committed,
+        })
+    }
 }
 
 impl EffectAdmission for LedgerAdmission {
@@ -471,74 +556,7 @@ impl EffectAdmission for LedgerAdmission {
         reservation_bytes: u64,
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<TypedAdmissionResult, String> {
-        let admit = |delta| {
-            self.store.ledger_admit_claim(
-                peer_fp,
-                &call.effect,
-                reservation_bytes,
-                self.max_rows_per_peer,
-                self.max_bytes_per_peer,
-                delta,
-                call.confirmed_watermark.as_ref(),
-                try_acquire,
-                call.on_behalf_of.as_ref(),
-            )
-        };
-        let result = self
-            .reachability
-            .accrue_within_committed(admit, |result| result.committed)
-            .map_err(|error| {
-                format!(
-                    "serving ledger admission transaction failed for {}:{}: {error}",
-                    call.effect.incarnation, call.effect.seq
-                )
-            })?;
-
-        let decision = match result.decision {
-            LedgerAdmitDecision::ClaimMismatch => AdmissionDecision::Refuse {
-                code: "fed_claim_mismatch",
-                message: "effect claim differs from the original call".into(),
-            },
-            LedgerAdmitDecision::Admit => AdmissionDecision::Admit,
-            LedgerAdmitDecision::ReplayRecorded { kind, body, binary } => {
-                match recorded_kind(&kind) {
-                    Some(kind) => AdmissionDecision::ReplayRecorded { kind, body, binary },
-                    None => AdmissionDecision::Refuse {
-                        code: "fed_internal",
-                        message: format!(
-                            "unknown recorded outcome kind '{kind}' in the serving ledger"
-                        ),
-                    },
-                }
-            }
-            LedgerAdmitDecision::Expired => AdmissionDecision::Refuse {
-                code: "fed_outcome_expired",
-                message: "outcome expired from the serving ledger".to_string(),
-            },
-            LedgerAdmitDecision::Fenced => AdmissionDecision::Refuse {
-                code: "fed_seq_fenced",
-                message: "effect sequence is fenced by the serving ledger".to_string(),
-            },
-            LedgerAdmitDecision::LedgerFull { reservation_driven } => {
-                if reservation_driven {
-                    if let Some(observer) = &self.quota_observer {
-                        observer.observe_reservation_driven_full();
-                    }
-                }
-                AdmissionDecision::Refuse {
-                    code: "fed_ledger_full",
-                    message: "serving ledger quota is exhausted for this peer".to_string(),
-                }
-            }
-            LedgerAdmitDecision::Busy => AdmissionDecision::Refuse {
-                code: "fed_busy",
-                message: "max_in_flight reached".to_string(),
-            },
-        };
-        Ok(TypedAdmissionResult {
-            decision,
-            committed: result.committed,
-        })
+        self.admit_ledgered_with_deferred(peer_fp, call, reservation_bytes, try_acquire, false)
     }
 
     /// Queue the orphan, and say whether the queue took it. A poisoned queue
@@ -631,12 +649,12 @@ fn admission_decision(decision: LedgerAdmitDecision) -> AdmissionDecision {
             code: "fed_seq_fenced",
             message: "effect sequence is fenced by the serving ledger".into(),
         },
-        LedgerAdmitDecision::LedgerFull { .. } | LedgerAdmitDecision::Busy => {
-            AdmissionDecision::Refuse {
-                code: "fed_internal",
-                message: "read-only classification returned a quota decision".into(),
-            }
-        }
+        LedgerAdmitDecision::LedgerFull { .. }
+        | LedgerAdmitDecision::DeferredQuotaFull
+        | LedgerAdmitDecision::Busy => AdmissionDecision::Refuse {
+            code: "fed_internal",
+            message: "read-only classification returned a quota decision".into(),
+        },
     }
 }
 
@@ -876,6 +894,66 @@ mod tests {
         reachability: Arc<LedgerReachability>,
     ) -> LedgerRetention {
         LedgerRetention::with_reachability(store, peer_fp.to_string(), grace_ms, reachability)
+    }
+
+    #[test]
+    fn deferred_quota_admission_maps_refusals_without_consuming_reachable_time() {
+        let (store, dir) = temp_store("deferred-refusals");
+        let peer = "peer";
+        let clock = frozen_reachability(Arc::clone(&store), peer, 100);
+        let admission = LedgerAdmission::with_reachability(
+            Arc::clone(&store),
+            4,
+            8 * 1024 * 1024,
+            Arc::clone(&clock),
+            PureDedupTracker::new(),
+        );
+        let mut call = CallMeta {
+            effect: effect(INCARNATION, 1),
+            on_behalf_of: None,
+            mutating: Some(true),
+            confirmed_watermark: None,
+        };
+        let first = admission
+            .admit_deferred_ledgered(peer, &call, &mut || true)
+            .unwrap();
+        assert!(matches!(first.decision, AdmissionDecision::Admit));
+        assert!(first.committed);
+        assert_eq!(clock.state.lock().unwrap().pending_ms, 0);
+        assert_eq!(
+            store.ledger_usage(peer).unwrap().reserved_bytes,
+            1024 * 1024
+        );
+        clock.state.lock().unwrap().pending_ms = 250;
+        call.effect.seq = 2;
+        let refused = admission
+            .admit_deferred_ledgered(peer, &call, &mut || {
+                panic!("quota refusal must precede permit acquisition")
+            })
+            .unwrap();
+        assert!(matches!(
+            refused.decision,
+            AdmissionDecision::Refuse {
+                code: "fed_deferred_quota_full",
+                ..
+            }
+        ));
+        assert!(!refused.committed);
+        assert_eq!(clock.state.lock().unwrap().pending_ms, 250);
+        let ordinary = admission
+            .admit_ledgered(peer, &call, 7, &mut || true)
+            .unwrap();
+        assert!(matches!(ordinary.decision, AdmissionDecision::Admit));
+        assert_eq!(
+            store.ledger_usage(peer).unwrap().reserved_bytes,
+            1024 * 1024 + 7
+        );
+        assert_eq!(
+            store.ledger_deferred_usage(peer).unwrap().reserved_bytes,
+            1024 * 1024
+        );
+        assert_eq!(clock.state.lock().unwrap().pending_ms, 0);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn exposed_profile() -> Profile {
