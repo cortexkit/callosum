@@ -17,6 +17,7 @@ use fed_core::{
     frame::{EffectRef, FedHeader},
     session::{call_frame_header, HelloParams},
 };
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use subc_client_rs::{
     BindDecision, CallError, ConsumerOptions, HandlerOutcome, ModuleHandler, RequestCtx,
@@ -45,6 +46,46 @@ fn origin_profile(keys: &ScriptedOriginKeys, address: &str) -> PathBuf {
         address,
         json!({"keepalive_interval_ms":1000,"reconnect_grace_ms":1000}),
     )
+}
+
+fn seed_computer_roster(rig: &Path, peer: fed_core::identity::PublicKey) -> PathBuf {
+    let path = rig.join("data/cortexkit/callosum/store.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let descriptor = cortexkit_store::StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    };
+    let store = fed_module::store::FedStore::open(&descriptor).unwrap();
+    store.migrate_profile_verified(&[(peer, true)]).unwrap();
+    let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
+    drop(store);
+    fed_module::store::roster_cli_set_class(&path, peer, version, None, "computer").unwrap();
+    path
+}
+
+#[test]
+fn deferred_rig_roster_is_computer_before_daemon_start() {
+    let rig = TempDir::new("deferred-seeded-roster");
+    let peer = fed_core::identity::PublicKey::from_hex(&"ab".repeat(32)).unwrap();
+    let path = seed_computer_roster(&rig, peer);
+    assert_eq!(
+        super::federated_scopes::locate_store(&rig.join("data")),
+        Some(path.clone())
+    );
+    let store = rusqlite::Connection::open(path).unwrap();
+    let (trust, class): (String, String) = store
+        .query_row(
+            "SELECT provenance, device_class FROM roster WHERE peer_pubkey_hex=?1",
+            [peer.to_hex()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(trust, "local_verified");
+    assert_eq!(class, "computer");
 }
 
 #[test]
@@ -159,6 +200,87 @@ async fn wait_module(daemon: &DaemonRig, module: &str, declares: Option<bool>) {
     }
 }
 
+fn stored_deferred_target_ready(store: &rusqlite::Connection, peer: &str) -> bool {
+    let catalog: Option<Vec<u8>> = store
+        .query_row(
+            "SELECT catalog FROM peer_catalogs WHERE peer_pubkey_hex=?1",
+            [peer],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("read stored peer catalog");
+    let Some(catalog) = catalog else {
+        return false;
+    };
+    let catalog: Value = serde_json::from_slice(&catalog).expect("stored catalog JSON");
+    catalog["modules"].as_array().is_some_and(|modules| {
+        modules.iter().any(|module| {
+            module["module_id"] == REMOTE
+                && module["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["name"] == "write" && tool["deferrable"] == true)
+                })
+        })
+    })
+}
+
+async fn wait_deferred_catalog(rig: &Rig) {
+    let store = store_connection(rig);
+    let deadline = Instant::now() + WAIT;
+    let mut poll = tokio::time::interval(Duration::from_millis(20));
+    loop {
+        poll.tick().await;
+        if stored_deferred_target_ready(&store, &rig.keys.peer_pub) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "deferred target not stored for peer {}: {}.write",
+            rig.keys.peer_pub,
+            REMOTE
+        );
+    }
+}
+
+#[test]
+fn deferred_rig_catalog_readiness_requires_stored_peer_and_operation() {
+    let store = rusqlite::Connection::open_in_memory().unwrap();
+    store
+        .execute_batch(
+            "CREATE TABLE peer_catalogs (peer_pubkey_hex TEXT PRIMARY KEY, catalog BLOB NOT NULL)",
+        )
+        .unwrap();
+    let publish = |peer: &str, module: Value| {
+        let body = serde_json::to_vec(&json!({"modules":[module]})).unwrap();
+        store
+            .execute(
+                "INSERT OR REPLACE INTO peer_catalogs (peer_pubkey_hex, catalog) VALUES (?1, ?2)",
+                rusqlite::params![peer, body],
+            )
+            .unwrap();
+    };
+    let mut target = ListeningPeer::catalog_entry(REMOTE, true, false);
+    target["tools"][0]["deferrable"] = json!(true);
+    // A live re-export alone is insufficient: submit reads this peer's durable
+    // catalog, which may still be absent when module registration is visible.
+    assert!(!stored_deferred_target_ready(&store, "peer"));
+    publish("other-peer", target.clone());
+    assert!(!stored_deferred_target_ready(&store, "peer"));
+    let mut wrong_module = target.clone();
+    wrong_module["module_id"] = json!("other-module");
+    publish("peer", wrong_module);
+    assert!(!stored_deferred_target_ready(&store, "peer"));
+    let mut wrong_operation = target.clone();
+    wrong_operation["tools"][0]["name"] = json!("other-operation");
+    publish("peer", wrong_operation);
+    assert!(!stored_deferred_target_ready(&store, "peer"));
+    publish("peer", ListeningPeer::catalog_entry(REMOTE, true, false));
+    assert!(!stored_deferred_target_ready(&store, "peer"));
+    publish("peer", target);
+    assert!(stored_deferred_target_ready(&store, "peer"));
+}
+
 fn selector(owner: &str, record: &ScopeRecord) -> ScopeSelector {
     ScopeSelector::new(reserved(owner), &record.scope_ref, Some(record.scope_epoch))
 }
@@ -239,13 +361,8 @@ impl Rig {
             },
         )
         .await;
-        // Classification is roster authority, not a claim the peer may put in
-        // HELLO. Set it before allowing the first session to negotiate.
-        let first_hello = peer.hold_successor_hello();
         let mut entry = ListeningPeer::catalog_entry(REMOTE, true, false);
         entry["tools"][0]["deferrable"] = json!(true);
-        // The class update can invalidate the dial already parked at HELLO.
-        // Publish on every successor rather than commanding the first dial.
         peer.catalog_on_hello(json!({"modules":[entry]}));
         let profile = origin_profile(&keys, &peer.address().to_string());
         let launcher = super::federated_scopes::fixture();
@@ -253,22 +370,12 @@ impl Rig {
         config["scope_authority_owners"] = json!([CORE]);
         config["modules"][CORE] = fixture_module(&launcher, &journal, CORE, "inbox");
         config["modules"][CALLER] = fixture_module(&launcher, &journal, CALLER, "caller");
-        let daemon =
-            common::start_daemon(&common::ckdev_subc(), "deferred-e2e", config, WAIT).await;
-        let store = super::federated_scopes::locate_store(&daemon.rig.join("data")).unwrap();
+        // Class is pairing authority, so seed it before the first dial rather
+        // than changing it while the initial catalog is being accepted.
+        let root = common::unique_temp_dir("deferred-e2e");
         let key = fed_core::identity::PublicKey::from_hex(&keys.peer_pub).unwrap();
-        let version: u64 = rusqlite::Connection::open(&store)
-            .unwrap()
-            .query_row(
-                "SELECT roster_version FROM roster WHERE peer_pubkey_hex=?1",
-                [key.to_hex()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        fed_module::store::roster_cli_set_class(&store, key, version, None, "computer").unwrap();
-        // Scope observation can wait for the next roster refresh. Release HELLO
-        // as soon as classification is stored, before that wait can time it out.
-        first_hello.add_permits(1);
+        let store = seed_computer_roster(&root, key);
+        let daemon = common::start_daemon_in(&common::ckdev_subc(), root, None, config, WAIT).await;
         let reference = super::federated_scopes::scope_ref_for(key, &store);
         let (observer, observer_task) =
             super::federated_scopes::observer_at(&daemon.connection_file).await;
@@ -293,6 +400,9 @@ impl Rig {
             keys,
         };
         wait_module(&rig.daemon, &rig.target, None).await;
+        // Re-export registration can precede the durable catalog used by submit.
+        // Observe both before a test submits or disconnects the initial session.
+        wait_deferred_catalog(&rig).await;
         wait_module(&rig.daemon, CORE, None).await;
         wait_module(&rig.daemon, CALLER, None).await;
         rig.peer.only_open_session();
