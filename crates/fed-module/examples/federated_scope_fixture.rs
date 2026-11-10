@@ -250,6 +250,140 @@ async fn serve_scope_caller(connection: &std::path::Path, id: &str, consumer: Ar
     task.await.unwrap().unwrap();
 }
 
+// These roles exercise callosum's daemon connection, not core's inbox routing.
+// Selecting them with FED_SCOPE_DEFERRED_ROLE leaves the existing provider and
+// scope-origin manifests unchanged.
+struct DeferredFixture {
+    consumer: Arc<SubcConsumer>,
+    handle: Arc<tokio::sync::OnceCell<subc_client_rs::ModuleHandle>>,
+    journal: PathBuf,
+    inbox: bool,
+    posts: Mutex<()>,
+}
+
+#[async_trait::async_trait]
+impl ModuleHandler for DeferredFixture {
+    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        if self.inbox && request["method"] == "inbox.post" {
+            use std::io::Write;
+            let _guard = self.posts.lock().unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.journal.join("inbox-posts.jsonl"))
+                .unwrap();
+            writeln!(file, "{request}").unwrap();
+            let reply = if self.journal.join("scope-ended").exists() {
+                json!({"error":{"code":"scope_ended", "message":"scope ended"}})
+            } else {
+                json!({"result":{"accepted":true}})
+            };
+            return HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap());
+        }
+        let args = &request["arguments"];
+        if self.inbox && args["action"] == "sync" {
+            let records = serde_json::from_value(args["records"].clone()).unwrap();
+            let reply = self
+                .handle
+                .get()
+                .unwrap()
+                .scope_sync(args["generation"].as_u64().unwrap(), records)
+                .await
+                .unwrap();
+            return HandlerOutcome::Response(serde_json::to_vec(&reply.results).unwrap());
+        }
+        let selector: ScopeSelector = serde_json::from_value(args["scope"].clone()).unwrap();
+        let target = RouteTarget::ToolProvider {
+            module_id: args["module"].as_str().unwrap().into(),
+        };
+        let identity = BindIdentity::new("deferred-fixture", "deferred-fixture");
+        if args["action"] == "bind" {
+            let reply = match self
+                .consumer
+                .open_route_scoped(target, identity, selector, Default::default())
+                .await
+            {
+                Ok(route) => {
+                    self.consumer
+                        .close_handle(&route, Default::default())
+                        .await
+                        .unwrap();
+                    json!({"opened":true})
+                }
+                Err(error) => json!({"opened":false,
+                    "code":error.route_open_refusal().map(|error| &error.code)}),
+            };
+            return HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap());
+        }
+        match self
+            .consumer
+            .call(
+                target,
+                identity,
+                serde_json::to_vec(&args["body"]).unwrap(),
+                subc_client_rs::CallOptions {
+                    scope: Some(selector),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(body) => HandlerOutcome::Response(body),
+            Err(subc_client_rs::CallError::Module(error)) => HandlerOutcome::Error {
+                code: error.code,
+                message: error.message,
+            },
+            Err(error) => HandlerOutcome::Error {
+                code: "fixture_call_failed".into(),
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+async fn serve_deferred_fixture(
+    connection: &std::path::Path,
+    id: &str,
+    role: &str,
+    consumer: Arc<SubcConsumer>,
+) {
+    assert!(matches!(role, "inbox" | "caller"));
+    let inbox = role == "inbox";
+    let mut declaration = manifest(id);
+    if let ProviderRole::ToolProvider { tools, .. } = &mut declaration.provides[0] {
+        tools.retain(|tool| tool.name == "stamp");
+    }
+    if let ProviderRole::ManagementSurface { operations, .. } = &mut declaration.provides[1] {
+        operations.clear();
+        if inbox {
+            operations.push(ManagementOperation {
+                name: "inbox.post".into(),
+                description: None,
+                kind: ManagementOperationKind::Mutate,
+            });
+        }
+    }
+    declaration.operation_payload.clear();
+    declaration.operation_delivery.clear();
+    let cell = Arc::new(tokio::sync::OnceCell::new());
+    let (handle, serve) = subc_client_rs::serve_with_handle(
+        connection,
+        declaration,
+        DeferredFixture {
+            consumer,
+            handle: cell.clone(),
+            journal: std::env::var_os("FED_SCOPE_JOURNAL").unwrap().into(),
+            inbox,
+            posts: Mutex::new(()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(cell.set(handle).is_ok());
+    serve.await.unwrap();
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().collect();
@@ -267,6 +401,10 @@ async fn main() {
             .await
             .unwrap(),
     );
+    if let Ok(role) = std::env::var("FED_SCOPE_DEFERRED_ROLE") {
+        serve_deferred_fixture(&connection, &id, &role, consumer).await;
+        return;
+    }
     if id == "scope-origin" {
         serve_scope_caller(&connection, &id, consumer).await;
         return;

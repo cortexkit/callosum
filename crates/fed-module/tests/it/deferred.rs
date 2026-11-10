@@ -1,0 +1,734 @@
+#![forbid(unsafe_code)]
+//! Deferred-call integration through real daemon connections. The inbox fixture
+//! checks callosum's posts; owning-head routing for ended workers belongs to core.
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use crate::common::{
+    self,
+    conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord},
+    DaemonRig, ScriptedOriginKeys, TempDir,
+};
+use fed_core::{
+    frame::{EffectRef, FedHeader},
+    session::{call_frame_header, HelloParams},
+};
+use serde_json::{json, Value};
+use subc_client_rs::{
+    BindDecision, CallError, ConsumerOptions, HandlerOutcome, ModuleHandler, RequestCtx,
+    RouteBindRequest, SubcConsumer,
+};
+use subc_protocol::{
+    manifest::{CapabilityDeclarations, ModuleManifest},
+    scope::{
+        FederatedAttributes, FederatedPeerClass, ScopeAttributes, ScopeCarrier, ScopeKind,
+        ScopeRecord, ScopeRecordOutcome, ScopeRecordResult, ScopeSelector,
+        SCOPE_FEDERATED_CAPABILITY,
+    },
+    BindIdentity, Principal, RouteTarget,
+};
+use tokio::time::Instant;
+
+const WAIT: Duration = Duration::from_secs(30);
+const CORE: &str = "prefrontal-core";
+const CALLER: &str = "deferred-caller";
+const REMOTE: &str = "deferred-target";
+
+fn reserved(id: &str) -> Principal {
+    Principal::Reserved {
+        module_id: id.into(),
+    }
+}
+
+fn fixture_module(launcher: &Path, journal: &Path, id: &str, role: &str) -> Value {
+    json!({"program":launcher, "reserved":true, "env":{
+        "FED_SCOPE_MODULE_ID":id, "FED_SCOPE_JOURNAL":journal,
+        "FED_SCOPE_DEFERRED_ROLE":role,
+    }})
+}
+
+async fn tool_result(
+    consumer: &SubcConsumer,
+    module: &str,
+    name: &str,
+    args: Value,
+) -> Result<Value, CallError> {
+    let body = tokio::time::timeout(
+        WAIT,
+        consumer.call(
+            RouteTarget::ToolProvider {
+                module_id: module.into(),
+            },
+            BindIdentity::new("deferred-e2e", "deferred-e2e"),
+            serde_json::to_vec(&json!({"name":name, "arguments":args})).unwrap(),
+            Default::default(),
+        ),
+    )
+    .await
+    .expect("local tool call hung")?;
+    Ok(serde_json::from_slice(&body).expect("JSON tool response"))
+}
+
+async fn control(consumer: &SubcConsumer, owner: &str, args: Value) -> Value {
+    tool_result(consumer, owner, "stamp", args)
+        .await
+        .expect("fixture control call")
+}
+
+async fn sync(consumer: &SubcConsumer, owner: &str, generation: u64, records: Vec<ScopeRecord>) {
+    let count = records.len();
+    let results: Vec<ScopeRecordResult> = serde_json::from_value(
+        control(
+            consumer,
+            owner,
+            json!({"action":"sync", "generation":generation, "records":records}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(results.len(), count);
+    for result in results {
+        assert_ne!(
+            result.outcome,
+            ScopeRecordOutcome::Refused,
+            "scope refused: {result:?}"
+        );
+    }
+}
+
+async fn wait_module(daemon: &DaemonRig, module: &str, declares: Option<bool>) {
+    let mut stream = common::connect_consumer(&daemon.connection_file).await;
+    let deadline = Instant::now() + WAIT;
+    let mut corr = 100;
+    loop {
+        let entries = common::catalog_modules(&mut stream, corr, WAIT).await;
+        if entries.iter().any(|entry| {
+            entry["module_id"] == module
+                && declares.is_none_or(|wanted| {
+                    entry["capabilities"]["provides"]
+                        .as_array()
+                        .is_some_and(|caps| {
+                            caps.iter().any(|cap| cap == SCOPE_FEDERATED_CAPABILITY)
+                        })
+                        == wanted
+                })
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "module never became ready: {module}: {entries:?}"
+        );
+        corr += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn selector(owner: &str, record: &ScopeRecord) -> ScopeSelector {
+    ScopeSelector::new(reserved(owner), &record.scope_ref, Some(record.scope_epoch))
+}
+
+fn source(reference: &str, kind: ScopeKind, target: &str) -> ScopeRecord {
+    let mut record = ScopeRecord::new(reference, 7, kind).with_attributes(
+        ScopeAttributes::new()
+            .with_agent_id(Some("sage".into()))
+            .with_delegates(true),
+    );
+    record.carriers.push(
+        ScopeCarrier::new(reserved(CALLER))
+            .with_targets(Some(vec!["callosum".into(), target.into()])),
+    );
+    record
+}
+
+struct Rig {
+    daemon: DaemonRig,
+    peer: ListeningPeer,
+    consumer: Arc<SubcConsumer>,
+    session: u64,
+    target: String,
+    journal: TempDir,
+    keys: ScriptedOriginKeys,
+}
+
+fn hello_session(log: &[WireRecord], after: u64) -> Option<u64> {
+    log.iter()
+        .find(|row| row.session_id > after && matches!(row.event, WireEvent::Hello))
+        .map(|row| row.session_id)
+}
+
+fn calls(log: &[WireRecord]) -> Vec<(u64, EffectRef, Value)> {
+    log.iter()
+        .filter_map(|row| match &row.event {
+            WireEvent::Received(frame) => match &frame.header {
+                FedHeader::Call {
+                    effect,
+                    module,
+                    deferred,
+                    on_behalf_of,
+                    ..
+                } if module == REMOTE => {
+                    assert_eq!(deferred, &Some(json!(true)));
+                    assert!(on_behalf_of.is_some(), "deferred call lost its claim");
+                    Some((
+                        row.session_id,
+                        effect.clone(),
+                        serde_json::from_slice(&frame.body).unwrap(),
+                    ))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+impl Rig {
+    async fn start() -> Self {
+        let keys = ScriptedOriginKeys::new("deferred-e2e-keys");
+        let journal = TempDir::new("deferred-e2e-inbox");
+        let peer = ListeningPeer::bind(
+            &keys.peer_key,
+            &keys.origin_pub,
+            HelloParams {
+                max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
+                max_body_bytes: 2 * 1024 * 1024,
+                max_in_flight: 64,
+                keepalive_interval_ms: 1000,
+                incarnation: uuid::Uuid::new_v4().to_string(),
+                ledger_epoch: uuid::Uuid::new_v4().to_string(),
+                device_name: "scripted".into(),
+                features: ["mgmt-v1", "effects-v1", "on-behalf-v1", "deferred-v1"]
+                    .map(str::to_string)
+                    .to_vec(),
+                connection_attempt_id: None,
+            },
+        )
+        .await;
+        // Classification is roster authority, not a claim the peer may put in
+        // HELLO. Set it before allowing the first session to negotiate.
+        let first_hello = peer.hold_successor_hello();
+        let profile = keys.write_origin_profile(
+            &peer.address().to_string(),
+            json!({"keepalive_interval_ms":1000}),
+        );
+        let launcher = super::federated_scopes::fixture();
+        let mut config = common::callosum_daemon_config(&profile);
+        config["scope_authority_owners"] = json!([CORE]);
+        config["modules"][CORE] = fixture_module(&launcher, &journal, CORE, "inbox");
+        config["modules"][CALLER] = fixture_module(&launcher, &journal, CALLER, "caller");
+        let daemon =
+            common::start_daemon(&common::ckdev_subc(), "deferred-e2e", config, WAIT).await;
+        let store = super::federated_scopes::locate_store(&daemon.rig.join("data")).unwrap();
+        let key = fed_core::identity::PublicKey::from_hex(&keys.peer_pub).unwrap();
+        let version: u64 = rusqlite::Connection::open(&store)
+            .unwrap()
+            .query_row(
+                "SELECT roster_version FROM roster WHERE peer_pubkey_hex=?1",
+                [key.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        fed_module::store::roster_cli_set_class(&store, key, version, None, "computer").unwrap();
+        let reference = super::federated_scopes::scope_ref_for(key, &store);
+        let (observer, observer_task) =
+            super::federated_scopes::observer_at(&daemon.connection_file).await;
+        super::federated_scopes::wait_scope(&observer, &reference, |scope| {
+            scope.attributes.federated.as_ref().unwrap().peer_class == FederatedPeerClass::Computer
+        })
+        .await;
+        observer_task.abort();
+        first_hello.add_permits(1);
+        let log = peer
+            .wait_for("deferred peer hello", |log| hello_session(log, 0).is_some())
+            .await;
+        let session = hello_session(&log, 0).unwrap();
+        let target = format!("fed:{}:{REMOTE}", keys.peer_fp);
+        let rig = Self {
+            consumer: Arc::new(
+                SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+                    .await
+                    .unwrap(),
+            ),
+            daemon,
+            peer,
+            session,
+            target,
+            journal,
+            keys,
+        };
+        rig.catalog(session);
+        wait_module(&rig.daemon, &rig.target, None).await;
+        wait_module(&rig.daemon, CORE, None).await;
+        wait_module(&rig.daemon, CALLER, None).await;
+        rig
+    }
+
+    fn catalog(&self, session: u64) {
+        let mut entry = ListeningPeer::catalog_entry(REMOTE, true, false);
+        entry["tools"][0]["deferrable"] = json!(true);
+        self.peer.catalog(session, 1, &json!({"modules":[entry]}));
+    }
+
+    async fn submit_result(&self, record: &ScopeRecord, client: &str) -> Result<Value, CallError> {
+        tool_result(&self.consumer, CALLER, "stamp", json!({"action":"call", "module":"callosum",
+            "scope":selector(CORE, record), "body":{"name":"federation.call_when_online", "arguments":{
+                "machine_fingerprint":self.keys.peer_fp, "surface":"tool", "module":REMOTE,
+                "name":"write", "arguments":{"message":"once"}, "expires_in":3600, "client_request_id":client,
+            }}})).await
+    }
+
+    async fn submit(&self, record: &ScopeRecord) -> (String, String) {
+        let client = client_id();
+        let reply = self
+            .submit_result(record, &client)
+            .await
+            .expect("submit must admit");
+        assert_eq!(reply["state"], "queued");
+        (reply["request_id"].as_str().unwrap().into(), client)
+    }
+
+    async fn status(&self, request: &str) -> Value {
+        tool_result(
+            &self.consumer,
+            "callosum",
+            "federation.call_status",
+            json!({"request_id":request}),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn terminal(&self, request: &str, state: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let status = self.status(request).await;
+            if status["state"] == state {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "request never reached {state}: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn client_id() -> String {
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bytes[..6].copy_from_slice(&now.to_be_bytes()[2..]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+struct BindProbe(Arc<std::sync::atomic::AtomicUsize>);
+#[async_trait::async_trait]
+impl ModuleHandler for BindProbe {
+    async fn on_bind(&self, req: &RouteBindRequest) -> BindDecision {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(req.scope.as_ref().unwrap().attributes.federated.is_some());
+        BindDecision::accept()
+    }
+    async fn handle(&self, _: RequestCtx, _: Vec<u8>) -> HandlerOutcome {
+        HandlerOutcome::Response(b"{}".to_vec())
+    }
+}
+
+fn provider_manifest(declares: bool) -> ModuleManifest {
+    use subc_protocol::manifest::{Concurrency, ExecutionMode, ProviderRole, Tool};
+    ModuleManifest::builder("deferred-stamp-provider", "1.0.0")
+        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+        .capabilities(Some(CapabilityDeclarations {
+            provides: if declares {
+                vec![SCOPE_FEDERATED_CAPABILITY.into()]
+            } else {
+                vec![]
+            },
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
+        .provides(vec![ProviderRole::ToolProvider {
+            tools: vec![Tool {
+                name: "stamp".into(),
+                description: None,
+                execution_mode: ExecutionMode::Pure,
+                schema: json!({"type":"object"}),
+            }],
+            identity_scope: vec![],
+            concurrency: Concurrency::ModuleManaged,
+            emits_push: false,
+            sub_supervises: false,
+        }])
+        .build()
+}
+
+#[tokio::test]
+#[ignore = "builds a real daemon and binds loopback ports"]
+async fn deferred_e2e_stamp_required() {
+    const OWNER: &str = "scope-owner-fixture";
+    const PROVIDER: &str = "deferred-stamp-provider";
+    let journal = TempDir::new("deferred-stamp-owner");
+    let launcher = super::federated_scopes::fixture();
+    let daemon = common::start_daemon(
+        &common::ckdev_subc(),
+        "deferred-stamp",
+        json!({
+            "version":1, "federated_scope_owner":OWNER, "scope_authority_owners":[OWNER],
+            "modules":{OWNER:fixture_module(&launcher, &journal, OWNER, "inbox")},
+        }),
+        WAIT,
+    )
+    .await;
+    wait_module(&daemon, OWNER, None).await;
+    let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let binds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (handle, serve) = subc_client_rs::serve_with_handle(
+        &daemon.connection_file,
+        provider_manifest(true),
+        BindProbe(binds.clone()),
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(serve);
+    wait_module(&daemon, PROVIDER, Some(true)).await;
+    let mut attributes = FederatedAttributes::new(
+        FederatedPeerClass::Computer,
+        "ab".repeat(16),
+        "test-pairing".into(),
+        "Test computer".into(),
+    );
+    attributes.stamp_required = true;
+    let record = ScopeRecord::new("deferred-bind", 1, ScopeKind::Federated)
+        .with_attributes(ScopeAttributes::new().with_federated(Some(attributes)));
+    sync(&consumer, OWNER, 1, vec![record.clone()]).await;
+    let args = json!({"action":"bind", "module":PROVIDER, "scope":selector(OWNER, &record)});
+    assert_eq!(
+        control(&consumer, OWNER, args.clone()).await,
+        json!({"opened":true})
+    );
+    assert_eq!(binds.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Preserve the owner's scope record while replacing only the provider's
+    // capability declaration. A fresh bind must not silently lose its stamp.
+    drop(handle);
+    task.abort();
+    let _ = task.await;
+    let mut stream = common::connect_consumer(&daemon.connection_file).await;
+    let deadline = Instant::now() + WAIT;
+    let mut corr = 1000;
+    loop {
+        let catalog = common::catalog_modules(&mut stream, corr, WAIT).await;
+        if !catalog.iter().any(|entry| entry["module_id"] == PROVIDER) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "old provider did not unregister");
+        corr += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let legacy_binds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_legacy, serve) = subc_client_rs::serve_with_handle(
+        &daemon.connection_file,
+        provider_manifest(false),
+        BindProbe(legacy_binds.clone()),
+    )
+    .await
+    .unwrap();
+    let legacy_task = tokio::spawn(serve);
+    wait_module(&daemon, PROVIDER, Some(false)).await;
+    assert_eq!(
+        control(&consumer, OWNER, args).await,
+        json!({"opened":false, "code":"federated_stamp_required"})
+    );
+    assert_eq!(
+        legacy_binds.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the daemon must refuse before presenting an unstamped bind to the provider"
+    );
+    legacy_task.abort();
+}
+
+#[tokio::test]
+#[ignore = "builds a real daemon and binds loopback ports"]
+async fn deferred_e2e_carrier_removed() {
+    let rig = Rig::start().await;
+    let record = source("carrier-source", ScopeKind::Head, &rig.target);
+    sync(&rig.consumer, CORE, 1, vec![record.clone()]).await;
+    let reconnect = rig.peer.hold_successor_hello();
+    rig.peer.drop_stream(rig.session);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let away: bool = store_connection(&rig)
+            .query_row(
+                "SELECT away_since_ms IS NOT NULL FROM peer_catalogs WHERE peer_pubkey_hex=?1",
+                [&rig.keys.peer_pub],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if away {
+            break;
+        }
+        assert!(Instant::now() < deadline, "peer did not become away");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (request, _) = rig.submit(&record).await;
+    assert_eq!(rig.status(&request).await["state"], "queued");
+    let mut revoked = record;
+    revoked.carriers.clear();
+    sync(&rig.consumer, CORE, 2, vec![revoked]).await;
+    reconnect.add_permits(1);
+    let log = rig
+        .peer
+        .wait_for("peer reconnect after carrier removal", |log| {
+            hello_session(log, rig.session).is_some()
+        })
+        .await;
+    rig.catalog(hello_session(&log, rig.session).unwrap());
+    let status = rig.terminal(&request, "source_gone").await;
+    assert_eq!(status["outcome_kind"], "source_gone");
+    assert_eq!(status["outcome_code"], "source_gone");
+    assert!(
+        calls(&rig.peer.log()).is_empty(),
+        "revoked source reached the peer"
+    );
+    let store = store_connection(&rig);
+    let attempts: u64 = store
+        .query_row(
+            "SELECT count(*) FROM send_log WHERE deferred_request_id=?1",
+            [&request],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempts, 0, "revoked source allocated an attempt");
+}
+
+fn store_connection(rig: &Rig) -> rusqlite::Connection {
+    let path = super::federated_scopes::locate_store(&rig.daemon.rig.join("data")).unwrap();
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+fn posts(rig: &Rig) -> Vec<Value> {
+    match std::fs::read_to_string(rig.journal.join("inbox-posts.jsonl")) {
+        Ok(text) => text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(error) => panic!("cannot read inbox journal: {error}"),
+    }
+}
+
+async fn delivery_drained(rig: &Rig, request: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let store = store_connection(rig);
+        let (pending, entries): (u64, u64) = store.query_row(
+            "SELECT outbox_pending, (SELECT count(*) FROM deferred_outbox WHERE request_id=?1) FROM deferred_calls WHERE request_id=?1",
+            [request], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        if (pending, entries) == (0, 0) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "delivery did not drain for {request}: {pending}/{entries}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wire_call(rig: &Rig, count: usize) -> (u64, EffectRef) {
+    let log = rig
+        .peer
+        .wait_for("deferred call on wire", |log| calls(log).len() >= count)
+        .await;
+    let (session, effect, body) = calls(&log).into_iter().nth(count - 1).unwrap();
+    assert_eq!(
+        body,
+        json!({"name":"write", "arguments":{"message":"once"}})
+    );
+    (session, effect)
+}
+
+fn finish(rig: &Rig, session: u64, effect: &EffectRef) -> Value {
+    let result = json!({"answer":"finished once"});
+    rig.peer.send(
+        session,
+        call_frame_header(
+            &effect.incarnation,
+            effect.seq,
+            "response",
+            false,
+            true,
+            false,
+        ),
+        serde_json::to_vec(&result).unwrap(),
+    );
+    result
+}
+
+fn assert_post(
+    rig: &Rig,
+    post: &Value,
+    record: &ScopeRecord,
+    request: &str,
+    client: &str,
+    status: &Value,
+    result: &Value,
+) {
+    assert_eq!(post["method"], "inbox.post");
+    assert_eq!(
+        post["params"]["scope"],
+        json!({"scope_ref":record.scope_ref, "epoch":7})
+    );
+    let notice = &post["params"]["notice"];
+    assert_eq!(notice["idempotency_key"], request);
+    assert_eq!(notice["attention"], "ride");
+    assert!(notice.get("replace_key").is_none());
+    assert!(notice["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("finished with recorded"));
+    assert_eq!(
+        notice["content"]["deferred_call"],
+        json!({
+            "request_id":request, "client_request_id":client,
+            "machine_fingerprint":rig.keys.peer_fp, "machine_name":"scripted",
+            "module":REMOTE, "name":"write", "outcome_kind":"recorded",
+            "outcome_code":status["outcome_code"], "result":result,
+        })
+    );
+    assert!(serde_json::to_vec(notice).unwrap().len() <= 16_384);
+}
+
+#[tokio::test]
+#[ignore = "needs core's ended-worker delivery"]
+async fn deferred_e2e_delivery_ended_worker_posts_to_recorded_scope() {
+    let rig = Rig::start().await;
+    let head = source("owning-head", ScopeKind::Head, &rig.target);
+    let mut worker = source("finished-worker", ScopeKind::Worker, &rig.target);
+    worker.attributes = ScopeAttributes::new();
+    worker.attributes.on_behalf_of_agent = Some("sage".into());
+    worker.parent = Some(subc_protocol::scope::ScopeParent::new(
+        reserved(CORE),
+        &head.scope_ref,
+        head.scope_epoch,
+    ));
+    sync(&rig.consumer, CORE, 1, vec![head.clone(), worker.clone()]).await;
+    rig.peer.script_call(ServeAction::Silence);
+    let (request, client) = rig.submit(&worker).await;
+    let (session, effect) = wire_call(&rig, 1).await;
+
+    // End the source only after dispatch. The in-flight attempt may have run,
+    // and its result must still be posted to the original worker scope/epoch.
+    sync(&rig.consumer, CORE, 2, vec![head]).await;
+    let result = finish(&rig, session, &effect);
+    let status = rig.terminal(&request, "settled").await;
+    assert_eq!(status["result"], result);
+    delivery_drained(&rig, &request).await;
+    let delivered = posts(&rig);
+    assert_eq!(
+        delivered.len(),
+        1,
+        "one terminal request must yield exactly one accepted post"
+    );
+    assert_post(
+        &rig,
+        &delivered[0],
+        &worker,
+        &request,
+        &client,
+        &status,
+        &result,
+    );
+    assert_eq!(calls(&rig.peer.log()).len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs core's ended-worker delivery"]
+async fn deferred_e2e_delivery_scope_ended_keeps_result_readable() {
+    let rig = Rig::start().await;
+    let head = source("ended-reply", ScopeKind::Head, &rig.target);
+    sync(&rig.consumer, CORE, 1, vec![head.clone()]).await;
+    std::fs::write(rig.journal.join("scope-ended"), b"scope_ended").unwrap();
+    rig.peer.script_call(ServeAction::Silence);
+    let (request, client) = rig.submit(&head).await;
+    let (session, effect) = wire_call(&rig, 1).await;
+    let result = finish(&rig, session, &effect);
+    let status = rig.terminal(&request, "settled").await;
+    delivery_drained(&rig, &request).await;
+    let delivered = posts(&rig);
+    assert_eq!(
+        delivered.len(),
+        1,
+        "scope_ended must retire the outbox without retries"
+    );
+    assert_post(
+        &rig,
+        &delivered[0],
+        &head,
+        &request,
+        &client,
+        &status,
+        &result,
+    );
+    let after_drop = rig.status(&request).await;
+    assert_eq!(
+        after_drop, status,
+        "dropping delivery must not discard or alter the result"
+    );
+    assert_eq!(after_drop["result"], result);
+}
+
+#[tokio::test]
+#[ignore = "needs core's ended-worker delivery"]
+async fn deferred_e2e_delivery_flow_and_run_never_post() {
+    let rig = Rig::start().await;
+    let mut flow = source("flow-source", ScopeKind::Head, &rig.target);
+    flow.attributes.flow_id = Some("flow".into());
+    flow.attributes.flow_version = Some(1);
+    flow.attributes.flow_install_id = Some(uuid::Uuid::new_v4().to_string());
+    flow.attributes.flow_code_hash = Some("ab".repeat(32));
+    let mut run = source("run-source", ScopeKind::Head, &rig.target);
+    run.attributes.run_id = Some("run".into());
+    run.attributes.delegates = false;
+    sync(&rig.consumer, CORE, 1, vec![flow.clone(), run.clone()]).await;
+
+    // Runs are refused at submit, whereas a flow is admitted and retains a
+    // pollable result. Neither path is allowed to send an inbox notice.
+    let run_client = client_id();
+    let refused = rig.submit_result(&run, &run_client).await;
+    assert!(
+        matches!(refused, Err(CallError::Module(ref error)) if error.code == "deferred_run_claim"),
+        "run submit must fail before admission: {refused:?}"
+    );
+    rig.peer.script_call(ServeAction::Silence);
+    let (request, _) = rig.submit(&flow).await;
+    let (session, effect) = wire_call(&rig, 1).await;
+    let result = finish(&rig, session, &effect);
+    let status = rig.terminal(&request, "settled").await;
+    assert_eq!(status["result"], result);
+    delivery_drained(&rig, &request).await;
+    assert!(
+        posts(&rig).is_empty(),
+        "flow and run sources must never be posted"
+    );
+    let run_rows: u64 = store_connection(&rig)
+        .query_row(
+            "SELECT count(*) FROM deferred_receipts WHERE client_request_id=?1",
+            [&run_client],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_rows, 0, "a run refusal must not leave a receipt");
+    assert_eq!(
+        calls(&rig.peer.log()).len(),
+        1,
+        "only the admitted flow may dispatch"
+    );
+}
