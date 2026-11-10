@@ -1,5 +1,30 @@
 use super::*;
 
+pub(super) struct DeferredProviderHandler(pub Arc<ReexportHandler>);
+
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for DeferredProviderHandler {
+    async fn handle(
+        &self,
+        ctx: subc_client_rs::RequestCtx,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        subc_client_rs::ModuleHandler::handle(self.0.as_ref(), ctx, body).await
+    }
+    async fn on_bind(
+        &self,
+        request: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        subc_client_rs::ModuleHandler::on_bind(self.0.as_ref(), request).await
+    }
+    async fn on_bound(&self, handle: &subc_client_rs::RouteHandle) {
+        subc_client_rs::ModuleHandler::on_bound(self.0.as_ref(), handle).await;
+    }
+    async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        subc_client_rs::ModuleHandler::on_route_gone(self.0.as_ref(), handle).await;
+    }
+}
+
 impl<'de> DeserializeSeed<'de> for OriginCallMetadataSeed<'_> {
     type Value = OriginCallMetadata;
 
@@ -351,8 +376,17 @@ impl ReexportHandler {
         } else {
             CallSurfaceKind::Tool
         };
-        self.handle_request_with_provider(cancellation, surface_kind, body, None, None, None, None)
-            .await
+        self.handle_request_with_provider(
+            cancellation,
+            surface_kind,
+            body,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -365,9 +399,16 @@ impl ReexportHandler {
         provider_facts: Option<SessionFacts>,
         provider_effects: Option<Arc<ProviderCallEffects>>,
         claim: Option<crate::claims::Claim>,
+        deferred: Option<deferred_activation::Dispatch>,
     ) -> subc_client_rs::HandlerOutcome {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
+        let deferred_schedule = deferred
+            .as_ref()
+            .map(|dispatch| Arc::clone(&dispatch.schedule));
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
+        let mutating = deferred
+            .as_ref()
+            .map_or(mutating, |dispatch| dispatch.row.mutating);
         let mut mutation = if mutating {
             self.session.notify_demand();
             match self
@@ -378,30 +419,71 @@ impl ReexportHandler {
                     deadline
                         .saturating_duration_since(tokio::time::Instant::now())
                         .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
+                        .min(if deferred.is_some() {
+                            1_000
+                        } else {
+                            u128::from(u64::MAX)
+                        }) as u64,
                 )
                 .await
             {
                 Ok(admission) => Some(admission),
                 Err(MutationAdmissionError::Busy) => {
+                    if let Some(dispatch) = deferred.as_ref() {
+                        deferred_activation::hold(
+                            Arc::clone(&self.store),
+                            dispatch.row.request_id.clone(),
+                            "lane_busy",
+                        )
+                        .await;
+                    }
                     return subc_client_rs::HandlerOutcome::Error {
                         code: "fed_busy".to_string(),
                         message: "peer mutation admission queue is full".to_string(),
                     };
                 }
                 Err(MutationAdmissionError::Closed) => {
+                    if let Some(dispatch) = deferred.as_ref() {
+                        deferred_activation::hold(
+                            Arc::clone(&self.store),
+                            dispatch.row.request_id.clone(),
+                            "lane_closed",
+                        )
+                        .await;
+                    }
                     return subc_client_rs::HandlerOutcome::Error {
                         code: "fed_partition".to_string(),
                         message: "peer has no mutation-capable session".to_string(),
                     };
                 }
                 Err(MutationAdmissionError::Suspended) => {
+                    if let Some(dispatch) = deferred.as_ref() {
+                        deferred_activation::hold(
+                            Arc::clone(&self.store),
+                            dispatch.row.request_id.clone(),
+                            "lane_suspended",
+                        )
+                        .await;
+                    }
                     return subc_client_rs::HandlerOutcome::Error {
                         code: fed_core::rdv::FED_SUSPENDED_TERMINAL.to_string(),
                         message: "peer membership is suspended".to_string(),
                     };
                 }
                 Err(MutationAdmissionError::Tombstoned) => {
+                    if let Some(dispatch) = deferred.as_ref() {
+                        let store = Arc::clone(&self.store);
+                        let id = dispatch.row.request_id.clone();
+                        let _ = run_blocking("deferred target gone", move || {
+                            store.deferred_end_queued(
+                                &id,
+                                "target_gone",
+                                "target_gone",
+                                unix_now_ms(),
+                            )
+                        })
+                        .await;
+                    }
                     return subc_client_rs::HandlerOutcome::Error {
                         code: "fed_tombstoned".to_string(),
                         message: "peer admission was revoked".to_string(),
@@ -425,6 +507,34 @@ impl ReexportHandler {
                 message: "session to peer is down".to_string(),
             };
         };
+        let deferred_authority = deferred.as_ref().map(|_| {
+            let state = self.admission.lock_state();
+            (
+                state.authority_generation,
+                state.capability_generation,
+                state.gate_generation,
+            )
+        });
+        if let Some(dispatch) = deferred.as_ref() {
+            if !facts.peer_deferred_v1
+                || !dispatch.recheck().await
+                || tokio::time::Instant::now() >= dispatch.pass_deadline
+            {
+                if let Some(admission) = mutation.as_mut() {
+                    admission.guard.commit_failed();
+                }
+                deferred_activation::hold(
+                    Arc::clone(&self.store),
+                    dispatch.row.request_id.clone(),
+                    "source_changed",
+                )
+                .await;
+                return subc_client_rs::HandlerOutcome::Error {
+                    code: "fed_busy".into(),
+                    message: "deferred source must be checked again on a later pass".into(),
+                };
+            }
+        }
         if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !facts.peer_on_behalf_v1
         {
             if let Some(admission) = mutation.as_mut() {
@@ -435,7 +545,7 @@ impl ReexportHandler {
                 message: "peer cannot receive flow or run claims".into(),
             };
         }
-        if body.len() as u64 > facts.peer_max_body {
+        if deferred.is_none() && body.len() as u64 > facts.peer_max_body {
             if let Some(admission) = mutation.as_mut() {
                 admission.guard.commit_failed();
             }
@@ -474,6 +584,69 @@ impl ReexportHandler {
             incarnation: self.store.incarnation().to_string(),
             seq,
         };
+        let deferred_attempt = if let Some(dispatch) = deferred.as_ref() {
+            let store = Arc::clone(&self.store);
+            let row = dispatch.row.clone();
+            let intent_effect = effect.clone();
+            let intent_facts = facts.clone();
+            let version = dispatch.version.clone();
+            let operation = dispatch.operation;
+            let catalog = self
+                .claim_names
+                .as_ref()
+                .map(|dispatch| Arc::clone(&dispatch.deferred_activation));
+            let admission = Arc::clone(&self.admission);
+            let generation = self.provider_generation;
+            let pass_deadline = dispatch.pass_deadline;
+            let published = run_blocking("deferred activation publication", move || {
+                let operation = catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.operation(&row))
+                    .unwrap_or(operation);
+                let live = admission.handler_permit(generation).is_some()
+                    && admission.pure_facts().is_some_and(|current| {
+                        current.session_generation == intent_facts.session_generation
+                            && current.peer_deferred_v1
+                    });
+                let live = live && tokio::time::Instant::now() < pass_deadline && {
+                    let state = admission.lock_state();
+                    deferred_authority
+                        == Some((
+                            state.authority_generation,
+                            state.capability_generation,
+                            state.gate_generation,
+                        ))
+                };
+                store.deferred_activate(
+                    &row,
+                    &crate::store::DeferredActivationFacts {
+                        operation,
+                        live,
+                        max_body: intent_facts.peer_max_body,
+                        peer_incarnation: intent_facts.peer_incarnation,
+                        peer_ledger_epoch: intent_facts.peer_ledger_epoch,
+                        content_version: version,
+                    },
+                    intent_effect,
+                    unix_now_ms(),
+                )
+            })
+            .await;
+            match published {
+                Ok(Ok(Some(attempt))) => Some(attempt),
+                _ => {
+                    if let Some(admission) = mutation.as_mut() {
+                        admission.guard.commit_failed();
+                    }
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_busy".into(),
+                        message: "deferred activation held or ended".into(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
         if let Some(mut admission) = mutation.take() {
             let store = Arc::clone(&self.store);
             let peer_fp = self.peer_fp.clone();
@@ -482,16 +655,21 @@ impl ReexportHandler {
             let module = self.remote_module.clone();
             let name = call_name.clone().unwrap_or_default();
             let provider_effects = provider_effects.clone();
+            let deferred_linked = deferred_attempt.is_some();
             let published = run_blocking("origin intent publication", move || {
                 admission.guard.set_effect(intent_effect.clone());
-                if let Err(error) = store.send_log_intent(
-                    &peer_fp,
-                    &intent_facts.peer_incarnation,
-                    &intent_facts.peer_ledger_epoch,
-                    &intent_effect,
-                    &module,
-                    &name,
-                ) {
+                if let Err(error) = if deferred_linked {
+                    Ok(())
+                } else {
+                    store.send_log_intent(
+                        &peer_fp,
+                        &intent_facts.peer_incarnation,
+                        &intent_facts.peer_ledger_epoch,
+                        &intent_effect,
+                        &module,
+                        &name,
+                    )
+                } {
                     admission.guard.commit_failed();
                     tracing::error!(target: "runtime", "send-log intent failed: {error}");
                     return (admission, Err(()));
@@ -598,6 +776,11 @@ impl ReexportHandler {
             .then(|| claim.as_ref().map(crate::claims::Claim::wire))
             .flatten();
         let header = fed_core::session::call_header_with_claim(&header, wire_claim.as_ref());
+        let header = if deferred_attempt.is_some() {
+            fed_core::session::call_header_with_deferred(&header, &serde_json::Value::Bool(true))
+        } else {
+            header
+        };
         let transmit_token = if let Some(admission) = mutation.as_mut() {
             #[cfg(any(test, feature = "fault-hooks"))]
             self.store
@@ -606,6 +789,11 @@ impl ReexportHandler {
             match admission.guard.transmit_token() {
                 Ok(token) => Some(token),
                 Err(error) => {
+                    self.observe_deferred(
+                        deferred_attempt.as_ref(),
+                        crate::store::DeferredObservation::TransportLost,
+                    )
+                    .await;
                     let message = error.message();
                     admission.guard.handoff(message);
                     self.outbound.lock().await.remove(&effect);
@@ -619,6 +807,11 @@ impl ReexportHandler {
                 .admission
                 .current_pure_session(facts.session_generation)
             else {
+                self.observe_deferred(
+                    deferred_attempt.as_ref(),
+                    crate::store::DeferredObservation::PurePostDispatchError,
+                )
+                .await;
                 self.outbound.lock().await.remove(&effect);
                 return self.ambiguous_error(
                     false,
@@ -641,6 +834,10 @@ impl ReexportHandler {
         let (send_result, exact_session) = match transmit_token {
             Some(token) => {
                 let _ = written_on.set(token.generation);
+                let attempted_session = ExactSession {
+                    handle: token.handle.clone(),
+                    generation: token.generation,
+                };
                 match token
                     .send(
                         frame,
@@ -649,7 +846,7 @@ impl ReexportHandler {
                     .await
                 {
                     Ok(session) => (Ok(()), Some(session)),
-                    Err(error) => (Err(error), None),
+                    Err(error) => (Err(error), Some(attempted_session)),
                 }
             }
             None => (
@@ -664,6 +861,29 @@ impl ReexportHandler {
             ),
         };
         if let Err(error) = send_result {
+            if !matches!(
+                error,
+                PeerLinkSendError::BodyTooLarge { .. } | PeerLinkSendError::HeaderTooLarge { .. }
+            ) {
+                if let (Some(attempt), Some(dispatch), Some(session)) = (
+                    deferred_attempt.as_ref(),
+                    self.claim_names.as_ref(),
+                    exact_session.as_ref(),
+                ) {
+                    dispatch
+                        .deferred_activation
+                        .remember(attempt.clone(), session.clone());
+                }
+            }
+            self.observe_deferred(
+                deferred_attempt.as_ref(),
+                if mutating {
+                    crate::store::DeferredObservation::TransportLost
+                } else {
+                    crate::store::DeferredObservation::PurePostDispatchError
+                },
+            )
+            .await;
             let size_refusal = match error {
                 PeerLinkSendError::BodyTooLarge { actual, limit } => {
                     Some(Self::body_too_large(actual, limit))
@@ -738,15 +958,77 @@ impl ReexportHandler {
             };
             return self.ambiguous_error(mutating, &effect, code, message);
         }
-        self.await_outcome(
-            effect,
-            reply_rx,
-            cancellation,
-            mutation,
-            exact_session,
-            deadline,
-        )
-        .await
+        if let Some(attempt) = deferred_attempt.as_ref() {
+            if let (Some(dispatch), Some(session)) =
+                (self.claim_names.as_ref(), exact_session.as_ref())
+            {
+                dispatch
+                    .deferred_activation
+                    .remember(attempt.clone(), session.clone());
+            }
+            let store = Arc::clone(&self.store);
+            let attempt = attempt.clone();
+            let _ = run_blocking("deferred sent publication", move || {
+                store.deferred_mark_sent(&attempt)
+            })
+            .await;
+        }
+        let outcome = self
+            .await_deferred_outcome(
+                effect,
+                reply_rx,
+                cancellation,
+                mutation,
+                exact_session,
+                deadline,
+                deferred_attempt,
+                deferred_schedule,
+            )
+            .await;
+        outcome
+    }
+
+    pub(super) async fn handle_deferred(&self, dispatch: deferred_activation::Dispatch) {
+        if self.admission.lock_state().tombstoned {
+            let store = Arc::clone(&self.store);
+            let id = dispatch.row.request_id;
+            let _ = run_blocking("deferred target gone", move || {
+                store.deferred_end_queued(&id, "target_gone", "target_gone", unix_now_ms())
+            })
+            .await;
+            return;
+        }
+        let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
+            deferred_activation::hold(
+                Arc::clone(&self.store),
+                dispatch.row.request_id,
+                "provider_unavailable",
+            )
+            .await;
+            return;
+        };
+        let claim = match crate::claims::Claim::parse(&dispatch.source.claim) {
+            Ok(claim) => claim,
+            Err(_) => return,
+        };
+        let surface = if dispatch.row.surface == "tool" {
+            CallSurfaceKind::Tool
+        } else {
+            CallSurfaceKind::Management
+        };
+        let body = dispatch.row.body.clone();
+        let _outcome = self
+            .handle_request_with_provider(
+                CancellationToken::new(),
+                surface,
+                body,
+                Some(permit.provider_generation),
+                Some(permit.facts.clone()),
+                None,
+                Some(claim),
+                Some(dispatch),
+            )
+            .await;
     }
 
     #[cfg(test)]
@@ -834,6 +1116,7 @@ impl ReexportHandler {
                     Some(facts),
                     Some(Arc::clone(&provider_effects)),
                     claim,
+                    None,
                 ).await
             } => outcome,
         }
@@ -884,7 +1167,31 @@ impl ReexportHandler {
         (call_name, mutating)
     }
 
+    #[cfg(test)]
     pub(super) async fn await_outcome(
+        &self,
+        effect: EffectRef,
+        reply_rx: oneshot::Receiver<OutboundReply>,
+        cancellation: CancellationToken,
+        mutation: Option<MutationAdmission>,
+        exact_session: Option<ExactSession>,
+        deadline: tokio::time::Instant,
+    ) -> subc_client_rs::HandlerOutcome {
+        self.await_deferred_outcome(
+            effect,
+            reply_rx,
+            cancellation,
+            mutation,
+            exact_session,
+            deadline,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn await_deferred_outcome(
         &self,
         effect: EffectRef,
         mut reply_rx: oneshot::Receiver<OutboundReply>,
@@ -892,6 +1199,8 @@ impl ReexportHandler {
         mut mutation: Option<MutationAdmission>,
         exact_session: Option<ExactSession>,
         deadline: tokio::time::Instant,
+        deferred_attempt: Option<crate::store::DeferredAttempt>,
+        deferred_schedule: Option<Arc<StdMutex<deferred_activation::PeerSchedule>>>,
     ) -> subc_client_rs::HandlerOutcome {
         let mutating = mutation.is_some();
         let backstop = tokio::time::sleep_until(deadline + Duration::from_secs(5));
@@ -903,6 +1212,7 @@ impl ReexportHandler {
                     let reply = match result {
                         Ok(reply) => reply,
                         Err(_) => {
+                            self.observe_deferred(deferred_attempt.as_ref(), crate::store::DeferredObservation::TransportLost).await;
                             if let Some(admission) = mutation.as_mut() {
                                 admission.guard.handoff("session lost before terminal");
                             }
@@ -911,6 +1221,18 @@ impl ReexportHandler {
                     };
                     return match reply {
                         OutboundReply::Terminal(terminal) => {
+                            let observation = crate::store::DeferredObservation::Received {
+                                kind: terminal.kind, body: terminal.body.clone(), omitted: terminal.body_omitted,
+                            };
+                            if let Some(schedule) = deferred_schedule.as_ref() {
+                                let mut schedule = schedule.lock().unwrap_or_else(|p| p.into_inner());
+                                match deferred_activation::classify_observation(&effect, &observation) {
+                                    deferred_activation::ObservationClass::CapacityRefused(code) if mutating => schedule.capacity(&code),
+                                    deferred_activation::ObservationClass::Recorded if mutating => schedule.succeeded(),
+                                    _ => {}
+                                }
+                            }
+                            self.observe_deferred(deferred_attempt.as_ref(), observation).await;
                             #[cfg(any(test, feature = "fault-hooks"))]
                             self.store
                                 .fault_hooks()
@@ -950,12 +1272,16 @@ impl ReexportHandler {
                             }
                         }
                         OutboundReply::SentCallLost(error_body) => {
+                            self.observe_deferred(deferred_attempt.as_ref(), crate::store::DeferredObservation::TransportLost).await;
                             // The peer keeps no record of pure-call outcomes, so
                             // a sent call lost to session close or rotation must
                             // name its effect to identify what the peer may have run.
                             self.ambiguous_error(true, &effect, &error_body.code, &error_body.message)
                         }
                         OutboundReply::LocalError(error_body) => {
+                            self.observe_deferred(deferred_attempt.as_ref(), if mutating {
+                                crate::store::DeferredObservation::TransportLost
+                            } else { crate::store::DeferredObservation::PurePostDispatchError }).await;
                             if let Some(admission) = mutation.as_mut() {
                                 admission.guard.handoff("local session error before terminal");
                             }
@@ -974,7 +1300,7 @@ impl ReexportHandler {
                     } else {
                         let _ = self.session.send(cancel).await;
                     }
-                    if !mutating {
+                    if !mutating && deferred_attempt.is_none() {
                         self.outbound.lock().await.remove(&effect);
                         return subc_client_rs::HandlerOutcome::Error {
                             code: "fed_cancelled".to_string(),
@@ -983,12 +1309,43 @@ impl ReexportHandler {
                     }
                 }
                 () = &mut backstop => {
+                    self.observe_deferred(deferred_attempt.as_ref(), crate::store::DeferredObservation::TransportLost).await;
                     if let Some(admission) = mutation.as_mut() {
                         admission.guard.handoff("no terminal arrived before ambiguity backstop");
                     }
                     self.outbound.lock().await.remove(&effect);
                     return self.ambiguous_error(mutating, &effect, "fed_deadline", "no terminal from serving peer within deadline");
                 }
+            }
+        }
+    }
+
+    async fn observe_deferred(
+        &self,
+        attempt: Option<&crate::store::DeferredAttempt>,
+        observation: crate::store::DeferredObservation,
+    ) {
+        if let Some(attempt) = attempt {
+            if matches!(
+                deferred_activation::classify_observation(&attempt.effect, &observation),
+                deferred_activation::ObservationClass::Recorded
+                    | deferred_activation::ObservationClass::NotSent
+                    | deferred_activation::ObservationClass::Ambiguous
+                    | deferred_activation::ObservationClass::CapacityRefused(_)
+            ) {
+                if let Some(dispatch) = self.claim_names.as_ref() {
+                    dispatch.deferred_activation.forget(&attempt.effect);
+                }
+            }
+            let store = Arc::clone(&self.store);
+            let attempt = attempt.clone();
+            if !matches!(
+                run_blocking("deferred observation", move || store
+                    .deferred_observe(&attempt, &observation))
+                .await,
+                Ok(Ok(()))
+            ) {
+                tracing::error!(target: "runtime", "deferred observation could not be persisted; keeping the request fenced");
             }
         }
     }
@@ -1128,6 +1485,9 @@ impl ReexportHandler {
         let disposition = Self::ledgered_terminal_disposition(effect, terminal);
         let kind = terminal.kind;
         let body = terminal.body.clone();
+        let received_code = serde_json::from_slice::<subc_protocol::ErrorBody>(&body)
+            .ok()
+            .map(|error| error.code);
         // Move the guard with the durable write. Dropping the async waiter must
         // neither disarm it early nor separate settlement from reservation release.
         let published = run_blocking("origin terminal publication", move || {
@@ -1141,7 +1501,7 @@ impl ReexportHandler {
                         store.send_log_settle(&durable_effect, kind.as_str(), &body)
                     }
                     LedgeredTerminalDisposition::NotSent => {
-                        store.send_log_settle_state(&durable_effect, "not_sent")
+                        store.deferred_settle_not_sent(&durable_effect, received_code.as_deref())
                     }
                     LedgeredTerminalDisposition::Ambiguous => {
                         store.send_log_settle_state(&durable_effect, "ambiguous")

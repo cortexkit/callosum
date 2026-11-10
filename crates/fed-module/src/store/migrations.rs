@@ -1209,7 +1209,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 not_before_ms INTEGER NOT NULL,
                 last_transient_reason TEXT NULL,
                 current_effect_id TEXT NULL,
-                content_version INTEGER NULL,
+                content_version TEXT NULL,
                 outcome_kind TEXT NULL,
                 outcome_code TEXT NULL,
                 result_body BLOB NULL,

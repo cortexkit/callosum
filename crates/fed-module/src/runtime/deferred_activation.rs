@@ -1,0 +1,828 @@
+//! Bounded activation passes. Store transactions own the possibly-sent boundary;
+//! source checks and lane acquisition never keep a database transaction open.
+
+use super::*;
+use crate::store::{DeferredAttempt, DeferredQueued};
+use subc_protocol::scope::{RouteAuthorizeOutcome, RouteAuthorizeResponse};
+
+#[async_trait::async_trait]
+pub(crate) trait Authorizer: Send + Sync {
+    async fn authorize(
+        &self,
+        source: &deferred_tools::Source,
+    ) -> Result<RouteAuthorizeResponse, String>;
+}
+
+#[async_trait::async_trait]
+impl Authorizer for ModuleHandle {
+    async fn authorize(
+        &self,
+        source: &deferred_tools::Source,
+    ) -> Result<RouteAuthorizeResponse, String> {
+        self.route_authorize(
+            source.principal.clone(),
+            source.scope.clone(),
+            source.target.clone(),
+            source.expected.clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum SourceAnswer {
+    Authorized(Option<String>),
+    Gone,
+    Hold,
+    Timeout,
+}
+
+pub(crate) async fn source_check(
+    authorizer: &dyn Authorizer,
+    source: &deferred_tools::Source,
+    bound: Duration,
+) -> SourceAnswer {
+    match tokio::time::timeout(bound, authorizer.authorize(source)).await {
+        Ok(Ok(answer)) => match answer.outcome {
+            RouteAuthorizeOutcome::Authorized => SourceAnswer::Authorized(answer.content_version),
+            RouteAuthorizeOutcome::NotAuthorized
+            | RouteAuthorizeOutcome::ClaimChanged
+            | RouteAuthorizeOutcome::ScopeEnded
+            | RouteAuthorizeOutcome::EpochChanged
+            | RouteAuthorizeOutcome::ProofRequired => SourceAnswer::Gone,
+            _ => SourceAnswer::Hold,
+        },
+        Ok(Err(error)) => {
+            // A control error describes our connection or registration, not a
+            // daemon judgment that the stored source has lost authority.
+            tracing::error!(target: "runtime", "deferred route authorization failed: {error}");
+            SourceAnswer::Hold
+        }
+        Err(_) => SourceAnswer::Timeout,
+    }
+}
+
+pub(crate) struct Dispatch {
+    pub row: DeferredQueued,
+    pub source: deferred_tools::Source,
+    pub version: Option<String>,
+    pub authorizer: Arc<dyn Authorizer>,
+    pub operation: Option<(bool, bool)>,
+    pub schedule: Arc<StdMutex<PeerSchedule>>,
+    pub pass_deadline: tokio::time::Instant,
+    pub _pure_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Dispatch {
+    pub async fn recheck(&self) -> bool {
+        let answer = source_check(
+            self.authorizer.as_ref(),
+            &self.source,
+            Duration::from_secs(1),
+        )
+        .await;
+        self.schedule
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .answer(&answer);
+        matches!(answer, SourceAnswer::Authorized(version) if version == self.version)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ObservationClass {
+    Advisory,
+    CapacityRefused(String),
+    NotSent,
+    Ambiguous,
+    Recorded,
+    TransportLost,
+    PurePostDispatchError,
+}
+
+pub(crate) fn classify_observation(
+    effect: &EffectRef,
+    observation: &crate::store::DeferredObservation,
+) -> ObservationClass {
+    match observation {
+        crate::store::DeferredObservation::Received {
+            kind,
+            body,
+            omitted,
+        } => {
+            let terminal = OutboundTerminal {
+                kind: *kind,
+                body: body.clone(),
+                body_omitted: *omitted,
+            };
+            if ReexportHandler::nonsettling_terminal(&terminal).is_some() {
+                return ObservationClass::Advisory;
+            }
+            if *kind == CallFrameKind::Error {
+                if let Ok(error) = serde_json::from_slice::<subc_protocol::ErrorBody>(body) {
+                    if matches!(
+                        error.code.as_str(),
+                        "fed_busy"
+                            | "fed_ledger_full"
+                            | "fed_deferred_quota_full"
+                            | "fed_not_deferrable"
+                    ) {
+                        return ObservationClass::CapacityRefused(error.code);
+                    }
+                }
+            }
+            match ReexportHandler::ledgered_terminal_disposition(effect, &terminal) {
+                LedgeredTerminalDisposition::Recorded => ObservationClass::Recorded,
+                LedgeredTerminalDisposition::NotSent => ObservationClass::NotSent,
+                LedgeredTerminalDisposition::Ambiguous => ObservationClass::Ambiguous,
+            }
+        }
+        crate::store::DeferredObservation::TransportLost => ObservationClass::TransportLost,
+        crate::store::DeferredObservation::PurePostDispatchError => {
+            ObservationClass::PurePostDispatchError
+        }
+    }
+}
+
+struct Endpoint {
+    handler: Arc<ReexportHandler>,
+}
+
+#[derive(Default)]
+pub(crate) struct Activation {
+    endpoints: StdMutex<HashMap<(String, String), std::sync::Weak<Endpoint>>>,
+    catalogs: StdMutex<HashMap<String, Vec<RemoteModule>>>,
+    wire: StdMutex<HashMap<EffectRef, (DeferredAttempt, ExactSession)>>,
+    pure_slots: StdMutex<HashMap<String, Arc<Semaphore>>>,
+    attempts: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    pub(crate) wake: Notify,
+}
+
+#[derive(Default)]
+pub(crate) struct PeerSchedule {
+    consecutive_timeouts: u32,
+    authorization_delay: u64,
+    authorization_until: u64,
+    pub(crate) mutation_until: u64,
+    mutation_delay: u64,
+}
+
+impl PeerSchedule {
+    fn answer(&mut self, answer: &SourceAnswer) {
+        if *answer == SourceAnswer::Timeout {
+            self.consecutive_timeouts += 1;
+            if self.consecutive_timeouts >= 2 {
+                self.authorization_delay = (self.authorization_delay * 2).clamp(30_000, 300_000);
+                self.authorization_until = unix_now_ms().saturating_add(self.authorization_delay);
+            }
+        } else {
+            self.consecutive_timeouts = 0;
+            self.authorization_delay = 0;
+            self.authorization_until = 0;
+        }
+    }
+
+    pub(crate) fn capacity(&mut self, code: &str) {
+        if matches!(code, "fed_ledger_full" | "fed_deferred_quota_full") {
+            self.mutation_delay = (self.mutation_delay * 2).clamp(60_000, 600_000);
+            self.mutation_until = unix_now_ms().saturating_add(self.mutation_delay);
+        }
+    }
+
+    pub(crate) fn succeeded(&mut self) {
+        self.mutation_delay = 0;
+        self.mutation_until = 0;
+    }
+}
+
+impl Activation {
+    pub(super) fn operation(&self, row: &DeferredQueued) -> Option<Option<(bool, bool)>> {
+        let catalogs = match crate::lock_poison::lock_or_refuse(&self.catalogs) {
+            Ok(catalogs) => catalogs,
+            Err(_) => return Some(None),
+        };
+        let modules = catalogs.get(&row.target_fingerprint)?;
+        Some(
+            modules
+                .iter()
+                .find(|module| module.module_id == row.module)
+                .and_then(|module| {
+                    if row.surface == "tool" {
+                        module
+                            .tools
+                            .iter()
+                            .find(|tool| tool.name == row.name)
+                            .map(|tool| {
+                                (
+                                    tool.deferrable,
+                                    tool.execution_mode != WireExecutionMode::Pure,
+                                )
+                            })
+                    } else {
+                        module
+                            .management
+                            .as_ref()
+                            .and_then(|management| {
+                                management
+                                    .operations
+                                    .iter()
+                                    .find(|operation| operation.name == row.name)
+                            })
+                            .map(|operation| {
+                                (operation.deferrable, operation.kind == WireOpKind::Mutate)
+                            })
+                    }
+                }),
+        )
+    }
+
+    pub(super) fn catalog(&self, peer: &str, modules: Vec<RemoteModule>) {
+        if let Ok(mut catalogs) = crate::lock_poison::lock_or_refuse(&self.catalogs) {
+            catalogs.insert(peer.to_owned(), modules);
+        }
+    }
+    pub(super) fn remember(&self, attempt: DeferredAttempt, session: ExactSession) {
+        if let Ok(mut wire) = crate::lock_poison::lock_or_refuse(&self.wire) {
+            wire.insert(attempt.effect.clone(), (attempt, session));
+        }
+        self.wake.notify_one();
+    }
+
+    pub(super) async fn cancel_pending(&self, store: Arc<FedStore>) {
+        let entries = crate::lock_poison::lock_or_refuse(&self.wire)
+            .map(|wire| wire.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let cancelled = join_all(entries.into_iter().map(|(attempt, session)| {
+            let store = Arc::clone(&store);
+            async move {
+                let check = attempt.clone();
+                if matches!(
+                    run_blocking("deferred cancel lookup", move || store
+                        .deferred_stop_requested(&check))
+                    .await,
+                    Ok(Ok(true))
+                ) {
+                    let cancel = OutboundFrame {
+                        header_json: call_cancel_header(
+                            &attempt.effect.incarnation,
+                            attempt.effect.seq,
+                        ),
+                        body: Vec::new(),
+                    };
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(1), session.send(cancel)).await;
+                    Some(attempt.effect)
+                } else {
+                    None
+                }
+            }
+        }))
+        .await;
+        if let Ok(mut wire) = crate::lock_poison::lock_or_refuse(&self.wire) {
+            for effect in cancelled.into_iter().flatten() {
+                wire.remove(&effect);
+            }
+        }
+    }
+
+    pub(super) fn forget(&self, effect: &EffectRef) {
+        if let Ok(mut wire) = crate::lock_poison::lock_or_refuse(&self.wire) {
+            wire.remove(effect);
+        }
+    }
+
+    pub(super) fn register(self: &Arc<Self>, handler: Arc<ReexportHandler>) -> impl Send + 'static {
+        let endpoint = Arc::new(Endpoint { handler });
+        crate::lock_poison::lock_or_refuse(&self.endpoints)
+            .expect("activation registry poisoned")
+            .insert(
+                (
+                    endpoint.handler.peer_fp.clone(),
+                    endpoint.handler.remote_module.clone(),
+                ),
+                Arc::downgrade(&endpoint),
+            );
+        self.wake.notify_one();
+        endpoint
+    }
+
+    async fn pass(
+        &self,
+        store: Arc<FedStore>,
+        peer: String,
+        authorizer: Arc<dyn Authorizer>,
+        schedule: Arc<StdMutex<PeerSchedule>>,
+    ) {
+        let started = tokio::time::Instant::now();
+        let scan = Arc::clone(&store);
+        let Ok(Ok(rows)) = run_blocking("deferred activation scan", move || {
+            scan.deferred_queued(unix_now_ms())
+        })
+        .await
+        else {
+            return;
+        };
+        for row in rows
+            .into_iter()
+            .filter(|row| row.target_fingerprint == peer)
+        {
+            if unix_now_ms() >= row.deadline_ms.saturating_sub(60_000) {
+                let end = Arc::clone(&store);
+                let _ = run_blocking("deferred cutoff", move || {
+                    end.deferred_expiry_sweep(unix_now_ms())
+                })
+                .await;
+                continue;
+            }
+            if started.elapsed() >= Duration::from_secs(60) {
+                break;
+            }
+            {
+                let state = schedule.lock().unwrap_or_else(|p| p.into_inner());
+                if state.authorization_until > unix_now_ms() {
+                    break;
+                }
+                if row.mutating && state.mutation_until > unix_now_ms() {
+                    continue;
+                }
+            }
+            let endpoint = crate::lock_poison::lock_or_refuse(&self.endpoints)
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .get(&(peer.clone(), row.module.clone()))
+                        .and_then(std::sync::Weak::upgrade)
+                });
+            let Some(endpoint) = endpoint else { continue };
+            let handler = &endpoint.handler;
+            let Some(facts) = handler.admission.pure_facts() else {
+                continue;
+            };
+            if !facts.peer_deferred_v1 {
+                continue;
+            }
+            let scan = Arc::clone(&store);
+            let fp = peer.clone();
+            let Ok(Ok(unsettled)) = run_blocking("deferred recovery barrier", move || {
+                scan.send_log_unsettled_for_peer(&fp)
+            })
+            .await
+            else {
+                continue;
+            };
+            if unsettled
+                .iter()
+                .any(|row| row.deferred_request_id.is_none())
+            {
+                continue;
+            }
+            let source: deferred_tools::Source = match serde_json::from_str(&row.admission_context)
+            {
+                Ok(source) => source,
+                Err(error) => {
+                    tracing::error!(target: "runtime", "invalid stored deferred source: {error}");
+                    continue;
+                }
+            };
+            if Duration::from_secs(60).saturating_sub(started.elapsed()) < Duration::from_secs(5) {
+                break;
+            }
+            let answer = source_check(authorizer.as_ref(), &source, Duration::from_secs(5)).await;
+            schedule
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .answer(&answer);
+            let version = match answer {
+                SourceAnswer::Authorized(version) => version,
+                SourceAnswer::Gone => {
+                    let end = Arc::clone(&store);
+                    let id = row.request_id;
+                    let _ = run_blocking("deferred source ended", move || {
+                        end.deferred_end_queued(&id, "source_gone", "source_gone", unix_now_ms())
+                    })
+                    .await;
+                    continue;
+                }
+                SourceAnswer::Hold | SourceAnswer::Timeout => {
+                    hold(
+                        Arc::clone(&store),
+                        row.request_id,
+                        "authorization_unavailable",
+                    )
+                    .await;
+                    continue;
+                }
+            };
+            let operation = self.operation(&row).flatten();
+            let dispatch = Dispatch {
+                row,
+                source,
+                version,
+                authorizer: Arc::clone(&authorizer),
+                operation,
+                schedule: Arc::clone(&schedule),
+                pass_deadline: started + Duration::from_secs(60),
+                _pure_slot: None,
+            };
+            let mut dispatch = dispatch;
+            if !dispatch.row.mutating {
+                let slot = crate::lock_poison::lock_or_refuse(&self.pure_slots)
+                    .ok()
+                    .map(|mut slots| {
+                        Arc::clone(
+                            slots
+                                .entry(peer.clone())
+                                .or_insert_with(|| Arc::new(Semaphore::new(1))),
+                        )
+                    });
+                let Some(slot) = slot.and_then(|slot| slot.try_acquire_owned().ok()) else {
+                    hold(
+                        Arc::clone(&store),
+                        dispatch.row.request_id,
+                        "pure_slot_busy",
+                    )
+                    .await;
+                    continue;
+                };
+                dispatch._pure_slot = Some(slot);
+            }
+            let handler = Arc::clone(handler);
+            let (done, completed) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                handler.handle_deferred(dispatch).await;
+                let _ = done.send(());
+            });
+            if let Ok(mut attempts) = crate::lock_poison::lock_or_refuse(&self.attempts) {
+                attempts.retain(|task| !task.is_finished());
+                attempts.push(task);
+            } else {
+                task.abort();
+                break;
+            }
+            // A pass owns activation work for at most a minute. An attempt
+            // already on the wire keeps its lane and outcome collector until
+            // its ordinary wire deadline, even after the pass has ended.
+            if tokio::time::timeout_at(started + Duration::from_secs(60), completed)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        store: Arc<FedStore>,
+        authorizer: Arc<dyn Authorizer>,
+        shutdown: CancellationToken,
+    ) {
+        let mut schedules = HashMap::<String, Arc<StdMutex<PeerSchedule>>>::new();
+        let mut running = HashSet::new();
+        let mut dirty = HashSet::new();
+        let mut passes = tokio::task::JoinSet::new();
+        let mut sweep = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            let now = unix_now_ms();
+            let scan = Arc::clone(&store);
+            let next = run_blocking("deferred next activation", move || {
+                scan.deferred_next_activation(now)
+            })
+            .await;
+            let mut next = match next {
+                Ok(Ok(Some(next))) => next,
+                _ => now.saturating_add(60_000),
+            };
+            for schedule in schedules.values() {
+                let state = schedule.lock().unwrap_or_else(|p| p.into_inner());
+                for until in [state.authorization_until, state.mutation_until] {
+                    if until > now {
+                        next = next.min(until);
+                    }
+                }
+            }
+            let due = tokio::time::sleep(Duration::from_millis(next.saturating_sub(now)));
+            let triggered = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                _ = sweep.tick() => {
+                    let store = Arc::clone(&store);
+                    let _ = run_blocking("deferred expiry sweep", move || store.deferred_expiry_sweep(unix_now_ms())).await;
+                    true
+                }
+                () = self.wake.notified() => true,
+                _ = due => true,
+                Some(result) = passes.join_next(), if !passes.is_empty() => {
+                    if let Ok(peer) = result {
+                        running.remove(&peer);
+                        if !dirty.contains(&peer) { continue }
+                    }
+                    false
+                }
+            };
+            self.cancel_pending(Arc::clone(&store)).await;
+            let peers = crate::lock_poison::lock_or_refuse(&self.endpoints)
+                .map(|entries| {
+                    entries
+                        .keys()
+                        .map(|(peer, _)| peer.clone())
+                        .collect::<HashSet<_>>()
+                })
+                .unwrap_or_default();
+            for peer in peers {
+                if running.contains(&peer) {
+                    if triggered {
+                        dirty.insert(peer);
+                    }
+                    continue;
+                }
+                let repeat = dirty.remove(&peer);
+                if !triggered && !repeat {
+                    continue;
+                }
+                let schedule = Arc::clone(schedules.entry(peer.clone()).or_default());
+                if schedule
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .authorization_until
+                    > unix_now_ms()
+                {
+                    continue;
+                }
+                running.insert(peer.clone());
+                let activation = Arc::clone(&self);
+                let store = Arc::clone(&store);
+                let authorizer = Arc::clone(&authorizer);
+                passes.spawn(async move {
+                    activation
+                        .pass(store, peer.clone(), authorizer, schedule)
+                        .await;
+                    peer
+                });
+            }
+        }
+        passes.abort_all();
+        while passes.join_next().await.is_some() {}
+        let attempts = crate::lock_poison::lock_or_refuse(&self.attempts)
+            .map(|mut attempts| std::mem::take(&mut *attempts))
+            .unwrap_or_default();
+        for task in &attempts {
+            task.abort();
+        }
+        let _ = join_all(attempts).await;
+    }
+}
+
+pub(crate) async fn hold(store: Arc<FedStore>, id: String, reason: &'static str) {
+    let _ = run_blocking("deferred hold", move || {
+        store.deferred_hold(&id, reason, unix_now_ms())
+    })
+    .await;
+}
+
+impl RendezvousRuntime {
+    pub fn spawn_deferred_activation(&self, handle: ModuleHandle) -> tokio::task::JoinHandle<()> {
+        let activation = Arc::clone(&self.shared.dispatch.deferred_activation);
+        let store = Arc::clone(&self.shared.store);
+        let shutdown = self.shared.shutdown.clone();
+        tokio::spawn(activation.run(store, Arc::new(handle), shutdown))
+    }
+
+    pub fn wake_deferred_activation(&self) {
+        self.shared.dispatch.deferred_activation.wake.notify_one();
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use serde_json::json;
+    use subc_protocol::{
+        scope::{RouteAuthorizeExpected, RouteAuthorizeScope, ScopeAttributes, ScopeKind},
+        Principal,
+    };
+
+    pub(crate) fn source(target: String) -> deferred_tools::Source {
+        let mut attributes = ScopeAttributes::default();
+        attributes.agent_id = Some("sage".into());
+        attributes.delegates = true;
+        deferred_tools::Source {
+            principal: Principal::Reserved {
+                module_id: "prefrontal-core".into(),
+            },
+            scope: RouteAuthorizeScope::new(
+                Principal::Reserved {
+                    module_id: "prefrontal-core".into(),
+                },
+                "head",
+                7,
+            ),
+            expected: RouteAuthorizeExpected::new(ScopeKind::Head, &attributes),
+            claim: json!({"kind":"agent", "agent_id":"sage"}),
+            target,
+        }
+    }
+
+    pub(crate) struct Fake(pub StdMutex<VecDeque<Result<RouteAuthorizeResponse, String>>>);
+
+    impl Fake {
+        pub(crate) fn answer(outcome: RouteAuthorizeOutcome, version: Option<&str>) -> Self {
+            Self(StdMutex::new(VecDeque::from([Ok(serde_json::from_value(json!({
+                "op":"route.authorize", "outcome":outcome, "content_version":version, "message":"fake"
+            })).unwrap())])))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Authorizer for Fake {
+        async fn authorize(
+            &self,
+            source: &deferred_tools::Source,
+        ) -> Result<RouteAuthorizeResponse, String> {
+            assert_eq!(source.expected.agent_id.as_deref(), Some("sage"));
+            assert_eq!(source.scope.scope_ref, "head");
+            assert_eq!(source.scope.epoch, 7);
+            assert!(source.target.starts_with("fed:"));
+            let answer = self.0.lock().unwrap().pop_front();
+            match answer {
+                Some(answer) => answer,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_source_first_answer_maps_every_judgment_and_own_fault() {
+        for outcome in [
+            RouteAuthorizeOutcome::Authorized,
+            RouteAuthorizeOutcome::NotAuthorized,
+            RouteAuthorizeOutcome::ClaimChanged,
+            RouteAuthorizeOutcome::ScopeEnded,
+            RouteAuthorizeOutcome::EpochChanged,
+            RouteAuthorizeOutcome::ProofRequired,
+            RouteAuthorizeOutcome::TargetAbsent,
+            RouteAuthorizeOutcome::Indeterminate,
+        ] {
+            let fake = Fake::answer(outcome, Some("0012"));
+            let answer = source_check(
+                &fake,
+                &source("fed:peer:module".into()),
+                Duration::from_secs(5),
+            )
+            .await;
+            let expected = match outcome {
+                RouteAuthorizeOutcome::Authorized => SourceAnswer::Authorized(Some("0012".into())),
+                RouteAuthorizeOutcome::TargetAbsent | RouteAuthorizeOutcome::Indeterminate => {
+                    SourceAnswer::Hold
+                }
+                _ => SourceAnswer::Gone,
+            };
+            assert_eq!(answer, expected);
+        }
+        let fault = Fake(StdMutex::new(VecDeque::from([Err(
+            "route_authorize_not_permitted".into(),
+        )])));
+        assert_eq!(
+            source_check(
+                &fault,
+                &source("fed:peer:module".into()),
+                Duration::from_secs(5)
+            )
+            .await,
+            SourceAnswer::Hold
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_source_timeout_bounds_and_consecutive_pass_backoff() {
+        let fake = Fake(StdMutex::new(VecDeque::new()));
+        let mut schedule = PeerSchedule::default();
+        for seconds in [5, 1] {
+            let start = tokio::time::Instant::now();
+            let answer = source_check(
+                &fake,
+                &source("fed:peer:module".into()),
+                Duration::from_secs(seconds),
+            )
+            .await;
+            assert_eq!(answer, SourceAnswer::Timeout);
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+            schedule.answer(&answer);
+        }
+        assert_eq!(schedule.authorization_delay, 30_000);
+        for _ in 0..5 {
+            schedule.answer(&SourceAnswer::Timeout);
+        }
+        assert_eq!(schedule.authorization_delay, 300_000);
+        schedule.answer(&SourceAnswer::Hold);
+        assert_eq!(schedule.authorization_delay, 0);
+        assert_eq!(schedule.consecutive_timeouts, 0);
+    }
+
+    #[tokio::test]
+    async fn deferred_source_second_answer_requires_identical_opaque_version() {
+        for (outcome, version, accepted) in [
+            (RouteAuthorizeOutcome::Authorized, Some("0012"), true),
+            (RouteAuthorizeOutcome::Authorized, Some("12"), false),
+            (RouteAuthorizeOutcome::Authorized, None, false),
+            (RouteAuthorizeOutcome::ScopeEnded, Some("0012"), false),
+            (RouteAuthorizeOutcome::TargetAbsent, Some("0012"), false),
+        ] {
+            let dispatch = Dispatch {
+                row: crate::store::DeferredQueued {
+                    request_id: "request".into(),
+                    admission_context: "{}".into(),
+                    target_fingerprint: "peer".into(),
+                    pairing_id: "pair".into(),
+                    surface: "tool".into(),
+                    module: "module".into(),
+                    name: "op".into(),
+                    mutating: true,
+                    body: vec![],
+                    deadline_ms: u64::MAX,
+                },
+                source: source("fed:peer:module".into()),
+                version: Some("0012".into()),
+                authorizer: Arc::new(Fake::answer(outcome, version)),
+                operation: Some((true, true)),
+                schedule: Default::default(),
+                pass_deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+                _pure_slot: None,
+            };
+            assert_eq!(dispatch.recheck().await, accepted);
+        }
+    }
+
+    fn received(code: &str) -> crate::store::DeferredObservation {
+        crate::store::DeferredObservation::Received {
+            kind: CallFrameKind::Error,
+            body: serde_json::to_vec(&json!({"code":code, "message":"test"})).unwrap(),
+            omitted: false,
+        }
+    }
+
+    #[test]
+    fn deferred_capacity_received_refusals_are_not_local_transport_losses() {
+        let effect = EffectRef {
+            incarnation: "origin".into(),
+            seq: 1,
+        };
+        for code in ["fed_busy", "fed_ledger_full", "fed_deferred_quota_full"] {
+            assert_eq!(
+                classify_observation(&effect, &received(code)),
+                ObservationClass::CapacityRefused(code.into())
+            );
+        }
+        assert_eq!(
+            classify_observation(&effect, &received("fed_target_unavailable")),
+            ObservationClass::NotSent
+        );
+        assert_eq!(
+            classify_observation(&effect, &crate::store::DeferredObservation::TransportLost),
+            ObservationClass::TransportLost
+        );
+        assert_eq!(
+            classify_observation(&effect, &received("fed_deadline")),
+            ObservationClass::Advisory
+        );
+        let mut omitted = received("fed_busy");
+        if let crate::store::DeferredObservation::Received { omitted, .. } = &mut omitted {
+            *omitted = true;
+        }
+        assert_eq!(
+            classify_observation(&effect, &omitted),
+            ObservationClass::Advisory
+        );
+    }
+
+    #[test]
+    fn deferred_final_hop_not_deferrable_is_capacity_proof_not_claim_retry() {
+        let effect = EffectRef {
+            incarnation: "origin".into(),
+            seq: 1,
+        };
+        assert_eq!(
+            classify_observation(&effect, &received("fed_not_deferrable")),
+            ObservationClass::CapacityRefused("fed_not_deferrable".into())
+        );
+        assert_eq!(
+            classify_observation(&effect, &received("fed_claim_unsupported")),
+            ObservationClass::NotSent
+        );
+    }
+
+    #[test]
+    fn deferred_activation_mutating_budget_backoff_does_not_close_pure_slots() {
+        let mut schedule = PeerSchedule::default();
+        schedule.capacity("fed_busy");
+        assert_eq!(schedule.mutation_until, 0);
+        for expected in [60_000, 120_000, 240_000, 480_000, 600_000] {
+            schedule.capacity("fed_deferred_quota_full");
+            assert_eq!(schedule.mutation_delay, expected);
+        }
+        assert_eq!(schedule.authorization_until, 0);
+        schedule.succeeded();
+        assert_eq!(schedule.mutation_until, 0);
+    }
+}

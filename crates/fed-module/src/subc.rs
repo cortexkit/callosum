@@ -885,6 +885,7 @@ pub struct PeerDispatch {
 
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
+    pub(crate) deferred_activation: Arc<crate::runtime::deferred_activation::Activation>,
     pub(crate) federated_scopes:
         std::sync::OnceLock<Arc<crate::runtime::federated::FederatedScopes>>,
     /// Always `Some` once [`Self::connect`] has returned; only the test
@@ -1542,6 +1543,7 @@ impl ConsumerDispatchShared {
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
             consumer: Some(Arc::new(consumer)),
+            deferred_activation: Default::default(),
             #[cfg(test)]
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1625,6 +1627,7 @@ impl ConsumerDispatchShared {
     pub(crate) fn disconnected() -> Arc<Self> {
         Arc::new(Self {
             consumer: None,
+            deferred_activation: Default::default(),
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),

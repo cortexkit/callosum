@@ -1430,6 +1430,263 @@
             }
         }
     }
+    #[tokio::test]
+    async fn deferred_activation_transmit_marks_calls_and_wire_cancel_keeps_outcome_authoritative()
+    {
+        use super::deferred_activation::{self, Authorizer};
+        for mutating in [true, false] {
+            let features = &[
+                FEATURE_MGMT_V1,
+                FEATURE_EFFECTS_V1,
+                FEATURE_EFFECTS_V2,
+                fed_core::session::FEATURE_ON_BEHALF_V1,
+                fed_core::session::FEATURE_DEFERRED_V1,
+            ];
+            let mut h = Harness::new_with_phone_hello(
+                features,
+                false,
+                PhoneHello::Params(params("peer", INC_B, features, 60_000)),
+            )
+            .await;
+            let path = h.root.join("store.db");
+            crate::store::rdv_cli_begin_pairing_ceremony(&path, h.peer_public, i64::MAX as u64)
+                .unwrap();
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                &path,
+                h.peer_public,
+                None,
+                "computer",
+            )
+            .unwrap();
+            let pump = h.spawn_origin_pump();
+            let dispatch = ConsumerDispatchShared::disconnected();
+            let activation = Arc::clone(&dispatch.deferred_activation);
+            let mut handler = h.provider_handler(30_000);
+            Arc::get_mut(&mut handler).unwrap().claim_names = Some(dispatch);
+            let now = unix_now_ms();
+            let id = uuid::Uuid::parse_str(&format!(
+                "{:08x}-{:04x}-7000-8000-000000000001",
+                now >> 16,
+                now & 0xffff
+            ))
+            .unwrap();
+            let source = deferred_activation::tests::source(format!("fed:{}:remote", h.peer_fp));
+            let admission = crate::store::DeferredAdmission {
+                request_id: "request".into(),
+                client_request_id: id,
+                namespace: "agent:sage".into(),
+                admission_context: serde_json::to_value(&source).unwrap(),
+                target_fingerprint: h.peer_fp.clone(),
+                pairing_id: format!(
+                    "{}:{}",
+                    h.store.incarnation(),
+                    h.store
+                        .roster_ceremony_counter(h.peer_public)
+                        .unwrap()
+                        .unwrap()
+                ),
+                surface: "tool".into(),
+                module: "remote".into(),
+                name: if mutating {
+                    "mutate".into()
+                } else {
+                    "pure".into()
+                },
+                mutating,
+                request_body: call_body(if mutating { "mutate" } else { "pure" }),
+                deadline_ms: now + 600_000,
+                digest: [1; 32],
+            };
+            assert!(matches!(
+                h.store.deferred_admit(&admission).unwrap(),
+                crate::store::DeferredAdmitOutcome::Admitted(_)
+            ));
+            let row = h.store.deferred_queued(unix_now_ms()).unwrap().remove(0);
+            let authorizer: Arc<dyn Authorizer> =
+                Arc::new(deferred_activation::tests::Fake::answer(
+                    subc_protocol::scope::RouteAuthorizeOutcome::Authorized,
+                    Some("0012"),
+                ));
+            let task = tokio::spawn(async move {
+                handler
+                    .handle_deferred(deferred_activation::Dispatch {
+                        row,
+                        source,
+                        version: Some("0012".into()),
+                        authorizer,
+                        operation: Some((true, mutating)),
+                        schedule: Default::default(),
+                        pass_deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+                        _pure_slot: None,
+                    })
+                    .await;
+            });
+            let frame = h.next_peer_call_frame(Duration::from_secs(30)).await;
+            let effect = match frame.header {
+                FedHeader::Call {
+                    effect,
+                    deferred,
+                    on_behalf_of,
+                    ..
+                } => {
+                    assert_eq!(deferred, Some(json!(true)));
+                    assert!(on_behalf_of.is_some());
+                    effect
+                }
+                other => panic!("expected deferred call: {other:?}"),
+            };
+            // The sender publishes `sent` after the frame is accepted and its
+            // session is retained for cancellation. Wait for that positive fact.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if h.store
+                        .deferred_status("request", None)
+                        .unwrap()
+                        .unwrap()
+                        .state
+                        == "sent"
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            h.store.deferred_cancel("request", None).unwrap();
+            activation.cancel_pending(Arc::clone(&h.store)).await;
+            let cancel = h.next_peer_call_frame(Duration::from_secs(30)).await;
+            assert!(
+                matches!(cancel.header, FedHeader::CallCancel { effect: cancelled } if cancelled == effect)
+            );
+            assert!(!task.is_finished());
+            h.send_terminal(
+                &effect,
+                "error",
+                serde_json::to_vec(&json!({"code":"fed_busy", "message":"full"})).unwrap(),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let row = h.store.deferred_status("request", None).unwrap().unwrap();
+            assert_eq!(row.outcome_code.as_deref(), Some("fed_busy"));
+            assert_eq!(row.state, "sent");
+            if mutating {
+                let log = h.store.send_log_get(&effect).unwrap().unwrap();
+                assert_eq!(log.state, "not_sent");
+                assert_eq!(log.outcome_code.as_deref(), Some("fed_busy"));
+            }
+            pump.abort();
+            h.cleanup();
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_source_lane_recheck_releases_without_effect_on_change_or_old_session() {
+        use super::deferred_activation::{self, Authorizer};
+        for case in ["version", "scope", "session", "pass"] {
+            let mut features = vec![
+                FEATURE_MGMT_V1,
+                FEATURE_EFFECTS_V1,
+                FEATURE_EFFECTS_V2,
+                fed_core::session::FEATURE_ON_BEHALF_V1,
+            ];
+            if case != "session" {
+                features.push(fed_core::session::FEATURE_DEFERRED_V1);
+            }
+            let mut h = Harness::new_with_phone_hello(
+                &features,
+                false,
+                PhoneHello::Params(params("peer", INC_B, &features, 60_000)),
+            )
+            .await;
+            let path = h.root.join("store.db");
+            crate::store::rdv_cli_begin_pairing_ceremony(&path, h.peer_public, i64::MAX as u64)
+                .unwrap();
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+                &path,
+                h.peer_public,
+                None,
+                "computer",
+            )
+            .unwrap();
+            let handler = h.provider_handler(30_000);
+            let now = unix_now_ms();
+            let id = uuid::Uuid::parse_str(&format!(
+                "{:08x}-{:04x}-7000-8000-000000000001",
+                now >> 16,
+                now & 0xffff
+            ))
+            .unwrap();
+            let source = deferred_activation::tests::source(format!("fed:{}:remote", h.peer_fp));
+            let admission = crate::store::DeferredAdmission {
+                request_id: "request".into(),
+                client_request_id: id,
+                namespace: "agent:sage".into(),
+                admission_context: serde_json::to_value(&source).unwrap(),
+                target_fingerprint: h.peer_fp.clone(),
+                pairing_id: format!(
+                    "{}:{}",
+                    h.store.incarnation(),
+                    h.store
+                        .roster_ceremony_counter(h.peer_public)
+                        .unwrap()
+                        .unwrap()
+                ),
+                surface: "tool".into(),
+                module: "remote".into(),
+                name: "mutate".into(),
+                mutating: true,
+                request_body: call_body("mutate"),
+                deadline_ms: now + 600_000,
+                digest: [1; 32],
+            };
+            h.store.deferred_admit(&admission).unwrap();
+            let row = h.store.deferred_queued(unix_now_ms()).unwrap().remove(0);
+            let outcome = if case == "scope" {
+                subc_protocol::scope::RouteAuthorizeOutcome::ScopeEnded
+            } else {
+                subc_protocol::scope::RouteAuthorizeOutcome::Authorized
+            };
+            let authorizer: Arc<dyn Authorizer> =
+                Arc::new(deferred_activation::tests::Fake::answer(
+                    outcome,
+                    Some(if case == "version" { "12" } else { "0012" }),
+                ));
+            handler
+                .handle_deferred(deferred_activation::Dispatch {
+                    row,
+                    source,
+                    version: Some("0012".into()),
+                    authorizer,
+                    operation: Some((true, true)),
+                    schedule: Default::default(),
+                    pass_deadline: tokio::time::Instant::now()
+                        + if case == "pass" {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(60)
+                        },
+                    _pure_slot: None,
+                })
+                .await;
+            assert_eq!(
+                h.store
+                    .deferred_status("request", None)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "queued",
+                "{case}"
+            );
+            assert!(h.store.send_log_unsettled().unwrap().is_empty(), "{case}");
+            assert!(h.lane.try_lock().is_ok(), "{case}");
+            assert!(h.no_call_for(Duration::from_millis(50)).await, "{case}");
+            h.cleanup();
+        }
+    }
     #[cfg(test)]
     struct Harness {
         root: PathBuf,
